@@ -59,7 +59,7 @@ T10b was cancelled (it was CLI wiring). Its library items moved: `exclude_direct
 ### T10c — Worklog rules: excluded directories + confidence upsert — status: done
 Spec 05 §5 (upsert keeps highest confidence) and §6 rule 0 (excluded directories, from Settings). Library + tests only.
 
-### T11 — Estimation pipeline — `crates/estimate` — status: wip (built; resuming for spec 06 §0 caching, no CLI)
+### T11 — Estimation pipeline — `crates/estimate` — status: done (follow-up in T15: widen the extraction key to every prompt input, spec 06 §1, + bump PROMPT_VERSION)
 
 ## Phase 3 — the application (specs 08, 12, 13, 14)
 

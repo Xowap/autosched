@@ -106,7 +106,8 @@ methods (ties → simpler). Persist in `model_artifact` (serde + bincode/JSON),
 mark active, store `metrics_json` (`mae_ln`, `median_ape`, `n`, per method).
 `estimate.hours = exp(mean_ln)`. If the issue has an explicit Linear estimate
 and the model is `prior`, use `prior` scaled by the points mapping
-(1→1h, 2→2h, 3→4h, 5→8h, 8→16h) instead.
+(1→1h, 2→2h, 3→4h, 5→8h, 8→16h; other values interpolated geometrically
+between anchors and clamped outside) instead.
 
 ## 6. App jobs
 
