@@ -271,7 +271,7 @@ fn state_icon(state: StateType, in_review: bool) -> IconName {
         StateType::Unstarted => IconName::Square,
         StateType::Started => IconName::LoaderCircle,
         StateType::Completed => IconName::CircleCheck,
-        StateType::Canceled => IconName::CircleX,
+        StateType::Canceled | StateType::Duplicate => IconName::CircleX,
     }
 }
 
@@ -280,7 +280,7 @@ fn state_icon(state: StateType, in_review: bool) -> IconName {
 fn state_color(state: StateType, cx: &Context<TriageView>) -> Hsla {
     match state {
         StateType::Completed => cx.theme().success,
-        StateType::Canceled => cx.theme().muted_foreground,
+        StateType::Canceled | StateType::Duplicate => cx.theme().muted_foreground,
         _ => cx.theme().foreground,
     }
 }

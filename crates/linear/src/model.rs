@@ -294,7 +294,7 @@ impl IssueRaw {
             .map_err(|_| self.invalid(format!("dueDate {value:?} is not YYYY-MM-DD")))
     }
 
-    /// `state.type` checked against the six values of the data model.
+    /// `state.type` checked against the values of the data model.
     fn validated_state_type(&self) -> Result<&str> {
         let value = self.state.state_type.as_str();
         if serde_json::from_value::<StateType>(serde_json::Value::String(value.to_owned())).is_err()
