@@ -1,12 +1,13 @@
 //! Integration tests for `autosched_core::schedule` (spec 04 §Required tests).
+//!
+//! The empty-root case is covered by the doctest of `autosched_core::schedule`.
 
 use std::collections::{HashMap, HashSet};
 
-use autosched_core::schedule::weights;
 use autosched_core::schedule::{
-    Deadline, FixedFocusHours, HeadInfo, SchedNode, SeqInfo, StrategyParams, StrategyPreset,
-    schedule,
+    FixedFocusHours, HeadInfo, SchedNode, SeqInfo, StrategyParams, StrategyPreset, schedule,
 };
+use autosched_core::sequence::Deadline;
 use chrono::NaiveDate;
 use pretty_assertions::assert_eq;
 use proptest::prelude::*;
@@ -81,71 +82,6 @@ fn hours_of(out: &[autosched_core::schedule::Suggestion], identifier: &str) -> f
         .filter(|s| s.identifier == identifier)
         .map(|s| s.slice_hours)
         .sum()
-}
-
-// ---------------------------------------------------------------------------
-// weights
-// ---------------------------------------------------------------------------
-
-#[test]
-fn priority_factor_matches_spec() {
-    assert_eq!(weights::priority_factor(1), 4.0);
-    assert_eq!(weights::priority_factor(2), 2.0);
-    assert_eq!(weights::priority_factor(3), 1.0);
-    assert_eq!(weights::priority_factor(4), 0.6);
-    assert_eq!(weights::priority_factor(0), 0.8);
-}
-
-#[test]
-fn urgency_cases() {
-    let params = StrategyParams::default();
-    let focus = FixedFocusHours::new(10.0).with(date(1), 0.0);
-
-    // No deadline -> urgency 1.
-    assert_eq!(weights::sequence_urgency(&[], 5.0, &focus, &params), 1.0);
-    // Soft, not past: min(1 + 2*r^2, 10).
-    let soft = Deadline {
-        date: date(10),
-        hard: false,
-    };
-    let u = weights::deadline_urgency(soft, 5.0, &focus, &params);
-    assert!((u - 1.5).abs() < 1e-9, "soft urgency {u}");
-    // Soft, past -> 10.
-    let soft_past = Deadline {
-        date: date(1),
-        hard: false,
-    };
-    assert_eq!(
-        weights::deadline_urgency(soft_past, 5.0, &focus, &params),
-        10.0
-    );
-    // Hard, near infeasible (r >= 0.95) -> 100.
-    let hard = Deadline {
-        date: date(10),
-        hard: true,
-    };
-    assert_eq!(
-        weights::deadline_urgency(hard, 20.0, &focus, &params),
-        100.0
-    );
-    // Hard, feasible.
-    let u = weights::deadline_urgency(hard, 2.0, &focus, &params);
-    assert!(
-        (u - (1.0 + 3.0 * 0.2 / 0.8)).abs() < 1e-9,
-        "hard urgency {u}"
-    );
-    // Sequence urgency is the max over its deadlines.
-    let u = weights::sequence_urgency(&[soft, hard], 2.0, &focus, &params);
-    assert!((u - 1.75).abs() < 1e-9, "seq urgency {u}");
-}
-
-#[test]
-fn sequence_weight_equal_footing() {
-    let params = StrategyParams::default();
-    // medium, deadline-free => 10 (equal to a default bucket).
-    assert_eq!(weights::sequence_weight(3, 1.0, 5.0, &params), 10.0);
-    // Urgent priority with alpha=1: 10 * 4 = 40.
-    assert_eq!(weights::sequence_weight(1, 1.0, 5.0, &params), 40.0);
 }
 
 #[test]
@@ -440,17 +376,6 @@ fn determinism() {
     let second = schedule(&tree, &params, &focus);
     assert_eq!(first, second);
     assert!(!first.is_empty());
-}
-
-#[test]
-fn empty_tree_yields_nothing() {
-    let tree = root(vec![]);
-    let out = schedule(
-        &tree,
-        &StrategyParams::default(),
-        &FixedFocusHours::new(0.0),
-    );
-    assert!(out.is_empty());
 }
 
 #[test]

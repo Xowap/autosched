@@ -1,9 +1,16 @@
-//! Hierarchical surplus round robin scheduling (spec 04).
+//! Hierarchical surplus round robin scheduling (`docs/spec/04-scheduling.md`).
 //!
 //! Pure and deterministic: the same inputs always yield the same output. The
 //! module has no IO, no async and no global clock — "now" is hidden behind the
 //! [`FocusHours`] trait, so the scheduler can be tested with a fixed map of
-//! available hours per deadline date.
+//! available hours per deadline date. [`ScheduleFocusHours`] adapts the
+//! production work-hours computation to that trait.
+//!
+//! The selectable strategies are a *Strategy* (GoF): [`StrategyPreset`] names
+//! the policy and produces the [`StrategyParams`] the algorithm is configured
+//! with; [`schedule`] is the context that runs it. Deadlines come from
+//! [`crate::sequence::Deadline`], work hours from
+//! [`crate::workhours::WorkSchedule`].
 //!
 //! # Entry point
 //!
@@ -22,11 +29,11 @@
 //! assert!(suggestions.is_empty());
 //! ```
 //!
-//! # Modules
+//! # Modules (private; everything public is re-exported here)
 //!
-//! - [`types`]: inputs ([`SchedNode`], [`SeqInfo`], [`FocusHours`]) and output
+//! - `types`: inputs ([`SchedNode`], [`SeqInfo`], [`FocusHours`]) and output
 //!   ([`Suggestion`]).
-//! - [`params`]: [`StrategyParams`] and the [`StrategyPreset`]s.
+//! - `params`: [`StrategyParams`] and the [`StrategyPreset`]s.
 //! - `weights`: priority factor, urgency, size factor and node weights.
 //! - `srr`: the simulation itself.
 //! - `explain`: human-readable reasons.
@@ -35,11 +42,11 @@ mod explain;
 mod params;
 mod srr;
 mod types;
-pub mod weights;
+mod weights;
 
 pub use params::{StrategyParams, StrategyPreset};
 pub use types::{
-    Deadline, FixedFocusHours, FocusHours, HeadInfo, SchedNode, SeqInfo, Suggestion, WorkSchedule,
+    FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, Suggestion,
 };
 
 /// Compute the ordered list of suggested work slices.

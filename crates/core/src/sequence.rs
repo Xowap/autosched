@@ -40,33 +40,12 @@ pub struct WorkSequence {
     pub leaves: Vec<String>,
 }
 
-impl WorkSequence {
-    /// `true` if `id` belongs to this sequence.
-    pub fn contains(&self, id: &str) -> bool {
-        self.members.iter().any(|member| member == id)
-    }
-
-    /// `true` if `id` is a leaf of this sequence.
-    pub fn is_leaf(&self, id: &str) -> bool {
-        self.leaves.iter().any(|leaf| leaf == id)
-    }
-
-    /// Number of members.
-    pub fn len(&self) -> usize {
-        self.members.len()
-    }
-
-    /// `true` if the sequence has no members (never happens for a real one).
-    pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
-    }
-}
-
 /// The root of `issue_id`: walk up `parent_id` while the parent exists in the
 /// graph and is mine; return the highest mine ancestor (or `issue_id` itself).
 ///
-/// Returns `None` if the issue is not cached. Cycles in the cached parent
-/// chain are broken defensively.
+/// Returns `None` if the issue is not cached. Linear cannot produce a parent
+/// cycle, but the cache could: the walk stops at the first ancestor it has
+/// already seen instead of looping forever.
 pub fn root_of(graph: &IssueGraph, issue_id: &str) -> Option<String> {
     let mut current = graph.node(issue_id)?.id.clone();
     let mut seen: HashSet<String> = HashSet::from([current.clone()]);
