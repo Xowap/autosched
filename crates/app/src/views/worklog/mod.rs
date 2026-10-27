@@ -14,7 +14,7 @@
 
 mod model;
 
-use autosched_core::worklog::format_report_line;
+use autosched_core::worklog::{MarkerSource, format_minutes, format_report_line};
 use chrono::{DateTime, Datelike as _, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
 use gpui_kit::base::TestSupportExt as _;
@@ -24,7 +24,7 @@ use gpui_kit::component::{
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
-    resizable::{h_resizable, resizable_panel},
+    resizable::h_resizable,
     searchable_list::SearchableVec,
     select::{Select, SelectEvent, SelectState},
     spinner::Spinner,
@@ -35,10 +35,12 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    rems,
 };
 
 use crate::services::{DataChanged, Services};
-use crate::shell::{Page, PageHeader};
+use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
+use crate::shell::{Page, PageHeader, space};
 use crate::views::timeline::{DayTimeline, lane_of, ticket_color};
 use crate::views::timezone;
 
@@ -118,12 +120,21 @@ fn machine_id(machine: Option<&str>) -> ElementId {
         .into()
 }
 
-/// The width of the detail pane at the default font size, in rem (Design
-/// Guides §Balance: a secondary pane gets a comfortable reading width).
-const DETAIL_WIDTH_REMS: f32 = 30.;
-
 /// Element id of the pane group holding the day list and the detail.
 const PANES_ID: &str = "worklog-panes";
+
+/// The two panes of the page (spec 08 §Layout & balance).
+///
+/// The day list is the page's primary pane: it is the content, so it takes
+/// what is left of the window. The detail opens at a comfortable reading width
+/// — it carries the report line, the sessions and the markers — and keeps it
+/// when the window grows.
+pub fn worklog_panes() -> Vec<Pane> {
+    vec![
+        Pane::new("days", Opening::Rest).min(22.).max(60.),
+        Pane::new("detail", 30.).min(20.).max(34.).keep(),
+    ]
+}
 
 /// The ranges the header offers; the first one is the default of spec 14
 /// §Header ("default: this week").
@@ -228,6 +239,9 @@ pub struct WorklogView {
     /// Which load is the current one: a load started before a filter changed
     /// must not put its answer on screen.
     load: u64,
+    /// The day list and the detail pane, with the widths the user gave them
+    /// (spec 08 §Layout & balance).
+    panes: Panes,
     range_select: Entity<SelectState<SearchableVec<&'static str>>>,
     search_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -285,6 +299,7 @@ impl WorklogView {
             ),
         ];
 
+        let panes = Panes::new(&services, Screen::Worklog, worklog_panes(), cx);
         let mut view = Self {
             services,
             focus_handle: cx.focus_handle(),
@@ -297,12 +312,22 @@ impl WorklogView {
             search: String::new(),
             selected: None,
             load: 0,
+            panes,
             range_select,
             search_input,
             _subscriptions: subscriptions,
         };
         view.reload(cx);
         view.watch_changes(cx);
+        // The panes' widths are a preference, not data: the page draws its
+        // declared layout until they arrive (spec 08 §Layout & balance).
+        panes::load(
+            &view.services,
+            Screen::Worklog,
+            window.window_handle(),
+            cx,
+            |view: &mut Self| &mut view.panes,
+        );
         view
     }
 
@@ -433,7 +458,11 @@ fn range_index(preset: RangePreset) -> usize {
 }
 
 impl Render for WorklogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A window that shrank below what the panes hold gives them back the
+        // room (spec 08 §Layout & balance).
+        self.panes.refit(window, cx);
+
         let body = match &self.state {
             Load::Loading => v_flex()
                 .flex_1()
@@ -445,12 +474,12 @@ impl Render for WorklogView {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .gap_2()
+                .gap(rems(space::GROUP_GAP))
                 .child(div().text_sm().child(SharedString::from(format!(
                     "The work log could not be read: {error}"
                 ))))
                 .child(
-                    gpui_kit::component::button::Button::new("worklog-retry")
+                    Button::new("worklog-retry")
                         .small()
                         .label("Try again")
                         .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
@@ -459,10 +488,10 @@ impl Render for WorklogView {
             Load::Ready(data) => v_flex()
                 .flex_1()
                 .min_h_0()
-                .gap_3()
-                .p_4()
+                .gap(rems(space::BLOCK_GAP))
+                .p(rems(space::PAGE_PAD))
                 .child(self.render_weeks(data, cx))
-                .child(self.render_panes(data, cx))
+                .child(self.render_panes(data, window, cx))
                 .into_any_element(),
         };
 
@@ -537,15 +566,15 @@ impl WorklogView {
             .flex_none()
             .flex_wrap()
             .items_center()
-            .gap_4()
-            .px_4()
-            .py_3()
+            .gap(rems(space::PANE_PAD))
+            .px(rems(space::PAGE_PAD))
+            .py(rems(space::BLOCK_GAP))
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap(rems(space::GROUP_GAP))
                     .child(field_label("Range", cx))
                     .child(
                         div()
@@ -556,14 +585,19 @@ impl WorklogView {
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap(rems(space::GROUP_GAP))
                     .child(field_label("Machine", cx))
-                    .child(h_flex().flex_wrap().gap_1().children(machines)),
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap(rems(space::LABEL_GAP))
+                            .children(machines),
+                    ),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap(rems(space::GROUP_GAP))
                     .child(field_label("Ticket", cx))
                     .child(
                         div()
@@ -583,9 +617,9 @@ impl WorklogView {
                     .flex_none()
                     .flex()
                     .items_baseline()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
+                    .gap(rems(space::GROUP_GAP))
+                    .px(rems(space::BLOCK_GAP))
+                    .py(rems(space::GROUP_GAP))
                     .rounded_md()
                     .bg(cx.theme().muted)
                     .child(
@@ -618,14 +652,14 @@ impl WorklogView {
 
         let total = format!(
             "{} over {}",
-            hours_text(data.hours),
+            time_text(data.hours, data.wall_hours),
             days_text(data.worked_days)
         );
         h_flex()
             .flex_none()
             .flex_wrap()
             .items_center()
-            .gap_3()
+            .gap(rems(space::BLOCK_GAP))
             .child(
                 div()
                     .id(TOTAL_ID)
@@ -641,7 +675,12 @@ impl WorklogView {
     }
 
     /// The day list and the detail pane of the selected ticket.
-    fn render_panes(&self, data: &WorklogData, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_panes(
+        &self,
+        data: &WorklogData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let days: Vec<AnyElement> = data
             .days
             .iter()
@@ -651,7 +690,7 @@ impl WorklogView {
             v_flex()
                 .flex_1()
                 .min_h_0()
-                .p_3()
+                .p(rems(space::BLOCK_GAP))
                 .child(self.render_empty(cx))
                 .into_any_element()
         } else {
@@ -667,24 +706,25 @@ impl WorklogView {
                         .size_full()
                         .track_scroll(&self.days_scroll)
                         .overflow_y_scroll()
-                        .gap_3()
+                        .gap(rems(space::BLOCK_GAP))
                         .children(days),
                 )
                 .into_any_element()
         };
 
-        let rem = cx.theme().font_size;
         h_resizable(PANES_ID)
-            .child(resizable_panel().child(list))
+            .with_state(self.panes.state())
+            .on_resize(self.panes.on_resize())
+            .child(self.panes.panel(0, window).child(list))
             .child(
-                resizable_panel()
-                    .size(rem * DETAIL_WIDTH_REMS)
-                    .size_range(rem * 22. ..rem * 40.)
+                self.panes
+                    .panel(1, window)
                     .child(self.render_detail(data, cx)),
             )
     }
 
-    /// The empty state of a range the reports say nothing about.
+    /// The empty state: no day of the range carries work, either because no
+    /// report covers it or because the filters keep nothing (spec 14 §Header).
     fn render_empty(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let range = format!(
             "{} – {}",
@@ -694,15 +734,31 @@ impl WorklogView {
         let filtered = self.machine.is_some() || !self.search.trim().is_empty();
         let view = cx.entity();
 
+        // Whose emptiness it is decides what the state says: a range no report
+        // covers points at the reports directory, a filtered range at the
+        // filters (Design Guides §Interface language: name the state the user
+        // is in).
+        let (title, description) = match filtered {
+            true => (
+                "No ticket of this range matches the filters".to_owned(),
+                "Clear the search or widen the machine filter to see the work reports \
+                 of the range."
+                    .to_owned(),
+            ),
+            false => (
+                format!("No work report covers {range}"),
+                "Work reports are read from the reports directory of each machine \
+                 (Settings › Work reports)."
+                    .to_owned(),
+            ),
+        };
+
         v_flex()
             .id(EMPTY_ID)
-            .aria_label(SharedString::from(format!(
-                "No work report covers {range}. Work reports are read from the reports \
-                 directory of each machine (Settings › Work reports)."
-            )))
+            .aria_label(SharedString::from(format!("{title}. {description}")))
             .test_support()
             .items_center()
-            .gap_3()
+            .gap(rems(space::BLOCK_GAP))
             .child(
                 Empty::new().header(
                     EmptyHeader::new()
@@ -711,11 +767,10 @@ impl WorklogView {
                                 .with_variant(EmptyMediaVariant::Icon)
                                 .child(Icon::new(IconName::Calendar)),
                         )
-                        .title(EmptyTitle::new().child(format!("No work report covers {range}")))
-                        .description(EmptyDescription::new().child(
-                            "Work reports are read from the reports directory of each machine \
-                             (Settings › Work reports).",
-                        )),
+                        .title(EmptyTitle::new().child(SharedString::from(title.clone())))
+                        .description(
+                            EmptyDescription::new().child(SharedString::from(description)),
+                        ),
                 ),
             )
             .when(filtered, |empty| {
@@ -752,17 +807,7 @@ impl WorklogView {
                     lane_id(day.date, &ticket.ticket),
                     &ticket.ticket,
                     ticket_color(index, day.tickets.len(), cx),
-                    &ticket
-                        .intervals
-                        .iter()
-                        .map(|interval| autosched_core::worklog::WorkInterval {
-                            ticket: interval.ticket.clone(),
-                            start: interval.start,
-                            end: interval.end,
-                            session_id: String::new(),
-                            machine: String::new(),
-                        })
-                        .collect::<Vec<_>>(),
+                    &ticket.intervals,
                 )
             })
             .collect();
@@ -772,7 +817,7 @@ impl WorklogView {
             .iter()
             .enumerate()
             .map(|(index, ticket)| {
-                self.render_ticket_row(day, ticket, index, day.tickets.len(), cx)
+                self.render_ticket_row(data.tz, day, ticket, index, day.tickets.len(), cx)
             })
             .collect();
 
@@ -782,14 +827,14 @@ impl WorklogView {
             .aria_label(SharedString::from(format!(
                 "{} · {}",
                 day_label(day.date),
-                hours_text(day.hours)
+                time_text(day.hours, day.wall_hours)
             )))
             .test_support()
-            .gap_2()
+            .gap(rems(space::GROUP_GAP))
             .child(
                 h_flex()
                     .items_baseline()
-                    .gap_3()
+                    .gap(rems(space::BLOCK_GAP))
                     .child(
                         div()
                             .text_sm()
@@ -806,7 +851,7 @@ impl WorklogView {
                     .child(
                         div()
                             .text_sm()
-                            .child(SharedString::from(hours_text(day.hours))),
+                            .child(SharedString::from(time_text(day.hours, day.wall_hours))),
                     ),
             )
             .when(!lanes.is_empty(), |body| {
@@ -838,7 +883,7 @@ impl WorklogView {
                 v_flex()
                     .id(ignored_id(day.date))
                     .test_support()
-                    .gap_1()
+                    .gap(rems(space::LABEL_GAP))
                     .child(
                         div()
                             .text_xs()
@@ -854,7 +899,7 @@ impl WorklogView {
 
         div()
             .flex_none()
-            .p_3()
+            .p(rems(space::BLOCK_GAP))
             .border_1()
             .border_color(cx.theme().border)
             .rounded_lg()
@@ -865,13 +910,13 @@ impl WorklogView {
     /// One ticket of a day: its identifier, title, time and intervals.
     fn render_ticket_row(
         &self,
+        tz: Tz,
         day: &model::WorklogDay,
         ticket: &model::WorklogTicket,
         index: usize,
         count: usize,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let tz = self.tz();
         let selected = self
             .selected
             .as_ref()
@@ -893,9 +938,9 @@ impl WorklogView {
             .aria_label(SharedString::from(label))
             .test_support()
             .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
+            .gap(rems(space::GROUP_GAP))
+            .px(rems(space::GROUP_GAP))
+            .py(rems(space::LABEL_GAP))
             .rounded_md()
             .cursor_pointer()
             .when(selected, |row| row.bg(cx.theme().list_active))
@@ -935,7 +980,7 @@ impl WorklogView {
         let Some((date, ticket)) = self.selected.clone() else {
             return div()
                 .flex_none()
-                .p_3()
+                .p(rems(space::PANE_PAD))
                 .child(note(
                     "Select a ticket of a day to see where its time came from.",
                     cx,
@@ -945,7 +990,7 @@ impl WorklogView {
         let Some(detail) = data.detail(date, &ticket) else {
             return div()
                 .flex_none()
-                .p_3()
+                .p(rems(space::PANE_PAD))
                 .child(note(
                     "Select a ticket of a day to see where its time came from.",
                     cx,
@@ -961,11 +1006,11 @@ impl WorklogView {
         let body = v_flex()
             .id(DETAIL_ID)
             .test_support()
-            .gap_5()
-            .p_3()
+            .gap(rems(space::SECTION_GAP))
+            .p(rems(space::PANE_PAD))
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap(rems(space::LABEL_GAP))
                     .child(
                         div()
                             .text_sm()
@@ -1013,12 +1058,12 @@ impl WorklogView {
                         .enumerate()
                         .map(|(index, interval)| {
                             v_flex()
-                                .gap_0p5()
+                                .gap(rems(space::step::PARTS))
                                 .child(div().text_xs().child(SharedString::from(format!(
                                     "{} – {}  ({})",
-                                    clock(interval.interval.start, tz),
-                                    clock(interval.interval.end, tz),
-                                    hours_text(interval.interval.hours()),
+                                    clock(interval.start, tz),
+                                    clock(interval.end, tz),
+                                    hours_text(model::hours_of(interval.end - interval.start)),
                                 ))))
                                 .children(interval.sessions.iter().enumerate().map(
                                     |(piece, session)| {
@@ -1029,7 +1074,7 @@ impl WorklogView {
                                             ))
                                             .test_support()
                                             .aria_label(SharedString::from(session.label()))
-                                            .pl_3()
+                                            .pl(rems(space::BLOCK_GAP))
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(SharedString::from(format!(
@@ -1115,12 +1160,7 @@ impl WorklogView {
 
 /// The report line of spec 05 §6 for the selected ticket over the range.
 fn report_line(detail: &TicketDetail, tz: Tz) -> String {
-    let intervals: Vec<(DateTime<Utc>, DateTime<Utc>)> = detail
-        .range_intervals
-        .iter()
-        .map(|interval| (interval.start, interval.end))
-        .collect();
-    format_report_line(&detail.ticket, &intervals, tz)
+    format_report_line(&detail.ticket, &detail.range_intervals, tz)
 }
 
 /// `09:12` in `tz`.
@@ -1146,14 +1186,33 @@ fn days_text(days: usize) -> String {
     }
 }
 
-/// `1h45m`, `45m`, `0m`: the hours the report lines use (spec 05 §6).
+/// `1h45m`, `45m`, `0m`: the time the report lines use (spec 05 §6).
 fn hours_text(hours: f64) -> String {
-    let minutes = (hours * 60.0).round().max(0.0) as i64;
-    let (hours, minutes) = (minutes / 60, minutes % 60);
-    match hours {
-        0 => format!("{minutes}m"),
-        hours => format!("{hours}h{minutes}m"),
+    format_minutes(minutes_of(hours))
+}
+
+/// The time of a day or of a range: the attributed total, and the wall clock
+/// beside it when tickets were worked on in parallel (spec 11 §1).
+///
+/// Full attribution credits every ticket its own time, so the day's total is
+/// larger than the clock as soon as two tickets ran at once. Showing the two
+/// together is what keeps the total readable: `4h0m` of work in a `3h0m` day is
+/// two shares of the same hours, not four hours at the desk.
+fn time_text(hours: f64, wall_hours: f64) -> String {
+    let (attributed, wall) = (minutes_of(hours), minutes_of(wall_hours));
+    match wall < attributed {
+        true => format!(
+            "{} (wall {})",
+            format_minutes(attributed),
+            format_minutes(wall)
+        ),
+        false => format_minutes(attributed),
     }
+}
+
+/// `hours` as a whole number of minutes, never negative.
+fn minutes_of(hours: f64) -> i64 {
+    (hours * 60.0).round().max(0.0) as i64
 }
 
 /// `[09:12–11:40], [14:03–15:10]`: the intervals of a ticket of a day.
@@ -1161,13 +1220,7 @@ fn intervals_text(ticket: &model::WorklogTicket, tz: Tz) -> String {
     ticket
         .intervals
         .iter()
-        .map(|interval| {
-            format!(
-                "[{}–{}]",
-                clock(interval.start, tz),
-                clock(interval.end, tz)
-            )
-        })
+        .map(|(start, end)| format!("[{}–{}]", clock(*start, tz), clock(*end, tz)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1189,27 +1242,16 @@ fn ignored_text(signal: &model::IgnoredSignal, tz: Tz) -> String {
     )
 }
 
-/// The name of a marker source (spec 05 §2), as the page shows it.
-fn source_label(source: Option<autosched_core::worklog::MarkerSource>) -> String {
-    use autosched_core::worklog::MarkerSource;
-    match source {
-        Some(MarkerSource::LinearTool) => "linear_tool",
-        Some(MarkerSource::UserIntent) => "user_intent",
-        Some(MarkerSource::LinearUrl) => "linear_url",
-        Some(MarkerSource::Skill) => "skill",
-        Some(MarkerSource::GitBranch) => "git_branch",
-        Some(MarkerSource::Commit) => "commit",
-        Some(MarkerSource::UserMention) => "user_mention",
-        Some(MarkerSource::Unknown) => "unknown",
-        None => "unknown",
-    }
-    .to_owned()
+/// The name of a marker source (spec 05 §1), as the page shows it: a marker
+/// that carries no source at all reads as the unknown one.
+fn source_label(source: Option<MarkerSource>) -> &'static str {
+    source.unwrap_or(MarkerSource::Unknown).wire_name()
 }
 
 /// A section of the detail pane: its title, then its own content one step
 /// below it.
 fn section(title: &str, cx: &App) -> gpui_kit::Div {
-    v_flex().gap_1().child(
+    v_flex().gap(rems(space::LABEL_GAP)).child(
         div()
             .text_xs()
             .font_medium()

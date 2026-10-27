@@ -47,6 +47,8 @@ pub enum Screen {
     Buckets,
     /// The Scheduling page: top picks | list | explanation.
     Schedule,
+    /// The Work log page: day list | ticket detail.
+    Worklog,
     /// The Settings window: sections | form.
     Settings,
 }
@@ -58,6 +60,7 @@ impl Screen {
             Screen::Triage => "triage",
             Screen::Buckets => "buckets",
             Screen::Schedule => "schedule",
+            Screen::Worklog => "worklog",
             Screen::Settings => "settings",
         }
     }
@@ -739,6 +742,10 @@ mod tests {
         crate::views::buckets::buckets_panes()
     }
 
+    fn worklog() -> Vec<Pane> {
+        crate::views::worklog::worklog_panes()
+    }
+
     fn settings() -> Vec<Pane> {
         crate::settings::window::settings_panes()
     }
@@ -841,6 +848,7 @@ mod tests {
             (Screen::Triage, triage()),
             (Screen::Buckets, buckets()),
             (Screen::Schedule, schedule()),
+            (Screen::Worklog, worklog()),
             (Screen::Settings, settings()),
         ] {
             let floor: f32 = panes.iter().map(Pane::narrowest).sum();

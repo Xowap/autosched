@@ -15,7 +15,6 @@
 //! alike is unreadable, so the palette is indexed by the ticket's position in
 //! the day, not by a hash of its identifier.
 
-use autosched_core::worklog::WorkInterval;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use gpui_kit::base::TestSupportExt as _;
@@ -23,7 +22,10 @@ use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _, h_flex, v_flex};
 use gpui_kit::{
     App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, relative,
+    rems,
 };
+
+use crate::shell::space;
 
 /// Height of one lane's track.
 const TRACK_HEIGHT: f32 = 14.;
@@ -56,7 +58,8 @@ pub struct TimelineBar {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineLane {
     /// The lane's element: a caller that draws several lanes must tell them
-    /// apart, exactly as it does for a list's rows.
+    /// apart, exactly as it does for a list's rows. The bars of the lane get
+    /// their own elements under it.
     pub id: ElementId,
     /// Text at the lane's left edge, in the timeline's own reading order.
     pub label: SharedString,
@@ -66,13 +69,17 @@ pub struct TimelineLane {
     pub bars: Vec<TimelineBar>,
 }
 
-/// The lane of one ticket: its label and one bar per interval, all in the
-/// ticket's colour.
+/// The lane of one ticket: its label and one bar per merged interval, all in
+/// the ticket's colour.
+///
+/// The intervals are `[start, end)` pairs — the shape
+/// [`merge_by_ticket`](autosched_core::worklog::merge_by_ticket) yields and the
+/// report line of spec 05 §6 is built from.
 pub fn lane_of(
     id: impl Into<ElementId>,
     ticket: &str,
     color: Hsla,
-    intervals: &[WorkInterval],
+    intervals: &[(DateTime<Utc>, DateTime<Utc>)],
 ) -> TimelineLane {
     TimelineLane {
         id: id.into(),
@@ -80,10 +87,10 @@ pub fn lane_of(
         color,
         bars: intervals
             .iter()
-            .map(|interval| TimelineBar {
-                ticket: interval.ticket.clone(),
-                start: interval.start,
-                end: interval.end,
+            .map(|(start, end)| TimelineBar {
+                ticket: ticket.to_owned(),
+                start: *start,
+                end: *end,
                 color,
             })
             .collect(),
@@ -101,7 +108,8 @@ pub fn lane_of(
 /// The theme's chart scale is a ramp of one hue, so its neighbouring entries
 /// are close: a timeline spreads `count` tickets over the whole ramp rather
 /// than taking the entries in order, which is what makes the first two lanes
-/// of a day as different as the palette allows.
+/// of a day as different as the palette allows. `count` is the number of
+/// tickets the timeline draws and is never zero.
 pub fn ticket_color(index: usize, count: usize, cx: &App) -> Hsla {
     let theme = cx.theme();
     let palette = [
@@ -111,17 +119,13 @@ pub fn ticket_color(index: usize, count: usize, cx: &App) -> Hsla {
         theme.chart_4,
         theme.chart_5,
     ];
-    if count == 0 {
-        return palette[0];
-    }
-    let entry = if count <= palette.len() {
-        index * palette.len() / count
-    } else {
-        // More tickets than entries: the ramp is cycled, and two of the day's
-        // tickets may share a colour.
-        index % palette.len()
+    // More tickets than entries: the ramp is cycled, and two of the day's
+    // tickets may share a colour.
+    let entry = match count <= palette.len() {
+        true => index * palette.len() / count,
+        false => index % palette.len(),
     };
-    palette[entry.min(palette.len() - 1)]
+    palette[entry]
 }
 
 /// A day timeline: every bar of `lanes` placed on the `[start, end)` window,
@@ -153,13 +157,7 @@ impl DayTimeline {
         }
     }
 
-    /// Add a lane, under the ones already added.
-    pub fn lane(mut self, lane: TimelineLane) -> Self {
-        self.lanes.push(lane);
-        self
-    }
-
-    /// Add every lane of `lanes`.
+    /// Add every lane of `lanes`, under the ones already added.
     pub fn lanes(mut self, lanes: impl IntoIterator<Item = TimelineLane>) -> Self {
         self.lanes.extend(lanes);
         self
@@ -177,6 +175,11 @@ impl DayTimeline {
         let offset = (at - self.start).num_milliseconds() as f64;
         (offset / total).clamp(0.0, 1.0) as f32
     }
+
+    /// `09:12` at `at`, in the timeline's own time zone.
+    fn clock(&self, at: DateTime<Utc>) -> String {
+        at.with_timezone(&self.tz).format("%H:%M").to_string()
+    }
 }
 
 impl RenderOnce for DayTimeline {
@@ -191,12 +194,22 @@ impl RenderOnce for DayTimeline {
                 let bars: Vec<gpui_kit::AnyElement> = lane
                     .bars
                     .iter()
-                    .map(|bar| {
+                    .enumerate()
+                    .map(|(index, bar)| {
                         let left = self.fraction(bar.start);
                         // A bar shorter than a fraction of a pixel would
                         // vanish: it keeps a sliver at its position instead.
                         let width = (self.fraction(bar.end) - left).max(0.004);
                         div()
+                            .id((lane.id.clone(), index.to_string()))
+                            .role(Role::Image)
+                            .aria_label(SharedString::from(format!(
+                                "{} · {} – {}",
+                                bar.ticket,
+                                self.clock(bar.start),
+                                self.clock(bar.end)
+                            )))
+                            .test_support()
                             .absolute()
                             .top_0()
                             .bottom_0()
@@ -210,7 +223,7 @@ impl RenderOnce for DayTimeline {
 
                 // The bars are a picture: without a name, a screen reader
                 // reads an empty box. The lane announces its ticket and the
-                // count, each bar its own instants.
+                // count, each bar its own ticket and instants.
                 h_flex()
                     .id(lane.id.clone())
                     .role(Role::ListItem)
@@ -222,14 +235,14 @@ impl RenderOnce for DayTimeline {
                     )))
                     .test_support()
                     .items_center()
-                    .gap_2()
+                    .gap(rems(space::GROUP_GAP))
                     .child(
                         div()
                             .flex_none()
                             .w(label_width)
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(rems(space::LABEL_GAP))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -278,7 +291,7 @@ impl RenderOnce for DayTimeline {
         // sits exactly under its grid line.
         let mut axis = h_flex()
             .items_center()
-            .gap_2()
+            .gap(rems(space::GROUP_GAP))
             .child(div().flex_none().w(label_width));
         let mut track = div().flex_1().min_w_0().flex().items_center();
         for line in 0..=GRID_LINES {
@@ -295,9 +308,7 @@ impl RenderOnce for DayTimeline {
                     .overflow_hidden()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(
-                        at.with_timezone(&self.tz).format("%H:%M").to_string(),
-                    )),
+                    .child(SharedString::from(self.clock(at))),
             );
         }
         axis = axis.child(track);
@@ -306,7 +317,7 @@ impl RenderOnce for DayTimeline {
             .id(self.id)
             .role(Role::List)
             .test_support()
-            .gap_1()
+            .gap(rems(space::step::PARTS))
             .children(tracks)
             .child(axis)
     }
@@ -328,14 +339,9 @@ mod tests {
         DayTimeline::new("timeline", instant(start), instant(end), chrono_tz::UTC)
     }
 
-    fn interval(ticket: &str, start: &str, end: &str) -> WorkInterval {
-        WorkInterval {
-            ticket: ticket.to_owned(),
-            start: instant(start),
-            end: instant(end),
-            session_id: format!("ses_{ticket}"),
-            machine: "zbook".to_owned(),
-        }
+    /// One merged interval, as `merge_by_ticket` yields it.
+    fn interval(start: &str, end: &str) -> (DateTime<Utc>, DateTime<Utc>) {
+        (instant(start), instant(end))
     }
 
     #[test]
@@ -362,9 +368,9 @@ mod tests {
 
     #[test]
     fn a_lane_takes_one_bar_per_interval_in_its_own_colour() {
-        let intervals = vec![
-            interval("KFF-129", "2026-10-20T09:00:00Z", "2026-10-20T10:00:00Z"),
-            interval("KFF-129", "2026-10-20T14:00:00Z", "2026-10-20T15:00:00Z"),
+        let intervals = [
+            interval("2026-10-20T09:00:00Z", "2026-10-20T10:00:00Z"),
+            interval("2026-10-20T14:00:00Z", "2026-10-20T15:00:00Z"),
         ];
         let color = gpui_kit::black();
         let lane = lane_of("worklog-lane", "KFF-129", color, &intervals);

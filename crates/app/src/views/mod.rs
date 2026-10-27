@@ -31,11 +31,12 @@ pub use worklog::{WORKLOG_VIEW_ID, WorklogView};
 /// The pages that show a local time resolve it here, so two pages can never
 /// disagree about what "10:00" means. A setting whose name is not a time zone
 /// is rejected when it is saved (spec 12 §2); a value a hand-edited database
-/// holds falls back to UTC rather than blanking a page.
+/// holds falls back to UTC — loudly, because such a page would otherwise show
+/// times that are wrong by hours without saying so — rather than blanking a
+/// page.
 pub fn timezone(settings: &Settings) -> Tz {
-    settings
-        .general
-        .timezone
-        .parse::<Tz>()
-        .unwrap_or(chrono_tz::UTC)
+    settings.timezone().unwrap_or_else(|error| {
+        tracing::error!(%error, "the settings name no time zone; showing times in UTC");
+        chrono_tz::UTC
+    })
 }

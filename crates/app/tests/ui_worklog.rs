@@ -319,7 +319,8 @@ fn tickets_worked_in_parallel_are_listed_together(cx: &mut TestAppContext) {
     });
 
     // Both are listed on the same day, each with its own line and lane, and
-    // the day's total is their sum (Full attribution, spec 05 §6 step 6).
+    // the day's total is their sum (Full attribution, spec 05 §6 step 6) with
+    // the day's wall clock beside it, which is smaller (spec 11 §1).
     for identifier in [other, "LOG-22"] {
         assert!(shows(cx, handle, lane_id(date, identifier)));
         let line = label_of(cx, handle, ticket_id(date, identifier));
@@ -327,6 +328,11 @@ fn tickets_worked_in_parallel_are_listed_together(cx: &mut TestAppContext) {
     }
     let day = label_of(cx, handle, day_id(date));
     assert!(day.contains('h'), "{day:?}");
+    assert!(
+        day.contains("wall"),
+        "the two tickets overlap, so the day's total is a sum of shares and the \
+         clock has to be shown beside it: {day:?}"
+    );
 
     // The machine filter takes the rows of the other machine with it.
     cx.update_window(handle, |_, window, cx| {
@@ -458,13 +464,11 @@ fn ignored_signals_are_explained_on_the_day(cx: &mut TestAppContext) {
                 .map(|interval| interval.ticket)
                 .collect();
             let issues = repo::issues::list(&db).await?;
-            Ok::<_, anyhow::Error>(
-                issues
-                    .into_iter()
-                    .map(|issue| issue.identifier)
-                    .find(|identifier| !worked.contains(identifier))
-                    .ok_or_else(|| anyhow::anyhow!("an issue without work history"))?,
-            )
+            issues
+                .into_iter()
+                .map(|issue| issue.identifier)
+                .find(|identifier| !worked.contains(identifier))
+                .ok_or_else(|| anyhow::anyhow!("an issue without work history"))
         }))
         .expect("the query task runs")
         .expect("an issue loads")

@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result, bail};
 use autosched_core::day::{self, DayBoundary};
 use autosched_core::worklog::{
     IntervalParams, IntervalTuning, MarkerReport, MarkerSource, MarkerVerdict, WorkEvent,
-    WorkInterval, marker_report, merge_by_ticket,
+    WorkInterval, marker_report, merge_by_ticket, merge_ranges, wall_clock,
 };
 use autosched_db::repo;
 use autosched_db::settings::Settings;
@@ -53,12 +53,8 @@ impl WorklogRequest {
 /// Everything the page shows at once.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorklogData {
-    /// The range the data covers.
-    pub range: DateRange,
     /// The local time zone the times are shown in.
     pub tz: Tz,
-    /// The day boundary the days were cut at (spec 11 §1).
-    pub boundary: DayBoundary,
     /// The days that carry work or an ignored signal, newest first.
     pub days: Vec<WorklogDay>,
     /// The ISO weeks of the range that carry work, newest first.
@@ -67,6 +63,10 @@ pub struct WorklogData {
     pub machines: Vec<String>,
     /// Attributed hours over the whole range.
     pub hours: f64,
+    /// Wall-clock hours the range's days cover (spec 11 §1): the sum of the
+    /// days' own wall clocks, so `hours > wall_hours` exactly when tickets were
+    /// worked on in parallel.
+    pub wall_hours: f64,
     /// How many days of the range carry work.
     pub worked_days: usize,
     /// The markers of the range's sessions and what the rules did with them,
@@ -97,11 +97,6 @@ impl DateRange {
     pub fn days(self) -> Vec<NaiveDate> {
         day::days_between(self.from, self.to)
     }
-
-    /// How many days the range holds.
-    pub fn len(self) -> usize {
-        (self.to - self.from).num_days().max(0) as usize + 1
-    }
 }
 
 /// One day of the range that carries work or an ignored signal.
@@ -123,6 +118,11 @@ pub struct WorklogDay {
     /// spec 05 §6 step 6), which is what "worked hours" means everywhere else
     /// in the app.
     pub hours: f64,
+    /// Wall-clock hours the day's tickets cover: the union of the day's
+    /// intervals, whichever ticket they belong to (spec 11 §1 steps 2 and 4).
+    /// It is the time that actually passed, so it is smaller than [`Self::hours`]
+    /// as soon as two tickets were worked on at once.
+    pub wall_hours: f64,
 }
 
 impl WorklogDay {
@@ -155,23 +155,15 @@ impl WorklogTicket {
     }
 }
 
-/// One merged interval of a ticket: the fused `[start, end]` the report line
-/// of spec 05 shows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Interval {
-    /// Ticket the interval belongs to.
-    pub ticket: String,
-    /// Start (UTC).
-    pub start: DateTime<Utc>,
-    /// End (UTC).
-    pub end: DateTime<Utc>,
-}
+/// One merged interval of a ticket: the fused `[start, end)` the report line of
+/// spec 05 §6 shows, exactly as `merge_by_ticket` yields it
+/// ([`autosched_core::worklog::TicketIntervals`]) — the shape the work-report
+/// line and the day timeline both read.
+pub type Interval = (DateTime<Utc>, DateTime<Utc>);
 
-impl Interval {
-    /// The interval's hours.
-    pub fn hours(&self) -> f64 {
-        (self.end - self.start).num_seconds().max(0) as f64 / 3600.0
-    }
+/// The hours `duration` stands for, as every figure of the page is expressed.
+pub fn hours_of(duration: chrono::Duration) -> f64 {
+    duration.num_seconds().max(0) as f64 / 3600.0
 }
 
 /// A marker the rules ignored, with the reason (spec 05 §6, spec 14).
@@ -269,8 +261,10 @@ impl SessionPiece {
 /// detail).
 #[derive(Clone, Debug, PartialEq)]
 pub struct IntervalSessions {
-    /// The fused interval.
-    pub interval: Interval,
+    /// Start of the fused interval (UTC).
+    pub start: DateTime<Utc>,
+    /// End of the fused interval (UTC).
+    pub end: DateTime<Utc>,
     /// The stored intervals it fuses, one per session, oldest first.
     pub sessions: Vec<SessionPiece>,
 }
@@ -447,15 +441,11 @@ impl WorklogData {
                 if !search.keeps(&ticket, title.as_deref()) {
                     continue;
                 }
-                let intervals: Vec<Interval> = ticket_intervals
-                    .into_iter()
-                    .map(|(start, end)| Interval {
-                        ticket: ticket.clone(),
-                        start,
-                        end,
-                    })
-                    .collect();
-                let hours: f64 = intervals.iter().map(Interval::hours).sum();
+                let intervals: Vec<Interval> = ticket_intervals;
+                let hours: f64 = intervals
+                    .iter()
+                    .map(|(start, end)| hours_of(*end - *start))
+                    .sum();
                 tickets.push(WorklogTicket {
                     ticket,
                     title,
@@ -489,6 +479,15 @@ impl WorklogData {
                 continue;
             }
             let hours = tickets.iter().map(|ticket| ticket.hours).sum();
+            // The wall clock is the union of the intervals of the tickets the
+            // day lists, so it follows the same machine and search filters as
+            // they do (spec 11 §1 steps 2 and 4).
+            let wall_hours = hours_of(wall_clock(
+                &tickets
+                    .iter()
+                    .flat_map(|ticket| ticket.intervals.iter().copied())
+                    .collect::<Vec<_>>(),
+            ));
             days.push(WorklogDay {
                 date,
                 start,
@@ -496,11 +495,13 @@ impl WorklogData {
                 tickets,
                 ignored,
                 hours,
+                wall_hours,
             });
         }
         days.reverse();
 
         let hours = days.iter().map(|day| day.hours).sum();
+        let wall_hours = days.iter().map(|day| day.wall_hours).sum();
         let worked_days = days.iter().filter(|day| day.has_work()).count();
         let weeks = week_totals(&days);
 
@@ -513,13 +514,12 @@ impl WorklogData {
         machines.dedup();
 
         Ok(Self {
-            range,
             tz,
-            boundary,
             days,
             weeks,
             machines,
             hours,
+            wall_hours,
             worked_days,
             reports,
             pieces,
@@ -551,31 +551,15 @@ impl WorklogData {
 
         // The report line of spec 05 §6 is per ticket over a range, so the
         // day's intervals are merged again across the days of the range.
-        let range_intervals = merge_by_ticket(
+        let range_intervals = merge_ranges(
             &self
                 .days
                 .iter()
                 .flat_map(|day| day.tickets.iter())
                 .filter(|row| row.ticket == ticket)
-                .flat_map(|row| row.intervals.iter())
-                .map(|interval| WorkInterval {
-                    ticket: interval.ticket.clone(),
-                    start: interval.start,
-                    end: interval.end,
-                    session_id: String::new(),
-                    machine: String::new(),
-                })
+                .flat_map(|row| row.intervals.iter().copied())
                 .collect::<Vec<_>>(),
-        )
-        .remove(ticket)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(start, end)| Interval {
-            ticket: ticket.to_owned(),
-            start,
-            end,
-        })
-        .collect();
+        );
 
         Some(TicketDetail {
             ticket: ticket.to_owned(),
@@ -584,11 +568,12 @@ impl WorklogData {
             intervals: shown
                 .intervals
                 .iter()
-                .map(|interval| IntervalSessions {
-                    interval: interval.clone(),
+                .map(|(start, end)| IntervalSessions {
+                    start: *start,
+                    end: *end,
                     sessions: pieces
                         .iter()
-                        .filter(|piece| piece.start < interval.end && interval.start < piece.end)
+                        .filter(|piece| piece.start < *end && *start < piece.end)
                         .cloned()
                         .collect(),
                 })
@@ -827,7 +812,6 @@ mod tests {
 
         assert!(!data.days.is_empty(), "the demo dataset has work history");
         assert!(data.hours > 0.0, "and it is attributed to tickets");
-        assert_eq!(data.range, DateRange::new(request.from, request.to));
         // Every machine of the demo reports, in name order (spec 14 §Header).
         assert_eq!(data.machines, ["desktop", "zbook"], "{:?}", demo::MACHINES);
         assert!(
@@ -841,7 +825,7 @@ mod tests {
                 assert!(ticket.hours > 0.0, "{ticket:?}");
                 for interval in &ticket.intervals {
                     assert!(
-                        interval.start >= day.start && interval.end <= day.end,
+                        interval.0 >= day.start && interval.1 <= day.end,
                         "{} is outside the window of {}",
                         ticket.ticket,
                         day.date
@@ -850,6 +834,10 @@ mod tests {
             }
             let hours: f64 = day.tickets.iter().map(|ticket| ticket.hours).sum();
             assert!((day.hours - hours).abs() < 1e-9);
+            assert!(
+                day.wall_hours <= day.hours + 1e-9,
+                "the clock cannot have run longer than the sum of the shares: {day:?}"
+            );
         }
 
         // The weeks add up to the whole range.
@@ -943,7 +931,7 @@ mod tests {
         let night = data.day(date(2026, 10, 20)).expect("the night's day");
         assert_eq!(night.tickets[0].intervals.len(), 1);
         assert_eq!(
-            night.tickets[0].intervals[0].start,
+            night.tickets[0].intervals[0].0,
             instant("2026-10-20T21:00:00Z")
         );
         assert!((night.hours - 2.5).abs() < 1e-6);
@@ -984,11 +972,50 @@ mod tests {
             "Full attribution counts both: {}",
             day.hours
         );
+        // The clock only ran for the two hours the two intervals overlap in,
+        // which is what the page shows beside the sum (spec 11 §1).
+        assert!(
+            (day.wall_hours - 3.0).abs() < 1e-6,
+            "09:00 to 11:00 is three hours: {}",
+            day.wall_hours
+        );
+        assert!((data.wall_hours - 3.0).abs() < 1e-6);
+        assert!(
+            data.wall_hours < data.hours,
+            "the range's wall clock is what says the total is a sum of shares"
+        );
         assert_eq!(
             data.machines,
             ["desktop".to_owned(), "zbook".to_owned()],
             "the header offers both machines"
         );
+    }
+
+    #[test]
+    fn a_day_without_parallel_work_has_a_wall_clock_equal_to_its_total() {
+        let intervals = vec![
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T08:00:00Z",
+                "2026-10-20T09:00:00Z",
+            ),
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T09:00:00Z",
+                "2026-10-20T10:00:00Z",
+            ),
+        ];
+        let data = build(
+            &ask(date(2026, 10, 20), date(2026, 10, 20)),
+            &intervals,
+            &[],
+            titles(&[("KFF-1", "Seminal")]),
+            known(&["KFF-1"]),
+        );
+        assert!((data.days[0].hours - 2.0).abs() < 1e-6);
+        assert!((data.days[0].wall_hours - 2.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1175,15 +1202,8 @@ mod tests {
         );
 
         // The report line of spec 05 §6 is what the detail shows.
-        let line = autosched_core::worklog::format_report_line(
-            "KFF-1",
-            &detail
-                .range_intervals
-                .iter()
-                .map(|interval| (interval.start, interval.end))
-                .collect::<Vec<_>>(),
-            Madrid,
-        );
+        let line =
+            autosched_core::worklog::format_report_line("KFF-1", &detail.range_intervals, Madrid);
         assert_eq!(
             line, "KFF-1: worked on from [2026-10-20 10:00, 2026-10-20 11:00]  (1h0m)",
             "CEST is UTC+2 in October"
@@ -1241,7 +1261,6 @@ mod tests {
         assert!(data.weeks.is_empty());
         assert_eq!(data.hours, 0.0);
         assert_eq!(data.worked_days, 0);
-        assert_eq!(data.range.len(), 7);
         assert!(data.detail(date(2026, 10, 20), "KFF-1").is_none());
     }
 
