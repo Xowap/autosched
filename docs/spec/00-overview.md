@@ -105,11 +105,13 @@ timezone = "Europe/Madrid"
 database = "~/.local/share/autosched/autosched.db"   # env AUTOSCHED_DB overrides
 
 [linear]
+base_url = "https://api.linear.app/graphql"
 api_key_env = "LINEAR_API_KEY"
 hard_deadline_label = "Hard Deadline"
 review_state_names = ["In Review", "Review", "To be tested", "QA"]
 
 [openrouter]
+base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 chat_model = "deepseek/deepseek-v4.1-flash"
 embedding_model = "qwen/qwen3-embedding-8b"
@@ -127,6 +129,7 @@ trailing_pad_minutes = 5
 name = "laptop"
 ssh = "remys@laptop.local"     # passed to the `ssh` binary
 path = "~/.local/share/autosched/work-reports"
+ssh_args = []                  # extra args for ssh, e.g. ["-p", "2222"]
 
 [replication]
 enabled = false

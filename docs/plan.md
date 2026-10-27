@@ -42,16 +42,16 @@ Reviewer-only task on the whole `crates/core`. Must include: one `Deadline` type
 ## Phase 2 — integrations (after their deps)
 
 ### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: todo — deps T05
-Specs: 07. AC: all tests of 07 §Tests with InMemory store; `autosched restore` CLI wired; shipper task API `Replicator::start(db_path, store, cfg) -> handle` with status watch channel.
+Specs: 07. AC: all tests of 07 §Tests with InMemory store; library `restore(...)` entry point (CLI wiring in T10); shipper task API `Replicator::start(db_path, store, cfg) -> handle` with status watch channel.
 
 ### T08 — Linear sync — `crates/linear` — status: todo — deps T05
-Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of ancestors/children/blockers, rate-limit backoff, fetch by identifiers); `autosched sync [--full]` CLI.
+Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of ancestors/children/blockers, rate-limit backoff, fetch by identifiers); library `sync(...)` entry point returning counts (CLI wiring in T10); `[linear] base_url` config.
 
 ### T09 — Work-report ingestion + report CLI — `crates/worklog` — status: todo — deps T04, T05
-Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `autosched worklog ingest|report|backfill` CLI.
+Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `ssh_args`; `max_tickets_per_message` rule in core (05 §6.1); library entry points for ingest / report / backfill (CLI wiring in T10).
 
-### T10 — Demo seed + app data wiring — `crates/app` (`dev seed`, `--demo`, `testing::open_demo_app`) — status: todo — deps T01, T02, T05
-Specs: 09 §Demo dataset. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
+### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: todo — deps T01, T05, T07, T08, T09
+Specs: 09 §Demo dataset, 00 §Configuration, rust-patterns §CLI. Composition root: read `AUTOSCHED_CONFIG`/`AUTOSCHED_DB`/`AUTOSCHED_NOW`/secret env vars in main.rs, open the DB, build clients, inject. Wire CLI subcommands `sync`, `worklog ingest|report|backfill`, `restore`, `triage`, `place`, `schedule`, `dev seed`. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
 
 ### T11 — Estimation pipeline — `crates/estimate` — status: todo — deps T05, T09
 Specs: 06. AC: wiremock tests for chat + embeddings; Fake extractor/embedder; PCA; prior/knn/gbm with CV selection; `autosched estimate run|eval|show` CLI (`--offline` uses fakes); tests on a synthetic dataset where size correlates with text.
