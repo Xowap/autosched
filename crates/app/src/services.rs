@@ -165,6 +165,11 @@ impl Process {
     pub fn reopen(&self) -> Arc<ReopenRequest> {
         Arc::clone(&self.reopen)
     }
+
+    /// The user's home directory, which `~` in the settings expands against.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
 }
 
 /// Everything a view needs from the application, injected by its parent.
@@ -180,6 +185,10 @@ pub struct Services {
     /// The file the database was opened from; `None` for an in-memory
     /// database (the tests). About reports it (spec 12 §2).
     database_path: Option<PathBuf>,
+    /// The user's home directory: `~` in the settings is expanded against it
+    /// (the excluded report directories of spec 05 §6 rule 0, the paths
+    /// About shows).
+    home: PathBuf,
     events: broadcast::Sender<DataChanged>,
     /// The configuration generation the background jobs watch (spec 12 §2).
     config: watch::Sender<u64>,
@@ -231,9 +240,17 @@ impl Services {
             connections,
             jobs,
             database_path: process.database_path,
+            home: process.home,
             events,
             config,
         }
+    }
+
+    /// The user's home directory, which `~` in the settings expands against
+    /// (`docs/spec/12-application.md` §2: the excluded report directories of
+    /// spec 05 §6 rule 0 are stored with a `~`).
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     /// The file the database was opened from, when it is a file.

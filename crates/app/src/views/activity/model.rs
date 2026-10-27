@@ -11,9 +11,7 @@ use autosched_db::repo;
 use autosched_db::repo::jobs::RunFilter;
 use autosched_db::repo::logs::LogFilter;
 use autosched_db::row::{JobRunRow, LogEntryRow};
-use autosched_db::settings::Settings;
 use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
 use sea_orm::DatabaseConnection;
 
 use crate::jobs::JobId;
@@ -255,14 +253,4 @@ pub async fn health(
     }
 
     Ok(health)
-}
-
-/// The time zone the settings name, or UTC when the name is not one (a
-/// hand-edited setting must not blank the page).
-pub fn timezone(settings: &Settings) -> Tz {
-    settings
-        .general
-        .timezone
-        .parse::<Tz>()
-        .unwrap_or(chrono_tz::UTC)
 }

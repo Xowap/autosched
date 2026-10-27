@@ -1,0 +1,523 @@
+//! UI integration tests for the Work log page (`docs/spec/14-work-log.md`,
+//! `docs/spec/09-testing.md` §UI integration tests).
+//!
+//! ```text
+//! cargo test -p autosched-app --features test-support --test ui_worklog
+//! ```
+//!
+//! The tests drive the production `AppView` over the demo dataset, whose work
+//! history is real stored data (`demo::seed` derives intervals from recorded
+//! events), and over work they stage themselves: the page reads the same
+//! `work_interval` / `work_event` rows the pipeline writes, so staging a row
+//! and announcing `DataChanged::Work` is exactly what an ingestion does.
+
+#![cfg(feature = "test-support")]
+
+use std::collections::HashSet;
+
+use autosched_app::app_view::AppView;
+use autosched_app::services::{DataChanged, Services};
+use autosched_app::shell::Page;
+use autosched_app::testing::{click_page, open_demo_app, wait_for_ui};
+use autosched_app::views::activity::ACTIVITY_VIEW_ID;
+use autosched_app::views::worklog::{
+    DAYS_ID, DETAIL_ID, EMPTY_ID, RANGE_ID, RANGE_LABEL_ID, SEARCH_ID, TOTAL_ID, WORKLOG_VIEW_ID,
+    day_id, ignored_id, lane_id, ticket_id, timeline_id,
+};
+use autosched_core::worklog::{
+    EventKind, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent, WorkInterval,
+};
+use autosched_db::repo;
+use chrono::{DateTime, NaiveDate, Utc};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
+
+/// The ticket the empty-state test searches for: it matches nothing.
+const NO_TICKET: &str = "ZZZ-9";
+
+/// Open the shell on the demo dataset and show the Work log.
+fn open_worklog(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    let (handle, app_view) = open_demo_app(cx);
+    click_page(handle, Page::Worklog, cx);
+    wait_for_ui(cx, handle, "the work log", |window, _| {
+        window.try_find(WORKLOG_VIEW_ID).is_some()
+            && (window.try_find(DAYS_ID).is_some() || window.try_find(EMPTY_ID).is_some())
+    });
+    (handle, app_view)
+}
+
+/// The accessible name of an element, after a frame.
+fn label_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) -> String {
+    let id = id.into();
+    cx.update_window(handle, |_, window, _cx| {
+        window.find(id).label().unwrap_or_default().to_owned()
+    })
+    .expect("window update")
+}
+
+/// Whether `id` is drawn, after a frame.
+fn shows(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .expect("window update")
+}
+
+/// The first day and ticket the page lists.
+fn first_ticket(cx: &TestAppContext, app_view: &Entity<AppView>) -> (NaiveDate, String) {
+    cx.read_entity(app_view, |view, cx| {
+        view.worklog_view()
+            .read(cx)
+            .first_ticket()
+            .expect("the demo work history lists a ticket")
+    })
+}
+
+/// `hours` after the start of `date`'s working day: an instant the page shows
+/// whatever the settings' day boundary is (`docs/spec/14-work-log.md`: the
+/// days run 04:00 to 04:00 by default).
+fn in_day(date: NaiveDate, hours: i64) -> DateTime<Utc> {
+    let (start, _) = autosched_core::day::window(
+        date,
+        autosched_core::day::DayBoundary::default(),
+        chrono_tz::Europe::Madrid,
+    )
+    .expect("the day has a window");
+    start + chrono::Duration::hours(hours)
+}
+
+/// The work intervals the database holds, read on the app's runtime.
+fn stored_intervals(services: &Services) -> Vec<WorkInterval> {
+    let db = services.database().clone();
+    futures::executor::block_on(services.spawn(async move { repo::worklog::intervals(&db).await }))
+        .expect("the query task runs")
+        .expect("the intervals load")
+}
+
+/// Add `extra` to the stored intervals, the way an ingestion rewrites them.
+fn stage_intervals(services: &Services, extra: Vec<WorkInterval>) {
+    let mut intervals = stored_intervals(services);
+    intervals.extend(extra);
+    let db = services.database().clone();
+    let now = services.now();
+    futures::executor::block_on(
+        services.spawn(async move { repo::worklog::replace_intervals(&db, &intervals, now).await }),
+    )
+    .expect("the write task runs")
+    .expect("the intervals are written");
+    services.notify(DataChanged::Work);
+}
+
+/// Store `events`, the way an ingestion writes them.
+fn stage_events(services: &Services, events: Vec<WorkEvent>) {
+    let db = services.database().clone();
+    futures::executor::block_on(
+        services.spawn(async move { repo::worklog::insert_events(&db, &events).await }),
+    )
+    .expect("the write task runs")
+    .expect("the events are written");
+    services.notify(DataChanged::Work);
+}
+
+/// A marker event (`docs/spec/05-work-reports.md` §1).
+fn marker(ticket: &str, session: &str, ts: DateTime<Utc>, confidence: f64) -> WorkEvent {
+    WorkEvent {
+        v: WORK_EVENT_VERSION,
+        id: format!("{session}-{ticket}"),
+        kind: EventKind::Marker,
+        ts,
+        machine: "zbook".to_owned(),
+        session_id: session.to_owned(),
+        parent_session_id: None,
+        directory: Some("/home/remys/dev/demo".to_owned()),
+        role: None,
+        message_id: Some(format!("{session}-m1")),
+        ticket: Some(ticket.to_owned()),
+        source: Some(MarkerSource::UserIntent),
+        confidence: Some(confidence),
+        evidence: Some(format!("“implement {ticket}”")),
+    }
+}
+
+/// A user activity event that keeps a session's work running.
+fn activity(session: &str, ts: DateTime<Utc>) -> WorkEvent {
+    WorkEvent {
+        v: WORK_EVENT_VERSION,
+        id: format!("{session}-activity"),
+        kind: EventKind::Activity,
+        ts,
+        machine: "zbook".to_owned(),
+        session_id: session.to_owned(),
+        parent_session_id: None,
+        directory: Some("/home/remys/dev/demo".to_owned()),
+        role: Some(Role::User),
+        message_id: Some(format!("{session}-m1")),
+        ticket: None,
+        source: None,
+        confidence: None,
+        evidence: None,
+    }
+}
+
+#[gpui_kit::test]
+fn the_sidebar_navigates_to_the_work_log(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_demo_app(cx);
+
+    // The item of spec 12 §1 shows the page, and the page replaces whatever
+    // was on screen.
+    click_page(handle, Page::Worklog, cx);
+    wait_for_ui(cx, handle, "the work log", |window, _| {
+        window.try_find(WORKLOG_VIEW_ID).is_some()
+    });
+    assert!(
+        !shows(cx, handle, ACTIVITY_VIEW_ID),
+        "Activity left the screen"
+    );
+
+    // Its shortcut is `secondary-4`; Activity moved to `secondary-5` (spec 12
+    // §1 lists the Work log before Activity).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-1", cx);
+        assert!(!shows_after_frame(window, cx, WORKLOG_VIEW_ID));
+        window.press("secondary-4", cx);
+        assert!(shows_after_frame(window, cx, WORKLOG_VIEW_ID));
+        window.press("secondary-5", cx);
+        assert!(shows_after_frame(window, cx, ACTIVITY_VIEW_ID));
+    })
+    .expect("window update");
+}
+
+/// Whether `id` is drawn after a frame, in a `Window` closure.
+fn shows_after_frame(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    id: &'static str,
+) -> bool {
+    window.render_frame(cx);
+    window.try_find(id).is_some()
+}
+
+#[gpui_kit::test]
+fn the_week_is_listed_day_by_day_with_its_totals(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = first_ticket(cx, &app_view);
+
+    let range = label_of(cx, handle, RANGE_LABEL_ID);
+    assert!(
+        range.contains("–") && range.contains("2026"),
+        "the header names the days the preset covers: {range:?}"
+    );
+    assert!(
+        shows(cx, handle, day_id(date)),
+        "the day {date} is one of the rows"
+    );
+    assert!(
+        shows(cx, handle, timeline_id(date)),
+        "every day listed carries its timeline (spec 14 §Day list)"
+    );
+    assert!(shows(cx, handle, lane_id(date, &ticket)));
+    assert!(shows(cx, handle, ticket_id(date, &ticket)));
+
+    // The total of the range and of its ISO week: `W44 2h55m 1 day` on the
+    // demo dataset, and the day's own total in hours and minutes.
+    let total = label_of(cx, handle, TOTAL_ID);
+    assert!(total.contains('h'), "the total is a duration: {total:?}");
+    let day = label_of(cx, handle, day_id(date));
+    assert!(day.contains('h'), "the day carries its total: {day:?}");
+}
+
+#[gpui_kit::test]
+fn a_ticket_line_names_its_intervals(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = first_ticket(cx, &app_view);
+
+    let line = label_of(cx, handle, ticket_id(date, &ticket));
+    assert!(
+        line.starts_with(&ticket),
+        "the line reads ticket first: {line:?}"
+    );
+    assert!(
+        line.contains('[') && line.contains('–') && line.contains(']'),
+        "the intervals of the ticket are on the line: {line:?}"
+    );
+    assert!(
+        line.contains('h') || line.contains('m'),
+        "and so is its time: {line:?}"
+    );
+
+    // Selecting the ticket opens its detail: the report line of spec 05 §6,
+    // the sessions its time came from and the markers that started it.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ticket_id(date, &ticket), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the ticket detail", |window, _| {
+        window.try_find(DETAIL_ID).is_some()
+    });
+
+    let report = label_of(cx, handle, "worklog-report-line");
+    assert!(
+        report.starts_with(&format!("{ticket}: worked on from [")),
+        "the report line of spec 05 §6: {report:?}"
+    );
+    assert!(
+        report.contains("(") && report.ends_with(')'),
+        "with the total in brackets: {report:?}"
+    );
+
+    // The sessions are named: machine, session id and directory.
+    let session = label_of(
+        cx,
+        handle,
+        (ElementId::from("worklog-session"), format!("{ticket}/0/0")),
+    );
+    assert!(
+        session.contains("zbook") && session.contains("ses_") && session.contains('/'),
+        "the session carries machine, id and directory: {session:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn tickets_worked_in_parallel_are_listed_together(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = first_ticket(cx, &app_view);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+
+    // Two sessions at once on two tickets, on the day the page already shows:
+    // the user's own case, "several tickets can be worked in parallel".
+    let (start, end) = (in_day(date, 5), in_day(date, 7));
+    let _ = &ticket;
+
+    let other = "GAZ-103";
+    stage_intervals(
+        &services,
+        vec![
+            WorkInterval {
+                ticket: other.to_owned(),
+                start,
+                end,
+                session_id: "ses_parallel".to_owned(),
+                machine: "desktop".to_owned(),
+            },
+            // A second ticket on the other machine, at the same instant.
+            WorkInterval {
+                ticket: "LOG-22".to_owned(),
+                start,
+                end,
+                session_id: "ses_parallel_2".to_owned(),
+                machine: "zbook".to_owned(),
+            },
+        ],
+    );
+
+    wait_for_ui(cx, handle, "the parallel tickets", |window, _| {
+        window.try_find(ticket_id(date, other)).is_some()
+            && window.try_find(ticket_id(date, "LOG-22")).is_some()
+    });
+
+    // Both are listed on the same day, each with its own line and lane, and
+    // the day's total is their sum (Full attribution, spec 05 §6 step 6).
+    for identifier in [other, "LOG-22"] {
+        assert!(shows(cx, handle, lane_id(date, identifier)));
+        let line = label_of(cx, handle, ticket_id(date, identifier));
+        assert!(line.starts_with(identifier), "{line:?}");
+    }
+    let day = label_of(cx, handle, day_id(date));
+    assert!(day.contains('h'), "{day:?}");
+
+    // The machine filter takes the rows of the other machine with it.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(
+            (ElementId::from("worklog-machine"), "desktop".to_owned()),
+            cx,
+        );
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the desktop only", |window, _| {
+        window.try_find(ticket_id(date, other)).is_some()
+            && window.try_find(ticket_id(date, "LOG-22")).is_none()
+    });
+    assert!(
+        shows(cx, handle, ticket_id(date, other)),
+        "the machine of the filter stays"
+    );
+}
+
+#[gpui_kit::test]
+fn the_range_and_the_search_filter_the_page(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, _ticket) = first_ticket(cx, &app_view);
+    let this_week = label_of(cx, handle, RANGE_LABEL_ID);
+
+    // The picker offers the presets of spec 14 §Header; "Last week" is the
+    // second one, and it is reached through the control itself.
+    cx.update_window(handle, |_, window, cx| {
+        window.within(RANGE_ID).click("input", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+
+    wait_for_ui(cx, handle, "last week", |window, _| {
+        let label = window
+            .find(RANGE_LABEL_ID)
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        label != this_week && window.try_find(day_id(date)).is_none()
+    });
+    let last_week = label_of(cx, handle, RANGE_LABEL_ID);
+    assert_ne!(last_week, this_week);
+    assert!(
+        !shows(cx, handle, day_id(date)),
+        "the day of this week is not in last week any more"
+    );
+
+    // The search keeps a ticket whose identifier matches and drops the rest.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(SEARCH_ID, cx);
+        window.input(NO_TICKET, cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the empty state", |window, _| {
+        window.try_find(EMPTY_ID).is_some()
+    });
+    assert!(
+        !shows(cx, handle, DAYS_ID),
+        "nothing matches {NO_TICKET}: the day list is not drawn"
+    );
+
+    // Clearing the filters brings the days back.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("worklog-clear-filters", cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the days again", |window, _| {
+        window.try_find(DAYS_ID).is_some()
+    });
+}
+
+#[gpui_kit::test]
+fn the_empty_state_is_truthful_and_reachable(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_worklog(cx);
+
+    // A range no report covers: "Last month" is a preset of the control, and
+    // the demo history stops three weeks before the demo instant.
+    cx.update_window(handle, |_, window, cx| {
+        window.within(RANGE_ID).click("input", cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+
+    wait_for_ui(cx, handle, "the empty state", |window, _| {
+        window.try_find(EMPTY_ID).is_some()
+    });
+    assert!(
+        !shows(cx, handle, DAYS_ID),
+        "no day is listed for a month without reports"
+    );
+    assert!(
+        !shows(cx, handle, TOTAL_ID),
+        "and no total claims there was work"
+    );
+
+    let empty = label_of(cx, handle, EMPTY_ID);
+    assert!(
+        empty.contains("No work report") && empty.contains("Settings"),
+        "the empty state says what is missing and where reports come from: {empty:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn ignored_signals_are_explained_on_the_day(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = first_ticket(cx, &app_view);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+
+    // Inside the window the page shows for that day.
+    let at = in_day(date, 5);
+    let _ = &ticket;
+
+    // A marker of a ticket the cache does not know, and a cheap mention of a
+    // cached ticket that was not worked on that day: the rules ignore both,
+    // and the page says why (spec 14 §Ticket detail).
+    // A cached ticket no session ever worked on: it cannot be one of the
+    // day's tickets, so its mention cannot end up in the ticket detail.
+    let known_ticket = {
+        let db = services.database().clone();
+        futures::executor::block_on(services.spawn(async move {
+            let worked: HashSet<String> = repo::worklog::intervals(&db)
+                .await?
+                .into_iter()
+                .map(|interval| interval.ticket)
+                .collect();
+            let issues = repo::issues::list(&db).await?;
+            Ok::<_, anyhow::Error>(
+                issues
+                    .into_iter()
+                    .map(|issue| issue.identifier)
+                    .find(|identifier| !worked.contains(identifier))
+                    .ok_or_else(|| anyhow::anyhow!("an issue without work history"))?,
+            )
+        }))
+        .expect("the query task runs")
+        .expect("an issue loads")
+    };
+
+    stage_events(
+        &services,
+        vec![
+            activity("ses_unknown", at),
+            marker(NO_TICKET, "ses_unknown", at, 0.85),
+            marker(
+                &known_ticket,
+                "ses_mention",
+                at + chrono::Duration::hours(1),
+                0.4,
+            ),
+        ],
+    );
+
+    wait_for_ui(cx, handle, "the ignored signals", |window, _| {
+        window.try_find(ignored_id(date)).is_some()
+    });
+
+    let unknown = label_of(
+        cx,
+        handle,
+        (
+            ElementId::from("worklog-ignored-signal"),
+            format!("{date}/0"),
+        ),
+    );
+    let mention = label_of(
+        cx,
+        handle,
+        (
+            ElementId::from("worklog-ignored-signal"),
+            format!("{date}/1"),
+        ),
+    );
+    assert!(
+        unknown.contains(NO_TICKET) && unknown.contains("not cached"),
+        "the unknown ticket says so: {unknown:?}"
+    );
+    assert!(
+        mention.contains(&known_ticket) && mention.contains("confidence"),
+        "the cheap mention says what stopped it: {mention:?}"
+    );
+    assert!(
+        unknown.contains("0.85") && unknown.contains("user_intent"),
+        "the signal carries what the detector said: {unknown:?}"
+    );
+    assert!(
+        unknown.contains("implement"),
+        "and the excerpt it decided on: {unknown:?}"
+    );
+}

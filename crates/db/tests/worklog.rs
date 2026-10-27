@@ -273,6 +273,54 @@ async fn interval_queries() {
     assert!(touching.is_empty());
 }
 
+/// Every event of a session that has one in the window is loaded, and a
+/// session that has none is not (spec 14 §Ticket detail: the rules are per
+/// session, the page shows a window).
+#[tokio::test]
+async fn events_of_sessions_in_loads_whole_sessions() {
+    let db = memory_db().await;
+    let mut early = work_event("zbook", "old", EventKind::Activity, at(100));
+    early.session_id = "ses_spanning".to_owned();
+    let mut inside = work_event("zbook", "new", EventKind::Marker, at(1000));
+    inside.session_id = "ses_spanning".to_owned();
+    let mut other = work_event("laptop", "elsewhere", EventKind::Activity, at(1000));
+    other.session_id = "ses_other".to_owned();
+    // A session with no event in the window at all.
+    let mut before = work_event("laptop", "before", EventKind::Activity, at(10));
+    before.session_id = "ses_before".to_owned();
+    worklog::insert_events(&db, &[early, inside, other, before])
+        .await
+        .expect("insert");
+
+    let loaded = worklog::events_of_sessions_in(&db, at(900), at(1100))
+        .await
+        .expect("events");
+    assert_eq!(
+        loaded
+            .iter()
+            .map(|event| (event.session_id.as_str(), event.id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("ses_spanning", "old"),
+            ("ses_other", "elsewhere"),
+            ("ses_spanning", "new"),
+        ],
+        "the window's sessions whole and nobody else, oldest first"
+    );
+    assert!(
+        !loaded.iter().any(|event| event.session_id == "ses_before"),
+        "a session with no event in the window is not loaded at all"
+    );
+
+    // An empty window loads nothing, without an error.
+    assert!(
+        worklog::events_of_sessions_in(&db, at(2000), at(2100))
+            .await
+            .expect("events")
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn events_and_intervals_survive_a_reopen() {
     let dir = tempfile::tempdir().expect("temp dir");

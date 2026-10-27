@@ -29,6 +29,7 @@ use gpui_kit::{
 use crate::views::activity::ActivityView;
 use crate::views::schedule::ScheduleEvent;
 use crate::views::triage::TriageEvent;
+use crate::views::worklog::WorklogView;
 use crate::views::{BucketsView, ScheduleView, TriageView};
 
 use autosched_db::repo;
@@ -39,7 +40,7 @@ use crate::services::Services;
 use crate::settings::{LAST_SECTION_KEY, SettingsSection, SettingsWindow, section_from_key};
 use crate::shell::{
     KEY_CONTEXT, LAST_PAGE_KEY, NavItem, OpenSettings, Page, ShowActivity, ShowBuckets,
-    ShowSchedule, ShowTriage, StatusAction, status_panel,
+    ShowSchedule, ShowTriage, ShowWorklog, StatusAction, status_panel,
 };
 
 /// Element id of the shell root.
@@ -101,6 +102,7 @@ pub struct AppView {
     triage_view: Entity<TriageView>,
     buckets_view: Entity<BucketsView>,
     schedule_view: Entity<ScheduleView>,
+    worklog_view: Entity<WorklogView>,
     activity_view: Entity<ActivityView>,
     /// What every background job is doing (spec 12 §1: the status panel).
     status: tokio::sync::watch::Receiver<StatusSnapshot>,
@@ -129,6 +131,7 @@ impl AppView {
         // the window the shell is opening in.
         let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), window, cx));
         let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), window, cx));
+        let worklog_view = cx.new(|cx| WorklogView::new(services.clone(), window, cx));
         let activity_view = cx.new(|cx| ActivityView::new(services.clone(), window, cx));
         let status = services.jobs().status();
 
@@ -169,6 +172,7 @@ impl AppView {
             triage_view,
             buckets_view,
             schedule_view,
+            worklog_view,
             activity_view,
             status,
             unacknowledged: 0,
@@ -350,6 +354,12 @@ impl AppView {
     /// scenario up; the page itself does not.
     pub fn buckets_view(&self) -> &Entity<BucketsView> {
         &self.buckets_view
+    }
+
+    /// The Work log page. The screenshot driver asks it which ticket to select
+    /// so its capture shows a filled detail pane; nothing else reaches into it.
+    pub fn worklog_view(&self) -> &Entity<WorklogView> {
+        &self.worklog_view
     }
 
     /// Show `page`, keeping the rest of the shell as it is, and remember the
@@ -571,7 +581,7 @@ impl AppView {
             Page::Triage => self.triage_view.read(cx).count().filter(|count| *count > 0),
             // The unacknowledged errors of spec 12 §1.
             Page::Activity => (self.unacknowledged > 0).then_some(self.unacknowledged),
-            Page::Buckets | Page::Schedule => None,
+            Page::Buckets | Page::Schedule | Page::Worklog => None,
         }
     }
 
@@ -581,6 +591,7 @@ impl AppView {
             Page::Triage => self.triage_view.clone().into_any_element(),
             Page::Buckets => self.buckets_view.clone().into_any_element(),
             Page::Schedule => self.schedule_view.clone().into_any_element(),
+            Page::Worklog => self.worklog_view.clone().into_any_element(),
             Page::Activity => self.activity_view.clone().into_any_element(),
         }
     }
@@ -608,6 +619,9 @@ impl Render for AppView {
             }))
             .on_action(cx.listener(|this, _: &ShowSchedule, _window, cx| {
                 this.select_page(Page::Schedule, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowWorklog, _window, cx| {
+                this.select_page(Page::Worklog, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowActivity, _window, cx| {
                 this.select_page(Page::Activity, cx);
