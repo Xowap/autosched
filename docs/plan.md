@@ -51,7 +51,7 @@ Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of 
 Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `ssh_args`; `max_tickets_per_message` rule in core (05 §6.1); library entry points for ingest / report / backfill (CLI wiring in T10).
 
 ### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: todo — deps T01, T05, T07, T08, T09
-Specs: 09 §Demo dataset, 00 §Configuration, rust-patterns §CLI. Composition root: read `AUTOSCHED_CONFIG`/`AUTOSCHED_DB`/`AUTOSCHED_NOW`/secret env vars in main.rs, open the DB, build clients, inject. Wire CLI subcommands `sync`, `worklog ingest|report|backfill`, `restore`, `triage`, `place`, `schedule`, `dev seed`. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
+Specs: 09 §Demo dataset, 00 §Configuration, rust-patterns §CLI. Composition root: read `AUTOSCHED_CONFIG`/`AUTOSCHED_DB`/`AUTOSCHED_NOW`/secret env vars in main.rs, open the DB, build clients, inject. Wire CLI subcommands `sync`, `worklog ingest|report|backfill`, `restore`, `triage`, `place`, `schedule`, `dev seed`. Implements the `db → SchedNode` assembly (placements + buckets + sequences + estimates + intervals → `SchedNode`, in `autosched-db` or a small app module) used by both the `schedule` CLI and T14. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
 
 ### T11 — Estimation pipeline — `crates/estimate` — status: todo — deps T05, T09
 Specs: 06. AC: wiremock tests for chat + embeddings; Fake extractor/embedder; PCA; prior/knn/gbm with CV selection; `autosched estimate run|eval|show` CLI (`--offline` uses fakes); tests on a synthetic dataset where size correlates with text.
@@ -65,7 +65,7 @@ Specs: 08 §Triage, 03 §Triage. AC: features of the spec; UI tests: assign from
 Specs: 08 §Work buckets. AC: tree, DnD (into, before/after, root, cycle refused), inspector with name/weight editing, context menu; UI tests for DnD + weight; shots `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`.
 
 ### T14 — Scheduling tab — status: todo — deps T10, T03
-Specs: 08 §Scheduling, 04. First update `schedule/srr.rs` to the revised **visit order** of 04 (each round ordered by descending weight; test: a hard nearly-infeasible deadline is rank 1 under every preset). Also implements `db → SchedNode` assembly (`crates/app/src/schedule_input.rs` or in `db`). AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
+Specs: 08 §Scheduling, 04. First update `schedule/srr.rs` to the revised **visit order** of 04 (each round ordered by descending weight; test: a hard nearly-infeasible deadline is rank 1 under every preset). Uses the `db → SchedNode` assembly from T10. AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
 
 ### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
 Specs: 00 runtime model, 08 §Shell. AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
