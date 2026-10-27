@@ -20,6 +20,20 @@ use sea_orm::DatabaseConnection;
 
 use crate::error::Result;
 
+/// The prefix Everhour's Linear integration puts in front of a Linear issue id
+/// (spec 11 §2).
+const LINEAR_TASK_PREFIX: &str = "li:";
+
+/// The Everhour task id of the Linear issue `issue_id` (spec 11 §2).
+///
+/// The **one** place the scheme lives. Everhour does not document how its
+/// Linear integration names the tasks it imports, so the scheme is a single
+/// function to change: T18's manual check against a real account confirms it
+/// (or moves it here), and nothing else in the workspace spells `li:`.
+pub fn task_id_of(issue_id: &str) -> String {
+    format!("{LINEAR_TASK_PREFIX}{issue_id}")
+}
+
 /// The `setting` key holding one Everhour account's task map (spec 13).
 ///
 /// Per account: two Everhour users share neither task ids nor their own

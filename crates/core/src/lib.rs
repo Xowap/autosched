@@ -22,6 +22,8 @@
 //!   derivation of [`WorkInterval`]s from it.
 //! - [`day`]: the local day windows the Work log and the Everhour export cut
 //!   their time at ([`DayBoundary`]).
+//! - [`export`]: the per-day, per-ticket allocation of a range of work
+//!   ([`export::allocate`]) the Everhour export posts.
 //!
 //! # Public API
 //!
@@ -31,6 +33,7 @@
 
 pub mod clock;
 pub mod day;
+pub mod export;
 pub mod issue;
 pub mod schedule;
 pub mod sequence;
