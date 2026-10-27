@@ -50,7 +50,7 @@ case "${1:-}" in
     echo "$DBUS_SESSION_BUS_PID" > "$STATE_DIR/dbus.pid"
     printf 'DISPLAY=%q\nDBUS_SESSION_BUS_ADDRESS=%q\n' "$disp" "$DBUS_SESSION_BUS_ADDRESS" > "$STATE_DIR/env"
     load
-    env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 "$BIN" "${args[@]}" >"$STATE_DIR/app.log" 2>&1 &
+    env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 "$(dirname "$0")/limited.sh" "$BIN" "${args[@]}" >"$STATE_DIR/app.log" 2>&1 &
     echo $! > "$STATE_DIR/app.pid"
     wid="$(window_id)"
     xdotool windowmove "$wid" 0 0 windowsize "$wid" 1280 800 >/dev/null 2>&1 || true
