@@ -13,8 +13,12 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 pretty_assertions.workspace = true
+
+[features]
+# Enables the test helpers (e.g. `issue::GraphBuilder`) for other crates'
+# tests.
+testing = []

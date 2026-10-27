@@ -15,12 +15,22 @@ small struct holding it). They never spawn their own runtime.
 `SystemClock` and `FixedClock`. The app builds one from env
 `AUTOSCHED_NOW` (RFC3339) when set. Never call `Utc::now()` in logic code.
 
+## Dependency injection (no global state)
+`main.rs` is the **composition root**: it reads env/config, builds concrete
+implementations (DB connection, `SystemClock` or `FixedClock`, HTTP clients,
+object store…) and passes them down. Libraries never read env vars, never
+use statics/singletons. Views receive `Services` (cheap `Clone`) through
+their constructor and pass it to child views — **not** a GPUI `Global`.
+Use traits at seams that have a fake in tests (`Clock`, `Embedder`,
+`AspectExtractor`, `RemoteShell`, `ObjectStore`); concrete types elsewhere.
+
 ## tokio ↔ GPUI bridge (`crates/app/src/services.rs`)
 ```rust
+#[derive(Clone)]
 pub struct Services { rt: tokio::runtime::Handle, pub db: DatabaseConnection,
                       pub clock: Arc<dyn Clock>, pub config: Arc<Config>,
                       pub events: tokio::sync::broadcast::Sender<DataChanged> }
-impl gpui_kit::Global for Services {}
+// Passed explicitly: AppView::new(services, window, cx) -> TriageView::new(services.clone(), …)
 impl Services {
     pub fn spawn<F, T>(&self, fut: F) -> futures::channel::oneshot::Receiver<T>
     where F: Future<Output = T> + Send + 'static, T: Send + 'static {
@@ -66,7 +76,7 @@ Secrets resolved from the env var names in config at use time.
 
 ## CLI (`crates/app/src/cli.rs`, clap derive)
 No subcommand ⇒ launch UI. Subcommands: `sync [--full]`, `worklog ingest|report|backfill`,
-`estimate run|eval|show`, `restore`, `plugin install`, `backfill`, `dev seed`.
+`estimate run|eval|show`, `triage`, `place`, `schedule`, `daemon`, `restore`, `plugin install`, `backfill`, `dev seed`.
 Global flags: `--db <path>`, `--demo`. CLI output is plain text, one fact per
 line, so agents can assert on it.
 

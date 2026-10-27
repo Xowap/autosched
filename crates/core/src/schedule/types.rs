@@ -1,0 +1,216 @@
+//! Input and output types of the scheduling algorithm (spec 04).
+//!
+//! The vocabulary is shared with the other core modules: a sequence deadline
+//! is [`crate::sequence::Deadline`] and the working week is
+//! [`crate::workhours::WorkSchedule`]. The scheduler never reads the clock: it
+//! consumes a [`FocusHours`] provider, whose production implementation is the
+//! [`ScheduleFocusHours`] adapter over
+//! [`crate::workhours::available_focus_hours`] (and [`FixedFocusHours`] for
+//! tests and synthetic horizons).
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+
+use crate::sequence::Deadline;
+use crate::workhours::{WorkSchedule, available_focus_hours};
+
+/// A node of the hierarchical scheduling tree.
+///
+/// The tree is assembled from buckets (user grouping) and work sequences
+/// (schedulable leaves). The order of `children` is significant: it is the
+/// "position order" the round robin follows (the caller must supply children
+/// already sorted by `(position, id)`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SchedNode {
+    /// A bucket grouping other buckets and sequences.
+    Bucket {
+        /// Stable database id.
+        id: i64,
+        /// Display name (also used for [`Suggestion::bucket_path`]).
+        name: String,
+        /// User weight in `[0, 1000]`; `0` kills the bucket and its subtree.
+        weight: u32,
+        /// Children in position order.
+        children: Vec<SchedNode>,
+    },
+    /// A schedulable work sequence.
+    Sequence(SeqInfo),
+}
+
+/// Everything the scheduler needs to know about one work sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeqInfo {
+    /// Id of the sequence root issue.
+    pub root_id: String,
+    /// The head first, then the following actionable leaves the sequence
+    /// would move to as heads are consumed (`heads_in_order`).
+    pub heads: Vec<HeadInfo>,
+    /// Max urgency among the members: the smallest non-zero Linear priority
+    /// (`1 = urgent`); `0` when no member has a priority.
+    pub priority: u8,
+    /// Deadlines of the sequence (see spec 03 §Deadline).
+    pub deadlines: Vec<Deadline>,
+    /// Remaining work in hours (spec 03 §Remaining work).
+    pub remaining_hours: f64,
+    /// Decayed served hours from work intervals (spec 04 §History).
+    pub served_hours_decayed: f64,
+}
+
+/// One actionable leaf of a sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadInfo {
+    /// Issue id.
+    pub issue_id: String,
+    /// Human identifier (e.g. `ENG-42`).
+    pub identifier: String,
+    /// Issue title.
+    pub title: String,
+    /// Remaining hours of this head.
+    pub remaining_hours: f64,
+}
+
+/// Supplies the focus hours available before a deadline date.
+///
+/// `now` is implicit: an implementation knows the current time and returns
+/// the remaining working hours (already multiplied by
+/// `1 - meeting_fraction`) between `now` and `deadline`. It must return `0.0`
+/// for a deadline that is already past.
+pub trait FocusHours {
+    /// Focus hours available between "now" and `deadline`.
+    fn available_focus_hours(&self, deadline: NaiveDate) -> f64;
+}
+
+/// Adapter from a [`WorkSchedule`] and a fixed instant to [`FocusHours`]
+/// (GoF *Adapter*).
+///
+/// This is the production provider: it delegates to
+/// [`available_focus_hours`], so the scheduler agrees exactly with the
+/// work-hours computation of `docs/spec/04`. `now` is supplied by the caller
+/// (typically `Clock::now()`), never read here.
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduleFocusHours<'a> {
+    now: DateTime<Utc>,
+    schedule: &'a WorkSchedule,
+}
+
+impl<'a> ScheduleFocusHours<'a> {
+    /// Focus hours counted from `now` under `schedule`.
+    pub fn new(now: DateTime<Utc>, schedule: &'a WorkSchedule) -> Self {
+        Self { now, schedule }
+    }
+}
+
+impl FocusHours for ScheduleFocusHours<'_> {
+    fn available_focus_hours(&self, deadline: NaiveDate) -> f64 {
+        available_focus_hours(self.now, deadline, self.schedule)
+    }
+}
+
+/// A deterministic [`FocusHours`] implementation backed by a fixed map.
+///
+/// Used by tests and by callers that want to inject a synthetic horizon.
+/// Unlisted dates fall back to the configured default.
+#[derive(Debug, Clone, Default)]
+pub struct FixedFocusHours {
+    hours: BTreeMap<NaiveDate, f64>,
+    default: f64,
+}
+
+impl FixedFocusHours {
+    /// Create a provider returning `default` for any date not explicitly set.
+    pub fn new(default: f64) -> Self {
+        Self {
+            hours: BTreeMap::new(),
+            default,
+        }
+    }
+
+    /// Return `hours` for `date`. Builder-style so it chains.
+    pub fn with(mut self, date: NaiveDate, hours: f64) -> Self {
+        self.hours.insert(date, hours);
+        self
+    }
+}
+
+impl FocusHours for FixedFocusHours {
+    fn available_focus_hours(&self, deadline: NaiveDate) -> f64 {
+        self.hours.get(&deadline).copied().unwrap_or(self.default)
+    }
+}
+
+/// One scheduled slice in the suggestion list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Suggestion {
+    /// 1-based position in the list.
+    pub rank: usize,
+    /// Issue id of the suggested head.
+    pub issue_id: String,
+    /// Human identifier of the suggested head.
+    pub identifier: String,
+    /// Title of the suggested head.
+    pub title: String,
+    /// Root id of the sequence the head belongs to.
+    pub sequence_root_id: String,
+    /// Bucket names from the top-level bucket down to the sequence.
+    pub bucket_path: Vec<String>,
+    /// Length of this slice in hours.
+    pub slice_hours: f64,
+    /// Simulated start offset of this slice in hours.
+    pub cumulative_hours: f64,
+    /// Sequence weight `w = 10 · P^α · U^β · S` at emission time.
+    pub weight: f64,
+    /// Raw priority factor `P(priority)` (before the `α` exponent).
+    pub priority_factor: f64,
+    /// Raw urgency `U` of the sequence (before the `β` exponent).
+    pub urgency: f64,
+    /// Surplus counter of the sequence in its parent bucket at simulation start.
+    pub initial_surplus: f64,
+    /// Human-readable explanations (deadline, overlooked, priority, …).
+    pub reasons: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+    }
+
+    fn now(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .expect("valid rfc3339 timestamp")
+            .with_timezone(&Utc)
+    }
+
+    fn office_hours() -> WorkSchedule {
+        WorkSchedule {
+            meeting_fraction: 0.0,
+            ..WorkSchedule::default()
+        }
+    }
+
+    #[test]
+    fn schedule_focus_hours_delegates_to_available_focus_hours() {
+        let schedule = office_hours();
+        let instant = now("2026-10-21T13:00:00+02:00");
+        let focus = ScheduleFocusHours::new(instant, &schedule);
+        // Wednesday 13:00 CEST → 18:00 = 5h.
+        assert_eq!(focus.available_focus_hours(date(2026, 10, 21)), 5.0);
+        assert_eq!(
+            focus.available_focus_hours(date(2026, 10, 22)),
+            available_focus_hours(instant, date(2026, 10, 22), &schedule)
+        );
+        // A past deadline has no focus hours left.
+        assert_eq!(focus.available_focus_hours(date(2026, 10, 20)), 0.0);
+    }
+
+    #[test]
+    fn schedule_focus_hours_applies_the_meeting_fraction() {
+        let schedule = WorkSchedule::default();
+        let focus = ScheduleFocusHours::new(now("2026-10-21T07:00:00+02:00"), &schedule);
+        // Whole 9h window, half of it in meetings.
+        assert_eq!(focus.available_focus_hours(date(2026, 10, 21)), 4.5);
+    }
+}

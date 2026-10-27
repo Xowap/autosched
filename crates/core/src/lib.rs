@@ -1,1 +1,47 @@
-//! See docs/spec/. Implemented by the task board in docs/plan.md.
+//! Pure domain types and algorithms of Autosched (`docs/spec/`).
+//!
+//! No IO, no async, no database, no network and no clock: time is always a
+//! parameter, which is what makes every algorithm here deterministic and
+//! testable. The crates above build the inputs (`autosched-db`,
+//! `autosched-linear`, `autosched-worklog`) and the app drives them.
+//!
+//! # Modules
+//!
+//! - [`clock`]: the [`Clock`] trait, [`SystemClock`] (the only place in the
+//!   workspace that reads the wall clock) and [`FixedClock`].
+//! - [`issue`]: the issue graph ([`IssueGraph`], [`IssueNode`]) and the
+//!   dependency predicates derived from it (*Builder* for the test helper).
+//! - [`sequence`]: work sequences, heads, triage and deadlines
+//!   ([`WorkSequence`], [`Deadline`]).
+//! - [`workhours`]: the working week ([`WorkSchedule`]) and the focus hours
+//!   available before a deadline.
+//! - [`schedule`]: the hierarchical surplus round robin scheduler; its
+//!   presets are a *Strategy*, [`ScheduleFocusHours`] the *Adapter* from work
+//!   hours to [`FocusHours`].
+//! - [`worklog`]: the JSONL work-report contract ([`WorkEvent`]) and the
+//!   derivation of [`WorkInterval`]s from it.
+//!
+//! # Public API
+//!
+//! The modules keep the canonical paths (`autosched_core::worklog::…`); the
+//! domain vocabulary they share is re-exported at the crate root, so callers
+//! can `use autosched_core::{IssueGraph, WorkSequence, WorkSchedule, …}`.
+
+pub mod clock;
+pub mod issue;
+pub mod schedule;
+pub mod sequence;
+pub mod workhours;
+pub mod worklog;
+
+mod util;
+
+pub use clock::{Clock, FixedClock, SystemClock};
+pub use issue::{GraphConfig, IssueGraph, IssueNode, StateType, priority_rank};
+pub use schedule::{
+    FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams,
+    StrategyPreset, Suggestion,
+};
+pub use sequence::{Deadline, WorkSequence};
+pub use workhours::{WorkSchedule, available_focus_hours};
+pub use worklog::{Attribution, IntervalParams, WorkEvent, WorkInterval};

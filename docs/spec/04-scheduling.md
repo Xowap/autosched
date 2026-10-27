@@ -92,9 +92,11 @@ Classic SRR per level (Adiseshu, Parulkar & Varghese 1996), nested:
   recursion (the parent loop adds `packet_hours` to the child it visited).
 - Stop when `max_suggestions` packets were emitted (default 25) or simulated
   hours ≥ `horizon_hours` (default 40) or nothing is active.
-- Ties / order: children in `position` order, then id. Rounds always start
-  from the child after the last one visited (persistent round-robin pointer
-  per bucket within one simulation).
+- Visit order: at the **start of each round**, a bucket orders its active
+  children by descending current weight (ties: `position`, then id) and
+  visits them in that order. So the first suggestion is the most deserving
+  child, not merely the first in position (a nearly infeasible hard deadline
+  is rank 1). Within a round, each child is visited once.
 
 ## Output
 
