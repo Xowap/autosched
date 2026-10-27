@@ -20,15 +20,16 @@ use std::time::{Duration, Instant};
 use autosched_app::app_view::AppView;
 use autosched_app::services::Services;
 use autosched_app::settings::{SettingsSection, SettingsWindow};
-use autosched_app::shell::panes::{Screen, handle_id, setting_key};
+use autosched_app::shell::panes::{SIDEBAR_WIDTH, Screen, handle_id, setting_key};
 use autosched_app::testing::{open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::buckets::{BUCKET_NAME_ID, TREE_ID, bucket_row_id};
 use autosched_app::views::schedule::{EXPLAIN_ID, RAIL_ID, SHOW_PICKS_ID, TOP_PICKS_ID};
-use autosched_app::views::triage::{DETAILS_ID, LIST_ID, row_id};
+use autosched_app::views::triage::{DETAILS_ID, LIST_ID, row_id, triage_panes};
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, Entity, Pixels, TestAppContext, point, px, size,
+    AnyWindowHandle, AppContext as _, ElementId, Entity, Pixels, TestAppContext, point, px, rems,
+    size,
 };
 
 /// How long a test waits for work that runs on the tokio runtime.
@@ -239,14 +240,17 @@ async fn the_triage_panes_keep_their_content_inside_the_window(cx: &mut TestAppC
 
     // The smallest window the shell allows (crate::window).
     cx.simulate_window_resize(handle, size(px(MIN_WINDOW.0), px(MIN_WINDOW.1)));
-    let (default, _) = edges(cx, handle, 1);
 
     // Each extreme of the divider in turn: the list at its minimum, then the
-    // details.
+    // details. At the smallest window the shell allows each drag comes to rest
+    // on the pane's declared minimum (`views::triage::triage_panes`), which is
+    // the width the page promises its content still fits in.
+    let panes = triage_panes();
     let list_minimum = drag_divider(cx, handle, 0, px(0.));
+    let expected = px(SIDEBAR_WIDTH) + rems(panes[0].narrowest()) * px(16.);
     assert!(
-        list_minimum < default[1],
-        "the list pane did not shrink towards its minimum: {list_minimum:?}"
+        (list_minimum - expected).abs() <= px(2.),
+        "the list came to rest at {list_minimum:?}, its minimum is {expected:?}"
     );
     assert_panes_tile(
         cx,
@@ -257,9 +261,10 @@ async fn the_triage_panes_keep_their_content_inside_the_window(cx: &mut TestAppC
     );
 
     let details_minimum = drag_divider(cx, handle, 0, px(MIN_WINDOW.0));
+    let expected = px(MIN_WINDOW.0) - rems(panes[1].narrowest()) * px(16.);
     assert!(
-        details_minimum > list_minimum,
-        "the details pane did not shrink towards its minimum: {details_minimum:?}"
+        (details_minimum - expected).abs() <= px(2.),
+        "the details came to rest at {details_minimum:?}, their minimum is {expected:?}"
     );
     assert_panes_tile(
         cx,

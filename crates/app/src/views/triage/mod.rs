@@ -68,11 +68,13 @@ const UNDO_WINDOW: Duration = Duration::from_secs(8);
 /// The list is the tab's primary pane — the tickets are what the page is for —
 /// so it takes what is left of the window; the details pane opens at a
 /// comfortable reading width and keeps it when the window grows. Both minima
-/// are the widths at which their rows still read, and both fit beside the shell
-/// at the window's minimum size.
+/// are the widths at which their own content still fits: the list has to hold
+/// its commands row ("N to triage", *Assign to bucket…*, *Discard*) without
+/// wrapping it, and both panes fit beside the shell at the window's minimum
+/// size.
 pub fn triage_panes() -> Vec<Pane> {
     vec![
-        Pane::new("list", Opening::Rest).min(16.).max(60.),
+        Pane::new("list", Opening::Rest).min(22.).max(60.),
         Pane::new("details", 26.).min(20.).max(34.).keep(),
     ]
 }

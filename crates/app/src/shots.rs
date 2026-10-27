@@ -185,7 +185,7 @@ pub fn scenarios() -> &'static [Scenario] {
         Scenario {
             name: "schedule-picks-collapsed",
             page: Page::Schedule,
-            setup: None,
+            setup: Some(heavy_queue_head),
             ready: Some(|window, _, _| window.try_find(pick_id("GAZ-103")).is_some()),
             drive: |window, cx, _| {
                 window.click(HIDE_PICKS_ID, cx);

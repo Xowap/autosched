@@ -1082,8 +1082,8 @@ const KEY_CONTEXT: &str = "Schedule";
 /// The three panes of the page (spec 08 §Layout & balance).
 ///
 /// The suggestion list is the primary pane: it is what the page is read for, so
-/// it takes what is left of the window. The top picks open at 14 rem and the
-/// explanation at 22 rem — a comfortable reading width for the weight
+/// it takes what is left of the window. The top picks open at [`PICKS_WIDTH`]
+/// and the explanation at 22 rem — a comfortable reading width for the weight
 /// breakdown — and both keep it when the window grows.
 ///
 /// The top picks are collapsible (spec 08): below [`PICKS_COLUMN_FROM`] they

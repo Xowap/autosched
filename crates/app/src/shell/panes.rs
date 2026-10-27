@@ -691,11 +691,11 @@ mod tests {
         px(width)
     }
 
+    /// The panes a page declares: the rules below are checked against the real
+    /// layouts, so a page whose declaration drifts from its content is caught
+    /// here rather than in a copy that lives beside it.
     fn triage() -> Vec<Pane> {
-        vec![
-            Pane::new("list", Opening::Rest).min(16.).max(60.),
-            Pane::new("details", 26.).min(20.).max(34.).keep(),
-        ]
+        crate::views::triage::triage_panes()
     }
 
     /// The panes of a layout, fitted to a window: the rule is pure.
@@ -704,36 +704,15 @@ mod tests {
     }
 
     fn schedule() -> Vec<Pane> {
-        vec![
-            Pane::new(
-                "picks",
-                Opening::Collapsible {
-                    from: 1240.,
-                    collapsed: 2.5,
-                    cards: 10.,
-                    open: 12.5,
-                },
-            )
-            .min(2.5)
-            .max(20.)
-            .keep(),
-            Pane::new("list", Opening::Rest).min(21.).max(70.),
-            Pane::new("explain", 22.).min(15.).max(34.).keep(),
-        ]
+        crate::views::schedule::schedule_panes()
     }
 
     fn buckets() -> Vec<Pane> {
-        vec![
-            Pane::new("tree", Opening::Rest).min(17.).max(50.),
-            Pane::new("inspector", 30.).min(20.).max(34.).keep(),
-        ]
+        crate::views::buckets::buckets_panes()
     }
 
     fn settings() -> Vec<Pane> {
-        vec![
-            Pane::new("sections", 12.).min(10.).max(18.).keep(),
-            Pane::new("form", Opening::Rest).min(26.).max(70.),
-        ]
+        crate::settings::window::settings_panes()
     }
 
     #[test]
@@ -751,7 +730,7 @@ mod tests {
     #[test]
     fn a_remembered_width_outside_its_range_is_clamped() {
         let widths = fitted(&triage(), &[Some(4.), Some(80.)], 1280.);
-        assert_eq!(widths, [Some(16.), Some(34.)]);
+        assert_eq!(widths, [Some(22.), Some(34.)]);
     }
 
     /// A window that cannot hold both panes gives the difference back to the
@@ -763,8 +742,15 @@ mod tests {
         assert!(details < 34., "the details pane gave nothing back");
         assert!(details >= 20., "the details pane went below its minimum");
 
-        // At the window's own minimum the declared panes fit the page.
-        assert_eq!(fitted(&triage(), &[None, None], 960.), [None, Some(26.)]);
+        // At the window's own minimum the declared panes fit the page: the
+        // details pane gives back only what the list still needs.
+        let widths = fitted(&triage(), &[None, None], 960.);
+        let details = widths[1].expect("the details pane keeps a width");
+        assert!(details >= 20., "the details pane went below its minimum");
+        assert!(
+            details < 26.,
+            "the details pane kept a width the smallest window cannot hold"
+        );
     }
 
     /// The collapsible pane opens as a rail in a narrow window and as a column
