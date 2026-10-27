@@ -1555,7 +1555,7 @@ async fn ingesting_fetches_the_tickets_the_markers_name() {
         format!("{}/graphql", server.uri()),
         no_backup(clock),
     ));
-    let mut harness = Harness::start(db.clone(), None, settings, clients, secrets);
+    let harness = Harness::start(db.clone(), None, settings, clients, secrets);
 
     // A ticket worked on long ago is neither open nor mine any more: the
     // sync never cached it, so the ingestion fetches it (spec 05 §5).
