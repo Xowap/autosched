@@ -1355,3 +1355,61 @@ fn assert_announced(
         matches!(changes.try_recv(), Ok(DataChanged::Buckets))
     });
 }
+
+/// The sequence rows tag the workspace their ticket comes from while more than
+/// one Linear account is connected (`docs/spec/13-multi-account.md`).
+#[gpui_kit::test]
+async fn a_sequence_row_tags_its_account_when_several_are_connected(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let services = services(cx, &app_view);
+
+    // One account: the row is its identifier and its title, nothing more.
+    let label = row_label(cx, handle, "GAZ-100");
+    assert_eq!(label, "GAZ-100 Primagaz : refonte de la facturation");
+
+    // A second workspace is connected, and GAZ-100 was synced from it.
+    let database = services.database().clone();
+    let wrote = futures::executor::block_on(services.spawn(async move {
+        let account = repo::accounts::create_linear(
+            &database,
+            "Personal workspace",
+            "https://api.linear.app/graphql",
+            demo::now(),
+        )
+        .await?;
+        let mut issue = repo::issues::get_by_identifier(&database, "GAZ-100")
+            .await?
+            .expect("GAZ-100 is cached");
+        issue.account_id = Some(account.id);
+        repo::issues::upsert(&database, &issue).await?;
+        Ok::<(), anyhow::Error>(())
+    }));
+    wrote
+        .expect("the write task runs")
+        .expect("the ticket moves");
+    services.notify(DataChanged::Issues);
+
+    wait_until(cx, |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find(sequence_row_id("GAZ-100"))
+                .label()
+                .is_some_and(|label| label.ends_with("Personal workspace"))
+        })
+        .expect("window update")
+    });
+}
+
+/// The accessible name of a sequence row.
+fn row_label(cx: &mut TestAppContext, handle: AnyWindowHandle, identifier: &str) -> String {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .find(sequence_row_id(identifier))
+            .label()
+            .unwrap_or_default()
+            .to_owned()
+    })
+    .expect("window update")
+}

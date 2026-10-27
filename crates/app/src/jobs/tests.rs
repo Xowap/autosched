@@ -127,6 +127,72 @@ async fn fake_linear(fail_status: Option<u16>) -> MockServer {
     server
 }
 
+/// A fake Linear server of one workspace: the `viewer` user it belongs to and
+/// its own single page of mine issues.
+///
+/// The viewer and the assignee are separate arguments: two workspaces can
+/// disagree about who "me" is, which is exactly what spec 13 requires the sync
+/// to respect.
+async fn fake_workspace(viewer: &str, assignee: &str, name: &str, identifier: &str) -> MockServer {
+    let server = MockServer::start().await;
+    let issue = format!("issue-{name}");
+    let viewer = viewer.to_owned();
+    let assignee = assignee.to_owned();
+    let name = name.to_owned();
+    let identifier = identifier.to_owned();
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().unwrap_or_default();
+            let query = body["query"].as_str().unwrap_or_default();
+            if query.contains("viewer") {
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": { "viewer": {
+                        "id": viewer, "name": name,
+                        "organization": { "id": WORKSPACE, "urlKey": name }
+                    }}
+                }));
+            }
+            let page_info = serde_json::json!({
+                "hasNextPage": false, "hasPreviousPage": false,
+                "startCursor": null, "endCursor": null
+            });
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "issues": { "pageInfo": page_info.clone(), "nodes": [{
+                    "id": issue,
+                    "identifier": identifier,
+                    "title": format!("Ticket {identifier}"),
+                    "description": null,
+                    "url": format!("https://linear.app/{identifier}"),
+                    "priority": 3.0,
+                    "estimate": null,
+                    "dueDate": null,
+                    "sortOrder": 1.0,
+                    "subIssueSortOrder": null,
+                    "createdAt": "2026-10-01T08:00:00.000Z",
+                    "updatedAt": "2026-10-26T10:00:00.000Z",
+                    "startedAt": null,
+                    "completedAt": null,
+                    "canceledAt": null,
+                    "archivedAt": null,
+                    "team": { "key": "KFF" },
+                    "project": null,
+                    "state": { "name": "Todo", "type": "unstarted" },
+                    "labels": { "nodes": [] },
+                    "parent": null,
+                    "creator": { "id": assignee },
+                    "assignee": { "id": assignee },
+                    "children": { "pageInfo": page_info.clone(), "nodes": [] },
+                    "relations": { "pageInfo": page_info.clone(), "nodes": [] },
+                    "inverseRelations": { "pageInfo": page_info, "nodes": [] }
+                }]}}
+            }))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
 /// The clients a test runs with: FakeLinear (a local server), the offline
 /// estimator, and `backup`.
 fn clients_for(server: &MockServer, backup: Arc<dyn Backup>) -> Arc<dyn JobClients> {
@@ -736,6 +802,104 @@ async fn a_second_account_is_its_own_job_and_runs_when_it_becomes_configured() {
         .await;
     assert_eq!(run.status, repo::jobs::OK, "{run:?}");
     assert_eq!(run.trigger, "settings");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_accounts_run_two_jobs_against_their_own_workspace() {
+    let work = fake_workspace(ME, ME, "Work", "KFF-1").await;
+    // The second workspace's viewer is someone else, and its KFF-1 is assigned
+    // to the *first* account's viewer: it is not mine there.
+    let personal_viewer = "00000000-0000-4000-8000-000000000009";
+    let personal = fake_workspace(personal_viewer, ME, "Personal", "KFF-1").await;
+
+    let (db, settings) = database().await;
+    let first =
+        repo::accounts::create_linear(&db, "Work", &format!("{}/graphql", work.uri()), now())
+            .await
+            .expect("the first account")
+            .id;
+    let second = repo::accounts::create_linear(
+        &db,
+        "Personal",
+        &format!("{}/graphql", personal.uri()),
+        now(),
+    )
+    .await
+    .expect("the second account")
+    .id;
+
+    let secrets = Arc::new(MemorySecrets::new());
+    for account in [first, second] {
+        secrets
+            .set(&secret::linear(account), "test-key")
+            .await
+            .expect("the key is stored");
+    }
+
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let mut harness = Harness::start(
+        db,
+        None,
+        settings,
+        // No redirect: each account talks to its own workspace (spec 13).
+        Arc::new(FakeJobClients::own_linear_endpoints(no_backup(clock))),
+        secrets,
+    );
+
+    harness
+        .wait_status("one row per account", |status| {
+            status
+                .get(JobId::LinearSync { account_id: first })
+                .is_some()
+                && status
+                    .get(JobId::LinearSync { account_id: second })
+                    .is_some()
+        })
+        .await;
+
+    harness.release();
+    for (account, name) in [(first, "Work"), (second, "Personal")] {
+        let run = harness
+            .wait_run(&format!("linear-sync:{account}"), "finished", |run| {
+                !run.is_running()
+            })
+            .await;
+        assert_eq!(run.status, repo::jobs::OK, "{name}: {run:?}");
+        assert!(
+            run.summary_json
+                .as_deref()
+                .is_some_and(|summary| summary.contains(name)),
+            "the run says which account it synced: {run:?}"
+        );
+    }
+
+    // Each ticket landed with its own account, and each account kept its own
+    // viewer: the two workspaces use the same team key, so their tickets share
+    // an identifier (spec 13).
+    let cached = repo::issues::list(&harness.database)
+        .await
+        .expect("the cached tickets");
+    assert_eq!(cached.len(), 2, "one ticket per workspace: {cached:?}");
+    let accounts: Vec<Option<i32>> = cached.iter().map(|row| row.account_id).collect();
+    assert_eq!(accounts, vec![Some(first), Some(second)]);
+    assert_eq!(
+        cached
+            .iter()
+            .map(|row| (row.account_id, row.is_mine))
+            .collect::<Vec<_>>(),
+        vec![(Some(first), true), (Some(second), false)],
+        "\"mine\" is per account: the second workspace's viewer is not me, so its \
+         ticket assigned to the first account's user is not mine there"
+    );
+
+    let index = repo::issues::IdentifierIndex::load(&harness.database)
+        .await
+        .expect("the identifier index");
+    assert_eq!(
+        index.unique("KFF-1"),
+        None,
+        "the identifier two workspaces use resolves to neither"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

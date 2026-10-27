@@ -762,3 +762,200 @@ async fn unknown_identifiers_are_retried_after_seven_days() {
         "the expired record is replaced by the new instant"
     );
 }
+
+// ----- two connected workspaces (spec 13) ---------------------------------
+
+/// The `viewer` answer of a workspace: its own user, its own organization.
+fn workspace_viewer(user: &str, name: &str) -> Value {
+    json!({ "data": { "viewer": {
+        "id": user, "name": name,
+        "organization": { "id": WORKSPACE, "urlKey": name }
+    }}})
+}
+
+/// One page of mine issues holding the single issue `(id, identifier)`.
+fn mine_page_of(id: &str, identifier: &str, assignee: &str, updated_at: &str) -> Value {
+    let page_info = json!({
+        "hasNextPage": false, "hasPreviousPage": false, "startCursor": null, "endCursor": null
+    });
+    json!({ "data": { "issues": { "pageInfo": page_info.clone(), "nodes": [{
+        "id": id,
+        "identifier": identifier,
+        "title": format!("Ticket {identifier}"),
+        "description": null,
+        "url": format!("https://linear.app/{identifier}"),
+        "priority": 3.0,
+        "estimate": null,
+        "dueDate": null,
+        "sortOrder": 1.0,
+        "subIssueSortOrder": null,
+        "createdAt": "2026-12-01T08:00:00.000Z",
+        "updatedAt": updated_at,
+        "startedAt": null,
+        "completedAt": null,
+        "canceledAt": null,
+        "archivedAt": null,
+        "team": { "key": "KFF" },
+        "project": null,
+        "state": { "name": "Todo", "type": "unstarted" },
+        "labels": { "nodes": [] },
+        "parent": null,
+        "creator": { "id": assignee },
+        "assignee": { "id": assignee },
+        "children": { "pageInfo": page_info.clone(), "nodes": [] },
+        "relations": { "pageInfo": page_info.clone(), "nodes": [] },
+        "inverseRelations": { "pageInfo": page_info, "nodes": [] }
+    }]}}})
+}
+
+/// A second Linear account pointed at its own workspace.
+async fn second_account(db: &sea_orm::DatabaseConnection, name: &str) -> i32 {
+    autosched_db::repo::accounts::create_linear(db, name, "https://api.linear.app/graphql", now())
+        .await
+        .expect("the second account is created")
+        .id
+}
+
+/// Two accounts sync from two workspaces: each ticket lands with its account,
+/// each account keeps its own viewer and its own cursor — even when both
+/// workspaces use the same team key (spec 13).
+#[tokio::test]
+async fn two_accounts_sync_from_their_own_workspaces_despite_the_same_identifier() {
+    let work_server = server().await;
+    mount_graphql(&work_server, json!(null), workspace_viewer(ME, "work")).await;
+    mount_graphql(
+        &work_server,
+        json!({ "after": null, "filter": full_filter() }),
+        mine_page_of(A, "KFF-1", ME, "2027-01-10T10:00:00.000Z"),
+    )
+    .await;
+
+    let personal_server = server().await;
+    // The second workspace's *viewer* is another user: an issue assigned to the
+    // first account's viewer is not mine here.
+    let other_viewer = "00000000-0000-4000-8000-000000000002";
+    mount_graphql(
+        &personal_server,
+        json!(null),
+        workspace_viewer(other_viewer, "personal"),
+    )
+    .await;
+    mount_graphql(
+        &personal_server,
+        json!({ "after": null, "filter": full_filter() }),
+        json!({ "data": { "issues": {
+            "pageInfo": { "hasNextPage": false, "hasPreviousPage": false,
+                          "startCursor": null, "endCursor": null },
+            "nodes": [
+                mine_page_of(X, "KFF-1", ME, "2027-01-12T10:00:00.000Z")
+                    ["data"]["issues"]["nodes"][0].clone(),
+                mine_page_of(C1, "LOG-7", other_viewer, "2027-01-12T11:00:00.000Z")
+                    ["data"]["issues"]["nodes"][0].clone()
+            ]
+        }}}),
+    )
+    .await;
+
+    let db = db().await;
+    let personal = second_account(&db, "personal").await;
+
+    let work_report = sync(&db, &client(&work_server), ACCOUNT, SyncMode::Full, now())
+        .await
+        .expect("the first workspace syncs");
+    let personal_report = sync(
+        &db,
+        &client(&personal_server),
+        personal,
+        SyncMode::Full,
+        now(),
+    )
+    .await
+    .expect("the second workspace syncs");
+
+    assert_eq!(work_report.issues, 1);
+    assert_eq!(personal_report.issues, 2);
+
+    // Every ticket belongs to the account that synced it.
+    assert_eq!(
+        issues::get(&db, A)
+            .await
+            .expect("issue")
+            .map(|row| row.account_id),
+        Some(Some(ACCOUNT))
+    );
+    assert_eq!(
+        issues::get(&db, X)
+            .await
+            .expect("issue")
+            .map(|row| row.account_id),
+        Some(Some(personal))
+    );
+
+    // "Mine" is per account: LOG-7 is assigned to the second workspace's
+    // viewer (mine there), while KFF-1 is assigned to the *first* account's
+    // viewer, who is not me in the second workspace.
+    assert!(
+        issues::get(&db, C1)
+            .await
+            .expect("issue")
+            .expect("cached")
+            .is_mine,
+        "the second account's own viewer is me there"
+    );
+    assert!(
+        !issues::get(&db, X)
+            .await
+            .expect("issue")
+            .expect("cached")
+            .is_mine,
+        "another account's viewer is not me"
+    );
+
+    // Each account keeps its own viewer and its own cursor.
+    assert_eq!(
+        settings::get::<Viewer>(&db, &viewer_key(ACCOUNT))
+            .await
+            .expect("viewer")
+            .map(|v| v.id),
+        Some(ME.to_owned())
+    );
+    assert_eq!(
+        settings::get::<Viewer>(&db, &viewer_key(personal))
+            .await
+            .expect("viewer")
+            .map(|v| v.id),
+        Some(other_viewer.to_owned())
+    );
+    assert_eq!(
+        settings::get::<DateTime<Utc>>(&db, &last_sync_key(ACCOUNT))
+            .await
+            .expect("cursor"),
+        Some(instant("2027-01-10T10:00:00Z"))
+    );
+    assert_eq!(
+        settings::get::<DateTime<Utc>>(&db, &last_sync_key(personal))
+            .await
+            .expect("cursor"),
+        Some(instant("2027-01-12T11:00:00Z")),
+        "a shared cursor would make one account skip the other's history"
+    );
+
+    // KFF-1 now names one ticket in each workspace: it resolves to neither.
+    let index = issues::IdentifierIndex::load(&db).await.expect("index");
+    assert_eq!(index.unique("KFF-1"), None);
+    assert_eq!(
+        index
+            .issues("KFF-1")
+            .iter()
+            .map(|issue| issue.account_id)
+            .collect::<Vec<_>>(),
+        vec![Some(ACCOUNT), Some(personal)]
+    );
+    assert_eq!(
+        index.unique("LOG-7").map(|issue| issue.id.as_str()),
+        Some(C1)
+    );
+    let mut known: Vec<&str> = index.known().collect();
+    known.sort_unstable();
+    assert_eq!(known, vec!["LOG-7"]);
+}

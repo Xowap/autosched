@@ -1,5 +1,7 @@
 //! `issue` repository: upsert the Linear cache and load it back.
 
+use std::collections::{BTreeMap, HashMap};
+
 use autosched_core::issue::{GraphConfig, IssueGraph};
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, QueryOrder, TransactionTrait};
@@ -111,4 +113,104 @@ where
     }
     graph.set_config(config.clone());
     Ok(graph)
+}
+
+/// What every cached identifier names across the connected Linear accounts
+/// (`docs/spec/13-multi-account.md`).
+///
+/// A work-report marker carries an identifier, not a Linear UUID (spec 05 §1).
+/// With several workspaces connected the same identifier can name a ticket in
+/// two of them, and such a marker is **ambiguous**: it is never resolved to one
+/// of its candidates — the identifier simply does not resolve to exactly one
+/// issue, so the interval rules of spec 05 §6 ignore it (rule 1's
+/// `known_tickets` is exactly this index's [`IdentifierIndex::known`]).
+pub struct IdentifierIndex {
+    /// identifier → the cached issues carrying it, in issue id order.
+    by_identifier: BTreeMap<String, Vec<IssueRow>>,
+    /// `linear_account.id` → its name, so an ambiguity can name its candidates.
+    accounts: HashMap<i32, String>,
+}
+
+impl IdentifierIndex {
+    /// Read every cached ticket and the accounts that cache them.
+    pub async fn load<C>(db: &C) -> Result<Self>
+    where
+        C: ConnectionTrait,
+    {
+        let accounts = crate::repo::accounts::linear(db)
+            .await?
+            .into_iter()
+            .map(|account| (account.id, account.name))
+            .collect();
+
+        let mut by_identifier: BTreeMap<String, Vec<IssueRow>> = BTreeMap::new();
+        for row in list(db).await? {
+            by_identifier
+                .entry(row.identifier.clone())
+                .or_default()
+                .push(row);
+        }
+        // `list` orders by identifier only: the candidates of one identifier
+        // are ordered by issue id, so an ambiguity reads the same every time.
+        for candidates in by_identifier.values_mut() {
+            candidates.sort_by(|left, right| left.id.cmp(&right.id));
+        }
+
+        Ok(Self {
+            by_identifier,
+            accounts,
+        })
+    }
+
+    /// Every cached issue carrying `identifier`.
+    pub fn issues(&self, identifier: &str) -> &[IssueRow] {
+        self.by_identifier
+            .get(identifier)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The issue `identifier` names, when exactly one account has it
+    /// (spec 13: "the identifier matches issues of exactly one account →
+    /// that issue").
+    pub fn unique(&self, identifier: &str) -> Option<&IssueRow> {
+        match self.issues(identifier) {
+            [issue] => Some(issue),
+            _ => None,
+        }
+    }
+
+    /// The identifiers that resolve to exactly one issue — the
+    /// `known_tickets` of spec 05 §6 rule 1 (spec 13).
+    pub fn known(&self) -> impl Iterator<Item = &str> {
+        self.by_identifier
+            .iter()
+            .filter(|(_, candidates)| candidates.len() == 1)
+            .map(|(identifier, _)| identifier.as_str())
+    }
+
+    /// Every cached identifier, in identifier order.
+    pub fn identifiers(&self) -> impl Iterator<Item = &str> {
+        self.by_identifier.keys().map(String::as_str)
+    }
+
+    /// The identifiers several accounts claim, with every candidate
+    /// (spec 13: "several accounts → ambiguous … with the candidate
+    /// accounts").
+    ///
+    /// This is what `docs/spec/14-work-log.md` lists under "Ignored signals"
+    /// with its reason: the candidates are the accounts the ticket exists in.
+    pub fn ambiguous(&self) -> impl Iterator<Item = (&str, &[IssueRow])> {
+        self.by_identifier
+            .iter()
+            .filter(|(_, candidates)| candidates.len() > 1)
+            .map(|(identifier, candidates)| (identifier.as_str(), candidates.as_slice()))
+    }
+
+    /// The name of the account an issue was cached from. `None` for a ticket
+    /// cached before the accounts existed, or from an account that is gone.
+    pub fn account_name(&self, issue: &IssueRow) -> Option<&str> {
+        let id = issue.account_id?;
+        self.accounts.get(&id).map(String::as_str)
+    }
 }

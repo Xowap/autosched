@@ -9,13 +9,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+autosched-db.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["time"] }
+sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 tokio.workspace = true
 wiremock.workspace = true

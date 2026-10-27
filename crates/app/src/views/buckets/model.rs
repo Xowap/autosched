@@ -19,7 +19,7 @@ use autosched_db::position;
 use autosched_db::row::{BucketRow, PlacementRow};
 use chrono::{DateTime, NaiveDate, Utc};
 
-use crate::data::{self, BucketChild, BucketData, Placement, RowId};
+use crate::data::{self, Accounts, BucketChild, BucketData, Placement, RowId};
 
 /// The aggregates of a bucket's subtree (spec 08 §Work buckets inspector).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -44,6 +44,9 @@ pub struct PlacedSequence {
     pub identifier: String,
     /// Title of the root.
     pub title: String,
+    /// Name of the Linear account the sequence comes from, shown as a row tag
+    /// when several accounts are configured (spec 13); `None` otherwise.
+    pub account: Option<String>,
     /// Linear URL of the root, for the link back to the issue.
     pub url: String,
     /// State of the root as configured in Linear, e.g. `In Progress`.
@@ -96,6 +99,9 @@ pub struct SequenceMember {
     pub identifier: String,
     /// Title.
     pub title: String,
+    /// Name of the Linear account the member comes from, shown as a row tag
+    /// when several accounts are configured (spec 13); `None` otherwise.
+    pub account: Option<String>,
     /// State kind (`Started`, `In Review`, …).
     pub state_type: StateType,
     /// State name as configured in Linear.
@@ -156,6 +162,8 @@ pub struct BucketModel {
     worked: HashMap<String, f64>,
     worked_recent: HashMap<String, f64>,
     schedule: WorkSchedule,
+    /// The connected Linear accounts, for the rows' account tag (spec 13).
+    accounts: Accounts,
     now: DateTime<Utc>,
     buckets: Vec<BucketRow>,
     placements: Vec<PlacementRow>,
@@ -172,6 +180,7 @@ impl BucketModel {
             worked: data.worked,
             worked_recent: data.worked_recent,
             schedule: data.schedule,
+            accounts: data.accounts,
             now: data.now,
             buckets: data.buckets,
             placements: data.placements,
@@ -589,6 +598,7 @@ impl BucketModel {
                 root_id: sequence.root_id.clone(),
                 identifier: root.identifier.clone(),
                 title: root.title.clone(),
+                account: self.accounts.tag(root_id).map(str::to_owned),
                 url: root.url.clone(),
                 state_name: root.state_name.clone(),
                 state_type: root.state_type,
@@ -625,6 +635,7 @@ impl BucketModel {
             issue_id: node.id.clone(),
             identifier: node.identifier.clone(),
             title: node.title.clone(),
+            account: self.accounts.tag(&node.id).map(str::to_owned),
             state_type: node.state_type,
             state_name: node.state_name.clone(),
             depth: self.depth(sequence, issue_id),

@@ -263,6 +263,7 @@ impl TriageView {
         v_flex()
             .id(row_id(&row.identifier))
             .role(Role::ListItem)
+            .aria_label(accessible_name(row))
             .aria_selected(is_selected)
             .test_support()
             .w_full()
@@ -325,6 +326,9 @@ impl TriageView {
                             .xsmall()
                             .child(SharedString::from(row.team_key.clone())),
                     )
+                    .when_some(row.account.clone(), |this, account| {
+                        this.child(crate::views::account_tag(&account))
+                    })
                     .when_some(row.due, |this, due| this.child(due_badge(due, cx)))
                     .when(row.sub_issues > 0, |this| {
                         this.child(SharedString::from(format!(
@@ -459,6 +463,22 @@ pub(super) fn priority_icon(priority: u8) -> IconName {
         4 => IconName::ArrowDown,
         _ => IconName::Dash,
     }
+}
+
+/// The accessible name of a triage row: the identity its two lines show, so the
+/// row is usable without reading pixels.
+///
+/// The row is one keyboard target (spec 08 §Triage), so its name carries its
+/// identifier and title — and which Linear account the sequence comes from
+/// while more than one account is configured (spec 13), which is otherwise only
+/// a tag on the second line.
+fn accessible_name(row: &Sequence) -> SharedString {
+    let mut name = format!("{} {}", row.identifier, row.title);
+    if let Some(account) = &row.account {
+        name.push_str(" \u{b7} ");
+        name.push_str(account);
+    }
+    SharedString::from(name)
 }
 
 /// The priority of a row, spelled out for the details pane.

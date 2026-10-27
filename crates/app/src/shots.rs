@@ -125,6 +125,15 @@ pub fn scenarios() -> &'static [Scenario] {
                 window.click(row_id(NESTED_TRIAGE), cx);
             },
         },
+        // Two connected Linear workspaces (spec 13): the rows tag the account
+        // each ticket comes from while more than one is configured.
+        Scenario {
+            name: "triage-accounts",
+            page: Page::Triage,
+            setup: Some(two_accounts),
+            ready: Some(triage_loaded),
+            drive: nothing,
+        },
         // The Work buckets tree, its drag highlight and its two inspectors
         // (spec 09 §Screenshots).
         Scenario {
@@ -163,6 +172,15 @@ pub fn scenarios() -> &'static [Scenario] {
             name: "buckets-inspector-sequence",
             page: Page::Buckets,
             setup: None,
+            ready: Some(buckets_loaded),
+            drive: |window, cx, app_view| select_sequence(window, cx, app_view, "KFF-300"),
+        },
+        // The same two workspaces on the tree (spec 13): the tag on the
+        // sequence rows, including the members of the selected sequence.
+        Scenario {
+            name: "buckets-accounts",
+            page: Page::Buckets,
+            setup: Some(two_accounts),
             ready: Some(buckets_loaded),
             drive: |window, cx, app_view| select_sequence(window, cx, app_view, "KFF-300"),
         },
@@ -625,6 +643,78 @@ fn work_just_ended(services: &Services) -> Undo {
 
     Box::new(move |services: &Services| {
         store_intervals(services, previous).expect("the shot cannot restore the work history");
+    })
+}
+
+/// The second Linear account a two-account shot connects (`docs/spec/13`).
+const SECOND_ACCOUNT: &str = "Personal workspace";
+
+/// Connect a second Linear account and move every other ticket to it, so the
+/// issue rows show which workspace they come from (spec 13: the account name as
+/// a small tag while more than one account is configured).
+fn two_accounts(services: &Services) -> Undo {
+    let db = services.database().clone();
+    let settings = services.settings();
+    let now = services.now();
+    let (account_id, moved) = blocking(services, async move {
+        let account = repo::accounts::create_linear(
+            &db,
+            SECOND_ACCOUNT,
+            autosched_db::settings::DEFAULT_LINEAR_BASE_URL,
+            now,
+        )
+        .await?;
+
+        // The rows of both pages: the triage list and the tree of the placed
+        // sequences. Half of them change workspace, so the tag reads as "one of
+        // two accounts" rather than as a property of every row.
+        let dataset = Dataset::load(&db, &settings).await?;
+        let mut roots: Vec<String> =
+            sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded)
+                .iter()
+                .map(|workspace| workspace.root_id.clone())
+                .collect();
+        for placement in repo::placements::list(&db).await? {
+            if !roots.contains(&placement.issue_id) {
+                roots.push(placement.issue_id);
+            }
+        }
+
+        let mut moved = Vec::new();
+        for (index, root_id) in roots.iter().enumerate() {
+            if index % 2 == 0 {
+                continue;
+            }
+            // A placement of a sequence Linear canceled has no cached row left;
+            // it is not on screen either.
+            let Some(mut issue) = repo::issues::get(&db, root_id).await? else {
+                continue;
+            };
+            moved.push((issue.id.clone(), issue.account_id));
+            issue.account_id = Some(account.id);
+            repo::issues::upsert(&db, &issue).await?;
+        }
+        Ok::<_, anyhow::Error>((account.id, moved))
+    })
+    .expect("the shot stages the second account");
+
+    Box::new(move |services: &Services| {
+        let db = services.database().clone();
+        blocking(services, async move {
+            // The tickets go back to their workspace *before* the account is
+            // removed: deleting a Linear account cascades into its issues
+            // (spec 13).
+            for (issue_id, previous) in moved {
+                let Some(mut issue) = repo::issues::get(&db, &issue_id).await? else {
+                    continue;
+                };
+                issue.account_id = previous;
+                repo::issues::upsert(&db, &issue).await?;
+            }
+            repo::accounts::delete_linear(&db, account_id).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("the shot restores the single-account dataset");
     })
 }
 

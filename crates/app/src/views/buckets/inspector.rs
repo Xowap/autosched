@@ -466,6 +466,9 @@ fn member_row(member: &SequenceMember, cx: &App) -> AnyElement {
                         .child(member.state_name.clone()),
                 )
                 .child(div().flex_1().min_w_0())
+                .when_some(member.account.clone(), |this, account| {
+                    this.child(crate::views::account_tag(&account))
+                })
                 .child(div().flex_shrink_0().text_right().child(worked)),
         )
         .into_any_element()

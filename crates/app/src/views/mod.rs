@@ -16,3 +16,20 @@ pub use activity::{ACTIVITY_VIEW_ID, ActivityView};
 pub use buckets::{BUCKETS_VIEW_ID, BucketsView};
 pub use schedule::{SCHEDULE_VIEW_ID, ScheduleView};
 pub use triage::{TRIAGE_VIEW_ID, TriageView};
+
+use gpui_kit::component::{Sizable as _, tag::Tag};
+use gpui_kit::{ParentElement as _, SharedString};
+
+/// The tag that tells which Linear account an issue row's ticket comes from.
+///
+/// `docs/spec/13-multi-account.md`: the account name is a small tag on issue
+/// rows while more than one account is configured; the model hands the name out
+/// only then ([`crate::data::Accounts::tag`]), so a single-account install
+/// renders nothing extra. Quiet and neutral: which workspace a ticket belongs to
+/// is metadata, not a state.
+pub fn account_tag(account: &str) -> Tag {
+    Tag::new()
+        .outline()
+        .xsmall()
+        .child(SharedString::from(account.to_owned()))
+}

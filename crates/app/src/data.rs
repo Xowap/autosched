@@ -68,6 +68,59 @@ pub async fn has_linear_account(db: &DatabaseConnection) -> Result<bool> {
     Ok(!repo::accounts::linear(db).await?.is_empty())
 }
 
+/// The connected Linear accounts and the account of every cached ticket
+/// (`docs/spec/13-multi-account.md`).
+///
+/// From the app's point of view the workspaces are one (triage, buckets and
+/// scheduling merge them); this is the only thing that remembers where a ticket
+/// comes from, so an issue row can say so — and only when it is worth saying:
+/// with a single account the tag would repeat what the identifier already
+/// tells.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Accounts {
+    /// `linear_account.id` → its name.
+    names: HashMap<i32, String>,
+    /// Cached issue id → the name of the account it was synced from.
+    by_issue: HashMap<String, String>,
+}
+
+impl Accounts {
+    /// Read the accounts and the ticket of each of them.
+    pub async fn load(db: &DatabaseConnection) -> Result<Self> {
+        let names: HashMap<i32, String> = repo::accounts::linear(db)
+            .await?
+            .into_iter()
+            .map(|account| (account.id, account.name))
+            .collect();
+        let by_issue = repo::issues::list(db)
+            .await?
+            .into_iter()
+            .filter_map(|row| {
+                let name = names.get(&row.account_id?)?;
+                Some((row.id, name.clone()))
+            })
+            .collect();
+        Ok(Self { names, by_issue })
+    }
+
+    /// Whether any Linear account is connected (spec 12 §2 empty states).
+    pub fn any(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    /// The account tag of the issue `issue_id`, e.g. `Primagaz`.
+    ///
+    /// `None` when one account at most is configured (spec 13: "the account
+    /// name as a small tag when more than one account is configured") and for a
+    /// ticket cached before the accounts existed, which belongs to none.
+    pub fn tag(&self, issue_id: &str) -> Option<&str> {
+        if self.names.len() < 2 {
+            return None;
+        }
+        self.by_issue.get(issue_id).map(String::as_str)
+    }
+}
+
 /// The data the triage and scheduling commands work on.
 pub struct Dataset {
     /// The cached issues of the configured user.
@@ -81,10 +134,11 @@ pub struct Dataset {
     pub placed: HashSet<String>,
     /// Root issue ids discarded from triage.
     pub discarded: HashSet<String>,
-    /// How many Linear accounts are connected (spec 13): the pages say
-    /// "connect Linear" instead of "nothing to do" when there are none
-    /// (spec 12 §2).
-    pub linear_accounts: usize,
+    /// The connected Linear accounts and where each ticket comes from
+    /// (spec 13): the pages say "connect Linear" instead of "nothing to do"
+    /// when there are none (spec 12 §2), and their rows tag a ticket's account
+    /// when several are configured.
+    pub accounts: Accounts,
 }
 
 impl Dataset {
@@ -103,7 +157,7 @@ impl Dataset {
                 .await?
                 .into_iter()
                 .collect(),
-            linear_accounts: repo::accounts::linear(db).await?.len(),
+            accounts: Accounts::load(db).await?,
         })
     }
 }
@@ -625,6 +679,9 @@ pub struct BucketData {
     pub worked_recent: HashMap<String, f64>,
     /// The working week of the configuration (spec 04 §Work hours).
     pub schedule: WorkSchedule,
+    /// The connected Linear accounts and where each ticket comes from
+    /// (spec 13): the rows of the tree tag them when several are configured.
+    pub accounts: Accounts,
     /// The instant the data was loaded at.
     pub now: DateTime<Utc>,
 }
@@ -654,6 +711,7 @@ impl BucketData {
             worked_recent: worked_hours_between(&intervals, from, now),
             intervals,
             schedule: settings.work_schedule()?,
+            accounts: Accounts::load(db).await?,
             now,
         })
     }
@@ -946,6 +1004,54 @@ mod tests {
             Vec::<String>::new(),
             "no account is a state, not an error"
         );
+    }
+
+    /// The row tag of spec 13 appears with the *second* account only, and names
+    /// the ticket's own workspace.
+    #[tokio::test]
+    async fn a_ticket_is_tagged_with_its_account_only_beyond_one() {
+        let db = demo_db().await;
+        let root = demo::issue_id("KFF-300");
+
+        let accounts = Accounts::load(&db).await.expect("accounts");
+        assert!(accounts.any());
+        assert_eq!(
+            accounts.tag(&root),
+            None,
+            "one account: the tag would only repeat the identifier"
+        );
+
+        let second = autosched_db::repo::accounts::create_linear(
+            &db,
+            "Personal workspace",
+            "https://api.linear.app/graphql",
+            demo::now(),
+        )
+        .await
+        .expect("the second account");
+        let accounts = Accounts::load(&db).await.expect("accounts");
+        assert_eq!(
+            accounts.tag(&root),
+            Some(demo::ACCOUNT_NAME),
+            "the ticket stays with the workspace it was synced from"
+        );
+        assert_eq!(
+            accounts.tag("an-issue-no-account-cached"),
+            None,
+            "a ticket no account claims has no tag"
+        );
+
+        // The ticket of the second workspace says so.
+        let mut issue = autosched_db::repo::issues::get(&db, &root)
+            .await
+            .expect("the ticket")
+            .expect("cached");
+        issue.account_id = Some(second.id);
+        autosched_db::repo::issues::upsert(&db, &issue)
+            .await
+            .expect("the ticket moves");
+        let accounts = Accounts::load(&db).await.expect("accounts");
+        assert_eq!(accounts.tag(&root), Some("Personal workspace"));
     }
 
     #[test]
