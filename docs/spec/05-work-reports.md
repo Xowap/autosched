@@ -156,7 +156,10 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   2. for each file grown past its cursor: `ssh <host> "tail -c +<offset+1> <path>/<file>"`.
   Remote failures are logged and surfaced in the UI status bar, never fatal.
 - Invalid lines are counted and skipped (`warn!` with file:line).
-- Insert into `work_event` with `INSERT … ON CONFLICT(id) DO NOTHING`, then
+- Insert into `work_event` with `INSERT … ON CONFLICT(id) DO UPDATE … WHERE
+  excluded.confidence > work_event.confidence` (the same marker id can arrive
+  first as a low-confidence mention, later upgraded — e.g. once the session
+  title is known; the highest confidence wins), then
   recompute `work_interval` and publish `DataChanged::Work`.
 - Schedule: every 2 minutes in the app; `autosched worklog ingest` CLI.
 
