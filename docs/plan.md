@@ -65,10 +65,10 @@ Spec 05 §5 (upsert keeps highest confidence) and §6 rule 0 (excluded directori
 
 ### T12 — Triage page — status: done — deps T10
 ### T13 — Work buckets page — status: done — deps T10
-### T14 — Scheduling page — status: wip — deps T10, T03
+### T14 — Scheduling page — status: done — deps T10, T03
 (Specs 08 + their tests/screenshots, as briefed. They are built as tab views; T20 moves them into the sidebar shell.)
 
-### T23 — Bucket queue order — status: todo — deps T13, T14
+### T23 — Bucket queue order — status: wip — deps T13, T14
 Spec 04 §Hierarchical SRR (visit order = `position`, the user's queue) + §Placement order + 08 §Work buckets (queue order, drag up/down with insertion line, Alt+↑/↓) + 08 §Triage (assign inserts by priority). Core: SRR visits children in position order (replace T14's weight-desc order), pure `insertion_position`; update the required tests of 04. App: triage assign and drop-on-bucket-row use `insertion_position`; tree shows buckets and sequences interleaved in position order. UI tests: reorder by drag and by Alt+↑/↓ changes the Scheduling order; an Urgent ticket assigned from triage lands above Medium ones.
 
 ### T24 — Top pick per strategy — status: todo — deps T23
