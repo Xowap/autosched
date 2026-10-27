@@ -344,6 +344,49 @@ impl Report {
     }
 }
 
+/// What fetching the tickets the work reports name did.
+#[derive(Default)]
+struct MarkedTickets {
+    /// Distinct tickets named by confident markers.
+    named: usize,
+    /// Of those, the ones not cached before the fetch.
+    missing: usize,
+    /// Enabled Linear accounts asked.
+    accounts: usize,
+    /// Issues Linear returned.
+    fetched: usize,
+    /// Identifiers no account has.
+    unknown: usize,
+    /// Identifiers not asked again (remembered unknown).
+    skipped: usize,
+}
+
+impl MarkedTickets {
+    /// e.g. "12 named tickets not cached (9 fetched from Linear, 2 unknown, 1 skipped)".
+    fn text(&self) -> String {
+        if self.missing > 0 && self.accounts == 0 {
+            return format!(
+                "{} named tickets not cached (no Linear account enabled)",
+                self.missing
+            );
+        }
+        format!(
+            "{} not cached ({} fetched from Linear, {} unknown, {} skipped)",
+            self.missing, self.fetched, self.unknown, self.skipped
+        )
+    }
+
+    /// The counts as facts of `report`.
+    fn facts(&self, report: Report) -> Report {
+        report
+            .fact("history_tickets", serde_json::json!(self.named))
+            .fact("missing", serde_json::json!(self.missing))
+            .fact("fetched", serde_json::json!(self.fetched))
+            .fact("unknown", serde_json::json!(self.unknown))
+            .fact("skipped", serde_json::json!(self.skipped))
+    }
+}
+
 /// The work of one job: the library call, plus the summary of what it did.
 ///
 /// These run on [`JobDeps`] alone, so the future they produce does not borrow
@@ -433,6 +476,9 @@ impl JobDeps {
             failed += summary.failures.len();
         }
 
+        let named = self
+            .fetch_marked_tickets(tuning.min_confidence, now)
+            .await?;
         let intervals = autosched_worklog::recompute_intervals(database, tuning, now)
             .await
             .context("recomputing the work intervals")?;
@@ -447,7 +493,11 @@ impl JobDeps {
         if invalid > 0 {
             text.push_str(&format!(", {invalid} invalid lines"));
         }
-        Ok(Report::new(text)
+        if named.missing > 0 {
+            text.push_str(&format!("; {}", named.text()));
+        }
+        Ok(named
+            .facts(Report::new(text))
             .fact("events", serde_json::json!(events))
             .fact("machines", serde_json::json!(machines))
             .fact("invalid", serde_json::json!(invalid))
@@ -576,24 +626,25 @@ impl JobDeps {
             .fact("unreachable", serde_json::json!(unreachable)))
     }
 
-    /// **Train on history** (spec 06 §7): fetch the tickets the confident
-    /// markers name that are not cached yet, then run the estimation over
-    /// everything.
+    /// Fetch from Linear the tickets the confident markers name that are not
+    /// cached yet (spec 05 §5, 06 §7): a marker of an uncached ticket would
+    /// otherwise be ignored, and the history names tickets of every age and
+    /// owner, not only the open ones the sync keeps.
     ///
     /// The identifiers go to every enabled Linear account (each workspace
     /// answers for what it has), batched by the client at 20 aliases per query
     /// — Linear's 10 000 complexity limit (spec 02 §5). An identifier Linear
-    /// does not have is remembered per account and not retried for seven days.
-    async fn train_on_history(&self, now: DateTime<Utc>) -> Result<Report> {
-        let settings = self.settings.current();
-        let tuning = settings
-            .interval_tuning(&self.home)
-            .context("the work-report tuning")?;
+    /// does not have is remembered per account and not retried for seven days,
+    /// so the periodic ingestion only pays for new names.
+    async fn fetch_marked_tickets(
+        &self,
+        min_confidence: f64,
+        now: DateTime<Utc>,
+    ) -> Result<MarkedTickets> {
         let database = &self.database;
-
-        let named = autosched_db::repo::worklog::marked_tickets(database, tuning.min_confidence)
+        let named = autosched_db::repo::worklog::marked_tickets(database, min_confidence)
             .await
-            .context("reading the tickets the history names")?;
+            .context("reading the tickets the work reports name")?;
         let cached: HashSet<String> = autosched_db::repo::issues::list(database)
             .await
             .context("reading the cached issues")?
@@ -605,54 +656,69 @@ impl JobDeps {
             .filter(|identifier| !cached.contains(*identifier))
             .cloned()
             .collect();
-
-        let mut fetched = 0;
-        let mut unknown = 0;
-        let mut skipped = 0;
-        if !missing.is_empty() {
-            let accounts = accounts::linear(database)
-                .await
-                .context("the Linear accounts of the history")?
-                .into_iter()
-                .filter(|account| account.enabled)
-                .collect::<Vec<_>>();
-            if accounts.is_empty() {
-                bail!(
-                    "the history names {} tickets that are not cached, and no Linear account is \
-                     enabled to fetch them (Settings › Linear)",
-                    missing.len()
-                );
-            }
-            for account in accounts {
-                let api_key = self.secret(&secret::linear(account.id)).await?;
-                let client = self.clients.linear(&account.base_url, &api_key)?;
-                let report = autosched_linear::fetch_by_identifiers(
-                    database, &client, account.id, &missing, now,
-                )
-                .await
-                .with_context(|| format!("fetching the history from {}", account.name))?;
-                fetched += report.issues;
-                unknown += report.unknown.len();
-                skipped += report.skipped.len();
-            }
+        let mut result = MarkedTickets {
+            named: named.len(),
+            missing: missing.len(),
+            ..MarkedTickets::default()
+        };
+        if missing.is_empty() {
+            return Ok(result);
         }
+        let accounts = accounts::linear(database)
+            .await
+            .context("the Linear accounts")?
+            .into_iter()
+            .filter(|account| account.enabled)
+            .collect::<Vec<_>>();
+        for account in accounts {
+            result.accounts += 1;
+            let api_key = self.secret(&secret::linear(account.id)).await?;
+            let client = self.clients.linear(&account.base_url, &api_key)?;
+            let report = autosched_linear::fetch_by_identifiers(
+                database, &client, account.id, &missing, now,
+            )
+            .await
+            .with_context(|| format!("fetching the named tickets from {}", account.name))?;
+            result.fetched += report.issues;
+            result.unknown += report.unknown.len();
+            result.skipped += report.skipped.len();
+        }
+        Ok(result)
+    }
+
+    /// **Train on history** (spec 06 §7): fetch the tickets the confident
+    /// markers name that are not cached yet, then run the estimation over
+    /// everything.
+    async fn train_on_history(&self, now: DateTime<Utc>) -> Result<Report> {
+        let settings = self.settings.current();
+        let tuning = settings
+            .interval_tuning(&self.home)
+            .context("the work-report tuning")?;
+        let fetched = self
+            .fetch_marked_tickets(tuning.min_confidence, now)
+            .await?;
+        if fetched.missing > 0 && fetched.accounts == 0 {
+            bail!(
+                "the history names {} tickets that are not cached, and no Linear account is \
+                 enabled to fetch them (Settings › Linear)",
+                fetched.missing
+            );
+        }
+
+        // The fetched tickets are now known: their markers count.
+        autosched_worklog::recompute_intervals(&self.database, tuning, now)
+            .await
+            .context("recomputing the work intervals")?;
 
         let estimated = self.estimate(now).await?;
         let mut report = Report::new(format!(
-            "trained on history: {} tickets named by markers, {} not cached ({} fetched from Linear, \
-             {unknown} unknown, {skipped} skipped), {}",
-            named.len(),
-            missing.len(),
-            fetched,
+            "trained on history: {} tickets named by markers, {}, {}",
+            fetched.named,
+            fetched.text(),
             estimated.text
         ));
         report.facts = estimated.facts;
-        Ok(report
-            .fact("history_tickets", serde_json::json!(named.len()))
-            .fact("missing", serde_json::json!(missing.len()))
-            .fact("fetched", serde_json::json!(fetched))
-            .fact("unknown", serde_json::json!(unknown))
-            .fact("skipped", serde_json::json!(skipped)))
+        Ok(fetched.facts(report))
     }
 
     /// Run the estimation pipeline (spec 06 §6).
@@ -1129,6 +1195,10 @@ impl Runner {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
             > 0;
+        let fetched_issues = report
+            .get("fetched")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|fetched| fetched > 0);
         match id {
             JobId::LinearSync { .. } => {
                 self.deps.changes.send(DataChanged::Sync).ok();
@@ -1144,19 +1214,18 @@ impl Runner {
                     }
                 }
             }
-            JobId::WorkReports => {
+            JobId::WorkReports | JobId::HistoryImport => {
                 self.deps.changes.send(DataChanged::Work).ok();
+                // Both fetch the tickets the reports name (spec 05 §5).
+                if fetched_issues {
+                    self.deps.changes.send(DataChanged::Issues).ok();
+                }
             }
             JobId::Estimates => {
                 self.deps.changes.send(DataChanged::Estimates).ok();
             }
             JobId::Backup | JobId::Restore => {
                 self.deps.changes.send(DataChanged::Replication).ok();
-            }
-            // The history import writes work reports, so the intervals and the
-            // pages built on them changed (spec 05 §5).
-            JobId::HistoryImport => {
-                self.deps.changes.send(DataChanged::Work).ok();
             }
             // Training fetches the tickets the history names (spec 06 §7), so
             // it changes the issue graph *and* the estimates.
