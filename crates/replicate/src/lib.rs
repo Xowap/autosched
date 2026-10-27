@@ -10,7 +10,8 @@
 //!   that ships what is pending.
 //! * [`restore`] rebuilds a database from a snapshot plus the shipped WAL
 //!   objects.
-//! * [`wal`] is the pure parser of the SQLite WAL format.
+//! * the WAL format parser (`wal.rs`) is pure and unit-tested on WAL files
+//!   written by real SQLite.
 //!
 //! Everything is injected: the database connection, the
 //! [`object_store::ObjectStore`], the key prefix and the [`Clock`]. The
@@ -24,8 +25,9 @@ mod error;
 mod layout;
 mod restore;
 mod ship;
-pub mod wal;
+mod store;
+mod wal;
 
 pub use error::{Error, Result, WalError};
-pub use restore::{RestoreReport, latest_generation, restore};
+pub use restore::{RestoreReport, restore};
 pub use ship::{ReplicationConfig, Replicator, ReplicatorHandle, Status};

@@ -59,7 +59,9 @@ pub enum Error {
         page_size: u32,
     },
 
-    /// A shipped WAL object did not contain a valid, complete WAL prefix.
+    /// A shipped WAL object is not a complete run of verified frames of its
+    /// WAL run (bad zstd, header, checksum chain, or no commit frame) — the
+    /// chain of objects is broken and transactions would be lost.
     #[error("wal object {key} is invalid: {reason}")]
     InvalidWalObject {
         /// Object key of the offending object.

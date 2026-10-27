@@ -226,16 +226,26 @@ pub struct WalScan {
 impl WalScan {
     /// A scanner positioned at the first frame of `header`.
     pub fn new(header: WalHeader) -> Self {
+        Self::resume(header, header.checksum_state())
+    }
+
+    /// A scanner positioned at the first frame of `header`, continuing the
+    /// checksum chain from `state` — the state the previous object of the same
+    /// WAL run ended on. Shipped objects are contiguous frame ranges, so only
+    /// the first frame of a WAL run chains from the header itself
+    /// ([`WalScan::new`]).
+    pub fn resume(header: WalHeader, state: (u32, u32)) -> Self {
         Self {
             header,
-            state: header.checksum_state(),
+            state,
             next_offset: HEADER_SIZE as u64,
         }
     }
 
-    /// The WAL header this scanner follows.
-    pub fn header(&self) -> &WalHeader {
-        &self.header
+    /// The checksum state after the frames parsed so far; the chain the next
+    /// frames (in this object or in the next one of the run) must continue.
+    pub fn state(&self) -> (u32, u32) {
+        self.state
     }
 
     /// Offset of the next frame header to parse.

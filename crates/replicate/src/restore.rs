@@ -2,10 +2,13 @@
 //!
 //! 1. resolve the generation (`latest.json` unless one is named);
 //! 2. download and decompress the snapshot to `<to>.restoring`;
-//! 3. download the WAL objects in `seq` order, verify every frame against the
-//!    header of its own object and apply the committed transactions — the
-//!    frames' pages, then the committed database size — stopping at the first
-//!    invalid object;
+//! 3. download the WAL objects in `seq` order and apply the committed
+//!    transactions — the frames' pages, then the committed database size. The
+//!    objects of one WAL run are contiguous frame ranges, so each one is
+//!    verified against the checksum chain of the run (the object's own header
+//!    starts the chain when it carries new salts, i.e. after a checkpoint) and
+//!    a missing or damaged object stops the restore instead of silently
+//!    dropping transactions;
 //! 4. `PRAGMA integrity_check`, then move the file into place (the previous
 //!    file is kept as `<to>.bak`).
 
@@ -13,15 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use object_store::ObjectStore;
-use object_store::ObjectStoreExt;
-use object_store::path::Path as ObjectPath;
 use sea_orm::{ConnectionTrait, Database, DbBackend, QueryResult, Statement};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::compress;
 use crate::error::{Error, Result};
 use crate::layout::{self, Latest};
-use crate::wal::{self, WalHeader, WalScan};
+use crate::store;
+use crate::wal::{self, WalHeader, WalRun, WalScan};
 
 /// What a restore did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,9 +106,9 @@ async fn restore_into(
 }
 
 /// The generation `restore` picks when none is named.
-pub async fn latest_generation(store: &dyn ObjectStore, prefix: &str) -> Result<String> {
+pub(crate) async fn latest_generation(store: &dyn ObjectStore, prefix: &str) -> Result<String> {
     let key = layout::latest_key(prefix);
-    let bytes = get(store, &key).await.map_err(|error| match error {
+    let bytes = store::get(store, &key).await.map_err(|error| match error {
         Error::Store(object_store::Error::NotFound { .. }) => Error::NoGeneration(key.clone()),
         other => other,
     })?;
@@ -122,7 +124,7 @@ async fn apply(
     target: &Path,
 ) -> Result<usize> {
     let snapshot_key = layout::snapshot_key(prefix, generation);
-    let snapshot = get(store, &snapshot_key)
+    let snapshot = store::get(store, &snapshot_key)
         .await
         .map_err(|error| match error {
             Error::Store(object_store::Error::NotFound { .. }) => {
@@ -139,7 +141,7 @@ async fn apply(
             source,
         })?;
 
-    let mut keys = list(
+    let mut keys = store::list(
         store,
         &format!("{}/wal", layout::generation_prefix(prefix, generation)),
     )
@@ -155,9 +157,10 @@ async fn apply(
             path: target.to_path_buf(),
             source,
         })?;
+    let mut chain = Chain::default();
     let mut applied = 0;
     for key in keys {
-        let object = compress::decompress(&get(store, &key).await?).map_err(|error| {
+        let object = compress::decompress(&store::get(store, &key).await?).map_err(|error| {
             Error::InvalidWalObject {
                 key: key.clone(),
                 reason: error.to_string(),
@@ -165,7 +168,7 @@ async fn apply(
         })?;
         // Verified before anything is written: an object is applied whole or
         // not at all.
-        let (page_size, frames) = verify(&key, &object)?;
+        let (page_size, frames) = verify(&key, &object, &mut chain)?;
         if page_size != snapshot_page_size {
             return Err(Error::InvalidWalObject {
                 key: key.clone(),
@@ -206,16 +209,44 @@ async fn apply(
     Ok(applied)
 }
 
-/// Parses `object` (a WAL header plus frames) and rejects it unless it is a
-/// complete sequence of verified frames ending in a commit frame. Returns the
-/// page size and the frames to apply.
-fn verify(key: &str, object: &[u8]) -> Result<(u32, Vec<wal::Frame>)> {
+/// The checksum chain of one WAL run, carried from each `wal/<seq>` object to
+/// the next: the objects are contiguous frame ranges of the same WAL file, so
+/// only the first one of a run starts the chain at its own header.
+#[derive(Default)]
+struct Chain {
+    run: Option<WalRun>,
+    state: (u32, u32),
+}
+
+impl Chain {
+    /// A scanner for the frames of `header`, continuing the chain of the
+    /// previous object when it belongs to the same WAL run (a checkpoint
+    /// between two objects changes the run and starts the chain over).
+    fn scan(&self, header: WalHeader) -> WalScan {
+        match self.run {
+            Some(run) if run == header.run() => WalScan::resume(header, self.state),
+            _ => WalScan::new(header),
+        }
+    }
+
+    /// Remembers where the frames of `header` left the chain.
+    fn advance(&mut self, header: WalHeader, scan: &WalScan) {
+        self.run = Some(header.run());
+        self.state = scan.state();
+    }
+}
+
+/// Parses `object` (a WAL header plus the frames shipped after the previous
+/// object) against `chain` and rejects it unless it is a complete sequence of
+/// verified frames ending in a commit frame. Returns the page size and the
+/// frames to apply.
+fn verify(key: &str, object: &[u8], chain: &mut Chain) -> Result<(u32, Vec<wal::Frame>)> {
     let invalid = |reason: String| Error::InvalidWalObject {
         key: key.to_owned(),
         reason,
     };
     let header = WalHeader::parse(object).map_err(|error| invalid(error.to_string()))?;
-    let mut scan = WalScan::new(header);
+    let mut scan = chain.scan(header);
     let frames = scan
         .push(&object[wal::HEADER_SIZE..])
         .map_err(|error| invalid(error.to_string()))?;
@@ -232,6 +263,7 @@ fn verify(key: &str, object: &[u8]) -> Result<(u32, Vec<wal::Frame>)> {
     if !frames.last().is_some_and(wal::Frame::is_commit) {
         return Err(invalid("does not end with a commit frame".to_owned()));
     }
+    chain.advance(header, &scan);
     Ok((header.page_size, frames))
 }
 
@@ -249,22 +281,6 @@ async fn check_integrity(path: &Path) -> Result<()> {
         return Err(Error::Integrity(format!("{path:?}: {result}")));
     }
     Ok(())
-}
-
-async fn get(store: &dyn ObjectStore, key: &str) -> Result<Vec<u8>> {
-    let location = ObjectPath::from(key);
-    let bytes = store.get(&location).await?.bytes().await?;
-    Ok(bytes.to_vec())
-}
-
-async fn list(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<String>> {
-    use futures::TryStreamExt;
-    let prefix = ObjectPath::from(prefix);
-    let objects = store.list(Some(&prefix)).try_collect::<Vec<_>>().await?;
-    Ok(objects
-        .into_iter()
-        .map(|meta| meta.location.to_string())
-        .collect())
 }
 
 /// `<to>.restoring`.
@@ -296,7 +312,7 @@ mod tests {
         let mut object = vec![0u8; 4096];
         object[..16].copy_from_slice(b"SQLite format 3\0");
         assert!(matches!(
-            verify("k", &object),
+            verify("k", &object, &mut Chain::default()),
             Err(Error::InvalidWalObject { .. })
         ));
     }

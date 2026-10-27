@@ -60,7 +60,7 @@ impl Harness {
         db.execute_unprepared("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
             .await
             .expect("create table");
-        let handle = Replicator::start(&db_path, db.clone(), store.clone(), PREFIX, config).await;
+        let handle = Replicator::start(&db_path, db.clone(), store.clone(), PREFIX, config);
         Self {
             dir,
             db_path,
@@ -448,7 +448,7 @@ async fn the_task_ships_on_its_own_ticks() {
         .clone();
     assert!(status.generation.is_some());
     assert!(status.last_shipped_at.is_some());
-    assert!(!status.is_failing(), "{status:?}");
+    assert_eq!(status.last_error, None, "{status:?}");
 
     harness.restore("restored.db", None, false).await;
     let restored = connect(harness.restored_path("restored.db"))
@@ -540,6 +540,48 @@ async fn a_checkpoint_we_did_not_run_starts_a_new_generation() {
     harness.shutdown().await;
 }
 
+/// The objects of a generation are contiguous frame ranges of one WAL run: a
+/// hole means transactions are missing, so restore must fail instead of
+/// returning a database that silently lost them.
+#[tokio::test]
+async fn restore_refuses_a_wal_chain_with_a_hole() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut harness = Harness::new(store.clone(), driven()).await;
+    harness.ship_now().await;
+    for tag in ["a", "b", "c"] {
+        harness.insert(tag, 5).await;
+        harness.ship_now().await;
+    }
+
+    // The shipper ships every tick and also when asked, so the exact number of
+    // objects depends on when its first tick lands; what matters is that there
+    // are several and that dropping one of them is noticed.
+    let wal_keys = wal_objects(&store).await;
+    assert!(wal_keys.len() >= 3, "several objects: {wal_keys:?}");
+    store
+        .delete(&ObjectPath::from(wal_keys[1].as_str()))
+        .await
+        .expect("delete the middle object");
+
+    let target = harness.restored_path("holed.db");
+    let error = restore(store.clone(), PREFIX, None, &target, false)
+        .await
+        .expect_err("the hole is reported");
+    assert!(matches!(error, Error::InvalidWalObject { .. }), "{error}");
+    assert!(!target.exists(), "no database is left in place");
+
+    harness.shutdown().await;
+}
+
+/// The `wal/<seq>` keys of the bucket, in `seq` order.
+async fn wal_objects(store: &Arc<dyn ObjectStore>) -> Vec<String> {
+    objects(store, PREFIX)
+        .await
+        .into_iter()
+        .filter(|key| key.contains("/wal/"))
+        .collect()
+}
+
 /// Polls `check` until it is true or the (generous) deadline passes.
 async fn wait_for<F, Fut>(check: F) -> bool
 where
@@ -566,8 +608,7 @@ async fn shipping_failures_are_reported_and_catch_up() {
     let error = handle.ship_now().await.expect_err("offline");
     assert!(error.to_string().contains("no network"), "{error}");
     let status = handle.status().borrow().clone();
-    assert!(status.is_failing(), "{status:?}");
-    assert!(status.last_error.is_some());
+    assert!(status.last_error.is_some(), "{status:?}");
     assert!(status.generation.is_none(), "nothing was uploaded");
 
     // The app keeps working: the WAL just grows.
@@ -577,7 +618,7 @@ async fn shipping_failures_are_reported_and_catch_up() {
     offline.go_online();
     handle.ship_now().await.expect("catch up");
     let status = handle.status().borrow().clone();
-    assert!(!status.is_failing(), "{status:?}");
+    assert_eq!(status.last_error, None, "{status:?}");
     assert!(status.last_shipped_at.is_some());
     assert!(status.generation.is_some());
 

@@ -6,23 +6,25 @@
 //! * every process start (and every generation rollover) begins a new
 //!   generation: `PRAGMA wal_checkpoint(TRUNCATE)` moves the live WAL into the
 //!   database file, the file is copied, and the copy is uploaded as
-//!   `snapshot.db.zst` together with `meta.json` and `latest.json` (a byte
-//!   copy rather than the spec's `VACUUM INTO`, see `Shipper::read_database`);
+//!   `snapshot.db.zst` together with `meta.json` and `latest.json`;
 //! * every tick reads the `-wal` file, verifies the frames (salts and the
-//!   cumulative checksum chain) and uploads the WAL header plus the frames up
-//!   to **and including the last commit frame** as the next `wal/<seq>`
-//!   object. Each object is a self-contained WAL prefix, so restore verifies
-//!   it against its own header and the objects are idempotent when applied in
-//!   `seq` order. Frames of an open (or torn) transaction are never shipped;
+//!   cumulative checksum chain) and uploads the WAL header plus the frames that
+//!   are new since the previous object, up to **and including the last commit
+//!   frame**, as the next `wal/<seq>` object. What is already shipped is never
+//!   uploaded again, and frames of an open (or torn) transaction are never
+//!   shipped. The objects of one WAL run are contiguous byte ranges of the WAL,
+//!   so restore replays them in `seq` order, continuing the checksum chain from
+//!   one object to the next (see `crate::restore`);
 //! * a checkpoint runs when the WAL grew past `checkpoint_bytes` or
 //!   `checkpoint_interval` elapsed *and* every committed frame is on S3;
 //! * SQLite resets the WAL on a checkpoint (new salts, frames start at offset
 //!   32 again): the shipper notices the new header and keeps shipping into the
 //!   same generation;
-//! * a checkpoint the shipper did not run (a foreign writer, or the app
-//!   reopening the database) is detected from the database file: the frames it
-//!   moved into the file can no longer be shipped, so the next cycle starts a
-//!   new generation instead of continuing with an incomplete snapshot;
+//! * because we own every checkpoint, a change to the database file itself
+//!   means somebody else checkpointed the WAL (or rewrote the file): committed
+//!   frames may then be in the database file without ever having been in a WAL
+//!   we read, so the next cycle starts a new generation instead of continuing
+//!   with a snapshot that lost rows;
 //! * the generation rolls over after `generation_interval` to bound restore
 //!   time, and retention keeps the last `retention_generations`.
 
@@ -33,8 +35,6 @@ use std::time::Duration;
 use autosched_core::clock::{Clock, SystemClock};
 use chrono::{DateTime, Utc};
 use object_store::ObjectStore;
-use object_store::ObjectStoreExt;
-use object_store::path::Path as ObjectPath;
 use sea_orm::DatabaseConnection;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -43,7 +43,8 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::compress;
 use crate::error::{Error, Result};
 use crate::layout::{self, GenerationMeta, Latest};
-use crate::wal::{self, Frame, WalHeader, WalRun, WalScan};
+use crate::store;
+use crate::wal::{self, WalHeader, WalRun, WalScan};
 
 /// Shipping policy: how often we look at the WAL, when we checkpoint, when
 /// the generation rolls over and how much history we keep.
@@ -96,15 +97,8 @@ pub struct Status {
     pub generation: Option<String>,
     /// End of the last cycle that succeeded (even one that shipped nothing).
     pub last_shipped_at: Option<DateTime<Utc>>,
-    /// Error of the last failed cycle; cleared by the next successful one.
+    /// Error of the last failed cycle, cleared by the next successful one.
     pub last_error: Option<String>,
-}
-
-impl Status {
-    /// The last cycle failed and the shipper is retrying with backoff.
-    pub fn is_failing(&self) -> bool {
-        self.last_error.is_some()
-    }
 }
 
 /// Factory for the shipping task.
@@ -118,7 +112,7 @@ impl Replicator {
     /// `PRAGMA wal_checkpoint(TRUNCATE)`), and it does so through `conn`.
     /// Errors are reported through [`ReplicatorHandle::status`] and retried
     /// with backoff, so starting without network never fails.
-    pub async fn start(
+    pub fn start(
         db_path: impl Into<PathBuf>,
         conn: DatabaseConnection,
         store: Arc<dyn ObjectStore>,
@@ -139,7 +133,6 @@ impl Replicator {
             last_checkpoint: Instant::now(),
             backoff: Duration::ZERO,
             next_attempt: Instant::now(),
-            failing: false,
             status: Status::default(),
         };
         let task = tokio::spawn(shipper.run(commands_rx, status_tx));
@@ -245,16 +238,17 @@ struct Shipper {
     last_checkpoint: Instant,
     backoff: Duration,
     next_attempt: Instant,
-    failing: bool,
     status: Status,
 }
 
 /// When the live database file was last written and how long it is.
 ///
 /// In WAL mode the main file only changes when the WAL is checkpointed into
-/// it, and this task owns every checkpoint — so a different stamp means a
-/// foreign checkpoint happened and frames we had not shipped yet are not in
-/// the WAL any more.
+/// it, and this task owns every checkpoint: a different stamp therefore means a
+/// checkpoint we did not run. That is the one case where committed rows can
+/// disappear without a trace — the WAL header check cannot see frames that were
+/// written *and* checkpointed away between two ticks — so it must start a new
+/// generation. Measured once per tick, on the file only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DatabaseStamp {
     modified: Option<std::time::SystemTime>,
@@ -303,19 +297,19 @@ impl Shipper {
         match self.run_cycle().await {
             Ok(()) => {
                 self.backoff = self.config.retry_initial;
-                self.failing = false;
                 self.status.last_shipped_at = Some(self.config.clock.now());
                 self.status.last_error = None;
                 let _ = status.send(self.status.clone());
                 Ok(self.status.clone())
             }
             Err(error) => {
-                self.backoff = if self.failing {
+                // Doubling uses the error still on the status: it is cleared by
+                // every successful cycle.
+                self.backoff = if self.status.last_error.is_some() {
                     self.backoff.saturating_mul(2).min(self.config.retry_max)
                 } else {
                     self.config.retry_initial
                 };
-                self.failing = true;
                 self.next_attempt = Instant::now() + self.backoff;
                 self.status.last_error = Some(error.to_string());
                 tracing::warn!(error = %error, retry_in = ?self.backoff, "replication failed");
@@ -403,7 +397,6 @@ impl Shipper {
         Ok(Observation {
             wal: Some(ObservationWal {
                 header,
-                frames,
                 len: bytes.len() as u64,
                 commit_end,
                 bytes,
@@ -412,8 +405,8 @@ impl Shipper {
         })
     }
 
-    /// Uploads the WAL header plus every frame up to the last commit frame,
-    /// when that is more than what we shipped already.
+    /// Uploads the WAL header plus the frames that are new since the previous
+    /// object, up to the last commit frame — the next `wal/<seq>` object.
     async fn ship(&mut self, observation: &Observation) -> Result<()> {
         let Some(observed) = &observation.wal else {
             return Ok(());
@@ -426,16 +419,20 @@ impl Shipper {
             .as_ref()
             .expect("a generation is started before shipping");
 
-        let mut object = Vec::with_capacity(observed.commit_end as usize);
+        // Only the bytes the previous object did not carry: both ends are frame
+        // boundaries of the same WAL run.
+        let start = self.wal.shipped_end as usize;
+        let end = observed.commit_end as usize;
+        let mut object = Vec::with_capacity(wal::HEADER_SIZE + end - start);
         object.extend_from_slice(&observed.header.bytes);
-        object.extend_from_slice(&observed.bytes[wal::HEADER_SIZE..observed.commit_end as usize]);
+        object.extend_from_slice(&observed.bytes[start..end]);
         let key = layout::wal_key(&self.prefix, &generation.id, generation.seq);
         let compressed = compress::compress(&object)?;
-        self.put(&key, compressed).await?;
+        store::put(self.store.as_ref(), &key, compressed).await?;
         let generation = self.generation.as_mut().expect("generation");
         generation.seq += 1;
         self.wal.shipped_end = observed.commit_end;
-        tracing::debug!(key, frames = observed.frames.len(), "shipped a wal object");
+        tracing::debug!(key, bytes = end - start, "shipped a wal object");
         self.update_latest().await
     }
 
@@ -456,19 +453,26 @@ impl Shipper {
         self.wal.seen_commit_end <= self.wal.shipped_end
     }
 
+    /// The generation has been running for longer than `generation_interval`.
     fn rollover_due(&self) -> bool {
         let Some(generation) = &self.generation else {
             return false;
         };
-        let age = self.config.clock.now() - generation.created_at;
-        age.to_std().unwrap_or_default() >= self.config.generation_interval
+        // A clock that jumped backwards is no reason to roll the generation
+        // over, hence `ZERO` rather than an error.
+        let age = (self.config.clock.now() - generation.created_at)
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+        age >= self.config.generation_interval
     }
 
+    /// `PRAGMA wal_checkpoint(TRUNCATE)`: everything committed moves into the
+    /// database file and the WAL starts over empty (a new run, new salts).
+    /// Only this task checkpoints, so the database file is ours right after.
     async fn checkpoint(&mut self) -> Result<()> {
         autosched_db::checkpoint_truncate(&self.conn).await?;
-        self.last_checkpoint = Instant::now();
         self.wal = WalState::default();
-        // Our own checkpoint is the only writer we accept.
+        self.last_checkpoint = Instant::now();
         self.database = self.database_stamp().await;
         Ok(())
     }
@@ -478,27 +482,22 @@ impl Shipper {
     async fn begin_generation(&mut self) -> Result<()> {
         // The snapshot must contain everything committed, and the WAL must
         // start empty so the frames we ship next are all new.
-        autosched_db::checkpoint_truncate(&self.conn).await?;
-        self.wal = WalState::default();
-        self.last_checkpoint = Instant::now();
+        self.checkpoint().await?;
         let database = self.read_database().await?;
         self.upload_generation(database).await
     }
 
-    /// The bytes of the live database file.
+    /// The bytes of the live database file, taken right after our own
+    /// checkpoint.
     ///
-    /// Spec 07 says `VACUUM INTO <tmp>` here; we copy the file instead,
-    /// because `VACUUM` *rewrites* the database — its root pages end up on
-    /// different page numbers — while the shipped WAL frames address the pages
-    /// of the live file. Applying frames to a VACUUMed copy overwrites
-    /// unrelated pages (measured against the real schema: `PRAGMA
-    /// integrity_check` reports `wrong # of entries in index …`). Reading the
-    /// live file is safe in WAL mode: writes go to the `-wal` file and the
-    /// main file only changes during our own (quiesced) checkpoints.
+    /// The spec used to ask for `VACUUM INTO <tmp>` here, which cannot work:
+    /// `VACUUM` *rewrites* the database — its root pages end up on different
+    /// page numbers — while the shipped WAL frames address the pages of the
+    /// live file, so applying them to a VACUUMed copy overwrites unrelated
+    /// pages (`PRAGMA integrity_check` then reports `wrong # of entries in
+    /// index …`). Reading the live file is safe in WAL mode: writes go to the
+    /// `-wal` file and the main file only changes during our own checkpoints.
     async fn read_database(&mut self) -> Result<Vec<u8>> {
-        // Stamped before the read, so a write racing us is noticed later
-        // rather than missed.
-        self.database = self.database_stamp().await;
         let database = tokio::fs::read(&self.db_path)
             .await
             .map_err(|source| Error::Io {
@@ -530,7 +529,7 @@ impl Shipper {
         let gen_id = layout::new_generation_id(now);
 
         let key = layout::snapshot_key(&self.prefix, &gen_id);
-        self.put(&key, compress::compress(&database)?).await?;
+        store::put(self.store.as_ref(), &key, compress::compress(&database)?).await?;
 
         let meta = GenerationMeta {
             gen_id: gen_id.clone(),
@@ -541,7 +540,8 @@ impl Shipper {
             base_salt: None,
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
         };
-        self.put(
+        store::put(
+            self.store.as_ref(),
             &layout::meta_key(&self.prefix, &gen_id),
             serde_json::to_vec(&meta)?,
         )
@@ -552,11 +552,11 @@ impl Shipper {
             created_at: now,
             seq: 0,
         });
-        self.status.generation = Some(gen_id);
+        self.status.generation = Some(gen_id.clone());
         // `latest.json` is written last: a reader never sees a generation
         // whose snapshot or manifest is missing.
         self.update_latest().await?;
-        self.retention().await
+        self.retention(&gen_id).await
     }
 
     async fn update_latest(&self) -> Result<()> {
@@ -568,24 +568,20 @@ impl Shipper {
             gen_id: generation.id.clone(),
             updated_at: self.config.clock.now(),
         };
-        self.put(
+        store::put(
+            self.store.as_ref(),
             &layout::latest_key(&self.prefix),
             serde_json::to_vec(&latest)?,
         )
         .await
     }
 
-    /// Keeps the newest `retention_generations` generations (including the
-    /// current one) and deletes the rest, oldest first.
-    async fn retention(&self) -> Result<()> {
-        let current = self
-            .generation
-            .as_ref()
-            .map(|generation| generation.id.clone())
-            .unwrap_or_default();
+    /// Keeps the newest `retention_generations` generations (including
+    /// `current`) and deletes the rest, oldest first.
+    async fn retention(&self, current: &str) -> Result<()> {
         let generations = self.stored_generations().await?;
         let retention = self.config.retention_generations.max(1);
-        let mut keep = vec![current.clone()];
+        let mut keep = vec![current.to_owned()];
         for generation in generations.iter().rev() {
             if keep.len() >= retention {
                 break;
@@ -600,14 +596,14 @@ impl Shipper {
             .filter(|generation| !keep.contains(&generation.id))
         {
             let prefix = layout::generation_prefix(&self.prefix, &generation.id);
-            let mut keys = self.list(&prefix).await?;
+            let mut keys = store::list(self.store.as_ref(), &prefix).await?;
             // Reverse key order: the snapshot goes last, so an interrupted
             // deletion never looks like a complete generation.
             keys.sort();
             keys.reverse();
             for key in keys {
                 tracing::info!(key, "deleting a generation past retention");
-                self.store.delete(&ObjectPath::from(key.as_str())).await?;
+                store::delete(self.store.as_ref(), &key).await?;
             }
         }
         Ok(())
@@ -619,13 +615,11 @@ impl Shipper {
     /// two generations can share a second (so their random suffixes decide the
     /// id order), and the order decides what retention deletes.
     async fn stored_generations(&self) -> Result<Vec<StoredGeneration>> {
-        use futures::TryStreamExt;
-        let prefix = ObjectPath::from(layout::generations_prefix(&self.prefix));
-        let objects = self
-            .store
-            .list(Some(&prefix))
-            .try_collect::<Vec<_>>()
-            .await?;
+        let objects = store::list_meta(
+            self.store.as_ref(),
+            &layout::generations_prefix(&self.prefix),
+        )
+        .await?;
         let mut generations: Vec<StoredGeneration> = Vec::new();
         for object in objects {
             let key = object.location.to_string();
@@ -648,26 +642,6 @@ impl Shipper {
         Ok(generations)
     }
 
-    /// Every object key under `prefix`.
-    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-        use futures::TryStreamExt;
-        let prefix = ObjectPath::from(prefix);
-        let objects = self
-            .store
-            .list(Some(&prefix))
-            .try_collect::<Vec<_>>()
-            .await?;
-        Ok(objects
-            .into_iter()
-            .map(|meta| meta.location.to_string())
-            .collect())
-    }
-
-    async fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
-        self.store.put(&ObjectPath::from(key), data.into()).await?;
-        Ok(())
-    }
-
     fn wal_path(&self) -> PathBuf {
         PathBuf::from(format!("{}-wal", self.db_path.display()))
     }
@@ -685,7 +659,6 @@ struct Observation {
 
 struct ObservationWal {
     header: WalHeader,
-    frames: Vec<Frame>,
     bytes: Vec<u8>,
     /// Length of the WAL file.
     len: u64,
@@ -696,6 +669,8 @@ struct ObservationWal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::memory::InMemory;
+    use sea_orm::ConnectionTrait;
 
     #[test]
     fn default_config_matches_the_spec() {
@@ -706,5 +681,73 @@ mod tests {
         assert_eq!(config.generation_interval, Duration::from_secs(86_400));
         assert_eq!(config.retention_generations, 7);
         assert_eq!(config.retry_max, Duration::from_secs(60));
+    }
+
+    /// Each `wal/<seq>` object is the WAL header plus the frames written since
+    /// the previous object. Shipping the whole WAL every tick would re-upload
+    /// the same pages again and again (a quadratic amount of traffic: up to
+    /// `checkpoint_bytes` per second), so this pins the objects against the WAL
+    /// file itself.
+    #[tokio::test]
+    async fn each_wal_object_is_the_header_plus_the_new_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("app.db");
+        let db = autosched_db::connect(&db_path).await.expect("connect");
+        db.execute_unprepared("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .await
+            .expect("create table");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let config = ReplicationConfig {
+            tick_interval: Duration::from_secs(3600),
+            checkpoint_interval: Duration::from_secs(3600),
+            checkpoint_bytes: u64::MAX,
+            ..ReplicationConfig::default()
+        };
+        let handle = Replicator::start(&db_path, db.clone(), store.clone(), "p", config);
+
+        // The generation is created first: the WAL starts empty.
+        handle.ship_now().await.expect("first cycle");
+        let generation = handle
+            .status()
+            .borrow()
+            .generation
+            .clone()
+            .expect("a generation");
+
+        db.execute_unprepared("INSERT INTO t(v) VALUES ('one')")
+            .await
+            .expect("insert");
+        let first_wal = std::fs::read(wal_path(&db_path)).expect("read wal");
+        handle.ship_now().await.expect("second cycle");
+        assert_eq!(
+            object(&store, &generation, 0).await,
+            first_wal,
+            "the first object is the header plus every frame written so far"
+        );
+
+        db.execute_unprepared("INSERT INTO t(v) VALUES ('two')")
+            .await
+            .expect("insert");
+        let second_wal = std::fs::read(wal_path(&db_path)).expect("read wal");
+        handle.ship_now().await.expect("third cycle");
+        let mut expected = first_wal[..wal::HEADER_SIZE].to_vec();
+        expected.extend_from_slice(&second_wal[first_wal.len()..]);
+        assert_eq!(
+            object(&store, &generation, 1).await,
+            expected,
+            "the next object carries the new frames only"
+        );
+
+        handle.shutdown().await;
+    }
+
+    fn wal_path(db_path: &std::path::Path) -> PathBuf {
+        PathBuf::from(format!("{}-wal", db_path.display()))
+    }
+
+    /// The decompressed payload of `wal/<seq>`.
+    async fn object(store: &Arc<dyn ObjectStore>, generation: &str, seq: u64) -> Vec<u8> {
+        let key = layout::wal_key("p", generation, seq);
+        compress::decompress(&store::get(store.as_ref(), &key).await.expect("get")).expect("zstd")
     }
 }
