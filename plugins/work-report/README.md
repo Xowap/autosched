@@ -7,13 +7,16 @@ runs on [bun], targets the **OpenCode V2** plugin API.
 Spec: `docs/spec/05-work-reports.md` §1–§4.
 
 ```
-src/index.ts      OpenCode V2 server plugin (live capture; composition root)
-src/service.ts    live capture state machine (hook/event → events), testable without OpenCode
-src/detector.ts   pure marker detection, shared by the plugin and the backfill
-src/backfill.ts   history backfill orchestration + CLI (read-only copy of the OpenCode DB)
+src/index.ts        OpenCode V2 server plugin (live capture; composition root)
+src/service.ts      live capture state machine (hook/event → events), testable without OpenCode
+src/detector.ts     pure marker detection, shared by the plugin and the backfill
+src/tickets.ts      ticket pattern, deny list, team-key filter, Linear URLs, evidence excerpts
+src/tool-signals.ts assistant-side signals: `linear_tool`, `git_branch`, `commit`
+src/user-text.ts    user-text rules R1–R7, suppressions S1–S3, `skill`
+src/backfill.ts     history backfill orchestration + CLI (read-only copy of the OpenCode DB)
 src/opencode-db.ts  V2 (`session_v2`/`session_message`) + legacy (`session`/`message`/`part`) readers
-src/events.ts     event ids, timestamps, file layout, serialisation
-src/writer.ts     synchronous JSONL appender
+src/events.ts       event ids, timestamps, file layout, serialisation
+src/writer.ts       synchronous JSONL appender
 schema/work-event.schema.json  the on-disk contract (validated by TS and Rust tests)
 ```
 
@@ -93,15 +96,42 @@ rules resolves to the highest-confidence one; ties follow
 `linear_tool > skill > git_branch > linear_url > user_intent > commit >
 user_mention`).
 
-| source | confidence | signal |
+The user-text rules are **data-driven**: they are the rule set R1–R7 of
+`docs/research/work-start-patterns.md` §7, derived from the user's real OpenCode
+history, and `docs/research/work-start-cases.jsonl` (147 labelled cases) is the
+acceptance test (`test/detector-cases.test.ts` asserts precision ≥ 95 % /
+recall ≥ 65 % on the top-level cases and ≥ 95 % / 60 % on the subagent cases).
+
+| rule | source | conf | signal |
+| --- | --- | --- | --- |
+| R1 | `linear_url` | 0.85 | user text contains `linear.app/<ws>/issue/<KEY-N>` and the message is ≤ 400 chars |
+| R2 | `user_intent` | 0.85 | an intent verb ≤ 40 chars before the id (or ≤ 25 after it, taking the id as its object), ≤ 3 distinct ids, not a status/question shape |
+| R3 | `user_intent` | 0.85 | first message of a session that is a pasted ticket body (markdown heading/fence + Linear URL, ≤ 2 ids) |
+| R4 | `git_branch` | 0.85 | user text names a branch whose slug carries the id (`feature/log-160-…`, `the branch gaz-35`) |
+| R5 | `user_intent` | 0.7 | first message, exactly one id, the session title carries it, intent verb present |
+| R6 | `user_intent` | 0.65 | ≤ 2 ids in the message and the id is in the session title (mid-session switches) |
+| R7 | `skill` / `user_intent` | 0.95 / 0.85 | subagent session: `Linear ID:` / `Ticket identifier:` field, or the id in the first 130 chars of the prompt / in the subagent title |
+| S1 | — | — | more than 3 distinct ids in the message ⇒ **no** marker at all (report/plan) |
+| S2 | — | — | status/question shapes suppress the user-text start rules (`-> done`, `is done`, `mark … done`, `status`, `jfyi`, `what's the status`, `depends on`, `topological`, `mark … blocker`, `child of`, `cancel`, the ticket sitting in a question, `work on that` anaphora) |
+| S3 | `user_mention` | 0.4 | any other ticket in user text (always emitted, ignored by interval computation) |
+
+| assistant-side source | confidence | signal |
 | --- | --- | --- |
 | `linear_tool` | 0.9 | tool whose name mentions `linear` + `issue` (or a code-mode executor calling one) with ≤ 2 distinct tickets in its input — a call naming more issues is a batch *read* and yields nothing |
-| `skill` | 0.9 | a feature skill was activated (`SkillID`, falling back to the skill name) and the ticket is in the user text of the turn |
+| `skill` | 0.9 | a feature skill was activated (`SkillID`, falling back to the skill name) and the ticket is in the user text of the turn (≤ 3 distinct ids, like S1) |
 | `git_branch` | 0.85 | shell tool running `git checkout`/`git switch`/`git worktree add` with a ticket **in the branch argument** (`git checkout main && grep -rn FAH-84 src/` is a read, not work) |
-| `linear_url` | 0.8 | user text contains `linear.app/<ws>/issue/<KEY-N>` (a leading host boundary keeps `evil-linear.app` from matching) |
-| `user_intent` | 0.8 | ticket within 40 chars of an intent word, or a ≤ 80 char user message with exactly one ticket |
 | `commit` | 0.7 | shell `git commit` whose **message** contains a ticket — the `-m`/`--message` values (including `-am`, repeated `-m`) or a `-F -` heredoc; `git commit -F <file>` is not opened, and a ticket elsewhere in the command does not count |
-| `user_mention` | 0.4 | any other ticket in user text (always emitted, ignored by interval computation) |
+
+Session context (R3/R5/R6/R7) comes in as three extra `MessageInput` fields:
+`firstInSession`, `sessionTitle`, `subagent`. The live plugin learns titles from
+`session.created` / `session.renamed` and applies a late title retroactively —
+remembered prompts are re-evaluated and the extra markers are written with the
+**original message `ts`**, hence the same deterministic id. When such a marker
+improves one already written for that id (a `user_mention` upgraded to a
+`user_intent`), the better line is written too and ingestion keeps the
+highest-confidence version of an id (spec 05 §5). The backfill has the
+title up front (`session_v2.title`) and knows the first user message (`seq`) and
+whether the session is a subagent session (`parent_id`).
 
 Ticket regex `\b([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})\b` (case-insensitive so
 branch names match, canonicalised to upper case, leading zeros stripped),

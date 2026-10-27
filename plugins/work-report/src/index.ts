@@ -107,7 +107,13 @@ export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     fallbackDirectory: ctx.location?.directory ?? "",
     resolveSession: async (sessionID) => {
       const info = await ctx.session.get({ sessionID: sessionID as never });
-      return { parentID: info.parentID ?? null, directory: info.location?.directory ?? "" };
+      // A session we did not see created: we know its location and title, but
+      // not whether the next prompt is its first (R3/R5).
+      return {
+        parentID: info.parentID ?? null,
+        directory: info.location?.directory ?? "",
+        title: info.title,
+      };
     },
   });
 

@@ -105,7 +105,9 @@ export function runBackfill(options: BackfillOptions): BackfillSummary {
     const allSessions = source === "session_v2" ? readV2Sessions(db) : readLegacySessions(db);
     for (const session of allSessions) {
       const ctx = sessionContext(options.machine, session);
+      const subagent = session.parentId !== null;
       let lastUserText = "";
+      let seenUserMessage = false;
       let read = 0;
       try {
         const sessionMessages =
@@ -115,7 +117,11 @@ export function runBackfill(options: BackfillOptions): BackfillSummary {
         for (const message of sessionMessages) {
           read += 1;
           messages += 1;
-          if (message.role === "user") lastUserText = message.text;
+          const firstInSession = message.role === "user" && !seenUserMessage;
+          if (message.role === "user") {
+            lastUserText = message.text;
+            seenUserMessage = true;
+          }
           emit(makeActivity(ctx, message.ts, message.role, message.messageId));
 
           const detected = detect(
@@ -125,6 +131,9 @@ export function runBackfill(options: BackfillOptions): BackfillSummary {
               tools: message.tools,
               skills: message.skills,
               userText: lastUserText,
+              firstInSession,
+              sessionTitle: session.title ?? undefined,
+              subagent,
             },
             options.detector,
           );

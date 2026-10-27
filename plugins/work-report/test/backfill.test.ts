@@ -115,7 +115,11 @@ function v2Fixture(): V2Fixture {
         type: "user",
         seq: 1,
         time_created: DAY1 + 1_000,
-        data: { text: "as discussed in LOG-12 we should… maybe later, not sure yet, let me think about it again" },
+        data: {
+          text:
+            "as discussed in the previous messages about the ingestion pipeline, the rework of the loader " +
+            "and the retry policy, we should look at LOG-12 later maybe, not sure yet",
+        },
       },
     ],
   };
@@ -285,7 +289,7 @@ describe("runBackfill (OpenCode V2)", () => {
     expect(messageIds).toEqual(["msg_u2", "msg_a2"]);
   });
 
-  test("a raised threshold still keeps user mentions", () => {
+  test("a raised threshold drops the markers under it and always keeps user mentions", () => {
     const root = scratch();
     const dbPath = writeV2(root);
     const out = join(root, "wr");
@@ -296,7 +300,18 @@ describe("runBackfill (OpenCode V2)", () => {
       detector: { threshold: 0.85 },
       tempRoot: root,
     });
-    expect(summary.markersBySource).toEqual({ git_branch: 1, skill: 1, user_mention: 1 });
+    expect(summary.markersBySource).toEqual({ git_branch: 1, linear_url: 1, skill: 1, user_intent: 1, user_mention: 1 });
+
+    const strict = scratch();
+    const strictOut = join(strict, "wr");
+    const strictSummary = runBackfill({
+      dbPath,
+      outDir: strictOut,
+      machine: "zbook",
+      detector: { threshold: 0.95 },
+      tempRoot: strict,
+    });
+    expect(strictSummary.markersBySource).toEqual({ user_mention: 1 });
   });
 
   test("the team-key filter is applied", () => {
@@ -311,6 +326,75 @@ describe("runBackfill (OpenCode V2)", () => {
       tempRoot: root,
     });
     expect(summary.markersBySource).toEqual({ user_mention: 1 });
+  });
+
+  test("session titles, first messages and subagent sessions feed the rules (R3/R6/R7)", () => {
+    const root = scratch();
+    const dbPath = join(root, "opencode.db");
+    makeV2Db(dbPath, {
+      sessions: [
+        // R6: the id is in the title, the message only mentions it.
+        { id: "ses_titled", directory: "/repo", title: "Fix the LOG-170 return error", time_created: DAY1 },
+        // R3: a pasted ticket body as the first message of the session.
+        { id: "ses_body", directory: "/repo", time_created: DAY1 },
+        // R7: a subagent session whose prompt carries the `Ticket identifier:` field.
+        { id: "ses_sub", parent_id: "ses_titled", directory: "/repo", time_created: DAY1 },
+      ],
+      messages: [
+        {
+          id: "m_titled_1",
+          session_id: "ses_titled",
+          type: "user",
+          seq: 1,
+          time_created: DAY1,
+          data: { text: "LOG-170" },
+        },
+        {
+          id: "m_body_1",
+          session_id: "ses_body",
+          type: "user",
+          seq: 1,
+          time_created: DAY1,
+          data: {
+            text: "# Adjust Global-e ID retrieval\n## Current Behavior: reads `code`\nMetadata: https://linear.app/with-madrid/issue/LOG-160/adjust",
+          },
+        },
+        {
+          id: "m_body_2",
+          session_id: "ses_body",
+          type: "user",
+          seq: 2,
+          time_created: DAY1 + 1_000,
+          data: { text: "# same body again\nMetadata: https://linear.app/with-madrid/issue/LOG-160/adjust" },
+        },
+        {
+          id: "m_sub_1",
+          session_id: "ses_sub",
+          type: "user",
+          seq: 1,
+          time_created: DAY1,
+          data: { text: "Fetch and filter the following ticket. **Ticket identifier**: GAZ-202 **Project context**: …" },
+        },
+      ],
+    });
+    const out = join(root, "wr");
+    const summary = runBackfill({ dbPath, outDir: out, machine: "zbook", detector: {}, tempRoot: root });
+
+    const markers = readJsonlFiles(out)
+      .flatMap((entry) => entry.events)
+      .filter((event): event is MarkerEvent => event.kind === "marker")
+      .map((marker) => `${marker.message_id}:${marker.ticket}:${marker.source}:${marker.confidence}`);
+    expect(markers.sort()).toEqual([
+      // The title is known up front, so the R6 marker replaces the mention.
+      "m_body_1:LOG-160:linear_url:0.85",
+      // The pasted body is only the first message: the second one falls back to
+      // the url rule.
+      "m_body_2:LOG-160:linear_url:0.85",
+      // `ses_sub` is a subagent session: the canned field is the strongest signal.
+      "m_sub_1:GAZ-202:skill:0.95",
+      "m_titled_1:LOG-170:user_intent:0.65",
+    ]);
+    expect(summary.markersBySource).toEqual({ linear_url: 2, skill: 1, user_intent: 1 });
   });
 
   test("the source database is never modified and the copy is cleaned up", () => {
