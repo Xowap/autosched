@@ -1,16 +1,19 @@
 //! The top picks of the strategies (spec 08, "Top pick per strategy").
 //!
-//! Above the suggestion list, one card per group of strategies that would
+//! Left of the suggestion list, one card per group of strategies that would
 //! suggest the same ticket first. The card of the strategy on screen is
 //! highlighted, and clicking a card selects that ticket's row — switching the
 //! strategy to the card's first preset when the list on screen does not hold
-//! it (see [`super::ScheduleView::select_pick`]).
+//! it (see [`super::ScheduleView::select_pick`]). The column is only there
+//! while the window has room for it (see `super::PICKS_COLUMN_FROM`).
 //!
 //! The cards are grouped *here* rather than in `crate::data` because grouping
 //! is what the page shows: the loader stays one rank-1 per strategy.
 
 use autosched_core::schedule::{StrategyPreset, Suggestion};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, StyledExt as _, scroll::ScrollableElement as _, v_flex,
+};
 use gpui_kit::{
     AnyElement, ClickEvent, Context, ElementId, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -19,7 +22,7 @@ use gpui_kit::{
 
 use crate::data::TopPick;
 
-use super::{Row, ScheduleView};
+use super::{Row, ScheduleView, bucket_path, same_ticket};
 
 /// Element id of the column of cards (spec 08: `top-picks`).
 pub const TOP_PICKS_ID: &str = "top-picks";
@@ -48,8 +51,7 @@ impl PickCard {
     /// Whether this card is the ticket of `suggestion`: the same head issue of
     /// the same work sequence, which is the identity of one suggestion row.
     fn holds(&self, suggestion: &Suggestion) -> bool {
-        self.suggestion.issue_id == suggestion.issue_id
-            && self.suggestion.sequence_root_id == suggestion.sequence_root_id
+        same_ticket(&self.suggestion, suggestion)
     }
 
     /// The row of `rows` this card stands for, if the list holds it.
@@ -80,11 +82,6 @@ impl PickCard {
             .map(|strategy| strategy_label(*strategy))
             .collect::<Vec<_>>()
             .join(" · ")
-    }
-
-    /// The bucket breadcrumb of the ticket, with the implicit root named.
-    fn bucket_path(&self) -> String {
-        super::bucket_path(&self.suggestion)
     }
 }
 
@@ -118,30 +115,48 @@ pub(super) fn cards(picks: &[TopPick]) -> Vec<PickCard> {
 }
 
 impl ScheduleView {
-    /// The top picks of the strategies, above the suggestion list.
+    /// The top picks of the strategies, in the column left of the suggestion
+    /// list (spec 08: "column/strip `top-picks`, left of or above the list").
+    ///
+    /// A column: the cards stand beside the ranks they explain instead of
+    /// pushing them down, and the strategies that disagree stack in it. The
+    /// caller leaves the column out while the window has no room for a third
+    /// pane (`PICKS_COLUMN_FROM`).
     pub(super) fn render_picks(&self, cx: &Context<Self>) -> AnyElement {
         let current = StrategyPreset::detect(&self.params);
 
-        v_flex()
-            .id(TOP_PICKS_ID)
-            .role(Role::List)
-            .aria_label("Top pick per strategy")
-            .test_support()
+        // The border and the scrolling stay outside the identified column, as
+        // in the explanation panel: a scrollable wrapper hides the identity of
+        // the element it wraps.
+        div()
             .flex_none()
-            .gap_2()
+            .w_40()
+            .min_h_0()
+            .h_full()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .overflow_y_scrollbar()
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Top pick per strategy"),
-            )
-            .child(
-                h_flex().flex_wrap().items_stretch().gap_2().children(
-                    self.picks
-                        .iter()
-                        .enumerate()
-                        .map(|(index, card)| self.render_pick(index, card, current, cx)),
-                ),
+                v_flex()
+                    .id(TOP_PICKS_ID)
+                    .role(Role::List)
+                    .aria_label("Top pick per strategy")
+                    .test_support()
+                    .w_full()
+                    .gap_2()
+                    .p_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Top pick per strategy"),
+                    )
+                    .children(
+                        self.picks
+                            .iter()
+                            .enumerate()
+                            .map(|(index, card)| self.render_pick(index, card, current, cx)),
+                    ),
             )
             .into_any_element()
     }
@@ -155,13 +170,13 @@ impl ScheduleView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let ticket = &card.suggestion;
-        let bucket = card.bucket_path();
+        let bucket = bucket_path(ticket);
         let names = card.names();
-        let highlighted = card.holds_strategy(current);
         let label = format!(
             "{} — {}, first for {}",
             ticket.identifier, ticket.title, names,
         );
+        let highlighted = card.holds_strategy(current);
 
         div()
             .id(pick_id(&ticket.identifier))
@@ -170,9 +185,7 @@ impl ScheduleView {
             .aria_label(label)
             .aria_selected(highlighted)
             .cursor_pointer()
-            // The cards of one row share their height, so the strip reads as
-            // one band whatever a card's strategy names wrap to.
-            .w_80()
+            .w_full()
             .when(highlighted, |this| {
                 this.bg(cx.theme().list_active)
                     .border_color(cx.theme().list_active_border)
@@ -181,10 +194,9 @@ impl ScheduleView {
                 this.border_color(cx.theme().border)
                     .hover(|this| this.bg(cx.theme().list_hover))
             })
-            .h_flex()
-            .items_start()
-            .gap_2()
-            .px_3()
+            .v_flex()
+            .gap_1()
+            .px_2()
             .py_2()
             .rounded(cx.theme().radius)
             .border_1()
@@ -192,51 +204,47 @@ impl ScheduleView {
                 this.focus_handle.focus(window, cx);
                 this.select_pick(index, window, cx);
             }))
+            // The names come first: the card *is* a group of strategies, and
+            // the ticket is what they agree on. One name per line, so a narrow
+            // column never breaks a name in half.
+            .children(card.strategies.iter().map(|strategy| {
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(strategy_label(*strategy))
+            }))
+            .child(ticket_line(ticket, cx))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        // The names come first: the card *is* a group of
-                        // strategies, and the ticket is what they agree on.
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from(names)),
-                    )
-                    .child(ticket_line(ticket, cx))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from(bucket)),
-                    ),
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(bucket)),
             )
             .into_any_element()
     }
 }
 
-/// The ticket of a card: its identifier and title.
+/// The ticket of a card: its identifier and title, one under the other, as the
+/// column is too narrow for both on one line.
 fn ticket_line(ticket: &Suggestion, cx: &Context<ScheduleView>) -> impl IntoElement + use<> {
-    h_flex()
+    v_flex()
         .w_full()
         .min_w_0()
-        .items_center()
-        .gap_2()
+        .gap_1()
         .child(
             div()
-                .flex_none()
+                .w_full()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(cx.theme().mono_font_size)
                 .child(ticket.identifier.clone()),
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .w_full()
                 .truncate()
                 .text_sm()
                 .child(ticket.title.clone()),
@@ -355,7 +363,7 @@ mod tests {
     #[test]
     fn the_card_of_a_ticket_says_where_it_sits() {
         let grouped = cards(&[pick(Some(StrategyPreset::Balanced), "LOG-22")]);
-        assert_eq!(grouped[0].bucket_path(), "Clients");
+        assert_eq!(bucket_path(&grouped[0].suggestion), "Clients");
 
         let mut at_root = suggestion("LOG-23");
         at_root.bucket_path.clear();
@@ -363,7 +371,7 @@ mod tests {
             strategy: Some(StrategyPreset::Balanced),
             suggestion: at_root,
         }]);
-        assert_eq!(grouped[0].bucket_path(), "Root");
+        assert_eq!(bucket_path(&grouped[0].suggestion), "Root");
     }
 
     #[test]

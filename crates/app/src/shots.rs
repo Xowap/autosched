@@ -425,8 +425,7 @@ const HEAVY_QUEUE_HEAD_HOURS: f64 = 40.0;
 /// Make the ticket the queue leads with need most of the suggestion horizon, so
 /// the top-picks column shows a card per group of strategies that agree.
 fn heavy_queue_head(services: &Services) -> Undo {
-    let previous = estimate_hours(services, HEAVY_QUEUE_HEAD).expect("the shot reads the estimate");
-    set_estimate_hours(services, HEAVY_QUEUE_HEAD, HEAVY_QUEUE_HEAD_HOURS)
+    let previous = set_estimate_hours(services, HEAVY_QUEUE_HEAD, HEAVY_QUEUE_HEAD_HOURS)
         .expect("the shot stages the estimate");
 
     Box::new(move |services: &Services| {
@@ -435,23 +434,8 @@ fn heavy_queue_head(services: &Services) -> Undo {
     })
 }
 
-/// The estimated hours the demo database holds for `identifier`.
-fn estimate_hours(services: &Services, identifier: &str) -> Result<f64> {
-    let db = services.database().clone();
-    let identifier = identifier.to_owned();
-    blocking(services, async move {
-        let issue = repo::issues::get_by_identifier(&db, &identifier)
-            .await?
-            .with_context(|| format!("{identifier} is not cached"))?;
-        repo::estimates::get_estimate(&db, &issue.id)
-            .await?
-            .map(|estimate| estimate.hours)
-            .with_context(|| format!("{identifier} has no estimate"))
-    })
-}
-
-/// Replace the estimate of `identifier`.
-fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Result<()> {
+/// Replace the estimate of `identifier`, returning the hours it held.
+fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Result<f64> {
     let db = services.database().clone();
     let identifier = identifier.to_owned();
     blocking(services, async move {
@@ -461,9 +445,10 @@ fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Resu
         let mut estimate = repo::estimates::get_estimate(&db, &issue.id)
             .await?
             .with_context(|| format!("{identifier} has no estimate"))?;
+        let previous = estimate.hours;
         estimate.hours = hours;
         repo::estimates::upsert_estimate(&db, &estimate).await?;
-        Ok::<(), anyhow::Error>(())
+        Ok(previous)
     })
 }
 

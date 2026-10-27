@@ -293,6 +293,39 @@ fn the_highlight_follows_the_strategy_control(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_picks_keep_out_of_a_narrow_window(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_schedule(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(TOP_PICKS_ID).is_some(),
+            "the default window shows the column"
+        );
+    })
+    .expect("window update");
+
+    // A column in a narrow window would cut the numbers off the suggestion
+    // rows (spec 08 allows a strip instead): the rows keep their own width.
+    cx.simulate_window_resize(
+        handle,
+        gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(800.)),
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(TOP_PICKS_ID).is_none(),
+            "a narrow window holds no picks column"
+        );
+        assert!(
+            window.try_find(row(1)).is_some(),
+            "the suggestions are still there"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
 fn the_schedule_tab_lists_the_ranked_suggestions(cx: &mut TestAppContext) {
     let (handle, _app_view) = open_schedule(cx);
 

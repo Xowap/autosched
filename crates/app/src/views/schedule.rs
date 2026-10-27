@@ -28,7 +28,7 @@ use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    base::TestSupportExt as _, div, prelude::FluentBuilder as _,
+    base::TestSupportExt as _, div, prelude::FluentBuilder as _, px,
 };
 use sea_orm::DatabaseConnection;
 
@@ -133,20 +133,10 @@ impl Selection {
     }
 }
 
-/// The ticket a top-pick card asked for, which the list on screen does not hold
-/// yet: the strategy switch a card makes is what puts its row there.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingPick {
-    issue_id: String,
-    sequence_root_id: String,
-}
-
-impl PendingPick {
-    /// Whether `row` is the row this pick waits for.
-    fn matches(&self, row: &Row) -> bool {
-        self.issue_id == row.suggestion.issue_id
-            && self.sequence_root_id == row.suggestion.sequence_root_id
-    }
+/// Whether two suggestions are the same ticket: the same head issue of the same
+/// work sequence, which is what one suggestion row is about (spec 08).
+fn same_ticket(left: &Suggestion, right: &Suggestion) -> bool {
+    left.issue_id == right.issue_id && left.sequence_root_id == right.sequence_root_id
 }
 
 /// Which control the user just used.
@@ -190,9 +180,10 @@ pub struct ScheduleView {
     unschedulable: Option<Unschedulable>,
     /// The selected suggestion.
     selected: Option<Selection>,
-    /// A card click that waits for its row to come back with the strategy it
-    /// switched to.
-    pending_pick: Option<PendingPick>,
+    /// The ticket a card click asked for, which the list on screen did not
+    /// hold: the strategy switch it made is what brings its row in, and the
+    /// selection follows it when the recomputed list arrives.
+    pending_pick: Option<Suggestion>,
     /// Whether a load or recompute is in flight.
     loading: bool,
     /// The last load failure, shown instead of a stale list.
@@ -342,7 +333,6 @@ impl ScheduleView {
         let Some(card) = self.picks.get(index) else {
             return;
         };
-        let ticket = card.ticket().clone();
         if let Some(position) = card.row_in(&self.rows) {
             self.select(position, cx);
             return;
@@ -353,16 +343,13 @@ impl ScheduleView {
         // for: it is never the one the list does not hold.
         let Some(preset) = card.first_preset() else {
             tracing::error!(
-                ticket = %ticket.identifier,
+                ticket = %card.ticket().identifier,
                 "the card of the current strategy holds a ticket that is not in its list"
             );
             return;
         };
 
-        self.pending_pick = Some(PendingPick {
-            issue_id: ticket.issue_id,
-            sequence_root_id: ticket.sequence_root_id,
-        });
+        self.pending_pick = Some(card.ticket().clone());
         self.apply_params(preset.params(), window, cx);
     }
 
@@ -546,7 +533,7 @@ impl ScheduleView {
                     self.selected = self
                         .rows
                         .iter()
-                        .find(|row| pending.matches(row))
+                        .find(|row| same_ticket(&pending, &row.suggestion))
                         .map(Selection::of);
                 }
                 if self
@@ -966,9 +953,6 @@ impl ScheduleView {
             .v_flex()
             .gap_2()
             .p_2()
-            // The top picks summarize every strategy: they are the page's
-            // answer, so they stand above the list they explain.
-            .child(self.render_picks(cx))
             // The banner describes "now": it stays while the list scrolls.
             .when_some(self.working_now.clone(), |this, working| {
                 this.child(self.render_working_now(&working, now, cx))
@@ -991,11 +975,14 @@ impl ScheduleView {
 }
 
 impl Render for ScheduleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = self.render_header(cx);
         let tune = self.render_tune(cx);
         let list = self.render_list(cx);
         let explanation = self.render_explanation(cx);
+        // Spec 08 allows the picks as a column or a strip; they take the column
+        // only while the window affords a third pane (see [`PICKS_COLUMN_FROM`]).
+        let column = window.bounds().size.width >= px(PICKS_COLUMN_FROM) && !self.picks.is_empty();
 
         div()
             .id(SCHEDULE_VIEW_ID)
@@ -1021,6 +1008,12 @@ impl Render for ScheduleView {
                     .min_h_0()
                     .h_flex()
                     .items_stretch()
+                    // The top picks summarize every strategy: they are the
+                    // page's answer, so they stand beside the list they
+                    // explain (spec 08: "left of or above the list"). They are
+                    // dropped rather than squeezed in a narrow window, where a
+                    // column would cut the numbers off the suggestion rows.
+                    .when(column, |this| this.child(self.render_picks(cx)))
                     .child(list)
                     .child(
                         div()
@@ -1039,6 +1032,16 @@ impl Render for ScheduleView {
 
 /// Key context of the Scheduling tab.
 const KEY_CONTEXT: &str = "Schedule";
+
+/// The window width from which the top picks get their own column beside the
+/// suggestion list.
+///
+/// The column takes a tenth of the window from rows that already spend ~360px
+/// on their rank, identifier and numbers; the sidebar (255px) and the
+/// explanation panel (320px) leave nothing to give back. Below this the rows
+/// would lose more of their titles than the picks are worth, and at the
+/// window's minimum size they would be cut off outright.
+const PICKS_COLUMN_FROM: f32 = 1240.;
 
 /// The items of the strategy control: the presets of `docs/spec/04` §Strategies.
 fn strategy_items() -> Vec<&'static str> {
