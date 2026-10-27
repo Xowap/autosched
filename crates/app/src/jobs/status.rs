@@ -113,11 +113,13 @@ impl StatusSnapshot {
         self.rows.iter().find(|row| row.id == id)
     }
 
-    /// Whether any of `ids` is running — what disables *Sync now*
-    /// (spec 12 §1).
-    pub fn any_running<'a>(&self, ids: impl IntoIterator<Item = &'a JobId>) -> bool {
-        ids.into_iter()
-            .any(|id| self.get(*id).is_some_and(|row| row.state.is_running()))
+    /// Whether any job `covers` is running — what disables *Sync now*
+    /// (spec 12 §1: the button is disabled only while what it runs is in
+    /// flight).
+    pub fn any_running(&self, covers: impl Fn(JobId) -> bool) -> bool {
+        self.rows
+            .iter()
+            .any(|row| covers(row.id) && row.state.is_running())
     }
 }
 
@@ -190,15 +192,10 @@ mod tests {
             row(JobId::WorkReports, JobState::Idle { last_ok_at: None }),
         ]);
 
-        assert!(snapshot.any_running([&JobId::LinearSync { account_id: 1 }]));
-        assert!(snapshot.any_running([&JobId::LinearSync { account_id: 1 }, &JobId::WorkReports,]));
+        assert!(snapshot.any_running(JobId::covered_by_sync_now));
         assert!(
-            !snapshot.any_running([&JobId::WorkReports]),
-            "Reports is idle"
-        );
-        assert!(
-            !snapshot.any_running([&JobId::Backup]),
-            "a job the runner does not know cannot be running"
+            !snapshot.any_running(|job| job == JobId::Backup),
+            "a job that is not in flight is not running"
         );
         assert_eq!(
             snapshot.get(JobId::WorkReports).map(JobStatus::label),

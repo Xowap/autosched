@@ -452,12 +452,7 @@ impl AppView {
     /// Everhour…* — belongs to the export (T18). The bar lays its children out
     /// with `justify_between`, so each one is another child on the right.
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let syncing = self
-            .status
-            .borrow()
-            .rows()
-            .iter()
-            .any(|row| row.id().covered_by_sync_now() && row.state().is_running());
+        let syncing = self.status.borrow().any_running(JobId::covered_by_sync_now);
 
         TitleBar::new()
             .child(

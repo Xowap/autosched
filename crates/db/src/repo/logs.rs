@@ -202,15 +202,6 @@ pub async fn prune(db: &impl ConnectionTrait, keep: u64) -> Result<u64> {
     Ok(deleted.rows_affected)
 }
 
-/// Delete every line (the Activity page's "Clear the log" — nothing else does
-/// this).
-pub async fn clear(db: &DatabaseConnection) -> Result<u64> {
-    Ok(entity::log_entry::Entity::delete_many()
-        .exec(db)
-        .await?
-        .rows_affected)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -313,10 +304,7 @@ mod tests {
         assert_eq!(prune(&db, 2).await.unwrap(), 1);
         let left = list(&db, &LogFilter::new()).await.unwrap();
         assert_eq!(left.len(), 2);
-
-        // Clearing empties the table.
-        assert_eq!(clear(&db).await.unwrap(), 2);
-        assert!(list(&db, &LogFilter::new()).await.unwrap().is_empty());
+        assert_eq!(prune(&db, 10).await.unwrap(), 0, "nothing older is left");
     }
 
     #[tokio::test]

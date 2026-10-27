@@ -189,11 +189,6 @@ impl ActivityView {
         }
     }
 
-    /// How many runs the page is showing, for the sidebar badge of the shell.
-    pub fn run_count(&self) -> Option<usize> {
-        self.data().map(|data| data.runs.len())
-    }
-
     /// Show the details of `run` of `job`: the list is filtered on the job,
     /// so the run the shell was told about is on screen with its siblings.
     pub fn show_run_of(&mut self, job: String, run: i32, cx: &mut Context<Self>) {
