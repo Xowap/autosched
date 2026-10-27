@@ -300,10 +300,9 @@ async fn schedule_cli(
     }
 
     let now = context.clock.now();
-    let work_schedule = data::work_schedule(&context.config)?;
-    let graph = data::load_issue_graph(&context.db, &context.config).await?;
-    let tree = data::load_sched_tree(&context.db, &graph, &params, now).await?;
+    let tree = data::load_sched_tree(&context.db, &context.config, &params, now).await?;
 
+    let work_schedule = data::work_schedule(&context.config)?;
     let focus = ScheduleFocusHours::new(now, &work_schedule);
     let suggestions = schedule(&tree, &params, &focus);
 

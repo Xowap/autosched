@@ -64,9 +64,15 @@ Spec 05 §5 (upsert keeps highest confidence) and §6 rule 0 (excluded directori
 ## Phase 3 — the application (specs 08, 12, 13, 14)
 
 ### T12 — Triage page — status: done — deps T10
-### T13 — Work buckets page — status: wip — deps T10
+### T13 — Work buckets page — status: done — deps T10
 ### T14 — Scheduling page — status: wip — deps T10, T03
 (Specs 08 + their tests/screenshots, as briefed. They are built as tab views; T20 moves them into the sidebar shell.)
+
+### T23 — Bucket queue order — status: todo — deps T13, T14
+Spec 04 §Hierarchical SRR (visit order = `position`, the user's queue) + §Placement order + 08 §Work buckets (queue order, drag up/down with insertion line, Alt+↑/↓) + 08 §Triage (assign inserts by priority). Core: SRR visits children in position order (replace T14's weight-desc order), pure `insertion_position`; update the required tests of 04. App: triage assign and drop-on-bucket-row use `insertion_position`; tree shows buckets and sequences interleaved in position order. UI tests: reorder by drag and by Alt+↑/↓ changes the Scheduling order; an Urgent ticket assigned from triage lands above Medium ones.
+
+### T24 — Top pick per strategy — status: todo — deps T23
+Spec 08 §Scheduling "Top pick per strategy" (`top-picks`): rank-1 per preset, agreeing strategies grouped, current one highlighted, click selects the row (switching strategy only if needed). UI test + screenshots.
 
 ### T19 — Settings in SQLite + keyring + Settings window — status: todo — deps T10
 Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.

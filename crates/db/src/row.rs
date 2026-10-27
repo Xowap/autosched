@@ -65,6 +65,7 @@ impl IssueRow {
             id: self.id.clone(),
             identifier: self.identifier.clone(),
             title: self.title.clone(),
+            url: self.url.clone(),
             state_type: self.state_type()?,
             state_name: self.state_name.clone(),
             priority: u8::try_from(self.priority)

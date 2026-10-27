@@ -1,0 +1,934 @@
+//! UI integration tests for the Work buckets tab (`docs/spec/09-testing.md`
+//! §UI integration tests, `docs/spec/08-ui.md` §Work buckets).
+//!
+//! ```text
+//! cargo test -p autosched-app --features test-support --test ui_buckets
+//! ```
+//!
+//! The tests drive the production `AppView` in a headless window over the
+//! seeded demo dataset, through the element ids of spec 08, and assert both
+//! what the tree shows and what the database holds afterwards.
+
+#![cfg(feature = "test-support")]
+
+use std::time::Duration;
+
+use autosched_app::app_view::{AppView, MainTab};
+use autosched_app::data::RowId;
+use autosched_app::demo;
+use autosched_app::runtime;
+use autosched_app::services::{DataChanged, Services};
+use autosched_app::testing::open_demo_app;
+use autosched_app::views::buckets::{
+    BUCKET_DELETE_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, NEW_BUCKET_ID, RETRY_ID, SEQ_TO_TRIAGE_ID,
+    TREE_ID, bucket_row_id, quarter_point, sequence_row_id,
+};
+use autosched_db::repo;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext, point, px};
+
+/// How long a test waits for work that runs on the tokio runtime.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Open the demo shell on the Work buckets tab, with its rows loaded.
+///
+/// The views load through the tokio runtime, outside the test's deterministic
+/// executor: parking has to be allowed for the wake-up that comes back from it,
+/// and the rows have to be there before a test can point a drag at a row.
+async fn open_buckets(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    let (handle, app_view) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    cx.update_window(handle, |_, window, cx| {
+        app_view.update(cx, |view, cx| view.select_tab(MainTab::Buckets, cx));
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        cx.update(|cx| app_view.read(cx).buckets_view().read(cx).is_loaded())
+    });
+    (handle, app_view)
+}
+
+/// Run the test executor and wait, in real time, for `check`.
+///
+/// The queries and writes the tab makes live on the tokio runtime, so the test
+/// has to let real time pass instead of only draining its own executor.
+fn wait_until(cx: &mut TestAppContext, mut check: impl FnMut(&mut TestAppContext) -> bool) {
+    for _ in 0..TIMEOUT.as_millis() {
+        if check(cx) {
+            return;
+        }
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the UI did not reach the expected state in {TIMEOUT:?}");
+}
+
+/// The services the shell runs on.
+fn services(cx: &TestAppContext, app_view: &Entity<AppView>) -> Services {
+    cx.read(|cx| app_view.read(cx).services().clone())
+}
+
+/// Run one database query from the test thread, on the shell's own runtime.
+///
+/// A test must never start a tokio runtime of its own: each `runtime::start()`
+/// is a multi-thread runtime on its own threads that lives for the rest of the
+/// process, so the polling loops of this file used to build thousands of them
+/// and exhaust the machine's process table. The query goes through
+/// [`Services::spawn`] instead, exactly as the views do.
+fn await_result<R>(receiver: futures::channel::oneshot::Receiver<anyhow::Result<R>>) -> R {
+    futures::executor::block_on(receiver)
+        .expect("the database task runs")
+        .expect("the query succeeds")
+}
+
+/// The bucket a placed sequence sits in, straight from the database: `None`
+/// when it is not placed at all, `Some(None)` for the root of the tree.
+fn placed_bucket(
+    cx: &TestAppContext,
+    app_view: &Entity<AppView>,
+    identifier: &str,
+) -> Option<Option<i32>> {
+    let database = services(cx, app_view).database().clone();
+    let issue_id = demo::issue_id(identifier);
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(
+            repo::placements::list(&database)
+                .await?
+                .into_iter()
+                .find(|placement| placement.issue_id == issue_id)
+                .map(|placement| placement.bucket_id),
+        )
+    });
+    await_result(receiver)
+}
+
+/// The weight a bucket has in the database.
+fn stored_weight(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> i32 {
+    let database = services(cx, app_view).database().clone();
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, id).await?.weight)
+    });
+    await_result(receiver)
+}
+
+/// The parent a bucket has in the database (`None` = the root of the tree).
+fn stored_parent(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> Option<i32> {
+    let database = services(cx, app_view).database().clone();
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, id).await?.parent_id)
+    });
+    await_result(receiver)
+}
+
+/// The position a bucket has in the database.
+fn stored_position(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> f64 {
+    let database = services(cx, app_view).database().clone();
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, id).await?.position)
+    });
+    await_result(receiver)
+}
+
+/// The position of a placed sequence in the database, if it is placed.
+fn stored_placement_position(
+    cx: &TestAppContext,
+    app_view: &Entity<AppView>,
+    identifier: &str,
+) -> Option<f64> {
+    let database = services(cx, app_view).database().clone();
+    let issue_id = demo::issue_id(identifier);
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(
+            repo::placements::list(&database)
+                .await?
+                .into_iter()
+                .find(|placement| placement.issue_id == issue_id)
+                .map(|placement| placement.position),
+        )
+    });
+    await_result(receiver)
+}
+
+/// The id of a demo bucket, by name, as the view knows it.
+fn bucket_id(cx: &TestAppContext, app_view: &Entity<AppView>, name: &str) -> i32 {
+    cx.update(|cx| {
+        app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded")
+            .buckets()
+            .iter()
+            .find(|bucket| bucket.name == name)
+            .unwrap_or_else(|| panic!("the demo tree has no bucket called {name}"))
+            .id
+    })
+}
+
+/// The selected bucket, as the view knows it.
+fn selected_bucket(cx: &TestAppContext, app_view: &Entity<AppView>) -> Option<i32> {
+    cx.update(|cx| app_view.read(cx).buckets_view().read(cx).selected_bucket())
+}
+
+#[gpui_kit::test]
+async fn dragging_a_sequence_into_a_bucket_moves_it_there(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let kerfufoo = bucket_id(cx, &app_view, "Kerfufoo");
+    assert_eq!(
+        placed_bucket(cx, &app_view, "KFF-300"),
+        Some(Some(kerfufoo)),
+        "Kerfufoo starts under Internal"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.drag_to(sequence_row_id("KFF-300"), bucket_row_id(clients), cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        placed_bucket(cx, &app_view, "KFF-300") == Some(Some(clients))
+    });
+    assert_eq!(
+        placed_bucket(cx, &app_view, "KFF-300"),
+        Some(Some(clients)),
+        "the placement moved into Clients"
+    );
+
+    // The tree agrees with the database: the sequence is now a child of
+    // Clients.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded");
+        let root_id = model
+            .sequences()
+            .find(|sequence| sequence.identifier == "KFF-300")
+            .expect("the sequence is still placed")
+            .root_id
+            .clone();
+        assert_eq!(
+            model.parent_of(&RowId::Sequence(root_id)),
+            Some(Some(clients))
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn dragging_a_bucket_into_its_own_child_is_refused(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let primagaz = bucket_id(cx, &app_view, "Primagaz");
+    assert_eq!(stored_parent(cx, &app_view, clients), None);
+
+    // Mid-drag there is no target: dropping there would make Clients a child of
+    // its own descendant (spec 08: "no highlight, no-op").
+    cx.update_window(handle, |_, window, cx| {
+        let from = window.find(bucket_row_id(clients)).bounds().center();
+        let to = window.find(bucket_row_id(primagaz)).bounds().center();
+        window.pointer_down(from, MouseButton::Left, cx);
+        for step in 1..=8 {
+            let fraction = step as f32 / 8.;
+            window.pointer_move(
+                point(
+                    from.x + (to.x - from.x) * fraction,
+                    from.y + (to.y - from.y) * fraction,
+                ),
+                Some(MouseButton::Left),
+                cx,
+            );
+        }
+        assert_eq!(
+            app_view.read(cx).buckets_view().read(cx).drop_target(),
+            None,
+            "a cycle is not a drop target"
+        );
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .expect("window update");
+
+    cx.run_until_parked();
+    assert_eq!(
+        stored_parent(cx, &app_view, clients),
+        None,
+        "Clients stayed at the root"
+    );
+    assert_eq!(
+        stored_parent(cx, &app_view, primagaz),
+        Some(clients),
+        "Primagaz stayed inside it"
+    );
+
+    // The same drag onto a sibling bucket is allowed, which shows the refusal is
+    // about the cycle and not about dragging buckets at all.
+    let internal = bucket_id(cx, &app_view, "Internal");
+    cx.update_window(handle, |_, window, cx| {
+        window.drag_to(bucket_row_id(primagaz), bucket_row_id(internal), cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| {
+        stored_parent(cx, &app_view, primagaz) == Some(internal)
+    });
+}
+
+#[gpui_kit::test]
+async fn the_toolbar_creates_a_bucket_inside_the_selection(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+
+    // Selecting a bucket fills the inspector with its name and weight.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+        assert_eq!(window.find(BUCKET_NAME_ID).value(), Some("Clients"));
+        assert_eq!(window.find(BUCKET_WEIGHT_ID).value(), Some("20"));
+    })
+    .expect("window update");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(NEW_BUCKET_ID, cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        selected_bucket(cx, &app_view).is_some_and(|created| {
+            created != clients
+                && cx.update(|cx| {
+                    app_view
+                        .read(cx)
+                        .buckets_view()
+                        .read(cx)
+                        .model()
+                        .expect("the rows are loaded")
+                        .bucket(created)
+                        .is_some()
+                })
+        })
+    });
+    let created = selected_bucket(cx, &app_view).expect("the new bucket is selected");
+
+    assert_eq!(
+        stored_parent(cx, &app_view, created),
+        Some(clients),
+        "New bucket was created inside the selected bucket"
+    );
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find(BUCKET_NAME_ID).value(),
+            Some("New bucket"),
+            "its name is in the field, ready to be edited (spec 08)"
+        );
+        assert!(
+            window.try_find(bucket_row_id(created)).is_some(),
+            "its row is in the tree"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn the_weight_field_clamps_to_the_spec_range(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+        window.click(BUCKET_WEIGHT_ID, cx);
+        window.press("ctrl-a", cx);
+        window.input("42", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| stored_weight(cx, &app_view, clients) == 42);
+
+    // Over the maximum: the weight is clamped, in the field and in the
+    // database (spec 08 §Work buckets: "clamps to [0, 1000]").
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("9999", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| stored_weight(cx, &app_view, clients) == 1000);
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find(BUCKET_WEIGHT_ID).value(),
+            Some("1000"),
+            "the field shows the clamped weight"
+        );
+    })
+    .expect("window update");
+
+    // Zero is allowed: it kills the bucket.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("0", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| stored_weight(cx, &app_view, clients) == 0);
+
+    // A weight is a whole number: the dot never reaches the database.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("7", cx);
+        window.input(".", cx);
+        window.input("5", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| stored_weight(cx, &app_view, clients) == 75);
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find(BUCKET_WEIGHT_ID).value(),
+            Some("75"),
+            "the dot is not part of a weight"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn deleting_a_bucket_moves_its_children_to_its_parent(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let primagaz = bucket_id(cx, &app_view, "Primagaz");
+    let food_at_home = bucket_id(cx, &app_view, "Food@Home");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+    })
+    .expect("window update");
+
+    // The inspector's Delete asks first (spec 08 §Work buckets).
+    cx.update_window(handle, |_, window, cx| {
+        window.click(BUCKET_DELETE_ID, cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("dialog").is_some(),
+            "the confirmation dialog is open"
+        );
+    })
+    .expect("window update");
+
+    // Confirming deletes the bucket; its children go to the root.
+    cx.update_window(handle, |_, window, cx| {
+        window.within("dialog").click("ok", cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        cx.update(|cx| {
+            app_view
+                .read(cx)
+                .buckets_view()
+                .read(cx)
+                .model()
+                .expect("the rows are loaded")
+                .bucket(clients)
+                .is_none()
+        })
+    });
+    assert_eq!(stored_parent(cx, &app_view, primagaz), None);
+    assert_eq!(stored_parent(cx, &app_view, food_at_home), None);
+}
+
+#[gpui_kit::test]
+async fn a_sequence_can_be_moved_back_to_triage(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    assert!(placed_bucket(cx, &app_view, "KFF-300").is_some());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(sequence_row_id("KFF-300"), cx);
+        window.click(SEQ_TO_TRIAGE_ID, cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| placed_bucket(cx, &app_view, "KFF-300").is_none());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(sequence_row_id("KFF-300")).is_none(),
+            "the row is gone with the placement"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn collapsing_a_bucket_hides_its_children_and_is_remembered(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+
+    cx.update_window(handle, |_, window, cx| {
+        assert!(
+            window.try_find(sequence_row_id("GAZ-100")).is_some(),
+            "the nested sequence is shown while Clients is expanded"
+        );
+        window.click(("bucket-toggle", clients as u32), cx);
+    })
+    .expect("window update");
+
+    cx.update_window(handle, |_, window, _| {
+        assert!(
+            window.try_find(bucket_row_id(clients)).is_some(),
+            "Clients itself stays"
+        );
+        assert!(
+            window.try_find(sequence_row_id("GAZ-100")).is_none(),
+            "its contents are hidden"
+        );
+        assert_eq!(
+            window.find(bucket_row_id(clients)).expanded(),
+            Some(false),
+            "and the row announces it"
+        );
+    })
+    .expect("window update");
+
+    // The state is written to `setting["ui.expanded_buckets"]` (spec 08).
+    wait_until(cx, |cx| {
+        let database = services(cx, &app_view).database().clone();
+        let receiver = services(cx, &app_view).spawn(async move {
+            Ok::<_, anyhow::Error>(
+                repo::settings::get::<Vec<i32>>(&database, "ui.expanded_buckets")
+                    .await?
+                    .is_some_and(|ids| !ids.contains(&clients)),
+            )
+        });
+        await_result(receiver)
+    });
+}
+
+#[gpui_kit::test]
+async fn the_tree_shows_buckets_sequences_and_their_state(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find(bucket_row_id(clients)).is_some(),
+            "the demo buckets are rows"
+        );
+        assert!(
+            window.try_find(sequence_row_id("GAZ-100")).is_some(),
+            "and so are the placed sequences"
+        );
+
+        // The rows carry their accessible names, so the tree is usable without
+        // reading pixels (spec 08 §Work buckets).
+        let bucket = window.find(bucket_row_id(clients));
+        assert_eq!(bucket.label(), Some("Clients"));
+        assert_eq!(bucket.role(), Some(gpui_kit::Role::TreeItem));
+        assert_eq!(bucket.expanded(), Some(true));
+
+        let sequence = window.find(sequence_row_id("GAZ-100"));
+        assert_eq!(
+            sequence.label(),
+            Some("GAZ-100 Primagaz : refonte de la facturation")
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn a_change_notification_reloads_the_rows(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+
+    // Something outside the tab writes a bucket, as a background job would
+    // (spec 08 §Shell: views reload on the `DataChanged` they subscribe to).
+    let database = services(cx, &app_view).database().clone();
+    let receiver = services(cx, &app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::create(&database, None, "Later", demo::now()).await?)
+    });
+    await_result(receiver);
+
+    let has_later = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            app_view
+                .read(cx)
+                .buckets_view()
+                .read(cx)
+                .model()
+                .expect("the rows are loaded")
+                .buckets()
+                .iter()
+                .any(|bucket| bucket.name == "Later")
+        })
+    };
+    assert!(
+        !has_later(cx),
+        "the tab has not reloaded on its own: nothing told it to"
+    );
+
+    cx.read(|cx| app_view.read(cx).services().notify(DataChanged::Buckets));
+    wait_until(cx, has_later);
+
+    let later = cx.update(|cx| {
+        app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded")
+            .buckets()
+            .iter()
+            .find(|bucket| bucket.name == "Later")
+            .expect("the new bucket is loaded")
+            .id
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(bucket_row_id(later)).is_some(),
+            "and the new bucket has its row"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn a_sequence_dropped_on_the_tree_background_moves_to_the_root(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let kerfufoo = bucket_id(cx, &app_view, "Kerfufoo");
+    assert_eq!(
+        placed_bucket(cx, &app_view, "KFF-300"),
+        Some(Some(kerfufoo)),
+        "Kerfufoo starts under Internal"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        let from = window.find(sequence_row_id("KFF-300")).bounds().center();
+        // The empty space below the last row is "the tree background" (spec 08).
+        let to = point(from.x, window.find(TREE_ID).bounds().bottom() - px(4.));
+        window.pointer_down(from, MouseButton::Left, cx);
+        for step in 1..=8 {
+            let fraction = step as f32 / 8.;
+            window.pointer_move(
+                point(
+                    from.x + (to.x - from.x) * fraction,
+                    from.y + (to.y - from.y) * fraction,
+                ),
+                Some(MouseButton::Left),
+                cx,
+            );
+        }
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        placed_bucket(cx, &app_view, "KFF-300") == Some(None)
+    });
+    assert_eq!(
+        placed_bucket(cx, &app_view, "KFF-300"),
+        Some(None),
+        "the sequence now lives in the root of the tree"
+    );
+}
+
+#[gpui_kit::test]
+async fn the_row_context_menu_lists_the_commands_and_renames(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click(bucket_row_id(clients), cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    // The menu holds the bucket commands of spec 08 §Work buckets.
+    let rename = cx
+        .update_window(handle, |_, window, _| {
+            let menu = window.within("popup-menu");
+            for label in ["New sub-bucket", "Rename", "Delete\u{2026}"] {
+                assert!(
+                    menu.try_find_by_label(label).is_some(),
+                    "the context menu offers {label:?}"
+                );
+            }
+            menu.find_by_label("Rename").bounds().center()
+        })
+        .expect("window update");
+
+    // Choosing Rename selects the bucket and puts its name in edit mode.
+    cx.update_window(handle, |_, window, cx| {
+        window.pointer_down(rename, MouseButton::Left, cx);
+        window.pointer_up(rename, MouseButton::Left, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(BUCKET_NAME_ID).value(), Some("Clients"));
+        assert_eq!(
+            window.find(BUCKET_NAME_ID).focused(),
+            Some(true),
+            "the name is ready to be typed over"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn dropping_on_a_rows_lower_quarter_reorders_the_siblings(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let primagaz = bucket_id(cx, &app_view, "Primagaz");
+    let food_at_home = bucket_id(cx, &app_view, "Food@Home");
+
+    // Drop KFF-300 on the lower quarter of Primagaz: it goes *after* it, and
+    // lands between Primagaz and Food@Home (spec 08 §Work buckets).
+    cx.update_window(handle, |_, window, cx| {
+        let from = window.find(sequence_row_id("KFF-300")).bounds().center();
+        let row = window.find(bucket_row_id(primagaz)).bounds();
+        let to = quarter_point(row, true);
+        window.pointer_down(from, MouseButton::Left, cx);
+        for step in 1..=8 {
+            let fraction = step as f32 / 8.;
+            window.pointer_move(
+                point(
+                    from.x + (to.x - from.x) * fraction,
+                    from.y + (to.y - from.y) * fraction,
+                ),
+                Some(MouseButton::Left),
+                cx,
+            );
+        }
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        placed_bucket(cx, &app_view, "KFF-300") == Some(Some(clients))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded");
+        let order: Vec<RowId> = model
+            .children_of(Some(clients))
+            .iter()
+            .map(|child| child.row.clone())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                RowId::Bucket(primagaz),
+                RowId::Sequence(demo::issue_id("KFF-300")),
+                RowId::Bucket(food_at_home),
+            ],
+            "the sequence sits between Primagaz and Food@Home"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn a_drop_that_needs_a_renumber_numbers_both_tables_together(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let primagaz = bucket_id(cx, &app_view, "Primagaz");
+    let food_at_home = bucket_id(cx, &app_view, "Food@Home");
+
+    // Squeeze the two children of Clients onto the same position: the next
+    // drop between them leaves no room to aim at, so the drop has to renumber
+    // the siblings (spec 01 §positions, `Error::NoSpaceBetween`).
+    let position = stored_position(cx, &app_view, primagaz);
+    let database = services(cx, &app_view).database().clone();
+    let receiver = services(cx, &app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(
+            repo::buckets::move_bucket_to(
+                &database,
+                food_at_home,
+                Some(clients),
+                position,
+                demo::now(),
+            )
+            .await?,
+        )
+    });
+    await_result(receiver);
+    cx.update(|cx| app_view.read(cx).services().notify(DataChanged::Buckets));
+    // The tab has to *show* the squeezed positions before the drop: a drop
+    // computes where it lands from the tree it loaded.
+    wait_until(cx, |cx| {
+        cx.update(|cx| {
+            app_view
+                .read(cx)
+                .buckets_view()
+                .read(cx)
+                .model()
+                .and_then(|model| model.bucket(food_at_home))
+                .map(|bucket| bucket.position)
+                == Some(position)
+        })
+    });
+
+    // Drop KFF-300 on the upper quarter of Food@Home: it lands between
+    // Primagaz and Food@Home.
+    cx.update_window(handle, |_, window, cx| {
+        let from = window.find(sequence_row_id("KFF-300")).bounds().center();
+        let to = quarter_point(window.find(bucket_row_id(food_at_home)).bounds(), false);
+        window.pointer_down(from, MouseButton::Left, cx);
+        for step in 1..=8 {
+            let fraction = step as f32 / 8.;
+            window.pointer_move(
+                point(
+                    from.x + (to.x - from.x) * fraction,
+                    from.y + (to.y - from.y) * fraction,
+                ),
+                Some(MouseButton::Left),
+                cx,
+            );
+        }
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        stored_placement_position(cx, &app_view, "KFF-300") == Some(2.0)
+    });
+
+    // The renumbering wrote one position space for both tables (spec 04
+    // §Inputs): were the buckets and the placements numbered apart, the
+    // sequence would share its position with a bucket and the order would
+    // change on the next load.
+    assert_eq!(placed_bucket(cx, &app_view, "KFF-300"), Some(Some(clients)));
+    assert_eq!(stored_position(cx, &app_view, primagaz), 1.0);
+    assert_eq!(stored_position(cx, &app_view, food_at_home), 3.0);
+
+    // And the tree the user saw is the order the database now holds.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded");
+        let order: Vec<RowId> = model
+            .children_of(Some(clients))
+            .iter()
+            .map(|child| child.row.clone())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                RowId::Bucket(primagaz),
+                RowId::Sequence(demo::issue_id("KFF-300")),
+                RowId::Bucket(food_at_home),
+            ]
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn renaming_a_bucket_writes_the_new_name(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+        window.click(BUCKET_NAME_ID, cx);
+        window.press("ctrl-a", cx);
+        window.input("Customers", cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        cx.update(|cx| {
+            app_view
+                .read(cx)
+                .buckets_view()
+                .read(cx)
+                .model()
+                .expect("the rows are loaded")
+                .bucket(clients)
+                .is_some_and(|bucket| bucket.name == "Customers")
+        })
+    });
+
+    let database = services(cx, &app_view).database().clone();
+    let receiver = services(cx, &app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, clients).await?.name)
+    });
+    assert_eq!(await_result(receiver), "Customers");
+}
+
+#[gpui_kit::test]
+async fn a_load_that_fails_says_so_and_can_be_retried(cx: &mut TestAppContext) {
+    // A database without a Linear user cannot describe "mine": the tab says so
+    // instead of showing an empty tree (spec 08 §Work buckets, "No fake UI").
+    let runtime = runtime::start().expect("a tokio runtime");
+    let database = runtime.block_on(autosched_db::testing::memory_db());
+    let (handle, app_view) = {
+        let services = autosched_app::services::Services::new(
+            runtime.clone(),
+            database.clone(),
+            std::sync::Arc::new(autosched_core::clock::FixedClock::new(demo::now())),
+            std::sync::Arc::new(autosched_db::Config::default()),
+        );
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        cx.update(autosched_app::app_view::bind_keys);
+        cx.update(|cx| {
+            gpui_kit::open_window(autosched_app::window::options(), cx, |window, cx| {
+                cx.new(|cx| AppView::new(services, window, cx))
+            })
+        })
+        .expect("open the shell window")
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        app_view.update(cx, |view, cx| view.select_tab(MainTab::Buckets, cx));
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    // The failure is reported in the tab, with a way to try again.
+    wait_until(cx, |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(RETRY_ID).is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    // Connect Linear (as Settings would), then ask the tab to try again.
+    runtime.block_on(async {
+        repo::settings::set(
+            &database,
+            autosched_linear::VIEWER_KEY,
+            &serde_json::json!({ "id": demo::USER, "name": "me" }),
+        )
+        .await
+        .expect("viewer");
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(RETRY_ID, cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        cx.update(|cx| app_view.read(cx).buckets_view().read(cx).is_loaded())
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(bucket_row_id(0)).is_some(),
+            "the tree is there, with its root row"
+        );
+    })
+    .expect("window update");
+}

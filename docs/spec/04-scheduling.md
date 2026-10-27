@@ -26,6 +26,12 @@ pub struct WorkSchedule { pub tz: chrono_tz::Tz, pub days: Vec<Weekday>, pub sta
 The root of the tree is an implicit `Bucket { weight: 1 }` containing
 top-level buckets and root-level sequences, ordered by `position`.
 
+**`position` is the user's queue order.** The children of a bucket (child
+buckets and placed sequences together, one shared position space) are kept in
+the order the user wants to do them, set by dragging in the Work buckets tab
+(08). It is independent of Linear priority: priority only decides where a
+newly placed sequence is inserted (see §Placement order).
+
 ## Work hours
 
 `available_focus_hours(now, deadline_date, &WorkSchedule) -> f64`
@@ -92,11 +98,25 @@ Classic SRR per level (Adiseshu, Parulkar & Varghese 1996), nested:
   recursion (the parent loop adds `packet_hours` to the child it visited).
 - Stop when `max_suggestions` packets were emitted (default 25) or simulated
   hours ≥ `horizon_hours` (default 40) or nothing is active.
-- Visit order: at the **start of each round**, a bucket orders its active
-  children by descending current weight (ties: `position`, then id) and
-  visits them in that order. So the first suggestion is the most deserving
-  child, not merely the first in position (a nearly infeasible hard deadline
-  is rank 1). Within a round, each child is visited once.
+- Visit order: every round visits a bucket's active children **in queue
+  order (`position`)**, each once. Weights do not reorder the visit; they set
+  how much each child gets per round (its quantum) and, through the initial
+  surplus, whether an over-served child is skipped this round. Done sequences
+  (no heads left) leave the rotation, so the queue simply moves up.
+
+## Placement order
+
+When a sequence is placed into a bucket — assigned from triage, or dropped on
+a bucket row (not between rows) — it is inserted **by priority** among that
+bucket's sequences: just before the first sibling sequence whose priority
+(`SchedSequence::priority`, Urgent > High > Medium > Low > None) is strictly
+lower than its own; after all of them if there is none. Child buckets are
+ignored for the comparison. So an Urgent ticket lands near the top of the
+queue, a no-priority ticket at the bottom, and equal priorities keep arrival
+order. Pure function in core:
+`insertion_position(siblings: &[(position, Option<priority>)], priority) -> f64`
+(sequences only, `None` for buckets), using the db crate's `position::between`
+convention. Dropping between two rows uses that exact spot instead.
 
 ## Output
 
@@ -150,8 +170,13 @@ the time the list is on screen.
 - Two equal sequences at root ⇒ alternate.
 - Bucket weight 30 vs sibling bucket weight 10 ⇒ ≈3:1 hours over a long horizon (±10%).
 - Weight 0 bucket never appears.
-- Hard deadline that is nearly infeasible dominates under all presets except it
-  still respects that killed buckets are excluded.
+- Queue order: two equal sequences in a bucket, the one at the lower
+  `position` is suggested first; swapping their positions swaps the order;
+  Linear priority alone does not change the visit order.
+- A nearly infeasible hard deadline gets the largest share of the first
+  rounds' hours under all presets (but killed buckets stay excluded).
+- `insertion_position`: Urgent into [High, Medium] → first; Medium into
+  [Urgent, Medium, Low] → after the existing Medium; None → last; empty → append.
 - Overlooked sequence (served 0) goes before an over-served equal sibling.
 - Sequence advances to its next head after its head's remaining is consumed.
 - Determinism: same input twice ⇒ identical output.

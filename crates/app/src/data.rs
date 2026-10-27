@@ -21,7 +21,7 @@ use autosched_core::schedule::{
 };
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
-use autosched_core::worklog::{Attribution, WorkInterval, worked_hours};
+use autosched_core::worklog::{Attribution, WorkInterval, worked_hours, worked_hours_between};
 use autosched_db::row::{BucketRow, PlacementRow};
 use autosched_db::{Config, repo};
 use chrono::{DateTime, Duration, NaiveTime, Utc, Weekday};
@@ -206,33 +206,14 @@ pub async fn worked(db: &DatabaseConnection) -> Result<HashMap<String, f64>> {
 /// it from the injected [`Clock`](autosched_core::clock::Clock).
 pub async fn load_sched_tree(
     db: &DatabaseConnection,
-    graph: &IssueGraph,
+    config: &Config,
     params: &StrategyParams,
     now: DateTime<Utc>,
 ) -> Result<SchedNode> {
-    let buckets = repo::buckets::list(db).await?;
-    let placements = repo::placements::list(db).await?;
-    let intervals = repo::worklog::intervals(db).await?;
-
-    let assembly = Assembly {
-        graph,
-        params,
-        now,
-        estimates: estimates(db).await?,
-        worked: worked_hours(&intervals, Attribution::Full),
-        intervals,
-        buckets: &buckets,
-        placements: &placements,
-        children: children_by_parent(&buckets, &placements),
-    };
-
-    Ok(SchedNode::Bucket {
-        id: ROOT_BUCKET_ID,
-        name: String::new(),
-        weight: ROOT_BUCKET_WEIGHT,
-        children: assembly.build(None)?,
-    })
+    BucketData::load(db, config, now).await?.sched_tree(params)
 }
+
+// ----- the Scheduling tab -------------------------------------------------
 
 /// How long after a work interval ended the Scheduling tab still counts it as
 /// the current work (spec 08, "Working now" banner).
@@ -292,33 +273,30 @@ pub enum Unschedulable {
 /// Load the Scheduling tab: the suggestion list for `params`, plus what the
 /// view shows around it.
 ///
-/// `now` is the instant the history decay and the work-hours computation are
-/// measured from; the caller reads it from the injected
-/// [`Clock`](autosched_core::clock::Clock).
+/// The rows come from the same [`BucketData`] the Work buckets tab renders, so
+/// the two tabs always agree about the tree; `now` is the instant the history
+/// decay and the work-hours computation are measured from, read by the caller
+/// from the injected [`Clock`](autosched_core::clock::Clock).
 pub async fn scheduling(
     db: &DatabaseConnection,
     config: &Config,
     params: &StrategyParams,
     now: DateTime<Utc>,
 ) -> Result<Scheduling> {
-    let graph = load_issue_graph(db, config).await?;
-    let tree = load_sched_tree(db, &graph, params, now).await?;
-
-    let work_schedule = work_schedule(config)?;
-    let focus = ScheduleFocusHours::new(now, &work_schedule);
-    let suggestions = schedule(&tree, params, &focus);
+    let data = BucketData::load(db, config, now).await?;
+    let focus = ScheduleFocusHours::new(now, &data.schedule);
+    let suggestions = schedule(&data.sched_tree(params)?, params, &focus);
 
     let unschedulable = if suggestions.is_empty() {
-        Some(unschedulable_reason(db, &graph).await?)
+        Some(unschedulable_reason(&data)?)
     } else {
         None
     };
-    let intervals = repo::worklog::intervals(db).await?;
 
     Ok(Scheduling {
         suggestions,
         urls: issue_urls(db).await?,
-        working_now: working_now(&intervals, &graph, now),
+        working_now: working_now(&data.intervals, &data.graph, now),
         unschedulable,
     })
 }
@@ -328,21 +306,16 @@ pub async fn scheduling(
 /// Every placement is either idle (no actionable leaf, spec 03) or below a
 /// killed bucket; a placement the scheduler would have suggested is a bug in
 /// the caller (it only asks when the tree came out empty) and is an error.
-async fn unschedulable_reason(
-    db: &DatabaseConnection,
-    graph: &IssueGraph,
-) -> Result<Unschedulable> {
-    let buckets = repo::buckets::list(db).await?;
-    let placements = repo::placements::list(db).await?;
-    if placements.is_empty() {
+fn unschedulable_reason(data: &BucketData) -> Result<Unschedulable> {
+    if data.placements.is_empty() {
         return Ok(Unschedulable::NothingPlaced);
     }
 
     let (mut idle, mut killed) = (0usize, 0usize);
-    for placement in &placements {
-        if is_killed(&buckets, placement.bucket_id)? {
+    for placement in &data.placements {
+        if is_killed(&data.buckets, placement.bucket_id)? {
             killed += 1;
-        } else if has_actionable_head(graph, &placement.issue_id) {
+        } else if has_actionable_head(&data.graph, &placement.issue_id) {
             bail!(
                 "the scheduling tree is empty but {} is schedulable",
                 placement.issue_id
@@ -352,9 +325,9 @@ async fn unschedulable_reason(
         }
     }
 
-    Ok(if killed == placements.len() {
+    Ok(if killed == data.placements.len() {
         Unschedulable::AllKilled
-    } else if idle == placements.len() {
+    } else if idle == data.placements.len() {
         Unschedulable::AllIdle
     } else {
         Unschedulable::IdleAndKilled { idle, killed }
@@ -421,58 +394,148 @@ fn working_now(
         })
 }
 
-/// One child of a bucket: an index into the bucket or the placement list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Child {
-    /// A sub-bucket.
-    Bucket(usize),
-    /// A sequence placed in the bucket.
-    Sequence(usize),
+/// One child of a bucket: the row and its `position` among its siblings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BucketChild {
+    /// The child itself.
+    pub row: RowId,
+    /// `bucket.position` / `placement.position` (spec 01).
+    pub position: f64,
+}
+
+/// Identification of one row of the bucket tree, as the Work buckets tab
+/// (`docs/spec/08-ui.md`) and the tree order of `docs/spec/04` §Inputs name it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowId {
+    /// The implicit root bucket: weight 1, no name, not deletable (spec 00).
+    Root,
+    /// A bucket, by id.
+    Bucket(i32),
+    /// A placed work sequence, by the root issue id of the sequence (spec 03).
+    Sequence(String),
 }
 
 /// The children of every bucket (and of the implicit root), in position order.
 ///
 /// Buckets and placements have independent position spaces (they are two
-/// tables), so ties are broken by kind — buckets first — and, within a kind, by
-/// the row's rank in its own table, which is ordered by position then id
-/// (`docs/spec/04` §Inputs: "ties: `position`, then id"). The input order is
-/// stable in the two tables' own ordering, so the tree is deterministic.
-fn children_by_parent(
+/// tables), so ties are broken by kind — buckets first — and then by id
+/// (`docs/spec/04` §Inputs: "ties: `position`, then id"). The result is
+/// deterministic whatever the order of the two input slices.
+pub fn children_by_parent(
     buckets: &[BucketRow],
     placements: &[PlacementRow],
-) -> HashMap<Option<i32>, Vec<Child>> {
-    let mut children: HashMap<Option<i32>, Vec<Child>> = HashMap::new();
-    for (index, bucket) in buckets.iter().enumerate() {
+) -> HashMap<Option<i32>, Vec<BucketChild>> {
+    let mut children: HashMap<Option<i32>, Vec<BucketChild>> = HashMap::new();
+    for bucket in buckets {
         children
             .entry(bucket.parent_id)
             .or_default()
-            .push(Child::Bucket(index));
+            .push(BucketChild {
+                row: RowId::Bucket(bucket.id),
+                position: bucket.position,
+            });
     }
-    for (index, placement) in placements.iter().enumerate() {
+    for placement in placements {
         children
             .entry(placement.bucket_id)
             .or_default()
-            .push(Child::Sequence(index));
+            .push(BucketChild {
+                row: RowId::Sequence(placement.issue_id.clone()),
+                position: placement.position,
+            });
     }
     for siblings in children.values_mut() {
         siblings.sort_by(|left, right| {
-            let left = sort_key(buckets, placements, *left);
-            let right = sort_key(buckets, placements, *right);
-            left.0
-                .total_cmp(&right.0)
-                .then_with(|| left.1.cmp(&right.1))
-                .then_with(|| left.2.cmp(&right.2))
+            left.position
+                .total_cmp(&right.position)
+                .then_with(|| row_key(&left.row).cmp(&row_key(&right.row)))
         });
     }
     children
 }
 
-/// `(position, kind, rank-within-kind)` of a child, the sort key of its
-/// sibling list.
-fn sort_key(buckets: &[BucketRow], placements: &[PlacementRow], child: Child) -> (f64, u8, usize) {
-    match child {
-        Child::Bucket(index) => (buckets[index].position, 0, index),
-        Child::Sequence(index) => (placements[index].position, 1, index),
+/// Tie-break key of two siblings sharing a position: buckets before sequences,
+/// then by bucket id / root issue id.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RowKey<'a> {
+    Bucket(i32),
+    Sequence(&'a str),
+}
+
+fn row_key(row: &RowId) -> RowKey<'_> {
+    match row {
+        RowId::Bucket(id) => RowKey::Bucket(*id),
+        RowId::Sequence(root_id) => RowKey::Sequence(root_id),
+        // The implicit root is never a child of a bucket.
+        RowId::Root => RowKey::Bucket(ROOT_BUCKET_ID as i32),
+    }
+}
+
+/// The rows of the bucket tree plus the issue graph and the work history every
+/// row, both inspectors and the scheduling tree read.
+///
+/// The Work buckets tab (`docs/spec/08-ui.md` §Work buckets) renders it and the
+/// Scheduling tab builds its tree from the same value, so the two tabs can
+/// never disagree about the buckets, the placements or the history.
+pub struct BucketData {
+    /// Every bucket, ordered by position then id.
+    pub buckets: Vec<BucketRow>,
+    /// Every placement, ordered by bucket then position.
+    pub placements: Vec<PlacementRow>,
+    /// The cached issues of the configured user (spec 03).
+    pub graph: IssueGraph,
+    /// Estimated hours per issue id (spec 06).
+    pub estimates: HashMap<String, f64>,
+    /// The derived work intervals (spec 05): the scheduling history, the
+    /// "Working now" banner and both worked-hour maps come from this one list.
+    pub intervals: Vec<WorkInterval>,
+    /// Worked hours per ticket identifier, all time (spec 05).
+    pub worked: HashMap<String, f64>,
+    /// Worked hours per ticket identifier inside [`WORKED_WINDOW_DAYS`] (spec 08).
+    pub worked_recent: HashMap<String, f64>,
+    /// The working week of the configuration (spec 04 §Work hours).
+    pub schedule: WorkSchedule,
+    /// The instant the data was loaded at.
+    pub now: DateTime<Utc>,
+}
+
+/// How far back the Work buckets inspector counts worked hours
+/// (spec 08 §Work buckets: "worked hours (last 14 days)").
+pub const WORKED_WINDOW_DAYS: i64 = 14;
+
+impl BucketData {
+    /// Load everything the Work buckets tab shows.
+    ///
+    /// A configuration whose working week cannot be built is an error, not an
+    /// empty tab: the deadline urgency of the inspector needs it.
+    pub async fn load(
+        db: &DatabaseConnection,
+        config: &Config,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        let intervals = repo::worklog::intervals(db).await?;
+        let from = now - Duration::days(WORKED_WINDOW_DAYS);
+        Ok(Self {
+            buckets: repo::buckets::list(db).await?,
+            placements: repo::placements::list(db).await?,
+            graph: load_issue_graph(db, config).await?,
+            estimates: estimates(db).await?,
+            worked: worked_hours(&intervals, Attribution::Full),
+            worked_recent: worked_hours_between(&intervals, from, now),
+            intervals,
+            schedule: work_schedule(config)?,
+            now,
+        })
+    }
+
+    /// The scheduling tree of `docs/spec/04` §Inputs for `params`.
+    pub fn sched_tree(&self, params: &StrategyParams) -> Result<SchedNode> {
+        Ok(SchedNode::Bucket {
+            id: ROOT_BUCKET_ID,
+            name: String::new(),
+            weight: ROOT_BUCKET_WEIGHT,
+            children: Assembly::of(self, params).build(None)?,
+        })
     }
 }
 
@@ -481,12 +544,31 @@ struct Assembly<'a> {
     graph: &'a IssueGraph,
     params: &'a StrategyParams,
     now: DateTime<Utc>,
-    estimates: HashMap<String, f64>,
-    worked: HashMap<String, f64>,
-    intervals: Vec<WorkInterval>,
-    buckets: &'a [BucketRow],
-    placements: &'a [PlacementRow],
-    children: HashMap<Option<i32>, Vec<Child>>,
+    estimates: &'a HashMap<String, f64>,
+    worked: &'a HashMap<String, f64>,
+    intervals: &'a [WorkInterval],
+    buckets: HashMap<i32, &'a BucketRow>,
+    children: HashMap<Option<i32>, Vec<BucketChild>>,
+}
+
+impl<'a> Assembly<'a> {
+    /// The assembly of `data`'s tree, with its sibling order resolved once.
+    fn of(data: &'a BucketData, params: &'a StrategyParams) -> Self {
+        Self {
+            graph: &data.graph,
+            params,
+            now: data.now,
+            estimates: &data.estimates,
+            worked: &data.worked,
+            intervals: &data.intervals,
+            buckets: data
+                .buckets
+                .iter()
+                .map(|bucket| (bucket.id, bucket))
+                .collect(),
+            children: children_by_parent(&data.buckets, &data.placements),
+        }
+    }
 }
 
 impl Assembly<'_> {
@@ -498,9 +580,13 @@ impl Assembly<'_> {
 
         let mut nodes = Vec::with_capacity(children.len());
         for child in children {
-            match *child {
-                Child::Bucket(index) => {
-                    let bucket = &self.buckets[index];
+            match &child.row {
+                RowId::Bucket(id) => {
+                    let bucket = self.buckets.get(id).with_context(|| {
+                        format!(
+                            "bucket {id} is a child of {parent:?} but is not in the bucket list"
+                        )
+                    })?;
                     let weight = u32::try_from(bucket.weight).with_context(|| {
                         format!("bucket {} has weight {}", bucket.id, bucket.weight)
                     })?;
@@ -511,12 +597,12 @@ impl Assembly<'_> {
                         children: self.build(Some(bucket.id))?,
                     });
                 }
-                Child::Sequence(index) => {
-                    let placement = &self.placements[index];
-                    if let Some(node) = self.sequence(&placement.issue_id) {
+                RowId::Sequence(root_id) => {
+                    if let Some(node) = self.sequence(root_id) {
                         nodes.push(node);
                     }
                 }
+                RowId::Root => bail!("the implicit root is never a child of a bucket"),
             }
         }
         Ok(nodes)
@@ -552,8 +638,8 @@ impl Assembly<'_> {
             remaining_hours: sequence::remaining_hours(
                 self.graph,
                 &seq,
-                &self.estimates,
-                &self.worked,
+                self.estimates,
+                self.worked,
             ),
             served_hours_decayed: self.served_hours(&seq),
         }))
@@ -575,8 +661,8 @@ impl Assembly<'_> {
                     title: node.title.clone(),
                     remaining_hours: sequence::leaf_remaining_hours(
                         node,
-                        &self.estimates,
-                        &self.worked,
+                        self.estimates,
+                        self.worked,
                     ),
                 }
             })
@@ -689,10 +775,17 @@ mod tests {
         .unwrap_or_else(|| panic!("sequence {root} is in the tree"))
     }
 
+    /// Everything the Work buckets tab and the scheduling tree read.
+    async fn bucket_data(db: &DatabaseConnection) -> BucketData {
+        BucketData::load(db, &fresh_config(), demo::now())
+            .await
+            .expect("the rows")
+    }
+
     async fn demo_tree(params: &StrategyParams) -> (DatabaseConnection, IssueGraph, SchedNode) {
         let db = demo_db().await;
         let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
-        let tree = load_sched_tree(&db, &graph, params, demo::now())
+        let tree = load_sched_tree(&db, &fresh_config(), params, demo::now())
             .await
             .expect("tree");
         (db, graph, tree)
@@ -942,8 +1035,7 @@ mod tests {
         repo::placements::append(&db, "some-issue-that-is-not-cached", None, demo::now())
             .await
             .expect("place");
-        let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
-        let with_stray = load_sched_tree(&db, &graph, &params, demo::now())
+        let with_stray = load_sched_tree(&db, &fresh_config(), &params, demo::now())
             .await
             .expect("tree");
 
@@ -1010,7 +1102,6 @@ mod tests {
     async fn nothing_placed_is_the_reason_of_an_empty_schedule() {
         let db = autosched_db::testing::memory_db().await;
         demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
-        let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
 
         for placement in repo::placements::list(&db).await.expect("placements") {
             repo::placements::remove(&db, &placement.issue_id)
@@ -1019,7 +1110,7 @@ mod tests {
         }
 
         assert_eq!(
-            unschedulable_reason(&db, &graph).await.expect("a reason"),
+            unschedulable_reason(&bucket_data(&db).await).expect("a reason"),
             Unschedulable::NothingPlaced
         );
         let params = StrategyParams::default();
@@ -1034,7 +1125,6 @@ mod tests {
     async fn a_killed_bucket_is_the_reason_of_an_empty_schedule() {
         let db = autosched_db::testing::memory_db().await;
         demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
-        let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
 
         // Move every placement into the killed `Someday` bucket.
         let someday = repo::buckets::list(&db)
@@ -1051,7 +1141,7 @@ mod tests {
         }
 
         assert_eq!(
-            unschedulable_reason(&db, &graph).await.expect("a reason"),
+            unschedulable_reason(&bucket_data(&db).await).expect("a reason"),
             Unschedulable::AllKilled
         );
     }
@@ -1060,7 +1150,6 @@ mod tests {
     async fn an_idle_placement_is_the_reason_of_an_empty_schedule() {
         let db = autosched_db::testing::memory_db().await;
         demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
-        let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
 
         // The only placement left is a finished ticket: its sequence has no
         // actionable leaf and is idle (spec 03).
@@ -1078,7 +1167,7 @@ mod tests {
             .expect("place");
 
         assert_eq!(
-            unschedulable_reason(&db, &graph).await.expect("a reason"),
+            unschedulable_reason(&bucket_data(&db).await).expect("a reason"),
             Unschedulable::AllIdle
         );
     }

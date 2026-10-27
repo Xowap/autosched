@@ -23,6 +23,7 @@ use gpui_kit::{
     Subscription, Window, base::TestSupportExt as _, div,
 };
 
+use crate::data::RowId;
 use crate::services::Services;
 use crate::views::schedule::ScheduleEvent;
 use crate::views::{BucketsView, ScheduleView, TriageView};
@@ -118,13 +119,6 @@ pub struct AppView {
     triage_view: Entity<TriageView>,
     buckets_view: Entity<BucketsView>,
     schedule_view: Entity<ScheduleView>,
-    /// The sequence the Scheduling tab asked the Work buckets tab to reveal.
-    ///
-    /// Spec 08: "Show in buckets" switches tab *and* selects the sequence. The
-    /// shell is the only owner both tabs share, so the request lands here;
-    /// [`AppView::pending_bucket_sequence`] is what the buckets view reads once
-    /// it grows its own selection API (T13).
-    pending_bucket_sequence: Option<String>,
     /// Keeps the shell's subscriptions alive for as long as it lives: the
     /// Triage tab's count is drawn in the tab bar (spec 08 §Shell), and the
     /// Scheduling tab asks the shell to reveal a sequence in the bucket tree.
@@ -138,18 +132,21 @@ impl AppView {
     /// move focus inside themselves when they need it.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let triage_view = cx.new(|cx| TriageView::new(services.clone(), window, cx));
-        let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), cx));
+        // Both tab views build component states of their own, so they need the
+        // window the shell is opening in.
+        let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), window, cx));
         let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), window, cx));
 
         let subscriptions = vec![
             // The Triage tab's count is drawn in the tab bar (spec 08 §Shell),
             // so the shell re-renders when the tab view changes what it shows.
             cx.observe(&triage_view, |_, _, cx| cx.notify()),
-            cx.subscribe(
+            cx.subscribe_in(
                 &schedule_view,
-                |this, _, event: &ScheduleEvent, cx| match event {
+                window,
+                |this, _, event: &ScheduleEvent, window, cx| match event {
                     ScheduleEvent::ShowInBuckets { sequence_root_id } => {
-                        this.show_sequence_in_buckets(sequence_root_id, cx);
+                        this.show_sequence_in_buckets(sequence_root_id, window, cx);
                     }
                 },
             ),
@@ -165,29 +162,36 @@ impl AppView {
             triage_view,
             buckets_view,
             schedule_view,
-            pending_bucket_sequence: None,
             _subscriptions: subscriptions,
         }
     }
 
-    /// The sequence the Scheduling tab asked the Work buckets tab to reveal.
-    pub fn pending_bucket_sequence(&self) -> Option<&str> {
-        self.pending_bucket_sequence.as_deref()
-    }
-
-    /// Show the Work buckets tab and ask it to reveal `sequence_root_id`
+    /// Show the Work buckets tab and select `sequence_root_id` in its tree
     /// (spec 08, the explanation panel's "Show in buckets").
     ///
-    /// The buckets view grows its own selection API in T13; until then the
-    /// request is kept on the shell, which is the only owner both tabs share.
-    fn show_sequence_in_buckets(&mut self, sequence_root_id: &str, cx: &mut Context<Self>) {
-        self.pending_bucket_sequence = Some(sequence_root_id.to_owned());
+    /// The two tabs are separate views that never talk to each other; the shell
+    /// owns both, so it is the one that can answer the request.
+    fn show_sequence_in_buckets(
+        &mut self,
+        sequence_root_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = RowId::Sequence(sequence_root_id.to_owned());
+        self.buckets_view
+            .update(cx, |view, cx| view.select(Some(selection), window, cx));
         self.select_tab(MainTab::Buckets, cx);
     }
 
     /// The services this shell and its views run on.
     pub fn services(&self) -> &Services {
         &self.services
+    }
+
+    /// The Work buckets tab. The screenshot driver reaches into it to set a
+    /// scenario up; the tab itself does not.
+    pub fn buckets_view(&self) -> &Entity<BucketsView> {
+        &self.buckets_view
     }
 
     /// The tab currently shown.

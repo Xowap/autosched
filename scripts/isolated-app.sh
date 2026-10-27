@@ -23,7 +23,7 @@ load() {
   [[ -f "$STATE_DIR/env" ]] || { echo "not started (run: $0 start)" >&2; exit 1; }
   # shellcheck disable=SC1091
   source "$STATE_DIR/env"
-  export DISPLAY DBUS_SESSION_BUS_ADDRESS
+  export DISPLAY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
 }
 
 window_id() {
@@ -45,13 +45,21 @@ case "${1:-}" in
     Xvfb "$disp" -screen 0 1440x900x24 -nolisten tcp >"$STATE_DIR/xvfb.log" 2>&1 &
     echo $! > "$STATE_DIR/xvfb.pid"
     for _ in $(seq 1 50); do [[ -e "/tmp/.X11-unix/X${disp#:}" ]] && break; sleep 0.1; done
-    # A private session bus: AT-SPI and portals of the user's desktop are not shared.
-    eval "$(dbus-launch --sh-syntax)"
-    echo "$DBUS_SESSION_BUS_PID" > "$STATE_DIR/dbus.pid"
-    printf 'DISPLAY=%q\nDBUS_SESSION_BUS_ADDRESS=%q\n' "$disp" "$DBUS_SESSION_BUS_ADDRESS" > "$STATE_DIR/env"
-    load
-    env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 "$(dirname "$0")/limited.sh" "$BIN" "${args[@]}" >"$STATE_DIR/app.log" 2>&1 &
+    # Private runtime dir + private session bus: nothing (AT-SPI sockets,
+    # portals, keyring, Wayland) of the user's session is shared or touched.
+    runtime="$STATE_DIR/runtime"; mkdir -p "$runtime"; chmod 700 "$runtime"
+    priv="$(env -i PATH="$PATH" HOME="$HOME" XDG_RUNTIME_DIR="$runtime" DISPLAY="$disp" dbus-launch --sh-syntax)"
+    bus_addr="$(sed -n "s/^DBUS_SESSION_BUS_ADDRESS='\(.*\)';$/\1/p" <<<"$priv")"
+    bus_pid="$(sed -n "s/^DBUS_SESSION_BUS_PID=\([0-9]*\);$/\1/p" <<<"$priv")"
+    echo "$bus_pid" > "$STATE_DIR/dbus.pid"
+    printf 'DISPLAY=%q\nDBUS_SESSION_BUS_ADDRESS=%q\nXDG_RUNTIME_DIR=%q\n' "$disp" "$bus_addr" "$runtime" > "$STATE_DIR/env"
+    # limited.sh needs the user's own systemd bus to create the capped scope;
+    # the private environment is applied to the app only, inside the scope.
+    "$(dirname "$0")/limited.sh" env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SESSION_MANAGER \
+      XDG_SESSION_TYPE=x11 DISPLAY="$disp" XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
+      "$BIN" "${args[@]}" >"$STATE_DIR/app.log" 2>&1 &
     echo $! > "$STATE_DIR/app.pid"
+    load
     wid="$(window_id)"
     xdotool windowmove "$wid" 0 0 windowsize "$wid" 1280 800 >/dev/null 2>&1 || true
     sleep 1
@@ -82,10 +90,17 @@ case "${1:-}" in
     load; echo "export DISPLAY=$DISPLAY DBUS_SESSION_BUS_ADDRESS='$DBUS_SESSION_BUS_ADDRESS'"
     ;;
   stop)
+    # Kill only the processes this script started (recorded PIDs), plus anything
+    # still attached to our private bus/runtime dir — never by name.
     for f in app xvfb dbus; do
       [[ -f "$STATE_DIR/$f.pid" ]] && kill "$(cat "$STATE_DIR/$f.pid")" 2>/dev/null || true
       rm -f "$STATE_DIR/$f.pid"
     done
+    if [[ -d "$STATE_DIR/runtime" ]]; then
+      for pid in $(grep -l "XDG_RUNTIME_DIR=$STATE_DIR/runtime" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); do
+        kill "$pid" 2>/dev/null || true
+      done
+    fi
     rm -f "$STATE_DIR/env"; echo stopped
     ;;
   *) sed -n '2,16p' "$0"; exit 2 ;;

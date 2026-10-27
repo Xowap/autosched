@@ -4,7 +4,7 @@
 //! neighbours takes the midpoint, so an insertion never has to rewrite the
 //! whole list. When the gap gets too small (or the two neighbours are out of
 //! order) [`between`] fails and the caller renumbers the siblings with
-//! [`crate::repo::buckets::reorder`] / [`crate::repo::placements::reorder`].
+//! [`crate::repo::tree::reorder`].
 
 use crate::error::{Error, Result};
 
@@ -44,8 +44,8 @@ pub fn between(prev: Option<f64>, next: Option<f64>) -> Result<f64> {
     }
 }
 
-/// Positions `1.0 ..= len` — used to renumber a sibling list after a reorder
-/// or when [`between`] runs out of room.
+/// Positions `1.0 ..= len` — used by [`crate::repo::tree::reorder`] to renumber
+/// a sibling list when [`between`] runs out of room.
 pub fn spaced(len: usize) -> Vec<f64> {
     (1..=len).map(|i| i as f64 * STEP).collect()
 }

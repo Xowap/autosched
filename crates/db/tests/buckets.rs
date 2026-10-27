@@ -3,6 +3,7 @@
 
 mod common;
 
+use autosched_db::repo::tree::{self, ChildRef};
 use autosched_db::repo::{buckets, placements};
 use autosched_db::testing::memory_db;
 use autosched_db::{Error, position};
@@ -235,13 +236,13 @@ async fn positions_leave_room_for_insert_between() {
         .await
         .expect("move");
     let roots = buckets::children(&db, None).await.expect("roots");
-    let reordered: Vec<i32> = roots.iter().map(|bucket| bucket.id).collect();
-    assert_eq!(
-        buckets::reorder(&db, None, &reordered, now())
-            .await
-            .expect("reorder"),
-        roots.len() as u64
-    );
+    let reordered: Vec<ChildRef> = roots
+        .iter()
+        .map(|bucket| ChildRef::Bucket(bucket.id))
+        .collect();
+    tree::reorder(&db, None, &reordered, now())
+        .await
+        .expect("reorder");
     assert_eq!(
         buckets::children(&db, None)
             .await
@@ -251,43 +252,6 @@ async fn positions_leave_room_for_insert_between() {
             .collect::<Vec<_>>(),
         vec![1.0, 2.0, 3.0, 4.0]
     );
-}
-
-#[tokio::test]
-async fn reorder_renumbers_in_the_given_order() {
-    let db = memory_db().await;
-    let a = buckets::create(&db, None, "A", now())
-        .await
-        .expect("create");
-    let b = buckets::create(&db, None, "B", now())
-        .await
-        .expect("create");
-    let c = buckets::create(&db, None, "C", now())
-        .await
-        .expect("create");
-
-    assert_eq!(
-        buckets::reorder(&db, None, &[c.id, a.id, b.id], at(90))
-            .await
-            .expect("reorder"),
-        3
-    );
-    let roots = buckets::children(&db, None).await.expect("roots");
-    assert_eq!(
-        roots
-            .iter()
-            .map(|bucket| bucket.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["C", "A", "B"]
-    );
-    assert_eq!(
-        roots
-            .iter()
-            .map(|bucket| bucket.position)
-            .collect::<Vec<_>>(),
-        vec![1.0, 2.0, 3.0]
-    );
-    assert!(roots.iter().all(|bucket| bucket.updated_at == at(90)));
 }
 
 #[tokio::test]

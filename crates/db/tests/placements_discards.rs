@@ -123,56 +123,6 @@ async fn place_moves_an_existing_placement() {
 }
 
 #[tokio::test]
-async fn reorder_renumbers_a_bucket() {
-    let db = memory_db().await;
-    placements::append(&db, "issue-1", None, now())
-        .await
-        .expect("place");
-    placements::append(&db, "issue-2", None, now())
-        .await
-        .expect("place");
-    placements::append(&db, "issue-3", None, now())
-        .await
-        .expect("place");
-
-    let moved = placements::reorder(
-        &db,
-        None,
-        &[
-            "issue-3".to_owned(),
-            "issue-1".to_owned(),
-            "issue-2".to_owned(),
-        ],
-        at(90),
-    )
-    .await
-    .expect("reorder");
-    assert_eq!(moved, 3);
-
-    let roots = placements::in_bucket(&db, None).await.expect("root");
-    assert_eq!(
-        roots
-            .iter()
-            .map(|placement| placement.issue_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["issue-3", "issue-1", "issue-2"]
-    );
-    assert_eq!(
-        roots
-            .iter()
-            .map(|placement| placement.position)
-            .collect::<Vec<_>>(),
-        vec![1.0, 2.0, 3.0]
-    );
-
-    // Ids that are not in that bucket are ignored.
-    let moved = placements::reorder(&db, None, &["issue-1".to_owned()], now())
-        .await
-        .expect("reorder one");
-    assert_eq!(moved, 1);
-}
-
-#[tokio::test]
 async fn remove_moves_a_sequence_back_to_triage() {
     let db = memory_db().await;
     placements::append(&db, "issue-1", None, now())

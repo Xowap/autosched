@@ -218,45 +218,6 @@ pub async fn delete(db: &DatabaseConnection, id: i32, now: DateTimeUtc) -> Resul
     Ok(())
 }
 
-/// Renumber the children of `parent_id` in the given order, using positions
-/// `1.0, 2.0, ...`. Ids that do not belong to `parent_id` are ignored.
-///
-/// Call this when [`crate::position::between`] reports that two neighbours
-/// leave no room, or after a multi-element drag & drop.
-pub async fn reorder(
-    db: &DatabaseConnection,
-    parent_id: Option<i32>,
-    ordered_ids: &[i32],
-    now: DateTimeUtc,
-) -> Result<u64> {
-    let ordered_ids = ordered_ids.to_vec();
-    let moved = db
-        .transaction::<_, _, Error>(|txn| {
-            Box::pin(async move {
-                let mut moved = 0;
-                for (id, position) in ordered_ids.iter().zip(position::spaced(ordered_ids.len())) {
-                    let query = entity::bucket::Entity::update_many()
-                        .set(entity::bucket::ActiveModel {
-                            position: Set(position),
-                            updated_at: Set(now),
-                            ..Default::default()
-                        })
-                        .filter(entity::bucket::Column::Id.eq(*id));
-                    let query = match parent_id {
-                        Some(parent_id) => {
-                            query.filter(entity::bucket::Column::ParentId.eq(parent_id))
-                        }
-                        None => query.filter(entity::bucket::Column::ParentId.is_null()),
-                    };
-                    moved += query.exec(txn).await?.rows_affected;
-                }
-                Ok(moved)
-            })
-        })
-        .await?;
-    Ok(moved)
-}
-
 /// Position to append a child of `parent_id` (last sibling + 1, or 1.0 when
 /// the bucket is empty).
 pub fn append_position(all: &[BucketRow], parent_id: Option<i32>) -> f64 {

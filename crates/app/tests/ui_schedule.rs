@@ -287,7 +287,7 @@ fn show_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
     .expect("window update");
 
     // The button's event reaches the shell as an effect, and the shell answers
-    // it by switching tabs.
+    // it by switching tabs and selecting the sequence in the tree.
     wait_for_ui(cx, handle, "the Work buckets tab", |window, _| {
         window.try_find(BUCKETS_VIEW_ID).is_some()
     });
@@ -298,8 +298,11 @@ fn show_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
     .expect("window update");
 
     // LOG-22 belongs to the LOG-20 sequence (docs/spec/09, demo dataset).
-    let requested = cx.read_entity(&app_view, |view, _| {
-        view.pending_bucket_sequence().map(str::to_owned)
+    let selected = cx.read_entity(&app_view, |view, cx| {
+        view.buckets_view()
+            .read(cx)
+            .selected_sequence()
+            .map(str::to_owned)
     });
     let root = cx.read_entity(&app_view, |view, _| {
         let database = view.services().database().clone();
@@ -309,7 +312,7 @@ fn show_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
             .expect("the issue row")
             .map(|issue| issue.id)
     });
-    assert_eq!(requested, root, "the request carries the sequence root");
+    assert_eq!(selected, root, "the buckets tree selects the sequence");
 }
 
 #[gpui_kit::test]
