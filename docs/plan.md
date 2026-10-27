@@ -103,7 +103,7 @@ Spec 11 + 13 (per Everhour account). New crate `crates/everhour` (Adapter) + `au
 
 ## E2E track (spec 10) — happy paths through the real UI
 
-### E0 — E2E harness (fixtures, UiDriver via AT-SPI spike, scripts/e2e.sh) — status: todo — deps T19, T15
+### E0 — E2E harness (fixtures, UiDriver via AT-SPI spike, scripts/e2e.sh) — status: wip — deps T19, T15
 ### E1 — E2E-1 conversations → Work log → Everhour — status: todo — deps E0, T18, T21
 ### E2 — E2E-2 plan the work — status: todo — deps E0, T20, T22
 ### E3 — E2E-3 disaster recovery — status: todo — deps E0, T15
