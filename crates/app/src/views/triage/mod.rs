@@ -41,6 +41,7 @@ use gpui_kit::{
 };
 
 use crate::services::{DataChanged, Services};
+use crate::shell::{Page, PageHeader};
 
 use model::{BucketPath, Snapshot, TriageData};
 
@@ -573,7 +574,7 @@ impl Render for TriageView {
 
         v_flex()
             .id(TRIAGE_VIEW_ID)
-            .role(Role::TabPanel)
+            .role(Role::Region)
             .test_support()
             .size_full()
             .min_h_0()
@@ -589,6 +590,10 @@ impl Render for TriageView {
             .on_action(cx.listener(|this, _: &DiscardSelected, window, cx| {
                 this.discard_selected(window, cx);
             }))
-            .child(content)
+            // The page's commands — and the discarded toggle — act on the
+            // selected row, so they stay with the list they act on; the header
+            // carries the page's own actions, and this page has none of its own.
+            .child(PageHeader::new(Page::Triage))
+            .child(div().flex_1().min_h_0().child(content))
     }
 }

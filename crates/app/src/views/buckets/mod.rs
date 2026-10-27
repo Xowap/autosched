@@ -32,7 +32,6 @@ use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
@@ -47,13 +46,11 @@ use autosched_db::repo::tree::ChildRef;
 
 use crate::data::{self, RowId};
 use crate::services::{DataChanged, Services};
+use crate::shell::{Page, PageHeader};
 use crate::views::buckets::model::RowsSnapshot;
 
 /// Element id of the view root.
 pub const BUCKETS_VIEW_ID: &str = "buckets-view";
-
-/// Element id of the tree's toolbar.
-pub const TOOLBAR_ID: &str = "buckets-toolbar";
 
 /// Element id of the **New bucket** button (spec 08 §Work buckets).
 pub const NEW_BUCKET_ID: &str = "new-bucket";
@@ -969,22 +966,18 @@ impl BucketsView {
             .map(|bucket| bucket.weight)
     }
 
-    /// The toolbar: the **New bucket** command (spec 08 §Work buckets).
-    pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The header: the page title and the one page-level command of spec 08
+    /// §Work buckets, **New bucket**.
+    pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let parent = self.selected_bucket();
-        Toolbar::new(TOOLBAR_ID)
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                Button::new(NEW_BUCKET_ID)
-                    .label("New bucket")
-                    .icon(IconName::Plus)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.create_bucket(parent, window, cx)
-                    })),
-            )
+        PageHeader::new(Page::Buckets).action(
+            Button::new(NEW_BUCKET_ID)
+                .label("New bucket")
+                .icon(IconName::Plus)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.create_bucket(parent, window, cx)),
+                ),
+        )
     }
 
     /// The tree and its inspector, side by side.
@@ -1149,7 +1142,7 @@ impl Render for BucketsView {
 
         div()
             .id(BUCKETS_VIEW_ID)
-            .role(Role::TabPanel)
+            .role(Role::Region)
             // The tab is observed by the UI tests and the screenshot driver.
             .test_support()
             .flex()
@@ -1158,7 +1151,7 @@ impl Render for BucketsView {
             .min_h_0()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_toolbar(cx))
+            .child(self.render_header(cx))
             .child(div().flex_1().min_h_0().child(content))
     }
 }

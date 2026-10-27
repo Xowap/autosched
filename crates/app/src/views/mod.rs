@@ -1,8 +1,10 @@
-//! The three main tab views of spec 08.
+//! The main pages of spec 08, reached from the shell's sidebar (spec 12 §1;
+//! "tab" in spec 08 means "page").
 //!
-//! T12 built the Triage tab; Work buckets (T13) and Scheduling (T14) are still
-//! empty panels, because nothing real can be drawn in them yet (AGENTS.md,
-//! "No fake UI").
+//! Every page starts with its own [`PageHeader`](crate::shell::PageHeader): the
+//! page title and the actions that act on the page as a whole. Each page is an
+//! `Entity` the shell creates once and keeps alive, so its selection, scroll
+//! position and component state survive navigating to another page and back.
 
 pub mod buckets;
 pub mod schedule;

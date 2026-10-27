@@ -33,6 +33,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::data::{self, Scheduling, Unschedulable, WorkingNow};
 use crate::services::{DataChanged, Services};
+use crate::shell::{Page, PageHeader};
 
 pub use tune::Param;
 
@@ -534,44 +535,24 @@ impl ScheduleView {
 
     // ----- rendering -----------------------------------------------------
 
-    /// The header: the strategy control, the Tune toggle and the summary of
-    /// what the list holds.
+    /// The page header: the title, the strategy control, the Tune toggle and
+    /// the summary of what the list holds.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let summary = match self.rows.is_empty() {
-            true => String::new(),
-            false => {
-                let planned: f64 = self.rows.iter().map(|row| row.suggestion.slice_hours).sum();
-                format!(
-                    "{} suggestions · {} planned",
-                    self.rows.len(),
-                    hours(planned)
-                )
-            }
-        };
-
-        div()
-            .flex_none()
-            .h_flex()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
+        let header = PageHeader::new(Page::Schedule)
+            .action(
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child("Strategy"),
             )
-            .child(
+            .action(
                 Select::new(&self.strategies)
                     .id(STRATEGY_ID)
                     .placeholder(CUSTOM_STRATEGY)
                     .accessibility_label("Strategy")
                     .w_48(),
             )
-            .child(
+            .action(
                 Button::new(TUNE_ID)
                     .ghost()
                     .label("Tune")
@@ -581,16 +562,27 @@ impl ScheduleView {
                     }))
                     .toggled(self.tune_open)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_tune(cx))),
-            )
-            .child(div().flex_1())
-            .when(!summary.is_empty(), |this| {
-                this.child(
+            );
+
+        // What the list holds is quiet information at the trailing edge of the
+        // band, and it is absent until there is something to count.
+        match self.rows.is_empty() {
+            true => header,
+            false => {
+                let planned: f64 = self.rows.iter().map(|row| row.suggestion.slice_hours).sum();
+                let summary = format!(
+                    "{} suggestions · {} planned",
+                    self.rows.len(),
+                    hours(planned)
+                );
+                header.trailing(
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(summary),
                 )
-            })
+            }
+        }
     }
 
     /// The "Working now" banner: a real work interval of a ticket ended less
@@ -927,7 +919,7 @@ impl Render for ScheduleView {
 
         div()
             .id(SCHEDULE_VIEW_ID)
-            .role(Role::TabPanel)
+            .role(Role::Region)
             .test_support()
             .key_context(KEY_CONTEXT)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {

@@ -13,11 +13,12 @@
 
 use std::time::Duration;
 
-use autosched_app::app_view::{AppView, MainTab};
+use autosched_app::app_view::AppView;
 use autosched_app::data::RowId;
 use autosched_app::demo;
 use autosched_app::runtime;
 use autosched_app::services::{DataChanged, Services};
+use autosched_app::shell::Page;
 use autosched_app::testing::open_demo_app;
 use autosched_app::views::buckets::{
     BUCKET_DELETE_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, NEW_BUCKET_ID, RETRY_ID, SEQ_TO_TRIAGE_ID,
@@ -39,7 +40,7 @@ async fn open_buckets(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVi
     let (handle, app_view) = open_demo_app(cx);
     cx.executor().allow_parking();
     cx.update_window(handle, |_, window, cx| {
-        app_view.update(cx, |view, cx| view.select_tab(MainTab::Buckets, cx));
+        app_view.update(cx, |view, cx| view.select_page(Page::Buckets, cx));
         window.render_frame(cx);
     })
     .expect("window update");
@@ -890,7 +891,7 @@ async fn a_load_that_fails_says_so_and_can_be_retried(cx: &mut TestAppContext) {
     };
 
     cx.update_window(handle, |_, window, cx| {
-        app_view.update(cx, |view, cx| view.select_tab(MainTab::Buckets, cx));
+        app_view.update(cx, |view, cx| view.select_page(Page::Buckets, cx));
         window.render_frame(cx);
     })
     .expect("window update");

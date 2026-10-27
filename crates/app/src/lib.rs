@@ -11,6 +11,9 @@
 //!   tree from the database for the CLI and the views.
 //! - [`demo`]: the deterministic dataset of `docs/spec/09-testing.md`
 //!   (`autosched dev seed`, `--demo`).
+//! - [`shell`]: the window chrome of `docs/spec/12-application.md` §1 — the
+//!   sidebar destinations, the page header and the extension points the later
+//!   shell tasks add to.
 //! - [`testing`]: the composition root of the UI integration tests.
 
 pub mod app_view;
@@ -19,6 +22,7 @@ pub mod data;
 pub mod demo;
 pub mod runtime;
 pub mod services;
+pub mod shell;
 pub mod views;
 pub mod window;
 
