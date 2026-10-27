@@ -23,6 +23,7 @@ hard_deadline_label = "Hard Deadline"
 review_state_names = ["In Review", "Review", "To be tested", "QA"]
 
 [openrouter]
+base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 chat_model = "deepseek/deepseek-v4.1-flash"
 embedding_model = "qwen/qwen3-embedding-8b"
@@ -69,6 +70,7 @@ fn parses_the_spec_example() {
         config.linear.review_state_names,
         vec!["In Review", "Review", "To be tested", "QA"]
     );
+    assert_eq!(config.openrouter.base_url, "https://openrouter.ai/api/v1");
     assert_eq!(config.openrouter.api_key_env, "OPENROUTER_API_KEY");
     assert_eq!(config.openrouter.chat_model, "deepseek/deepseek-v4.1-flash");
     assert_eq!(config.openrouter.embedding_model, "qwen/qwen3-embedding-8b");
@@ -121,6 +123,7 @@ fn empty_toml_gives_the_spec_defaults() {
         default.openrouter.embedding_model,
         "qwen/qwen3-embedding-8b"
     );
+    assert_eq!(default.openrouter.base_url, "https://openrouter.ai/api/v1");
     assert_eq!(
         default.work_hours.days,
         vec!["mon", "tue", "wed", "thu", "fri"]

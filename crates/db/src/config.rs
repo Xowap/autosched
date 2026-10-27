@@ -73,6 +73,10 @@ pub struct LinearConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OpenRouterConfig {
+    /// Base URL of the OpenRouter API (`https://openrouter.ai/api/v1` in
+    /// production); the estimation pipeline appends `/chat/completions` and
+    /// `/embeddings` to it, so tests can point it at a local mock server.
+    pub base_url: String,
     /// Name of the environment variable holding the OpenRouter API key.
     pub api_key_env: String,
     /// Chat model used for aspect extraction.
@@ -175,6 +179,7 @@ impl Default for LinearConfig {
 impl Default for OpenRouterConfig {
     fn default() -> Self {
         Self {
+            base_url: "https://openrouter.ai/api/v1".to_owned(),
             api_key_env: "OPENROUTER_API_KEY".to_owned(),
             chat_model: "deepseek/deepseek-v4.1-flash".to_owned(),
             embedding_model: "qwen/qwen3-embedding-8b".to_owned(),

@@ -42,7 +42,9 @@ rand = "0.9"
 directories = "6"
 uuid = { version = "1", features = ["v4"] }
 nalgebra = "0.34"
-perpetual = "1"
+# `perpetual` (1.x and 2.x) is nightly-only (`#![feature(array_ptr_get)]`), so
+# the pure-Rust GBM of spec 06 §5 falls back to `gbdt`.
+gbdt = { version = "0.1.3", default-features = false, features = ["enable_training"] }
 
 # dev
 wiremock = "0.6"
