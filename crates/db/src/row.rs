@@ -1,0 +1,232 @@
+//! Plain row types returned (and accepted) by the repositories.
+//!
+//! They mirror the entity columns one to one but depend only on `chrono`
+//! types, so callers that do not need sea-orm can stay away from it. Types
+//! that exist in `autosched-core` ([`autosched_core::issue::IssueNode`],
+//! `WorkEvent`, `WorkInterval`) are *not* mirrored: the repositories take and
+//! return the core types and convert here.
+
+use autosched_core::issue::{IssueNode, StateType};
+use chrono::NaiveDate;
+use sea_orm::entity::prelude::*;
+
+use crate::entity;
+use crate::error::{Error, Result};
+
+row_dto! {
+    /// A cached Linear issue (`issue` table).
+    entity::issue::Entity => IssueRow {
+        /// Linear UUID.
+        id: String,
+        /// e.g. `KFF-129`.
+        identifier: String,
+        title: String,
+        description: Option<String>,
+        url: String,
+        team_key: String,
+        project_name: Option<String>,
+        state_name: String,
+        /// `triage` / `backlog` / `unstarted` / `started` / `completed` / `canceled`.
+        state_type: String,
+        /// Linear priority: 0 none, 1 urgent, 2 high, 3 medium, 4 low.
+        priority: i32,
+        linear_estimate: Option<f64>,
+        due_date: Option<NaiveDate>,
+        /// JSON array of label names.
+        labels_json: String,
+        parent_id: Option<String>,
+        sort_order: f64,
+        sub_issue_sort_order: Option<f64>,
+        creator_id: Option<String>,
+        assignee_id: Option<String>,
+        created_at: DateTimeUtc,
+        updated_at: DateTimeUtc,
+        started_at: Option<DateTimeUtc>,
+        completed_at: Option<DateTimeUtc>,
+        canceled_at: Option<DateTimeUtc>,
+        archived_at: Option<DateTimeUtc>,
+        /// Creator or assignee == me (computed at sync).
+        is_mine: bool,
+        /// Full GraphQL node, for future use.
+        raw_json: String,
+        synced_at: DateTimeUtc,
+    }
+}
+
+impl IssueRow {
+    /// The issue-graph node of `autosched-core` (spec 03).
+    ///
+    /// Fails on a row the sync should never have written: an unknown
+    /// `state_type` ([`Error::UnknownStateType`]), a priority outside Linear's
+    /// `0..=4` ([`Error::InvalidPriority`]) or a `labels_json` that is not a
+    /// JSON array of strings ([`Error::Json`]).
+    pub fn to_issue_node(&self) -> Result<IssueNode> {
+        Ok(IssueNode {
+            id: self.id.clone(),
+            identifier: self.identifier.clone(),
+            title: self.title.clone(),
+            state_type: self.state_type()?,
+            state_name: self.state_name.clone(),
+            priority: u8::try_from(self.priority)
+                .ok()
+                .filter(|priority| *priority <= 4)
+                .ok_or_else(|| Error::InvalidPriority {
+                    id: self.id.clone(),
+                    priority: self.priority,
+                })?,
+            due_date: self.due_date,
+            labels: serde_json::from_str(&self.labels_json)?,
+            parent_id: self.parent_id.clone(),
+            sub_issue_sort_order: self.sub_issue_sort_order,
+            sort_order: self.sort_order,
+            assignee_id: self.assignee_id.clone(),
+            creator_id: self.creator_id.clone(),
+            is_mine: self.is_mine,
+            archived: self.archived_at.is_some(),
+            created_at: self.created_at,
+        })
+    }
+
+    /// `state_type` column as the core enum, parsed through its serde
+    /// representation (`docs/spec/01-data-model.md` `issue.state_type`).
+    fn state_type(&self) -> Result<StateType> {
+        serde_json::from_value(serde_json::Value::String(self.state_type.clone())).map_err(|_| {
+            Error::UnknownStateType {
+                id: self.id.clone(),
+                state_type: self.state_type.clone(),
+            }
+        })
+    }
+}
+
+row_dto! {
+    /// A Linear issue relation (`issue_relation` table).
+    entity::issue_relation::Entity => IssueRelationRow {
+        /// Linear relation UUID.
+        id: String,
+        /// For `relation_type == "blocks"`, this issue blocks `related_issue_id`.
+        issue_id: String,
+        related_issue_id: String,
+        /// `blocks` / `duplicate` / `related`.
+        relation_type: String,
+    }
+}
+
+row_dto! {
+    /// A work bucket (`bucket` table).
+    entity::bucket::Entity => BucketRow {
+        id: i32,
+        /// `None` = child of the implicit root.
+        parent_id: Option<i32>,
+        name: String,
+        /// `0..=1000`; `0` kills the bucket.
+        weight: i32,
+        /// Order among siblings.
+        position: f64,
+        created_at: DateTimeUtc,
+        updated_at: DateTimeUtc,
+    }
+}
+
+row_dto! {
+    /// A placement of a work sequence (root issue) in a bucket.
+    entity::placement::Entity => PlacementRow {
+        /// Root issue of the work sequence.
+        issue_id: String,
+        /// `None` = implicit root bucket.
+        bucket_id: Option<i32>,
+        /// Order among the siblings of a bucket.
+        position: f64,
+        placed_at: DateTimeUtc,
+    }
+}
+
+row_dto! {
+    /// A discarded work sequence.
+    entity::discard::Entity => DiscardRow {
+        /// Root issue of the discarded work sequence.
+        issue_id: String,
+        discarded_at: DateTimeUtc,
+        reason: Option<String>,
+    }
+}
+
+row_dto! {
+    /// An extracted text aspect of an issue (`estimate_aspect` table).
+    entity::estimate_aspect::Entity => EstimateAspectRow {
+        issue_id: String,
+        /// `title` / `description` / `size_hint` / `uncertainty` / ...
+        aspect: String,
+        text: String,
+        /// Hash of the issue content the text was derived from.
+        content_hash: String,
+        model: String,
+        created_at: DateTimeUtc,
+    }
+}
+
+row_dto! {
+    /// A vector for one issue aspect (`embedding` table).
+    entity::embedding::Entity => EmbeddingRow {
+        issue_id: String,
+        aspect: String,
+        model: String,
+        dim: i32,
+        /// Little-endian `f32`s; see [`crate::vector`] to encode/decode.
+        vector: Vec<u8>,
+        content_hash: String,
+    }
+}
+
+impl EmbeddingRow {
+    /// Build a row from an in-memory vector, encoding it as little-endian
+    /// `f32`s and deriving `dim` from its length.
+    pub fn from_vector(
+        issue_id: impl Into<String>,
+        aspect: impl Into<String>,
+        model: impl Into<String>,
+        vector: &[f32],
+        content_hash: impl Into<String>,
+    ) -> Self {
+        Self {
+            issue_id: issue_id.into(),
+            aspect: aspect.into(),
+            model: model.into(),
+            dim: vector.len() as i32,
+            vector: crate::vector::encode_f32_le(vector),
+            content_hash: content_hash.into(),
+        }
+    }
+
+    /// Decode [`Self::vector`] into `f32`s.
+    pub fn decode(&self) -> Result<Vec<f32>> {
+        crate::vector::decode_f32_le(&self.vector)
+    }
+}
+
+row_dto! {
+    /// A predicted estimate for an issue (`estimate` table).
+    entity::estimate::Entity => EstimateRow {
+        issue_id: String,
+        hours: f64,
+        p10: f64,
+        p90: f64,
+        model_version: String,
+        /// `gbm` / `knn` / `prior`.
+        method: String,
+        created_at: DateTimeUtc,
+    }
+}
+
+row_dto! {
+    /// A serialized trained model (`model_artifact` table).
+    entity::model_artifact::Entity => ModelArtifactRow {
+        version: String,
+        kind: String,
+        blob: Vec<u8>,
+        metrics_json: String,
+        trained_at: DateTimeUtc,
+        n_samples: i32,
+        is_active: bool,
+    }
+}

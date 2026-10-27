@@ -18,7 +18,6 @@ toml.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-directories.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

@@ -30,7 +30,7 @@ Specs: 04 (all). Uses its own input types (`SchedNode`, `SeqInfo`, …); work-ho
 ### T04 — Core: work-interval derivation — `crates/core/src/worklog.rs` — status: done
 Specs: 05 §1 (event shape, as Rust types with serde), §6. AC: all §6 tests; report-line formatter; serde round-trip of the JSONL contract.
 
-### T05 — DB: migrations, entities, repositories, config — `crates/migration`, `crates/db` — status: todo
+### T05 — DB: migrations, entities, repositories, config — `crates/migration`, `crates/db` — status: done
 Specs: 01, 00 §Configuration, skill autosched-rust-patterns. AC: initial migration creates every table of 01 with indexes/constraints; `connect(path)` applies pragmas + migrations; `testing::memory_db()`; repos: issues upsert/load graph, buckets CRUD + move (with cycle prevention) + reorder, placements, discards (+undo), work events insert-ignore + intervals replace, settings get/set JSON, ingest cursors, estimates/aspects/embeddings/model artifacts basic CRUD; `Config` loader with defaults; tests for each repo.
 
 ### T06 — OpenCode work-report plugin + history backfill — `plugins/work-report` — status: todo
@@ -42,16 +42,16 @@ Reviewer-only task on the whole `crates/core`. Must include: one `Deadline` type
 ## Phase 2 — integrations (after their deps)
 
 ### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: todo — deps T05
-Specs: 07. AC: all tests of 07 §Tests with InMemory store; `autosched restore` CLI wired; shipper task API `Replicator::start(db_path, store, cfg) -> handle` with status watch channel.
+Specs: 07. AC: all tests of 07 §Tests with InMemory store; library `restore(...)` entry point (CLI wiring in T10); shipper task API `Replicator::start(db_path, store, cfg) -> handle` with status watch channel.
 
 ### T08 — Linear sync — `crates/linear` — status: todo — deps T05
-Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of ancestors/children/blockers, rate-limit backoff, fetch by identifiers); `autosched sync [--full]` CLI.
+Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of ancestors/children/blockers, rate-limit backoff, fetch by identifiers); library `sync(...)` entry point returning counts (CLI wiring in T10); `[linear] base_url` config.
 
 ### T09 — Work-report ingestion + report CLI — `crates/worklog` — status: todo — deps T04, T05
-Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `autosched worklog ingest|report|backfill` CLI.
+Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `ssh_args`; `max_tickets_per_message` rule in core (05 §6.1); library entry points for ingest / report / backfill (CLI wiring in T10).
 
-### T10 — Demo seed + app data wiring — `crates/app` (`dev seed`, `--demo`, `testing::open_demo_app`) — status: todo — deps T01, T02, T05
-Specs: 09 §Demo dataset. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
+### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: todo — deps T01, T05, T07, T08, T09
+Specs: 09 §Demo dataset, 00 §Configuration, rust-patterns §CLI. Composition root: read `AUTOSCHED_CONFIG`/`AUTOSCHED_DB`/`AUTOSCHED_NOW`/secret env vars in main.rs, open the DB, build clients, inject. Wire CLI subcommands `sync`, `worklog ingest|report|backfill`, `restore`, `triage`, `place`, `schedule`, `dev seed`. Implements the `db → SchedNode` assembly (placements + buckets + sequences + estimates + intervals → `SchedNode`, in `autosched-db` or a small app module) used by both the `schedule` CLI and T14. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
 
 ### T11 — Estimation pipeline — `crates/estimate` — status: todo — deps T05, T09
 Specs: 06. AC: wiremock tests for chat + embeddings; Fake extractor/embedder; PCA; prior/knn/gbm with CV selection; `autosched estimate run|eval|show` CLI (`--offline` uses fakes); tests on a synthetic dataset where size correlates with text.
@@ -65,10 +65,10 @@ Specs: 08 §Triage, 03 §Triage. AC: features of the spec; UI tests: assign from
 Specs: 08 §Work buckets. AC: tree, DnD (into, before/after, root, cycle refused), inspector with name/weight editing, context menu; UI tests for DnD + weight; shots `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`.
 
 ### T14 — Scheduling tab — status: todo — deps T10, T03
-Specs: 08 §Scheduling, 04. First update `schedule/srr.rs` to the revised **visit order** of 04 (each round ordered by descending weight; test: a hard nearly-infeasible deadline is rank 1 under every preset). Also implements `db → SchedNode` assembly (`crates/app/src/schedule_input.rs` or in `db`). AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
+Specs: 08 §Scheduling, 04. First update `schedule/srr.rs` to the revised **visit order** of 04 (each round ordered by descending weight; test: a hard nearly-infeasible deadline is rank 1 under every preset). Uses the `db → SchedNode` assembly from T10. AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
 
 ### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
-Specs: 00 runtime model, 08 §Shell. AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
+Specs: 00 runtime model, 08 §Shell. The status bar and `sync-now` button are introduced here, wired to real job state (they must not exist before). AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
 
 ## E2E track (spec 10) — happy paths, multi-feature scenarios, real pieces
 

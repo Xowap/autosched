@@ -146,13 +146,18 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
 
 ```rust
 pub struct IntervalParams { pub idle_gap: Duration /*20m*/, pub trailing_pad: Duration /*5m*/,
-                            pub min_confidence: f64 /*0.6*/, pub known_tickets: Option<HashSet<String>> }
+                            pub min_confidence: f64 /*0.6*/, pub max_tickets_per_message: usize /*3*/,
+                            pub known_tickets: HashSet<String> }
 pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInterval>;
 pub fn merge_by_ticket(intervals: &[WorkInterval]) -> BTreeMap<String, Vec<(DateTime<Utc>, DateTime<Utc>)>>;
 pub fn worked_hours(intervals, mode: Attribution /* Full | Split */) -> HashMap<String, f64>;
 ```
 
-1. Ignore markers below `min_confidence` or whose ticket is not in `known_tickets` (when provided).
+1. Ignore markers below `min_confidence` or whose ticket is not in
+   `known_tickets` (the app always passes the identifiers of the `issue`
+   table). Ignore **all** markers of a message that carries more than
+   `max_tickets_per_message` (default 3) distinct confident tickets — such a
+   message lists tickets, it does not start work on them.
 2. Per session, sort by `ts`. The **active tickets** at time `t` = tickets of
    the markers in the latest marker *batch* (same message) at or before `t`.
    A session with no marker yet inherits its parent's active tickets as of
