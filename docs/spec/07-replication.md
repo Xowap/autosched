@@ -53,7 +53,7 @@ match the WAL header and the cumulative checksum chain verifies.
 
 ## Restore
 
-`autosched restore [--generation <id>] [--to <path>] [--force]`:
+Settings › Backup › **Restore…** (choose a generation; restores into a new file, then the app reopens on it):
 
 1. Resolve the generation (`latest.json` unless given).
 2. Download + decompress the snapshot to `<to>.restoring`.

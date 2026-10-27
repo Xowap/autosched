@@ -37,7 +37,7 @@ children { nodes { id } }`.
 
 - `setting["linear.last_sync"]` = max `updatedAt` seen. Incremental runs query
   `updatedAt > last_sync - 5 minutes` (overlap for clock skew).
-- A full resync (`autosched sync --full`) ignores the cursor.
+- A full resync (Settings › Linear › account › **Full resync**) ignores the cursor.
 - Upsert by `id` in a single transaction per page.
 - After sync, publish `DataChanged::Issues`.
 
@@ -46,5 +46,5 @@ children { nodes { id } }`.
 - `LinearClient` is a trait-free struct wrapping a `base_url`, so tests point
   it at a local mock server (`wiremock` crate) serving recorded fixtures from
   `crates/linear/tests/fixtures/*.json`.
-- `autosched sync` CLI subcommand runs one sync and prints counts
-  (`synced N issues, M relations`).
+- Sync runs as a background job (spec 12 §5) per account; its summary
+  (`synced N issues, M relations`) is recorded in Activity.

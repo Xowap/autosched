@@ -62,7 +62,7 @@ default `EVERHOUR_API_KEY`, read in the composition root), JSON. Rate limit
 
 ## 3. Export procedure
 
-`autosched everhour export --from <date> [--to <date>] [--ticket KFF-129 …] [--apply]`
+Driven by the preview window (§3b): a date range, optionally restricted to tickets.
 
 1. Recompute allocations for the range (optionally restricted to the given
    tickets: other tickets still shape the segments but are not exported).
@@ -73,11 +73,11 @@ default `EVERHOUR_API_KEY`, read in the composition root), JSON. Rate limit
    (their time is not redistributed to other tickets) and listed as
    `not in Everhour: FAH-84 (0h30m)` in the output. A date left with no
    entries is not exported.
-4. Without `--apply`: print the plan, one line per date
+4. The preview shows the plan, one entry per date
    (`2026-10-20  KFF-129 1h45m, GAZ-207 0h45m  (wall 2h30m)`), then the skipped
    dates with their reason (`not empty in Everhour`, `nothing in Everhour`) and
    the dropped tickets per date.
-   With `--apply`: post the entries date by date and print what was posted.
+   **Apply** posts the entries date by date and shows what was posted.
    Re-running is safe: a posted date is no longer empty.
 
 ## 3b. Export preview window (UI)
@@ -105,7 +105,7 @@ window (GPUI multi-window, ~1000×700, id root `everhour-preview`):
   days now show `Already in Everhour`). Disabled-looking or fake states are
   not allowed: the button exists only when there is at least one day to export.
 
-The CLI and the window share the same planning function (one `ExportPlan`
+The window uses one planning function (one `ExportPlan`
 type in the everhour crate: per-day status, entries, dropped tickets, weekly
 totals).
 

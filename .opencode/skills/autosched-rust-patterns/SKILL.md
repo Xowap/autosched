@@ -1,6 +1,6 @@
 ---
 name: autosched-rust-patterns
-description: Autosched's Rust architecture patterns — crate boundaries, the tokio<->GPUI Services bridge, DataChanged notifications, sea-orm 2 entity/migration/repository conventions, the Clock, config loading, CLI subcommands and test helpers. Load before touching any crate other than pure algorithm code.
+description: Autosched's Rust architecture patterns — crate boundaries, the tokio<->GPUI Services bridge, DataChanged notifications, sea-orm 2 entity/migration/repository conventions, the Clock, settings in SQLite + keyring secrets, the JobRunner, and test helpers. Load before touching any crate other than pure algorithm code.
 ---
 
 # Autosched Rust patterns
@@ -69,16 +69,19 @@ through a `futures::channel::mpsc`) to views, which reload on the relevant
 - Transactions for multi-row writes (`db.transaction(|txn| Box::pin(async move { … }))`).
 - Tests: `autosched_db::testing::memory_db().await` (migrated `sqlite::memory:`).
 
-## Config
-`autosched_db::config::Config` (serde, TOML) loaded from `AUTOSCHED_CONFIG`
-or `~/.config/autosched/config.toml`; missing file = defaults; `~` expanded.
-Secrets resolved from the env var names in config at use time.
+## Settings and secrets
+`autosched_db::settings::Settings` (typed sections, serde JSON in the
+`setting` table under `config.<section>`, `validate()` returning field
+errors) loaded/saved through repo functions; changes publish
+`DataChanged::Settings` and the `JobRunner` restarts affected jobs.
+Secrets through the injected `Secrets` trait (keyring impl in the app,
+in-memory impl for tests). No config file, no env reads except in `main.rs`
+(`--db`, `AUTOSCHED_NOW`, `AUTOSCHED_TEST_KEYRING`, `AUTOSCHED_LOG`).
 
-## CLI (`crates/app/src/cli.rs`, clap derive)
-No subcommand ⇒ launch UI. Subcommands: `sync [--full]`, `worklog ingest|report|backfill`,
-`estimate run|eval|show`, `triage`, `place`, `schedule`, `daemon`, `restore`, `plugin install`, `backfill`, `dev seed`.
-Global flags: `--db <path>`, `--demo`. CLI output is plain text, one fact per
-line, so agents can assert on it.
+## No CLI
+The binary is the desktop app. Only developer flags: `--db <path>`, `--demo`.
+Operations (sync, ingest, backfill, restore, export) are UI actions running
+through the `JobRunner` (spec 12 §5) and recorded in Activity.
 
 ## HTTP clients
 `reqwest` with rustls, a `base_url` field for tests, `wiremock` in tests,
