@@ -14,8 +14,9 @@ autosched-migration.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
+async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -200,6 +200,10 @@ impl IssueRaw {
             canceled_at: self.canceled_at,
             archived_at: self.archived_at,
             is_mine: self.creator_id() == Some(me) || self.assignee_id() == Some(me),
+            // The account this run syncs is stamped by the multi-account sync
+            // (`docs/spec/13-multi-account.md`, T22: one `sync` call per
+            // account), so that a row knows which workspace it came from.
+            account_id: None,
             // The node exactly as Linear sent it (plus any nested page this
             // crate had to fetch separately to make it complete).
             raw_json: serde_json::to_string(self)?,

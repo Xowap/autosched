@@ -3,6 +3,10 @@
 //! Used for UI state (`ui.last_tab`, `ui.expanded_buckets`,
 //! `schedule.params`), sync cursors (`linear.last_sync`, `linear.viewer`)
 //! and anything else that must survive a restart.
+//!
+//! The application settings are the `config.<section>` keys:
+//! [`load_settings`] reads them all (the spec defaults fill the gaps) and
+//! [`save_section`] writes one of them after validating it.
 
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
@@ -11,6 +15,7 @@ use serde::de::DeserializeOwned;
 
 use crate::entity;
 use crate::error::Result;
+use crate::settings::{Section, Settings};
 
 /// Raw JSON of a setting, if it exists.
 pub async fn get_raw(db: &impl ConnectionTrait, key: &str) -> Result<Option<String>> {
@@ -57,4 +62,33 @@ pub async fn set_raw(db: &impl ConnectionTrait, key: &str, value_json: &str) -> 
         .exec_without_returning(db)
         .await?;
     Ok(())
+}
+
+/// The application settings (`docs/spec/12-application.md` §2).
+///
+/// Every section key that is absent keeps its default, and a stored value is
+/// parsed with the section's own model: a section that cannot be read is an
+/// error (never a silent default), because the user's configuration would
+/// otherwise disappear without a word.
+pub async fn load_settings(db: &impl ConnectionTrait) -> Result<Settings> {
+    let mut settings = Settings::default();
+    for section in Section::ALL {
+        if let Some(json) = get_raw(db, section.key()).await? {
+            let value: serde_json::Value = serde_json::from_str(&json)?;
+            settings.set_section(section, &value)?;
+        }
+    }
+    Ok(settings)
+}
+
+/// Write one section of `settings`, after validating it: the invalid value of
+/// a field must not reach the database (`docs/spec/12` §2, "validated on
+/// save").
+pub async fn save_section(
+    db: &impl ConnectionTrait,
+    section: Section,
+    settings: &Settings,
+) -> Result<()> {
+    settings.require_valid(section)?;
+    set_raw(db, section.key(), &settings.section(section).to_string()).await
 }

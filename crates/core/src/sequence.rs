@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::issue::{IssueGraph, IssueNode, priority_rank};
+use crate::issue::{GraphConfig, IssueGraph, IssueNode, priority_rank};
 
 /// Estimate used for leaves without one (`docs/spec/03`, remaining work).
 pub const DEFAULT_ESTIMATE_HOURS: f64 = 2.0;
@@ -137,10 +137,10 @@ fn head_excluding(
     seq: &WorkSequence,
     simulated_done: &HashSet<String>,
 ) -> Option<String> {
-    let me = graph.config().me.as_str();
+    let config = graph.config();
     seq.leaves
         .iter()
-        .find(|leaf_id| is_actionable(graph, seq, leaf_id, simulated_done, me))
+        .find(|leaf_id| is_actionable(graph, seq, leaf_id, simulated_done, config))
         .cloned()
 }
 
@@ -149,7 +149,7 @@ fn is_actionable(
     seq: &WorkSequence,
     leaf_id: &str,
     simulated_done: &HashSet<String>,
-    me: &str,
+    config: &GraphConfig,
 ) -> bool {
     if simulated_done.contains(leaf_id) {
         return false;
@@ -161,9 +161,11 @@ fn is_actionable(
     if graph.is_done_ish(leaf_id) {
         return false;
     }
-    // 2. assigned to me, or unassigned but created by me.
-    let assigned_to_me = leaf.assignee_id.as_deref() == Some(me);
-    let unassigned_mine = leaf.assignee_id.is_none() && leaf.creator_id.as_deref() == Some(me);
+    // 2. assigned to me, or unassigned but created by me. "Me" is the viewer of
+    //    the connected accounts (spec 13).
+    let mine = |user_id: Option<&str>| user_id.is_some_and(|id| config.is_me(id));
+    let assigned_to_me = mine(leaf.assignee_id.as_deref());
+    let unassigned_mine = leaf.assignee_id.is_none() && mine(leaf.creator_id.as_deref());
     if !(assigned_to_me || unassigned_mine) {
         return false;
     }

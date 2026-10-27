@@ -3,14 +3,14 @@
 
 mod common;
 
-use autosched_db::config::RemoteWorklogConfig;
+use autosched_db::settings::RemoteMachine;
 use autosched_worklog::{ingest_remote, listing_command, tail_command};
 use common::{FakeShell, activity, at, jsonl, marker, memory_db};
 
 const ROOT: &str = "/home/remys/.local/share/autosched/work-reports/laptop";
 
-fn remote() -> RemoteWorklogConfig {
-    RemoteWorklogConfig {
+fn remote() -> RemoteMachine {
+    RemoteMachine {
         name: "laptop".to_owned(),
         ssh: "remys@laptop.local".to_owned(),
         path: ROOT.to_owned(),
@@ -253,7 +253,7 @@ async fn a_remote_root_with_spaces_survives_the_shell_quoting() {
         &live(),
         at("2026-10-26T10:00:00Z"),
     );
-    let remote = RemoteWorklogConfig {
+    let remote = RemoteMachine {
         path: root.to_owned(),
         ..remote()
     };

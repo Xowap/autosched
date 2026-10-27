@@ -16,8 +16,14 @@ autosched-linear = { path = "crates/linear" }
 autosched-worklog = { path = "crates/worklog" }
 autosched-estimate = { path = "crates/estimate" }
 autosched-replicate = { path = "crates/replicate" }
+autosched-everhour = { path = "crates/everhour" }
 
 gpui-kit = "0.8.1"
+# Secret Service client for the keyring (`docs/spec/12-application.md` §2). Its
+# feature set is the one the GPUI Linux backend already enables: oo7 refuses to
+# compile with `tokio` and `async-std` together, and enabling `tokio` here would
+# turn the whole build into that compile_error.
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-chrono", "with-json"] }
 sea-orm-migration = { version = "2.0.4", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
 tokio = { version = "1.54", features = ["full"] }

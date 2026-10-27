@@ -10,7 +10,7 @@ use common::{at, blocks, issue};
 
 fn config() -> GraphConfig {
     GraphConfig {
-        me: "user-me".to_owned(),
+        me: vec!["user-me".to_owned()],
         review_state_names: vec!["In Review".to_owned()],
         hard_deadline_label: "Hard Deadline".to_owned(),
     }

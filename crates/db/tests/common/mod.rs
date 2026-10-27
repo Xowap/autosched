@@ -51,6 +51,7 @@ pub fn issue(id: &str, identifier: &str) -> IssueRow {
         canceled_at: None,
         archived_at: None,
         is_mine: true,
+        account_id: None,
         raw_json: "{}".to_owned(),
         synced_at: at(0),
     }

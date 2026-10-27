@@ -157,7 +157,11 @@ pub(crate) struct Unavailable {
 
 impl LinearClient {
     /// The authenticated user (`viewer`).
-    pub(crate) async fn viewer(&self) -> Result<Viewer> {
+    ///
+    /// The Settings window's **Test connection** button runs exactly this
+    /// (`docs/spec/12-application.md` §2); `sync` stores the same viewer as the
+    /// account's detected user (`docs/spec/13-multi-account.md`).
+    pub async fn viewer(&self) -> Result<Viewer> {
         let envelope: Envelope<ViewerData> =
             self.query("Viewer", VIEWER_QUERY, Value::Null).await?;
         Ok(envelope.into_data("Viewer")?.viewer)
