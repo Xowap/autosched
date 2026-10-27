@@ -125,7 +125,7 @@ Every later task that adds a user-visible feature keeps `scripts/e2e.sh` green.
 
 ## Phase 4 — real data
 
-### T16 — Plugin installer + history import in the UI, run on real data — status: todo — deps T15, T19
+### T16 — Plugin installer + history import in the UI, run on real data — status: done — deps T15, T19
 Specs: 05 §3 install, §4, 06 §7: Settings › Work reports › Install plugin (local + remote), Import history (local + remote), Settings › Estimation › Train on history; documented run on the user's real data (orchestrator coordinates credentials).
 
 ### T17 — README & user docs — status: todo
