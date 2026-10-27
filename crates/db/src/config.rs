@@ -59,6 +59,8 @@ pub struct PathsConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LinearConfig {
+    /// GraphQL endpoint (`https://api.linear.app/graphql` in production).
+    pub base_url: String,
     /// Name of the environment variable holding the Linear API key.
     pub api_key_env: String,
     /// Label marking a strict deadline.
@@ -115,6 +117,8 @@ pub struct RemoteWorklogConfig {
     pub ssh: String,
     /// Directory holding the work reports on that machine.
     pub path: String,
+    /// Extra arguments for the `ssh` binary, e.g. `["-p", "2222"]`.
+    pub ssh_args: Vec<String>,
 }
 
 /// `[replication]`.
@@ -157,6 +161,7 @@ impl Default for PathsConfig {
 impl Default for LinearConfig {
     fn default() -> Self {
         Self {
+            base_url: "https://api.linear.app/graphql".to_owned(),
             api_key_env: "LINEAR_API_KEY".to_owned(),
             hard_deadline_label: "Hard Deadline".to_owned(),
             review_state_names: ["In Review", "Review", "To be tested", "QA"]
