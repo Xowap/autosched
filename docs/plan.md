@@ -68,7 +68,7 @@ Specs: 08 §Work buckets. AC: tree, DnD (into, before/after, root, cycle refused
 Specs: 08 §Scheduling, 04. First update `schedule/srr.rs` to the revised **visit order** of 04 (each round ordered by descending weight; test: a hard nearly-infeasible deadline is rank 1 under every preset). Uses the `db → SchedNode` assembly from T10. AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
 
 ### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
-Specs: 00 runtime model, 08 §Shell. AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
+Specs: 00 runtime model, 08 §Shell. The status bar and `sync-now` button are introduced here, wired to real job state (they must not exist before). AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
 
 ## E2E track (spec 10) — happy paths, multi-feature scenarios, real pieces
 
