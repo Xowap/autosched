@@ -32,8 +32,10 @@ pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVie
 /// This is the whole ceremony of the shell's composition root, so a test that
 /// needs its own dataset only builds the services.
 pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
-    // Every view loads on the app's own tokio runtime: results arrive on
-    // another thread, which the deterministic test scheduler must allow.
+    // The shell's tabs load from the database on their own tokio runtime
+    // (spec 00 §Runtime model), so their tasks finish on another thread and
+    // wake the GPUI task from there; the test scheduler only accepts that when
+    // the test allows parking (gpui-kit, "External I/O Testing").
     cx.executor().allow_parking();
 
     cx.update(gpui_kit::init);

@@ -13,7 +13,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, TitleBar,
+    ActiveTheme as _, ThemeStyled as _, TitleBar,
     tab::{Tab, TabBar},
 };
 use gpui_kit::{
@@ -102,6 +102,10 @@ pub fn bind_keys(cx: &mut App) {
     }
 
     cx.bind_keys(bindings);
+
+    // A tab binds the shortcuts of the commands it owns; the shell only calls
+    // them, so one place still owns the key map.
+    crate::views::triage::bind_keys(cx);
 }
 
 /// The application root view rendered inside the window's `Root`.
@@ -121,7 +125,9 @@ pub struct AppView {
     /// [`AppView::pending_bucket_sequence`] is what the buckets view reads once
     /// it grows its own selection API (T13).
     pending_bucket_sequence: Option<String>,
-    /// Keeps the shell's subscriptions alive for as long as it lives.
+    /// Keeps the shell's subscriptions alive for as long as it lives: the
+    /// Triage tab's count is drawn in the tab bar (spec 08 §Shell), and the
+    /// Scheduling tab asks the shell to reveal a sequence in the bucket tree.
     _subscriptions: Vec<Subscription>,
 }
 
@@ -131,21 +137,26 @@ impl AppView {
     /// The app body takes focus so the tab shortcuts work immediately; views
     /// move focus inside themselves when they need it.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let triage_view = cx.new(|cx| TriageView::new(services.clone(), cx));
+        let triage_view = cx.new(|cx| TriageView::new(services.clone(), window, cx));
         let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), cx));
         let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), window, cx));
 
+        let subscriptions = vec![
+            // The Triage tab's count is drawn in the tab bar (spec 08 §Shell),
+            // so the shell re-renders when the tab view changes what it shows.
+            cx.observe(&triage_view, |_, _, cx| cx.notify()),
+            cx.subscribe(
+                &schedule_view,
+                |this, _, event: &ScheduleEvent, cx| match event {
+                    ScheduleEvent::ShowInBuckets { sequence_root_id } => {
+                        this.show_sequence_in_buckets(sequence_root_id, cx);
+                    }
+                },
+            ),
+        ];
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-
-        let subscriptions = vec![cx.subscribe(
-            &schedule_view,
-            |this, _, event: &ScheduleEvent, cx| match event {
-                ScheduleEvent::ShowInBuckets { sequence_root_id } => {
-                    this.show_sequence_in_buckets(sequence_root_id, cx);
-                }
-            },
-        )];
 
         Self {
             focus_handle,
@@ -205,13 +216,21 @@ impl AppView {
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tab = move |tab: MainTab| Tab::new().label(tab.label());
+        // The Triage tab carries the real number of waiting sequences
+        // (spec 08 §Shell). Nothing is drawn while they load — a count is a
+        // claim about data — and nothing is drawn for an empty list, where a
+        // permanent "0" would only be noise.
+        let triage = Tab::new().label(MainTab::Triage.label());
+        let triage = match self.triage_view.read(cx).count() {
+            Some(0) | None => triage,
+            Some(count) => triage.suffix(count_pill(count, cx)),
+        };
 
         TabBar::new(MAIN_TABS_ID)
             .selected_index(self.active_tab.index())
-            .child(tab(MainTab::Triage))
-            .child(tab(MainTab::Buckets))
-            .child(tab(MainTab::Schedule))
+            .child(triage)
+            .child(Tab::new().label(MainTab::Buckets.label()))
+            .child(Tab::new().label(MainTab::Schedule.label()))
             .on_click(cx.listener(|this, index: &usize, _window, cx| {
                 if let Some(tab) = MainTab::ALL.get(*index) {
                     this.select_tab(*tab, cx);
@@ -226,6 +245,17 @@ impl AppView {
             MainTab::Schedule => self.schedule_view.clone().into_any_element(),
         }
     }
+}
+
+/// The count a tab carries (spec 08 §Shell: "Triage (badge = count)").
+fn count_pill(count: usize, cx: &Context<AppView>) -> impl IntoElement + use<> {
+    div()
+        .px_1p5()
+        .rounded_full_style(cx)
+        .bg(cx.theme().muted)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(SharedString::from(count.to_string()))
 }
 
 impl Render for AppView {

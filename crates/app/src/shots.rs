@@ -15,28 +15,40 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use autosched_core::sequence;
 use autosched_core::worklog::WorkInterval;
+use autosched_db::repo;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Window};
 
 use crate::app_view::{AppView, MainTab};
-use crate::services::{DataChanged, Services};
-use crate::views::schedule::{TUNE_ID, TUNE_PANEL_ID};
+use crate::data::Dataset;
+use crate::demo;
+use crate::services::Services;
+use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID};
+use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
 
-/// One screenshot: a name, an optional database setup, and the function that
-/// drives the shell into the state to capture.
+/// One screenshot: the tab it shows, what it needs staged, and what it does to
+/// that tab before the capture.
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario {
     name: &'static str,
+    /// The tab the shot is about. The run shows it before waiting for `ready`,
+    /// so `drive` only acts on what is already on screen.
+    tab: MainTab,
     /// Writes the dataset the shot needs, and returns how to undo it: the
     /// scenarios of a run share one demo database, so a shot that stages data
     /// puts it back for the ones that follow.
     setup: Option<fn(&Services) -> Undo>,
+    /// Whether the tab already shows what `drive` acts on. Leaving this `None`
+    /// means it is ready as soon as it is shown.
+    ready: Option<fn(&mut Window, &mut App) -> bool>,
+    /// What the scenario does to the tab, once it is ready.
     drive: fn(&mut Window, &mut App, &Entity<AppView>),
 }
 
@@ -50,45 +62,105 @@ impl Scenario {
     }
 }
 
+/// A scenario whose shot is its tab exactly as it opens needs no interaction.
+fn nothing(_: &mut Window, _: &mut App, _: &Entity<AppView>) {}
+
 /// Every scenario, in output order.
 ///
 /// T01 renders one scenario per tab while the tab views are empty shells; the
-/// tab tasks add the interaction scenarios (`triage-assign-open`,
-/// `buckets-drag-over`, …) beside them.
+/// tab tasks add the interaction scenarios of their own tab beside them.
 pub fn scenarios() -> &'static [Scenario] {
     static SCENARIOS: &[Scenario] = &[
         Scenario {
             name: "triage",
+            tab: MainTab::Triage,
             setup: None,
-            drive: |window, cx, app_view| show_tab(MainTab::Triage, window, cx, app_view),
+            ready: Some(triage_loaded),
+            drive: nothing,
+        },
+        Scenario {
+            name: "triage-assign-open",
+            tab: MainTab::Triage,
+            setup: None,
+            ready: Some(triage_loaded),
+            drive: |window, cx, _| {
+                window.click(ASSIGN_BUCKET_ID, cx);
+            },
+        },
+        // A sequence with sub-issues and a hard deadline, selected in the
+        // details pane (spec 08: the flattened sequence, the `Hard` badge).
+        Scenario {
+            name: "triage-nested",
+            tab: MainTab::Triage,
+            setup: Some(unplace_food_home),
+            ready: Some(triage_loaded),
+            drive: |window, cx, _| {
+                window.click(row_id(NESTED_TRIAGE), cx);
+            },
         },
         Scenario {
             name: "buckets",
+            tab: MainTab::Buckets,
             setup: None,
-            drive: |window, cx, app_view| show_tab(MainTab::Buckets, window, cx, app_view),
-        },
-        Scenario {
-            name: "schedule-explain",
-            setup: None,
-            drive: show_schedule_explanation,
+            ready: None,
+            drive: nothing,
         },
         Scenario {
             name: "schedule",
+            tab: MainTab::Schedule,
             setup: None,
-            drive: show_schedule,
+            ready: Some(schedule_loaded),
+            drive: nothing,
+        },
+        Scenario {
+            name: "schedule-explain",
+            tab: MainTab::Schedule,
+            setup: None,
+            ready: Some(schedule_loaded),
+            drive: |window, cx, _| {
+                window.click(("suggestion", EXPLAINED_RANK), cx);
+            },
         },
         Scenario {
             name: "schedule-tune",
+            tab: MainTab::Schedule,
             setup: None,
-            drive: show_schedule_tune,
+            ready: Some(schedule_loaded),
+            drive: |window, cx, _| {
+                window.click(TUNE_ID, cx);
+            },
         },
         Scenario {
             name: "schedule-working-now",
+            tab: MainTab::Schedule,
             setup: Some(work_just_ended),
-            drive: show_schedule,
+            ready: Some(|window, _| window.try_find(WORKING_NOW_ID).is_some()),
+            drive: nothing,
+        },
+        // Everything placed: the tab's empty state (spec 09).
+        Scenario {
+            name: "empty-triage",
+            tab: MainTab::Triage,
+            setup: Some(place_every_sequence),
+            ready: Some(|window, _| window.try_find(EMPTY_ID).is_some()),
+            drive: nothing,
         },
     ];
     SCENARIOS
+}
+
+/// The first row of the demo triage set (`docs/spec/09` §Demo dataset), which
+/// the `triage` scenarios select to show a filled details pane.
+const FIRST_TRIAGE: &str = "FAH-60";
+
+/// The sequence `triage-nested` puts back in triage: three levels deep, with a
+/// hard deadline (`docs/spec/09` §Demo dataset).
+const NESTED_TRIAGE: &str = "FAH-50";
+
+/// Whether the Triage tab shows its rows. Every scenario's window opens after
+/// its setup ran, so the first load already carries the rows it drives.
+fn triage_loaded(window: &mut Window, _: &mut App) -> bool {
+    window.try_find(row_id(FIRST_TRIAGE)).is_some()
 }
 
 /// The rank of the suggestion `schedule-explain` opens.
@@ -97,84 +169,9 @@ pub fn scenarios() -> &'static [Scenario] {
 /// explanation shows the deadline math next to the weight breakdown.
 const EXPLAINED_RANK: usize = 7;
 
-/// Show the Scheduling tab as a user leaves it — nothing selected, the Tune
-/// panel closed — whatever the scenarios before it did with either.
-///
-/// The tab is one retained view shared by every scenario of a run, so its
-/// controls keep the state the previous shot left them in.
-fn show_schedule(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
-    show_tab(MainTab::Schedule, window, cx, app_view);
-    if window.find(TUNE_PANEL_ID).visible() {
-        window.click(TUNE_ID, cx);
-    }
-    window.press("escape", cx);
-    window.render_frame(cx);
-    window.render_frame(cx);
-}
-
-/// Show the Scheduling tab with the explanation of one suggestion open.
-fn show_schedule_explanation(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
-    show_schedule(window, cx, app_view);
-    window.click(("suggestion", EXPLAINED_RANK), cx);
-    window.render_frame(cx);
-    window.render_frame(cx);
-}
-
-/// Show the Scheduling tab with every tunable parameter revealed.
-fn show_schedule_tune(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
-    show_schedule(window, cx, app_view);
-    window.click(TUNE_ID, cx);
-    window.render_frame(cx);
-    window.render_frame(cx);
-}
-
-/// Add a work interval that ended three minutes before the demo "now", so the
-/// "Working now" banner of spec 08 has real history to describe.
-fn work_just_ended(services: &Services) -> Undo {
-    let previous = stored_intervals(services).expect("the shot cannot read the work history");
-    let now = services.now();
-    let mut staged = previous.clone();
-    staged.push(autosched_core::worklog::WorkInterval {
-        ticket: "GAZ-103".to_owned(),
-        start: now - Duration::from_secs(45 * 60),
-        end: now - Duration::from_secs(3 * 60),
-        session_id: "ses-shots".to_owned(),
-        machine: "laptop".to_owned(),
-    });
-    store_intervals(services, staged).expect("the shot cannot stage the work history");
-    services.notify(DataChanged::Work);
-
-    Box::new(move |services: &Services| {
-        store_intervals(services, previous).expect("the shot cannot restore the work history");
-        services.notify(DataChanged::Work);
-    })
-}
-
-/// The work intervals the demo database holds.
-fn stored_intervals(services: &Services) -> Result<Vec<WorkInterval>> {
-    let db = services.database().clone();
-    blocking(services, async move {
-        let intervals = autosched_db::repo::worklog::intervals(&db).await?;
-        Ok::<_, anyhow::Error>(intervals)
-    })
-}
-
-/// Replace the work intervals of the demo database.
-fn store_intervals(services: &Services, intervals: Vec<WorkInterval>) -> Result<()> {
-    let db = services.database().clone();
-    let now = services.now();
-    blocking(services, async move {
-        autosched_db::repo::worklog::replace_intervals(&db, &intervals, now).await?;
-        Ok::<_, anyhow::Error>(())
-    })
-}
-
-/// Run the database work of a scenario setup and wait for its result.
-fn blocking<T: Send + 'static>(
-    services: &Services,
-    work: impl Future<Output = Result<T>> + Send + 'static,
-) -> Result<T> {
-    futures::executor::block_on(services.spawn(work)).context("a scenario setup task stopped")?
+/// Whether the Scheduling tab shows its suggestion list.
+fn schedule_loaded(window: &mut Window, _: &mut App) -> bool {
+    window.try_find(LOADING_ID).is_none() && window.try_find(("suggestion", 1)).is_some()
 }
 
 /// Show `tab` and settle the layout.
@@ -186,6 +183,131 @@ fn show_tab(tab: MainTab, window: &mut Window, cx: &mut App, app_view: &Entity<A
     window.render_frame(cx);
     window.render_frame(cx);
 }
+
+// ----- staged datasets ----------------------------------------------------
+
+/// The placements of the demo database, as `(issue, bucket, position)`.
+type Placements = Vec<(String, Option<i32>, f64)>;
+
+/// Put `FAH-50` back in triage, so a scenario can show a nested sequence with
+/// a hard deadline (the demo dataset places it in `Clients / Food@Home`).
+fn unplace_food_home(services: &Services) -> Undo {
+    let previous = placements_snapshot(services).expect("the shot cannot read the placements");
+    let db = services.database().clone();
+    let root = demo::issue_id(NESTED_TRIAGE);
+    blocking(services, async move {
+        repo::placements::remove(&db, &root).await.map(|_| ())
+    })
+    .expect("FAH-50 is back in triage");
+
+    restore_placements(previous)
+}
+
+/// Put every triage sequence in the root of the tree, so triage is empty.
+fn place_every_sequence(services: &Services) -> Undo {
+    let previous = placements_snapshot(services).expect("the shot cannot read the placements");
+    let db = services.database().clone();
+    let config = services.config().clone();
+    let now = services.now();
+    blocking(services, async move {
+        let dataset = Dataset::load(&db, &config).await?;
+        for sequence in sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded) {
+            repo::placements::append(&db, &sequence.root_id, None, now).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("every sequence is placed");
+
+    restore_placements(previous)
+}
+
+/// Add a work interval that ended three minutes before the demo "now", so the
+/// "Working now" banner of spec 08 has real history to describe.
+fn work_just_ended(services: &Services) -> Undo {
+    let previous = stored_intervals(services).expect("the shot cannot read the work history");
+    let now = services.now();
+    let mut staged = previous.clone();
+    staged.push(WorkInterval {
+        ticket: "GAZ-103".to_owned(),
+        start: now - Duration::from_secs(45 * 60),
+        end: now - Duration::from_secs(3 * 60),
+        session_id: "ses-shots".to_owned(),
+        machine: "laptop".to_owned(),
+    });
+    store_intervals(services, staged).expect("the shot cannot stage the work history");
+
+    Box::new(move |services: &Services| {
+        store_intervals(services, previous).expect("the shot cannot restore the work history");
+    })
+}
+
+/// The undo of a [`placements_snapshot`], restoring it exactly.
+fn restore_placements(previous: Placements) -> Undo {
+    Box::new(move |services: &Services| {
+        let db = services.database().clone();
+        let now = services.now();
+        blocking(services, async move {
+            for placement in repo::placements::list(&db).await? {
+                repo::placements::remove(&db, &placement.issue_id).await?;
+            }
+            for (issue_id, bucket_id, position) in previous {
+                repo::placements::place(&db, &issue_id, bucket_id, position, now).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("the shot cannot restore the placements");
+    })
+}
+
+/// The placements the demo database holds.
+fn placements_snapshot(services: &Services) -> Result<Placements> {
+    let db = services.database().clone();
+    blocking(services, async move {
+        Ok::<_, anyhow::Error>(
+            repo::placements::list(&db)
+                .await?
+                .into_iter()
+                .map(|placement| (placement.issue_id, placement.bucket_id, placement.position))
+                .collect(),
+        )
+    })
+}
+
+/// The work intervals the demo database holds.
+fn stored_intervals(services: &Services) -> Result<Vec<WorkInterval>> {
+    let db = services.database().clone();
+    blocking(services, async move {
+        let intervals = repo::worklog::intervals(&db).await?;
+        Ok::<_, anyhow::Error>(intervals)
+    })
+}
+
+/// Replace the work intervals of the demo database.
+fn store_intervals(services: &Services, intervals: Vec<WorkInterval>) -> Result<()> {
+    let db = services.database().clone();
+    let now = services.now();
+    blocking(services, async move {
+        repo::worklog::replace_intervals(&db, &intervals, now).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+}
+
+/// Run the database work of a scenario setup and wait for its result.
+fn blocking<T: Send + 'static>(
+    services: &Services,
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    futures::executor::block_on(services.spawn(work))
+        .context("a scenario setup task stopped")?
+}
+
+// ----- rendering ----------------------------------------------------------
+
+/// How long a scenario waits for the view it drives.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a scenario waits for a surface it opened to finish animating.
+const SETTLE_MOTION: Duration = Duration::from_millis(300);
 
 /// What to render.
 pub struct Options {
@@ -203,6 +325,12 @@ pub struct Options {
 /// The services come from the caller (the `autosched-shots` binary, which is
 /// its own composition root and seeds the demo dataset), exactly as the live
 /// binary receives them.
+///
+/// Each scenario gets its own window over its own database state: a scenario
+/// that needs something the demo dataset does not have prepares it first and
+/// puts it back afterwards, so no scenario ever captures what another one left
+/// behind — and the shell's views, which keep their selection, scroll position
+/// and controls alive, start clean every time.
 pub fn run(services: Services, options: &Options) -> Result<()> {
     let selected = select_scenarios(&options.scenarios)?;
 
@@ -211,80 +339,109 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
 
     let mut cx = headless_context();
 
-    let (handle, app_view) = cx
-        .update(|cx| {
-            gpui_kit::open_window(window::options(), cx, |window, cx| {
-                window.set_window_title(window::TITLE);
-                cx.new(|cx| AppView::new(services.clone(), window, cx))
+    for scenario in &selected {
+        let undo = scenario.setup.map(|setup| setup(&services));
+
+        let (handle, app_view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(window::options(), cx, |window, cx| {
+                    window.set_window_title(window::TITLE);
+                    cx.new(|cx| AppView::new(services.clone(), window, cx))
+                })
             })
+            .with_context(|| format!("cannot open the window of {}", scenario.name()))?;
+
+        cx.update_window(handle, |_, window, cx| {
+            show_tab(scenario.tab, window, cx, &app_view);
         })
-        .context("cannot open the headless window")?;
+        .with_context(|| format!("cannot show the tab of {}", scenario.name()))?;
 
-    // The views load their data asynchronously, and they load it on the app's
-    // own tokio runtime — a real thread the deterministic test clock cannot
-    // wait for. Settle before capturing so no PNG shows a half-loaded scene.
-    settle(&mut cx, handle)?;
+        // The views load from the database on their own task and this context
+        // runs a task only when it is pumped, so a scenario waits for its tab
+        // to show what it drives before driving it.
+        if let Some(ready) = scenario.ready {
+            pump_until(&mut cx, handle, ready, scenario.name())?;
+        }
 
-    for theme in &options.themes {
-        cx.update(|cx| Theme::change(*theme, None, cx));
+        cx.update_window(handle, |_, window, cx| {
+            (scenario.drive)(window, cx, &app_view);
+        })
+        .with_context(|| format!("cannot drive scenario {}", scenario.name()))?;
 
-        for scenario in &selected {
-            let undo = scenario.setup.map(|setup| setup(&services));
-            if undo.is_some() {
-                // The staged data reaches the views through their own
-                // asynchronous loads; let it arrive before driving the shot.
-                settle(&mut cx, handle)?;
-            }
+        // Past the enter motion of the surface a scenario opened.
+        std::thread::sleep(SETTLE_MOTION);
+        cx.run_until_parked();
 
+        for theme in &options.themes {
+            cx.update(|cx| Theme::change(*theme, None, cx));
+            // The window repaints with the theme of the capture, so the image
+            // shows the theme it is named after.
             cx.update_window(handle, |_, window, cx| {
-                (scenario.drive)(window, cx, &app_view);
+                window.render_frame(cx);
+                window.render_frame(cx);
             })
-            .with_context(|| format!("cannot drive scenario {}", scenario.name()))?;
+            .context("cannot repaint the scenario's window")?;
 
-            let image = cx
-                .capture_screenshot(handle)
-                .context("the headless renderer produced no image")?;
-            let (width, height) = image.dimensions();
-            let path = options
-                .out
-                .join(format!("{}-{}.png", scenario.name(), theme_name(*theme)));
-            image
-                .save(&path)
-                .with_context(|| format!("cannot write {}", path.display()))?;
+            capture(&mut cx, handle, scenario.name(), *theme, &options.out)?;
+        }
 
-            println!("{} ({width}×{height})", display_path(&path));
-
-            if let Some(undo) = undo {
-                undo(&services);
-                settle(&mut cx, handle)?;
-            }
+        if let Some(undo) = undo {
+            undo(&services);
         }
     }
 
     Ok(())
 }
 
-/// Let the views' asynchronous loads arrive before anything is captured.
-///
-/// The database work runs on the app's own tokio runtime — a real thread the
-/// deterministic test clock cannot wait for — so this pumps the scheduler and
-/// renders a frame until the budget runs out.
-fn settle(cx: &mut HeadlessAppContext, handle: AnyWindowHandle) -> Result<()> {
-    let deadline = Instant::now() + SETTLE_BUDGET;
-    while Instant::now() < deadline {
-        cx.run_until_parked();
-        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
-            .context("the headless window closed while settling")?;
-        std::thread::sleep(SETTLE_STEP);
-    }
+/// Capture `scenario` in `theme` and write it to `out`.
+fn capture(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    scenario: &str,
+    theme: ThemeMode,
+    out: &Path,
+) -> Result<()> {
+    let image = cx
+        .capture_screenshot(handle)
+        .context("the headless renderer produced no image")?;
+    let (width, height) = image.dimensions();
+    let path = out.join(format!("{scenario}-{}.png", theme_name(theme)));
+    image
+        .save(&path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+
+    println!("{} ({width}×{height})", display_path(&path));
     Ok(())
 }
 
-/// How long `settle` gives the loads of the views.
-const SETTLE_BUDGET: Duration = Duration::from_millis(1_500);
-
-/// How long one settle step waits, in real time.
-const SETTLE_STEP: Duration = Duration::from_millis(20);
+/// Pump the executor and render frames until `ready` accepts the window.
+///
+/// A scenario that never reaches its state is an error: a screenshot of the
+/// wrong state is worse than a failed run.
+fn pump_until(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    mut ready: impl FnMut(&mut Window, &mut App) -> bool,
+    scenario: &str,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        cx.run_until_parked();
+        let shown = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                ready(window, cx)
+            })
+            .with_context(|| format!("cannot drive scenario {scenario}"))?;
+        if shown {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("scenario {scenario} did not reach its state within {SETTLE_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 /// Resolve requested scenario names, failing on a typo instead of silently
 /// rendering something else.

@@ -1,9 +1,8 @@
-//! The three main tab views.
+//! The three main tab views of spec 08.
 //!
-//! Each view owns its element id and nothing else until its data layer exists:
-//! an empty panel is honest, copy that claims something about tickets, buckets
-//! or suggestions that cannot be loaded yet is not (AGENTS.md, "No fake UI").
-//! T12–T14 fill them with the lists of spec 08.
+//! T12 built the Triage tab; Work buckets (T13) and Scheduling (T14) are still
+//! empty panels, because nothing real can be drawn in them yet (AGENTS.md,
+//! "No fake UI").
 
 pub mod buckets;
 pub mod schedule;
