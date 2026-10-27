@@ -4,7 +4,7 @@
 use autosched_db::repo::{accounts, issues};
 use autosched_db::row::IssueRow;
 use autosched_db::testing::memory_db;
-use autosched_everhour::{Error, TicketTarget, attribution, remember, task_map, task_map_key};
+use autosched_everhour::{TicketTarget, attribution, remember, task_map, task_map_key};
 use chrono::{DateTime, Utc};
 
 fn now() -> DateTime<Utc> {
@@ -154,8 +154,11 @@ async fn a_ticket_is_attributed_to_the_accounts_that_hold_a_task_for_it() {
     );
 }
 
+/// A ticket two workspaces name the same way is resolved to neither: spec 13
+/// says an identifier names one issue or nothing, and everything downstream —
+/// the intervals, and the export that reads them — follows that.
 #[tokio::test]
-async fn a_ticket_with_two_tasks_in_one_account_is_an_error() {
+async fn a_ticket_two_workspaces_share_is_attributed_nowhere() {
     let db = memory_db().await;
     let work = accounts::create_linear(&db, "Work", "https://a", now())
         .await
@@ -188,13 +191,10 @@ async fn a_ticket_with_two_tasks_in_one_account_is_an_error() {
         .await
         .expect("cache");
 
-    let error = attribution(&db).await.expect_err("the cache cannot decide");
-    assert!(
-        matches!(
-            &error,
-            Error::AmbiguousTask { identifier, account, .. }
-                if identifier == "KFF-1" && account == "Offworld"
-        ),
-        "error was {error:?}"
+    let targets = attribution(&db).await.expect("attribution");
+    assert_eq!(
+        targets.get("KFF-1"),
+        None,
+        "picking a task would post one workspace's time to the other's ticket"
     );
 }

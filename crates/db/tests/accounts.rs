@@ -190,6 +190,26 @@ async fn an_identifier_is_unique_per_account_not_globally() {
         matches!(error, autosched_db::Error::Db(_)),
         "error was {error:?}"
     );
+
+    // A lookup by identifier cannot pick one of the two: it says so instead
+    // (spec 13: an identifier names one issue per account, never globally).
+    let error = issues::get_by_identifier(&db, "KFF-1")
+        .await
+        .expect_err("two accounts claim KFF-1");
+    assert!(
+        matches!(
+            error,
+            autosched_db::Error::AmbiguousIdentifier { ref identifier, accounts: 2 }
+                if identifier == "KFF-1"
+        ),
+        "error was {error:?}"
+    );
+    assert_eq!(
+        issues::get_by_identifier(&db, "LOG-7")
+            .await
+            .expect("no account has LOG-7"),
+        None
+    );
 }
 
 #[tokio::test]

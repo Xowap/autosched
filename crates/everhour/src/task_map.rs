@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use autosched_db::repo::{accounts, issues, settings};
 use sea_orm::DatabaseConnection;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 /// The `setting` key holding one Everhour account's task map (spec 13).
 ///
@@ -67,10 +67,16 @@ pub struct TicketTarget {
 ///
 /// The map holds one entry per ticket that exists in **at least one** account,
 /// with one [`TicketTarget`] per account, in account order. A ticket in no
-/// account is absent: it is not exportable anywhere, and spec 13 asks for it to
-/// be reported as such rather than dropped quietly. A ticket in several
+/// account is absent: it is not exportable anywhere, and spec 11 §3 asks for it
+/// to be reported as such rather than dropped quietly. A ticket in several
 /// accounts is exactly a ticket with several targets — the default of spec 13
 /// is then "not exported", flagged to the user.
+///
+/// Only the identifiers that name **exactly one** cached issue get an entry:
+/// spec 13 resolves an identifier to one issue or to nothing, and an ambiguous
+/// one derives no interval, so no time of it ever reaches an export. Attributing
+/// it anyway would post the time of one workspace's ticket to another
+/// workspace's task.
 ///
 /// Disabled accounts are reported like the others: whether an export may run
 /// against an account is the export's decision (`docs/spec/12-application.md`
@@ -82,36 +88,18 @@ pub async fn attribution(db: &DatabaseConnection) -> Result<BTreeMap<String, Vec
     let mut attribution: BTreeMap<String, Vec<TicketTarget>> = BTreeMap::new();
     for account in &accounts {
         let tasks = task_map(db, account.id).await?;
-        if tasks.is_empty() {
-            continue;
-        }
-        for identifier in index.identifiers() {
-            for issue in index.issues(identifier) {
-                let Some(task_id) = tasks.get(&issue.id) else {
-                    continue;
-                };
-                let targets = attribution.entry(identifier.to_owned()).or_default();
-                if let Some(existing) = targets
-                    .iter()
-                    .find(|target| target.account_id == account.id)
-                {
-                    // Two of the ticket's Linear issues have a task in the same
-                    // Everhour account: nothing tells which one the time
-                    // belongs to. Guessing would post it twice (or to the
-                    // wrong task), so the whole attribution stops here.
-                    return Err(Error::AmbiguousTask {
-                        identifier: identifier.to_owned(),
-                        account: account.name.clone(),
-                        first: existing.task_id.clone(),
-                        second: task_id.clone(),
-                    });
-                }
-                targets.push(TicketTarget {
+        for (identifier, issue) in index.resolved() {
+            let Some(task_id) = tasks.get(&issue.id) else {
+                continue;
+            };
+            attribution
+                .entry(identifier.to_owned())
+                .or_default()
+                .push(TicketTarget {
                     account_id: account.id,
                     account: account.name.clone(),
                     task_id: task_id.clone(),
                 });
-            }
         }
     }
 

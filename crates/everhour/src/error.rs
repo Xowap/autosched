@@ -34,21 +34,4 @@ pub enum Error {
     /// The cache or the settings could not be read.
     #[error(transparent)]
     Db(#[from] autosched_db::Error),
-
-    /// One ticket has two tasks in the same Everhour account: the cache cannot
-    /// say which one its time belongs to (`docs/spec/13-multi-account.md`).
-    #[error(
-        "the ticket {identifier} has two Everhour tasks in {account} ({first} and {second}): \
-         which one its time belongs to cannot be decided"
-    )]
-    AmbiguousTask {
-        /// The ticket identifier, e.g. `KFF-129`.
-        identifier: String,
-        /// The name of the Everhour account the two tasks are in.
-        account: String,
-        /// The task the cache found first.
-        first: String,
-        /// The other task of the same account.
-        second: String,
-    },
 }

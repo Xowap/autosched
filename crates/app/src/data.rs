@@ -62,7 +62,7 @@ pub async fn graph_config(db: &DatabaseConnection, settings: &Settings) -> Resul
 /// comes from, so an issue row can say so — and only when it is worth saying:
 /// with a single account the tag would repeat what the identifier already
 /// tells.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Accounts {
     /// `linear_account.id` → its name.
     names: HashMap<i32, String>,
@@ -1001,7 +1001,7 @@ mod tests {
         let db = demo_db().await;
         let settings = fresh_settings();
 
-        assert!(accounts(&db).await.any());
+        assert!(loaded_accounts(&db).await.any());
         let config = graph_config(&db, &settings).await.expect("config");
         assert_eq!(config.me, vec![demo::USER.to_owned()]);
         assert_eq!(
@@ -1013,7 +1013,7 @@ mod tests {
     #[tokio::test]
     async fn a_database_without_an_account_has_no_viewer_and_says_so() {
         let db = autosched_db::testing::memory_db().await;
-        assert!(!accounts(&db).await.any());
+        assert!(!loaded_accounts(&db).await.any());
         assert_eq!(
             graph_config(&db, &fresh_settings())
                 .await
@@ -1031,7 +1031,7 @@ mod tests {
         let db = demo_db().await;
         let root = demo::issue_id("KFF-300");
 
-        let accounts = accounts(&db).await;
+        let accounts = loaded_accounts(&db).await;
         assert!(accounts.any());
         assert_eq!(
             accounts.tag(&root),
@@ -1047,7 +1047,7 @@ mod tests {
         )
         .await
         .expect("the second account");
-        let accounts = accounts(&db).await;
+        let accounts = loaded_accounts(&db).await;
         assert_eq!(
             accounts.tag(&root),
             Some(demo::ACCOUNT_NAME),
@@ -1068,13 +1068,13 @@ mod tests {
         autosched_db::repo::issues::upsert(&db, &issue)
             .await
             .expect("the ticket moves");
-        let accounts = accounts(&db).await;
+        let accounts = loaded_accounts(&db).await;
         assert_eq!(accounts.tag(&root), Some("Personal workspace"));
     }
 
     /// The account tags as the pages load them: the cached tickets and the
     /// connected accounts, read once.
-    async fn accounts(db: &DatabaseConnection) -> Accounts {
+    async fn loaded_accounts(db: &DatabaseConnection) -> Accounts {
         load_cache(db, &fresh_settings())
             .await
             .expect("the cache")

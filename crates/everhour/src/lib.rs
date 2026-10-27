@@ -10,10 +10,10 @@
 //! (`docs/spec/13-multi-account.md` — the key comes from the keyring). Nothing
 //! logs the key.
 //!
-//! [`task_map`] holds the per-account cache of the Linear ↔ Everhour task
-//! mapping and [`attribution`] says which accounts a ticket can be exported to
-//! (spec 13); T18 (spec 11 §3) adds the time records and the export plan on top
-//! of [`EverhourClient`]. What exists here is what the Settings window's
+//! The [`task_map`] module holds the per-account cache of the Linear ↔ Everhour
+//! task mapping and [`attribution`] says which accounts a ticket can be exported
+//! to (spec 13); T18 (spec 11 §3) adds the time records and the export plan on
+//! top of [`EverhourClient`]. What exists here is what the Settings window's
 //! **Test connection** button runs (`docs/spec/12-application.md` §2) plus that
 //! cache.
 

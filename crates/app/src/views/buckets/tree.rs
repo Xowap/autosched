@@ -473,12 +473,11 @@ fn accessibility_label(model: &BucketModel, row: &RowId) -> SharedString {
         RowId::Sequence(root_id) => model
             .sequence(root_id)
             .map(|sequence| {
-                let mut name = format!("{} {}", sequence.identifier, sequence.title);
-                if let Some(account) = &sequence.account {
-                    name.push_str(" \u{b7} ");
-                    name.push_str(account);
-                }
-                SharedString::from(name)
+                crate::views::ticket_label(
+                    &sequence.identifier,
+                    &sequence.title,
+                    sequence.account.as_deref(),
+                )
             })
             .unwrap_or_default(),
     }

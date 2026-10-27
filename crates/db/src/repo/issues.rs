@@ -205,15 +205,18 @@ impl IdentifierIndex {
     /// The identifiers that resolve to exactly one issue — the
     /// `known_tickets` of spec 05 §6 rule 1 (spec 13).
     pub fn known(&self) -> impl Iterator<Item = &str> {
-        self.by_identifier
-            .iter()
-            .filter(|(_, candidates)| candidates.len() == 1)
-            .map(|(identifier, _)| identifier.as_str())
+        self.resolved().map(|(identifier, _)| identifier)
     }
 
-    /// Every cached identifier, in identifier order.
-    pub fn identifiers(&self) -> impl Iterator<Item = &str> {
-        self.by_identifier.keys().map(String::as_str)
+    /// The identifiers that name exactly one cached issue, with it: an
+    /// identifier several accounts claim resolves to nothing (spec 13).
+    pub fn resolved(&self) -> impl Iterator<Item = (&str, &IssueRow)> {
+        self.by_identifier
+            .iter()
+            .filter_map(|(identifier, candidates)| match candidates.as_slice() {
+                [issue] => Some((identifier.as_str(), issue)),
+                _ => None,
+            })
     }
 
     /// The identifiers several accounts claim, with every candidate

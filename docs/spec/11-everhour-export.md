@@ -54,9 +54,10 @@ key, from the OS keyring under `everhour/<id>`; spec 13), JSON. Rate limit
 - Task mapping: Everhour's Linear integration uses task ids
   `li:<linear issue id>`. Resolve with `GET /tasks/li:<issue uuid>`; if that is
   404, `GET /tasks/search?query=<identifier>&searchInClosed=true` and accept a
-  single exact match on the identifier. Cache mappings in
-  `setting["everhour.task_map"]`. (Verify the id scheme on a real account
-  during T18's manual check and adjust.)
+  single exact match on the identifier. Cache mappings **per account** in
+  `setting["everhour.<account id>.task_map"]` (spec 13: two Everhour accounts
+  share neither task ids nor permissions). (Verify the id scheme on a real
+  account during T18's manual check and adjust.)
 - `POST /time` with `{ "task": "<task id>", "date": "YYYY-MM-DD",
   "time": <seconds>, "user": <id>, "comment": "autosched: <identifier>" }`.
 
