@@ -93,10 +93,11 @@ impl Page {
         }
     }
 
-    /// The action that shows the page.
+    /// The action that shows the page (GPUI's Command: the navigation command
+    /// of one destination, answered by the shell).
     ///
-    /// Clicking the sidebar item dispatches it and so does its shortcut, so
-    /// both paths end in the shell's one handler per page.
+    /// Clicking the sidebar row dispatches it and so does its shortcut, so both
+    /// paths end in the shell's one handler per page.
     pub fn action(self) -> Box<dyn Action> {
         match self {
             Page::Triage => Box::new(ShowTriage),

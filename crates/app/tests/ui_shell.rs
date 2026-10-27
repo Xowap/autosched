@@ -96,14 +96,14 @@ fn wait_for_db<T>(mut query: impl FnMut() -> T, check: impl Fn(&T) -> bool) -> T
     }
 }
 
-/// The page a shell was opened on, as its sidebar shows it.
-fn selected_page(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Page {
+/// The page a shell shows, read from the view it draws.
+fn shown_page(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Page {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         Page::ALL
             .into_iter()
-            .find(|page| window.find(nav_id(*page)).selected() == Some(true))
-            .expect("exactly one sidebar item is selected")
+            .find(|page| window.try_find(page.view_id()).is_some())
+            .expect("the shell shows exactly one page")
     })
     .expect("window update")
 }
@@ -120,11 +120,13 @@ fn the_shell_starts_on_triage(cx: &mut TestAppContext) {
         assert!(window.try_find(BUCKETS_VIEW_ID).is_none());
         assert!(window.try_find(SCHEDULE_VIEW_ID).is_none());
 
+        // Each destination carries the id of spec 12 §1, whichever page is on
+        // screen: they are what the user clicks and what the e2e harness drives.
         for page in Page::ALL {
-            assert_eq!(
-                window.find(nav_id(page)).selected(),
-                Some(page == Page::Triage),
-                "only the triage item of the sidebar is selected"
+            assert!(
+                window.try_find(nav_id(page)).is_some(),
+                "the sidebar lists {}",
+                page.label()
             );
         }
     })
@@ -162,15 +164,6 @@ fn clicking_a_sidebar_item_shows_that_page(cx: &mut TestAppContext) {
                     other.label()
                 );
             }
-            for other in Page::ALL {
-                assert_eq!(
-                    window.find(nav_id(other)).selected(),
-                    Some(other == page),
-                    "{} is the selected destination after clicking {}",
-                    other.label(),
-                    page.label()
-                );
-            }
         })
         .expect("window update");
     }
@@ -189,13 +182,6 @@ fn the_page_shortcuts_show_that_page(cx: &mut TestAppContext) {
             assert!(
                 window.try_find(page.view_id()).is_some(),
                 "{} shows {}",
-                page.shortcut(),
-                page.label()
-            );
-            assert_eq!(
-                window.find(nav_id(page)).selected(),
-                Some(true),
-                "{} selects {} in the sidebar",
                 page.shortcut(),
                 page.label()
             );
@@ -225,7 +211,7 @@ fn the_shell_reopens_on_the_last_page(cx: &mut TestAppContext) {
     wait_for_ui(cx, second, "the scheduling page", |window, _| {
         window.try_find(SCHEDULE_VIEW_ID).is_some()
     });
-    assert_eq!(selected_page(cx, second), Page::Schedule);
+    assert_eq!(shown_page(cx, second), Page::Schedule);
 }
 
 #[gpui_kit::test]

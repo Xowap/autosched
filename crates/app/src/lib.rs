@@ -5,7 +5,7 @@
 //! opens the window that renders [`app_view::AppView`]. `main.rs` is the
 //! composition root: it builds the tokio runtime, the clock, the database and
 //! [`services::Services`] and injects them into the shell, which passes them to
-//! its tab views.
+//! its page views.
 //!
 //! - [`data`]: loading the issue graph, the working week and the scheduling
 //!   tree from the database for the CLI and the views.

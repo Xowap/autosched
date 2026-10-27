@@ -1,33 +1,32 @@
-//! The sidebar's navigation block (spec 12 §1): one item per [`Page`], in
-//! `Page::ALL` order.
+//! The sidebar's navigation (spec 12 §1): one row per [`Page`], in `Page::ALL`
+//! order.
 //!
-//! The block is a [`SidebarItem`] of the shell's [`Sidebar`], so the sidebar
-//! owns the surface, the width and the scrolling of the navigation while the
-//! items here own their ids, their selected state and the count they carry
-//! (spec 12 §1 fixes those ids as `("nav", page)`).
+//! The rows are the kit's own [`SidebarMenuItem`], so their hover, selected and
+//! accessible states behave like every other GPUI Kit sidebar instead of being
+//! a second, drifting copy of that treatment. What this module adds is
+//! Autosched's own: the page each row opens, and the real count it carries.
 //!
-//! [`Sidebar`]: gpui_kit::component::sidebar::Sidebar
+//! A row is rendered through [`SidebarItem::render`] because that is where its
+//! element id comes from. A `Sidebar` numbers its children by position, while
+//! spec 12 §1 names the destinations (`("nav", page)`): an id the UI tests, the
+//! screenshot driver and the e2e harness target must survive a change to the
+//! navigation order.
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Collapsible, StyledExt as _, ThemeStyled as _, h_flex, sidebar::SidebarItem,
-    v_flex,
+    ActiveTheme as _, Collapsible, ThemeStyled as _,
+    sidebar::{SidebarItem, SidebarMenuItem},
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use crate::shell::Page;
 
-/// Element id of the navigation block; the items are its `("nav", page)`
-/// children (spec 12 §1).
-pub const NAV_ID: &str = "nav";
-
-/// Element id of the sidebar item of `page` (spec 12 §1: `("nav", page)`).
+/// Element id of the sidebar row of `page` (spec 12 §1: `("nav", page)`).
 pub fn nav_id(page: Page) -> ElementId {
-    (ElementId::from(NAV_ID), page.key().to_owned()).into()
+    (ElementId::from("nav"), page.key().to_owned()).into()
 }
 
 /// Element id of the count `page` carries in the sidebar, when it has one.
@@ -35,22 +34,31 @@ pub fn count_id(page: Page) -> ElementId {
     (ElementId::from("nav-count"), page.key().to_owned()).into()
 }
 
-/// The navigation block of the sidebar.
+/// One destination in the navigation.
 #[derive(Clone)]
-pub struct NavMenu {
-    items: Vec<NavItem>,
+pub(crate) struct NavItem {
+    page: Page,
+    /// Whether the shell shows this page. The selected destination is part of
+    /// the information model (Design Guides §Interaction states), not hover
+    /// polish.
+    active: bool,
+    /// The count the page carries, once it is loaded (spec 12 §1: "Triage
+    /// (badge = real count)").
+    badge: Option<usize>,
 }
 
-impl NavMenu {
-    /// The block that shows `items`, in order.
-    pub fn new(items: impl IntoIterator<Item = NavItem>) -> Self {
+impl NavItem {
+    /// The row of `page`, selected or not, with the count it carries.
+    pub(crate) fn new(page: Page, active: bool, badge: Option<usize>) -> Self {
         Self {
-            items: items.into_iter().collect(),
+            page,
+            active,
+            badge,
         }
     }
 }
 
-impl Collapsible for NavMenu {
+impl Collapsible for NavItem {
     /// The sidebar keeps its labels.
     ///
     /// Nothing collapses it yet: an icon-only sidebar needs icons, and spec 12
@@ -64,91 +72,40 @@ impl Collapsible for NavMenu {
     }
 }
 
-impl SidebarItem for NavMenu {
+impl SidebarItem for NavItem {
+    /// The kit's row, wearing the id spec 12 §1 gives the destination.
     fn render(
         self,
         _id: impl Into<ElementId>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
-        v_flex()
-            .id(NAV_ID)
-            .role(Role::List)
-            .gap_1()
-            .children(self.items.into_iter().map(|item| item.render(cx)))
-    }
-}
-
-/// One destination in the navigation block.
-#[derive(Clone)]
-pub struct NavItem {
-    page: Page,
-    /// Whether the shell shows this page. The selected destination is part of
-    /// the information model (Design Guides §Interaction states), not hover
-    /// polish.
-    active: bool,
-    /// The count the page carries, once it is loaded (spec 12 §1: "Triage
-    /// (badge = real count)").
-    badge: Option<usize>,
-}
-
-impl NavItem {
-    /// The item of `page`, selected or not, with the count it carries.
-    pub fn new(page: Page, active: bool, badge: Option<usize>) -> Self {
-        Self {
-            page,
-            active,
-            badge,
-        }
-    }
-
-    /// The row a user clicks to show the page.
-    fn render(self, cx: &mut App) -> AnyElement {
         let page = self.page;
         let active = self.active;
 
-        h_flex()
-            .id(nav_id(page))
-            .role(Role::ListItem)
-            .aria_label(SharedString::from(page.label()))
-            .aria_selected(active)
-            // The item is observed by the UI tests and the screenshot driver.
-            .test_support()
-            .h_7()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_x_2()
-            .px_2()
-            .rounded(cx.theme().radius)
-            .text_sm()
-            .when(active, |this| {
-                this.font_medium()
-                    .bg(cx.theme().tokens.sidebar_accent)
-                    .text_color(cx.theme().sidebar_accent_foreground)
-            })
-            .when(!active, |this| {
-                this.text_color(cx.theme().sidebar_foreground)
-                    .hover(|this| {
-                        this.bg(cx.theme().sidebar_accent.opacity(0.8))
-                            .text_color(cx.theme().sidebar_accent_foreground)
-                    })
-            })
-            // The click dispatches the same action the page's shortcut does, so
-            // one handler in the shell answers both.
-            .on_click(move |_, window, cx| window.dispatch_action(page.action(), cx))
-            .child(div().min_w_0().truncate().child(page.label()))
-            .when_some(self.badge, |this, count| {
-                this.child(count_pill(page, count, active, cx))
-            })
-            .into_any_element()
+        // The click dispatches the same action the page's shortcut does, so one
+        // handler in the shell answers both (spec 12 §1: `secondary-1…5`).
+        let row = SidebarMenuItem::new(page.label())
+            .active(active)
+            .on_click(move |_, window, cx| window.dispatch_action(page.action(), cx));
+        // A count is a claim about data, so it joins the row only once it is
+        // loaded.
+        let row = match self.badge {
+            Some(count) => row.suffix(move |_, cx| count_pill(page, count, active, cx)),
+            None => row,
+        };
+
+        // The row keeps the kit's own treatment (`active` above, and the hover
+        // and selected surfaces that come with it) under the id the rest of the
+        // app targets it by.
+        SidebarItem::render(row, nav_id(page), window, cx)
     }
 }
 
-/// The count pill of a page's item.
+/// The count pill of a page's row.
 ///
-/// The pill sits on the item's own surface, so it takes the sidebar's background
-/// on the selected item and the sidebar's accent on a resting one: the two
+/// The pill sits on the row's own surface, so it takes the sidebar's background
+/// on the selected row and the sidebar's accent on a resting one: the two
 /// sidebar tokens the theme keeps apart in both modes, instead of a neutral
 /// fill that collapses into one of them. Its text is the accent's foreground,
 /// which the theme keeps readable on both.

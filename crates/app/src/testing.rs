@@ -68,9 +68,9 @@ pub fn demo_services() -> Services {
     Services::new(runtime, database, clock, Arc::new(demo::config()))
 }
 
-/// Show `page` the way a user does: click its item in the sidebar (spec 12 §1).
+/// Show `page` the way a user does: click its row in the sidebar (spec 12 §1).
 ///
-/// The item dispatches the page's action and GPUI answers it in the next effect
+/// The row dispatches the page's action and GPUI answers it in the next effect
 /// cycle, so this returns once a frame has drawn the page the click asked for.
 pub fn click_page(handle: AnyWindowHandle, page: Page, cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| window.click(nav_id(page), cx))

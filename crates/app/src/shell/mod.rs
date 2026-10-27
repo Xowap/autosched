@@ -1,6 +1,6 @@
 //! The window chrome of `docs/spec/12-application.md` §1: the sidebar
-//! destinations ([`Page`], [`nav`]), the title bar and the shell that hosts the
-//! current page ([`crate::app_view::AppView`]).
+//! destinations ([`Page`], [`NavItem`]), the title bar and the shell that hosts
+//! the current page ([`crate::app_view::AppView`]).
 //!
 //! The shell is built so the pieces later tasks add are small additions:
 //!
@@ -14,10 +14,11 @@
 //! - a **page-level action** is one more [`PageHeader::action`] in the page's
 //!   own header.
 
-pub mod nav;
-pub mod page;
+mod nav;
+mod page;
 
-pub use nav::{NAV_ID, NavItem, NavMenu, count_id, nav_id};
+pub(crate) use nav::NavItem;
+pub use nav::{count_id, nav_id};
 pub use page::{
     KEY_CONTEXT, LAST_PAGE_KEY, Page, PageHeader, ShowBuckets, ShowSchedule, ShowTriage,
 };

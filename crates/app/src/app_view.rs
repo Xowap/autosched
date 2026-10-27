@@ -28,7 +28,7 @@ use autosched_db::repo;
 use crate::data::RowId;
 use crate::services::Services;
 use crate::shell::{
-    KEY_CONTEXT, LAST_PAGE_KEY, NavItem, NavMenu, Page, ShowBuckets, ShowSchedule, ShowTriage,
+    KEY_CONTEXT, LAST_PAGE_KEY, NavItem, Page, ShowBuckets, ShowSchedule, ShowTriage,
 };
 use crate::views::schedule::ScheduleEvent;
 use crate::views::{BucketsView, ScheduleView, TriageView};
@@ -141,11 +141,6 @@ impl AppView {
         &self.buckets_view
     }
 
-    /// The page currently shown.
-    pub fn page(&self) -> Page {
-        self.page
-    }
-
     /// Show `page`, keeping the rest of the shell as it is, and remember the
     /// choice for the next start (spec 12 §1: `setting["ui.last_page"]`).
     pub fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -248,15 +243,14 @@ impl AppView {
     /// The status panel of spec 12 §1 goes into this element's footer, one row
     /// per background job, once the JobRunner reports them (T15).
     fn render_sidebar(&self, cx: &App) -> impl IntoElement + use<> {
-        let nav = NavMenu::new(
-            Page::ALL.map(|page| NavItem::new(page, page == self.page, self.page_badge(page, cx))),
-        );
-
         Sidebar::new(SIDEBAR_ID)
             // Nothing collapses the sidebar yet: it carries labelled
             // destinations and no icons to fall back on.
             .collapsible(SidebarCollapsible::None)
-            .child(nav)
+            .children(
+                Page::ALL
+                    .map(|page| NavItem::new(page, page == self.page, self.page_badge(page, cx))),
+            )
     }
 
     /// The count a page carries in the sidebar, once it has one loaded.

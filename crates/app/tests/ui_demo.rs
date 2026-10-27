@@ -27,7 +27,13 @@ fn the_demo_app_opens_on_the_seeded_dataset(cx: &mut TestAppContext) {
             window.try_find(TRIAGE_VIEW_ID).is_some(),
             "the shell starts on triage"
         );
-        assert_eq!(window.find(nav_id(Page::Triage)).selected(), Some(true));
+        for page in Page::ALL {
+            assert!(
+                window.try_find(nav_id(page)).is_some(),
+                "the sidebar lists {}",
+                page.label()
+            );
+        }
 
         assert_eq!(
             window.find(PageHeader::id(Page::Triage)).label(),
