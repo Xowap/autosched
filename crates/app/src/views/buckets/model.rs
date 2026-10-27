@@ -1253,13 +1253,6 @@ mod tests {
     #[tokio::test]
     async fn an_empty_database_has_a_root_row_and_nothing_else() {
         let db = autosched_db::testing::memory_db().await;
-        autosched_db::repo::settings::set(
-            &db,
-            autosched_linear::VIEWER_KEY,
-            &serde_json::json!({ "id": demo::USER, "name": "me" }),
-        )
-        .await
-        .expect("viewer");
         let data = crate::data::BucketData::load(&db, &demo::settings(), demo::now())
             .await
             .expect("bucket data");

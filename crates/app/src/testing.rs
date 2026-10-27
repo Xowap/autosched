@@ -65,6 +65,10 @@ pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle
 /// process, and the live `--demo` app starts without one (its store is its own).
 /// The fake connections report the demo account's own viewer and workspace, so
 /// a Test connection leaves the seeded database alone.
+///
+/// The background jobs are attached to fakes too — a local Linear endpoint, the
+/// offline estimator, an in-memory bucket — and to a timer only a test
+/// releases, so nothing here reaches a network or runs behind a test's back.
 pub fn demo_services() -> Services {
     let runtime = runtime::start().expect("start the tokio runtime");
     let database = runtime.block_on(async {
@@ -101,7 +105,77 @@ pub fn services(
     secrets: Arc<dyn autosched_db::secrets::Secrets>,
     connections: Arc<dyn crate::connections::Connections>,
 ) -> Services {
-    Services::new(runtime, database, clock, settings, secrets, connections)
+    let process = crate::services::Process::with_jobs(
+        None,
+        home(),
+        data_dir(),
+        Arc::new(crate::jobs::FakeJobClients::new(
+            // A Linear account whose endpoint answers nothing: no test may
+            // reach a real service, and a job never runs unless a test
+            // releases the timer.
+            "http://127.0.0.1:9/graphql",
+            Arc::new(crate::jobs::FakeBackup::new(
+                std::path::PathBuf::from("/nonexistent/autosched.db"),
+                Arc::clone(&clock) as Arc<dyn autosched_core::clock::Clock>,
+            )),
+        )),
+        Arc::new(crate::jobs::ManualTimer::new()),
+    );
+    Services::new(
+        runtime,
+        database,
+        clock,
+        settings,
+        secrets,
+        connections,
+        process,
+    )
+}
+
+/// The services of a database that lives in a **file**, with `clients` as the
+/// background jobs' port.
+///
+/// The Backup actions of `docs/spec/12-application.md` §2 need a WAL shipper,
+/// and a shipper needs the database's file (spec 07): the in-memory database
+/// [`services`] builds has nothing to ship, so its backup can never be
+/// configured and the two actions would not exist.
+pub fn file_services(
+    runtime: tokio::runtime::Handle,
+    database: sea_orm::DatabaseConnection,
+    database_path: std::path::PathBuf,
+    clock: Arc<FixedClock>,
+    settings: Settings,
+    secrets: Arc<dyn autosched_db::secrets::Secrets>,
+    clients: Arc<dyn crate::jobs::JobClients>,
+) -> Services {
+    let process = crate::services::Process::with_jobs(
+        Some(database_path),
+        home(),
+        data_dir(),
+        clients,
+        Arc::new(crate::jobs::ManualTimer::new()),
+    );
+    Services::new(
+        runtime,
+        database,
+        clock,
+        settings,
+        secrets,
+        Arc::new(crate::connections::FakeConnections::default()),
+        process,
+    )
+}
+
+/// The home directory a test process reports: `/tmp`, so `~` expansion of the
+/// settings never reaches the user's files.
+fn home() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+
+/// The data directory of a test: the work reports live under a directory of
+/// their own, never under the user's.
+fn data_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("autosched-tests")
 }
 
 /// The services of a database on the demo clock, with the standard test

@@ -7,15 +7,17 @@
 //! once and kept alive across navigation, so a page keeps its selection, scroll
 //! position and component state while the user moves between pages.
 //!
-//! The status panel, the title-bar actions and the Activity page of spec 12 §1
-//! are not drawn yet: they describe Linear sync, ingestion and replication state
-//! that no code can produce, and nothing may appear in the UI unless it works.
+//! It also draws what the background jobs report: the status panel of
+//! spec 12 §1 in the sidebar footer, **Sync now** in the title bar (disabled
+//! while the jobs it starts are running), and a notification for every failed
+//! run — whose **Details** opens that run in the Activity page.
 
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{Disableable as _, TestSupportExt as _};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    notification::Notification,
     sidebar::{Sidebar, SidebarCollapsible},
 };
 use gpui_kit::{
@@ -24,17 +26,21 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
 };
 
-use autosched_db::repo;
-
-use crate::data::RowId;
-use crate::services::Services;
-use crate::settings::{LAST_SECTION_KEY, SettingsSection, SettingsWindow, section_from_key};
-use crate::shell::{
-    KEY_CONTEXT, LAST_PAGE_KEY, NavItem, OpenSettings, Page, ShowBuckets, ShowSchedule, ShowTriage,
-};
+use crate::views::activity::ActivityView;
 use crate::views::schedule::ScheduleEvent;
 use crate::views::triage::TriageEvent;
 use crate::views::{BucketsView, ScheduleView, TriageView};
+
+use autosched_db::repo;
+
+use crate::data::RowId;
+use crate::jobs::{JobId, Outcome, StatusSnapshot};
+use crate::services::Services;
+use crate::settings::{LAST_SECTION_KEY, SettingsSection, SettingsWindow, section_from_key};
+use crate::shell::{
+    KEY_CONTEXT, LAST_PAGE_KEY, NavItem, OpenSettings, Page, ShowActivity, ShowBuckets,
+    ShowSchedule, ShowTriage, StatusAction, status_panel,
+};
 
 /// Element id of the shell root.
 pub const APP_VIEW_ID: &str = "app-view";
@@ -45,6 +51,14 @@ const SIDEBAR_ID: &str = "sidebar";
 /// Element id of the title-bar button that opens the Settings window
 /// (`docs/spec/12-application.md` §1).
 pub const OPEN_SETTINGS_ID: &str = "open-settings";
+
+/// Element id of the title-bar action that runs Linear sync and the
+/// work-report ingestion now (`docs/spec/12-application.md` §1).
+pub const SYNC_NOW_ID: &str = "sync-now";
+
+/// Marker type of the notifications a failed background job raises, so the
+/// **Details** action can withdraw the one it belongs to.
+struct JobFailure;
 
 /// Bind the pages' shortcuts. Call once during startup, after `gpui_kit::init`.
 pub fn bind_keys(cx: &mut App) {
@@ -87,6 +101,12 @@ pub struct AppView {
     triage_view: Entity<TriageView>,
     buckets_view: Entity<BucketsView>,
     schedule_view: Entity<ScheduleView>,
+    activity_view: Entity<ActivityView>,
+    /// What every background job is doing (spec 12 §1: the status panel).
+    status: tokio::sync::watch::Receiver<StatusSnapshot>,
+    /// Failures the user has not looked at yet: the Activity badge
+    /// (spec 12 §1: "unacknowledged errors"). Cleared when Activity is shown.
+    unacknowledged: usize,
     /// The Settings window, once it is open. The shell owns it so the title
     /// bar, the shortcut and a page's "Connect Linear" button all reach the one
     /// window (`docs/spec/12-application.md` §2: a separate window).
@@ -109,6 +129,8 @@ impl AppView {
         // the window the shell is opening in.
         let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), window, cx));
         let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), window, cx));
+        let activity_view = cx.new(|cx| ActivityView::new(services.clone(), window, cx));
+        let status = services.jobs().status();
 
         let subscriptions = vec![
             // The Triage count is drawn in the sidebar (spec 12 §1), so the
@@ -147,12 +169,84 @@ impl AppView {
             triage_view,
             buckets_view,
             schedule_view,
+            activity_view,
+            status,
+            unacknowledged: 0,
             settings_window: None,
             _subscriptions: subscriptions,
         };
+        view.watch_jobs(window, cx);
         view.restore_page(cx);
         view.open_first_start_settings(window, cx);
         view
+    }
+
+    /// Follow the background jobs: a failure raises the notification of
+    /// spec 12 §1 (one line, the hint of §4, and a **Details** action that
+    /// opens the run in Activity), and every change of status redraws the
+    /// panel.
+    fn watch_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut events = self.services.jobs().subscribe();
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |view, cx| {
+            while let Ok(event) = events.recv().await {
+                let Outcome::Failed { message, hint } = event.outcome() else {
+                    continue;
+                };
+                let job = event.job();
+                let run = event.run_id();
+                let text = match hint {
+                    Some(hint) => format!("{message} — {hint}"),
+                    None => message.clone(),
+                };
+                if view
+                    .update(cx, |view, cx| {
+                        // A failure the user is looking at, on Activity, is
+                        // acknowledged by that: the badge counts the ones that
+                        // are not (spec 12 §1).
+                        if view.page != Page::Activity {
+                            view.unacknowledged += 1;
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let failures = this.clone();
+                let _ = cx.update(|window, cx| {
+                    window.push_notification(
+                        Notification::error(text)
+                            .id::<JobFailure>()
+                            .action(move |_, _, _| {
+                                let failures = failures.clone();
+                                Button::new("notification-details")
+                                    .small()
+                                    .label("Details")
+                                    .on_click(move |_, window, cx| {
+                                        let view = failures.clone();
+                                        let _ = view.update(cx, |view, cx| {
+                                            view.show_run(job, run, cx);
+                                        });
+                                        window.remove_notification::<JobFailure>(cx);
+                                    })
+                            }),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+
+        let mut status = self.status.clone();
+        cx.spawn(async move |this, cx| {
+            while status.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Open the Settings window on `section`, or bring its window forward when
@@ -264,12 +358,33 @@ impl AppView {
         // The choice settles the page: an answer that arrives late must not
         // navigate away from what the user asked for.
         self.page_settled = true;
+        // Activity is where the failures are read: opening it acknowledges
+        // them (spec 12 §1: the badge counts *unacknowledged* errors).
+        if page == Page::Activity {
+            self.unacknowledged = 0;
+        }
         if self.page == page {
+            cx.notify();
             return;
         }
         self.page = page;
         self.persist_page(page);
         cx.notify();
+    }
+
+    /// Show Activity filtered on `job` (a click on the status panel).
+    pub fn open_activity(&mut self, job: Option<String>, cx: &mut Context<Self>) {
+        self.activity_view
+            .update(cx, |view, cx| view.filter_job(job, cx));
+        self.select_page(Page::Activity, cx);
+    }
+
+    /// Show one run in Activity — the **Details** action of a failure
+    /// notification (spec 12 §1).
+    pub fn show_run(&mut self, job: JobId, run: i32, cx: &mut Context<Self>) {
+        self.activity_view
+            .update(cx, |view, cx| view.show_run_of(job.key(), run, cx));
+        self.select_page(Page::Activity, cx);
     }
 
     /// Open on the page the settings remember (spec 12 §1).
@@ -338,11 +453,13 @@ impl AppView {
 
     /// The window's title bar (spec 12 §1).
     ///
-    /// The remaining actions belong to the jobs that back them, so they arrive
-    /// with those tasks: *Sync now* with the JobRunner (T15), *Export to
-    /// Everhour…* with the export (T18). The bar lays its children out with
-    /// `justify_between`, so each one is another child on the right.
+    /// *Sync now* runs what **Sync now** covers and is disabled, with a
+    /// spinner, while those jobs run. The remaining action — *Export to
+    /// Everhour…* — belongs to the export (T18). The bar lays its children out
+    /// with `justify_between`, so each one is another child on the right.
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let syncing = self.status.borrow().any_running(JobId::covered_by_sync_now);
+
         TitleBar::new()
             .child(
                 div()
@@ -354,13 +471,32 @@ impl AppView {
                     .child(SharedString::from(crate::window::TITLE)),
             )
             .child(
-                Button::new(OPEN_SETTINGS_ID)
-                    .ghost()
-                    .small()
-                    .label("Settings…")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings_from_setting(window, cx);
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new(SYNC_NOW_ID)
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .label("Sync now")
+                            .loading(syncing)
+                            .disabled(syncing)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = cx;
+                                this.services.jobs().sync_now();
+                            })),
+                    )
+                    .child(
+                        Button::new(OPEN_SETTINGS_ID)
+                            .ghost()
+                            .small()
+                            .label("Settings…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings_from_setting(window, cx);
+                            })),
+                    ),
             )
     }
 
@@ -396,11 +532,24 @@ impl AppView {
         .detach();
     }
 
-    /// The sidebar: the navigation block of spec 12 §1.
-    ///
-    /// The status panel of spec 12 §1 goes into this element's footer, one row
-    /// per background job, once the JobRunner reports them (T15).
-    fn render_sidebar(&self, cx: &App) -> impl IntoElement + use<> {
+    /// The sidebar: the navigation block and the status panel of spec 12 §1.
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        let snapshot = self.status.borrow().clone();
+        let panel = status_panel(
+            &snapshot,
+            self.services.now(),
+            cx,
+            move |action, window, cx| {
+                let _ = this.update(cx, |view, cx| match action {
+                    StatusAction::OpenActivity(job) => view.open_activity(Some(job.key()), cx),
+                    StatusAction::OpenSettings(job) => {
+                        view.open_settings(job.section(), window, cx);
+                    }
+                });
+            },
+        );
+
         Sidebar::new(SIDEBAR_ID)
             // Nothing collapses the sidebar yet: it carries labelled
             // destinations and no icons to fall back on.
@@ -409,6 +558,7 @@ impl AppView {
                 Page::ALL
                     .map(|page| NavItem::new(page, page == self.page, self.page_badge(page, cx))),
             )
+            .footer(panel)
     }
 
     /// The count a page carries in the sidebar, once it has one loaded.
@@ -419,6 +569,8 @@ impl AppView {
     fn page_badge(&self, page: Page, cx: &App) -> Option<usize> {
         match page {
             Page::Triage => self.triage_view.read(cx).count().filter(|count| *count > 0),
+            // The unacknowledged errors of spec 12 §1.
+            Page::Activity => (self.unacknowledged > 0).then_some(self.unacknowledged),
             Page::Buckets | Page::Schedule => None,
         }
     }
@@ -429,6 +581,7 @@ impl AppView {
             Page::Triage => self.triage_view.clone().into_any_element(),
             Page::Buckets => self.buckets_view.clone().into_any_element(),
             Page::Schedule => self.schedule_view.clone().into_any_element(),
+            Page::Activity => self.activity_view.clone().into_any_element(),
         }
     }
 }
@@ -455,6 +608,9 @@ impl Render for AppView {
             }))
             .on_action(cx.listener(|this, _: &ShowSchedule, _window, cx| {
                 this.select_page(Page::Schedule, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowActivity, _window, cx| {
+                this.select_page(Page::Activity, cx);
             }))
             .flex()
             .flex_col()

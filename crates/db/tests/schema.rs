@@ -40,7 +40,9 @@ const TABLES: &[&str] = &[
     "ingest_cursor",
     "issue",
     "issue_relation",
+    "job_run",
     "linear_account",
+    "log_entry",
     "model_artifact",
     "placement",
     "setting",
@@ -226,6 +228,25 @@ async fn issue_columns_match_the_spec() {
         column_names(&db, "ingest_cursor").await,
         vec!["source", "position", "updated_at"]
     );
+    // `job_run` and `log_entry` (m20261027_000005) are the Activity page and
+    // the status panel of docs/spec/12-application.md §3.
+    assert_eq!(
+        column_names(&db, "job_run").await,
+        vec![
+            "id",
+            "job",
+            "trigger",
+            "started_at",
+            "finished_at",
+            "status",
+            "summary_json",
+            "error_chain"
+        ]
+    );
+    assert_eq!(
+        column_names(&db, "log_entry").await,
+        vec!["id", "ts", "level", "target", "message", "job_run_id"]
+    );
 }
 
 #[tokio::test]
@@ -250,6 +271,10 @@ async fn creates_the_indexes_of_the_spec() {
             "idx_issue_account_identifier",
             "idx_issue_parent_id",
             "idx_issue_relation_related_issue_id",
+            "idx_job_run_job",
+            "idx_job_run_started_at",
+            "idx_log_entry_job_run_id",
+            "idx_log_entry_ts",
             "idx_placement_bucket_id",
             "idx_work_event_session_id_ts",
             "idx_work_event_ticket",

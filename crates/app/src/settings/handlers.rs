@@ -11,17 +11,65 @@ use autosched_db::repo;
 use autosched_db::secrets::Secrets;
 use autosched_db::settings::RemoteMachine;
 use futures::channel::oneshot;
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::{Context, Window};
+use gpui_kit::component::dialog::{DialogButtonProps, DialogContent};
+use gpui_kit::component::{Sizable as _, WindowExt as _, button::Button};
+use gpui_kit::{
+    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
+};
 
 use crate::connections::{EverhourUser, LinearViewer};
+use crate::jobs::{JobId, Outcome};
 use crate::services::DataChanged;
 use crate::settings::SettingsSection;
 use crate::settings::window::{
-    AccountKind, AccountRef, SettingsWindow, Status, StatusKey, one_line,
+    AccountKind, AccountRef, SettingsWindow, Status, StatusKey, one_line, restore_generation_id,
 };
 
+/// What **Restore…** does to the database in use, in one sentence: the object
+/// and the verb, and the two facts a user needs before agreeing (spec 12 §2,
+/// spec 07 §Restore).
+fn restore_note(target: &str) -> String {
+    format!(
+        "Restoring replaces {target}. The file in use is kept as a .bak, and Autosched starts again on the restored one."
+    )
+}
+
 impl SettingsWindow {
+    /// Follow the backup runs: the Backup section reports their outcome, and a
+    /// successful restore ends the process — the composition root starts again
+    /// on the restored database (spec 12 §2: "reopens").
+    pub(super) fn follow_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut events = self.services.jobs().subscribe();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                if !matches!(event.job(), JobId::Backup | JobId::Restore) {
+                    continue;
+                }
+                let restored = matches!(event.job(), JobId::Restore)
+                    && matches!(event.outcome(), Outcome::Ok { .. });
+                let status = match event.outcome() {
+                    Outcome::Ok { summary } => Status::Done(summary.clone()),
+                    Outcome::Failed { message, hint } => Status::Failed(match hint {
+                        Some(hint) => format!("{message} — {hint}"),
+                        None => message.clone(),
+                    }),
+                };
+                if this
+                    .update_in(cx, |view, _, cx| {
+                        view.set_status(StatusKey::Section(SettingsSection::Backup), status, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if restored {
+                    let _ = cx.update(|_, cx: &mut gpui_kit::App| cx.quit());
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Add an account of `kind` with a fresh name, then reload the list.
     pub(super) fn add_account(
         &mut self,
@@ -54,9 +102,10 @@ impl SettingsWindow {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
                 // The account changes the issue graph the pages load (its
-                // viewer is "me", spec 13), so they must not keep showing the
-                // state a database without accounts is in.
-                view.services.notify(DataChanged::Issues);
+                // viewer is "me", spec 13) *and* the set of background jobs
+                // (spec 12 §5): both must not keep showing the state a
+                // database without accounts is in.
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -122,6 +171,10 @@ impl SettingsWindow {
             let result = outcome(receiver).await.map(|_| "Account saved.".to_owned());
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
+                // A renamed, re-pointed or disabled account is a changed
+                // configuration: the pages reload and the job set follows
+                // (spec 12 §2).
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -190,6 +243,10 @@ impl SettingsWindow {
             let result = outcome(receiver).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
+                // A renamed, re-pointed or disabled account is a changed
+                // configuration: the pages reload and the job set follows
+                // (spec 12 §2).
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -270,7 +327,8 @@ impl SettingsWindow {
                 .map(|_| "Account deleted.".to_owned());
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(StatusKey::Section(account.kind.section()), result, cx);
-                view.services.notify(DataChanged::Issues);
+                // The account is gone: so is its sync job (spec 12 §5).
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -298,6 +356,10 @@ impl SettingsWindow {
                 .map(|_| "API key removed.".to_owned());
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
+                // A renamed, re-pointed or disabled account is a changed
+                // configuration: the pages reload and the job set follows
+                // (spec 12 §2).
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -403,6 +465,144 @@ impl SettingsWindow {
             let _ = this.update_in(cx, |view, _window, cx| view.report(key, result, cx));
         })
         .detach();
+    }
+
+    /// **Back up now** (spec 12 §2): ship what is pending, through the runner,
+    /// so the run is in Activity and the status panel too.
+    pub(super) fn back_up_now(&mut self, cx: &mut Context<Self>) {
+        self.services.jobs().run_now(JobId::Backup);
+        self.set_status(
+            StatusKey::Section(SettingsSection::Backup),
+            Status::Working("Backing up…".to_owned()),
+            cx,
+        );
+    }
+
+    /// **Restore…** (spec 12 §2): offer the generations the bucket holds.
+    ///
+    /// The generations are read on the runtime; when the answer is there, the
+    /// dialog names the action, its object and what it does to the database in
+    /// use (spec 07 §Restore): restoring replaces the file, keeps the old one
+    /// as `.bak`, and Autosched starts again on the restored one.
+    pub(super) fn open_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = StatusKey::Section(SettingsSection::Backup);
+        self.set_status(key, Status::Working("Reading the backup…".to_owned()), cx);
+        let receiver = self.services.jobs().generations();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let generations = match receiver.await {
+                Ok(Ok(generations)) => generations,
+                Ok(Err(error)) => {
+                    let message = format!("{error:#}");
+                    let _ = this.update_in(cx, |view, _, cx| {
+                        view.set_status(key, Status::Failed(message), cx);
+                    });
+                    return;
+                }
+                Err(_) => {
+                    let _ = this.update_in(cx, |view, _, cx| {
+                        view.set_status(
+                            key,
+                            Status::Failed("the generations could not be read".to_owned()),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.set_status(
+                    key,
+                    Status::Done(match generations.len() {
+                        0 => "the bucket holds no generation".to_owned(),
+                        1 => "1 generation in the bucket".to_owned(),
+                        count => format!("{count} generations in the bucket"),
+                    }),
+                    cx,
+                );
+                view.restore_dialog(generations, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The dialog of **Restore…**: one row per generation, each naming the
+    /// verb and the object it restores.
+    fn restore_dialog(
+        &mut self,
+        generations: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        let target = self
+            .services
+            .database_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "the database in use".to_owned());
+        window.open_dialog(cx, move |dialog, _, _| {
+            let empty = generations.is_empty();
+            let rows = {
+                let generations = generations.clone();
+                let view = view.clone();
+                move || -> Vec<AnyElement> {
+                    generations
+                        .iter()
+                        .map(|generation| {
+                            let view = view.clone();
+                            let chosen = generation.clone();
+                            Button::new(restore_generation_id(generation))
+                                .outline()
+                                .small()
+                                .label(SharedString::from(format!("Restore {generation}")))
+                                .on_click(move |_, window, cx| {
+                                    let chosen = chosen.clone();
+                                    let _ = view.update(cx, |view, cx| {
+                                        view.restore_now(chosen, cx);
+                                    });
+                                    window.close_dialog(cx);
+                                })
+                                .into_any_element()
+                        })
+                        .collect()
+                }
+            };
+
+            dialog
+                .title("Restore from backup")
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .ok_text("Close")
+                        .cancel_text("Cancel"),
+                )
+                .content(move |_, _, _| {
+                    DialogContent::new().gap_2().children(match empty {
+                        true => vec![
+                            div()
+                                .text_sm()
+                                .child("The bucket holds no generation to restore.")
+                                .into_any_element(),
+                        ],
+                        false => rows(),
+                    })
+                })
+                .footer(
+                    div()
+                        .text_xs()
+                        .child(SharedString::from(restore_note(&target))),
+                )
+        });
+    }
+
+    /// Run the restore of `generation` through the runner.
+    fn restore_now(&mut self, generation: String, cx: &mut Context<Self>) {
+        self.services.jobs().restore(Some(generation));
+        self.set_status(
+            StatusKey::Section(SettingsSection::Backup),
+            Status::Working("Restoring…".to_owned()),
+            cx,
+        );
     }
 
     /// Add an empty remote machine to the form.

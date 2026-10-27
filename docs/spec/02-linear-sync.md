@@ -11,7 +11,8 @@ Read-only. GraphQL endpoint `https://api.linear.app/graphql`, header
 
 ## What to sync
 
-1. `viewer { id name }` → store `setting["linear.viewer"]`.
+1. `viewer { id name }` → store `setting["linear.<account id>.viewer"]`
+   (spec 13: every account has its own viewer).
 2. **Mine**: `issues(filter: { or: [ {assignee: {isMe: {eq: true}}}, {creator: {isMe: {eq: true}}} ], updatedAt: {gt: $since} }, includeArchived: true)`.
 3. **Structure closure**: for every mine issue, fetch missing **ancestors**
    (walk `parent` until null or already cached) and **descendants**
@@ -31,12 +32,14 @@ children { nodes { id } }`.
    identifiers; batch with GraphQL aliases (≤ 50 per request). Used by the
    historical backfill (06 §7) for tickets that are not mine. Unknown
    identifiers (deleted / no access) are recorded in
-   `setting["linear.unknown_identifiers"]` and not retried for 7 days.
+   `setting["linear.<account id>.unknown_identifiers"]` and not retried for
+   7 days.
 
 ## Incremental sync
 
-- `setting["linear.last_sync"]` = max `updatedAt` seen. Incremental runs query
-  `updatedAt > last_sync - 5 minutes` (overlap for clock skew).
+- `setting["linear.<account id>.last_sync"]` = max `updatedAt` seen, per
+  account (spec 13: two workspaces have independent histories). Incremental
+  runs query `updatedAt > last_sync - 5 minutes` (overlap for clock skew).
 - A full resync (Settings › Linear › account › **Full resync**) ignores the cursor.
 - Upsert by `id` in a single transaction per page.
 - After sync, publish `DataChanged::Issues`.

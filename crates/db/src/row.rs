@@ -288,3 +288,66 @@ row_dto! {
         created_at: DateTimeUtc,
     }
 }
+
+row_dto! {
+    /// One execution of one job (`job_run` table,
+    /// `docs/spec/12-application.md` §3).
+    entity::job_run::Entity => JobRunRow {
+        id: i32,
+        /// Stable job name ([`crate::repo::jobs`] takes it as a string so the
+        /// database layer does not depend on the app's job list).
+        job: String,
+        /// `schedule` / `manual` / `startup` / `settings`.
+        trigger: String,
+        /// `running` / `ok` / `error`.
+        status: String,
+        started_at: DateTimeUtc,
+        finished_at: Option<DateTimeUtc>,
+        /// One-line summary, as the job reported it (`{"text": …}`).
+        summary_json: Option<String>,
+        /// Every `source()` level of a failed run, formatted.
+        error_chain: Option<String>,
+    }
+}
+
+impl JobRunRow {
+    /// The hint of `docs/spec/12-application.md` §4 stored with a failed run,
+    /// when the failure is one the application knows how to fix.
+    pub fn hint(&self) -> Option<String> {
+        let json = self.summary_json.as_deref()?;
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        value.get("hint")?.as_str().map(str::to_owned)
+    }
+
+    /// The run's duration, once it finished.
+    pub fn duration(&self) -> Option<chrono::TimeDelta> {
+        self.finished_at.map(|finished| finished - self.started_at)
+    }
+
+    /// The one-line summary of the run, or `None` when it has none.
+    pub fn summary(&self) -> Option<String> {
+        let json = self.summary_json.as_deref()?;
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        value.get("text")?.as_str().map(str::to_owned)
+    }
+
+    /// Whether the run is still recorded as running.
+    pub fn is_running(&self) -> bool {
+        self.status == "running"
+    }
+}
+
+row_dto! {
+    /// One `tracing` event of the app (`log_entry` table,
+    /// `docs/spec/12-application.md` §3).
+    entity::log_entry::Entity => LogEntryRow {
+        id: i32,
+        ts: DateTimeUtc,
+        /// `ERROR` / `WARN` / `INFO`.
+        level: String,
+        target: String,
+        message: String,
+        /// The run the line belongs to; `None` outside a run.
+        job_run_id: Option<i32>,
+    }
+}

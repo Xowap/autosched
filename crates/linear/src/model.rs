@@ -163,9 +163,10 @@ impl IssueRaw {
 
     /// The row to cache for this node.
     ///
-    /// `me` is the Linear user id of the sync (`linear.viewer`), `now` the
+    /// `me` is the Linear user id of the sync (the account's `viewer`),
+    /// `account_id` the Linear account it was pulled for, `now` the
     /// `synced_at` timestamp.
-    pub(crate) fn to_row(&self, me: &str, now: DateTime<Utc>) -> Result<IssueRow> {
+    pub(crate) fn to_row(&self, me: &str, account_id: i32, now: DateTime<Utc>) -> Result<IssueRow> {
         let priority = self.priority()?;
         let due_date = self.due_date()?;
         let labels = self
@@ -200,10 +201,10 @@ impl IssueRaw {
             canceled_at: self.canceled_at,
             archived_at: self.archived_at,
             is_mine: self.creator_id() == Some(me) || self.assignee_id() == Some(me),
-            // The account this run syncs is stamped by the multi-account sync
-            // (`docs/spec/13-multi-account.md`, T22: one `sync` call per
-            // account), so that a row knows which workspace it came from.
-            account_id: None,
+            // The account this run syncs (`docs/spec/13-multi-account.md`:
+            // one `sync` call per account), so a row knows which workspace it
+            // came from.
+            account_id: Some(account_id),
             // The node exactly as Linear sent it (plus any nested page this
             // crate had to fetch separately to make it complete).
             raw_json: serde_json::to_string(self)?,

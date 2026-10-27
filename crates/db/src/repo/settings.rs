@@ -1,7 +1,8 @@
 //! `setting` repository — namespaced JSON state.
 //!
 //! Used for UI state (`ui.last_tab`, `ui.expanded_buckets`,
-//! `schedule.params`), sync cursors (`linear.last_sync`, `linear.viewer`)
+//! `schedule.params`), the per-account sync cursors
+//! (`linear.<account id>.last_sync`, `linear.<account id>.viewer`, spec 13)
 //! and anything else that must survive a restart.
 //!
 //! The application settings are the `config.<section>` keys:

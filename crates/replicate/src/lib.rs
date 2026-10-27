@@ -29,5 +29,6 @@ mod store;
 mod wal;
 
 pub use error::{Error, Result, WalError};
+pub use layout::{generation_of, generations_prefix};
 pub use restore::{RestoreReport, restore};
 pub use ship::{ReplicationConfig, Replicator, ReplicatorHandle, Status};

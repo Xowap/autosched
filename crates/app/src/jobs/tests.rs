@@ -1,0 +1,1030 @@
+//! The `JobRunner` on fakes (`docs/spec/09-testing.md`, spec 12 §5).
+//!
+//! The runner is exercised end to end, but never against a network: the Linear
+//! accounts point at a local `wiremock` server that answers like Linear
+//! (spec 02 §Testability), the estimation pipeline runs offline
+//! (`FakeExtractor`/`FakeEmbedder`), and the backup is either the fake shipper
+//! or the real one over an `object_store::memory::InMemory` bucket (spec 09
+//! §Replication).
+//!
+//! Nothing runs behind the test's back: the runner waits on a
+//! [`ManualTimer`](crate::jobs::ManualTimer), which the test releases, so a
+//! five-minute period is exercised in milliseconds and deterministically.
+
+#![allow(clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use autosched_core::clock::{Clock, FixedClock};
+use autosched_db::repo;
+use autosched_db::row::JobRunRow;
+use autosched_db::secrets::{MemorySecrets, Secrets as _};
+use autosched_db::settings::{Settings, secret};
+use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+use futures::TryStreamExt as _;
+use object_store::ObjectStore as _;
+use sea_orm::DatabaseConnection;
+use tokio::sync::{broadcast, watch};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::jobs::backup::FakeBackup;
+use crate::jobs::clients::{BackupSpecRef, Estimation, FakeJobClients, JobClients};
+use crate::jobs::id::JobId;
+use crate::jobs::runner::{JobDeps, JobRunner, ReopenRequest, start};
+use crate::jobs::status::{JobEvent, JobState, Outcome, StatusSnapshot};
+use crate::jobs::timer::ManualTimer;
+use crate::jobs::{Backup, LiveBackup};
+use crate::services::{DataChanged, SettingsStore};
+use crate::settings::SettingsSection;
+
+/// The Linear user the fake workspace belongs to.
+const ME: &str = "00000000-0000-4000-8000-000000000001";
+/// The Linear workspace of the fake server.
+const WORKSPACE: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+/// The one issue of mine the fake server returns.
+const ISSUE: &str = "11111111-0000-4000-8000-000000000001";
+
+/// How long a test waits for the runner to get somewhere.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The instant every test runs at.
+fn now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 10, 27, 9, 0, 0)
+        .single()
+        .expect("a valid instant")
+}
+
+/// The `viewer` answer of the fake server.
+fn viewer() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "viewer": { "id": ME, "name": "Test", "organization": { "id": WORKSPACE, "urlKey": "test" } }
+        }
+    })
+}
+
+/// One page of mine issues, with no neighbours: one page ends the sync.
+fn mine_page() -> serde_json::Value {
+    let page_info = serde_json::json!({
+        "hasNextPage": false, "hasPreviousPage": false, "startCursor": null, "endCursor": null
+    });
+    serde_json::json!({
+        "data": { "issues": { "pageInfo": page_info.clone(), "nodes": [{
+            "id": ISSUE,
+            "identifier": "KFF-1",
+            "title": "Ship the sync",
+            "description": "One issue, no neighbours.",
+            "url": "https://linear.app/test/issue/KFF-1",
+            "priority": 3,
+            "estimate": null,
+            "dueDate": null,
+            "sortOrder": 1.0,
+            "subIssueSortOrder": null,
+            "createdAt": "2026-10-01T08:00:00.000Z",
+            "updatedAt": "2026-10-26T10:00:00.000Z",
+            "startedAt": null,
+            "completedAt": null,
+            "canceledAt": null,
+            "archivedAt": null,
+            "team": { "key": "KFF" },
+            "project": null,
+            "state": { "name": "Todo", "type": "unstarted" },
+            "labels": { "nodes": [] },
+            "parent": null,
+            "creator": { "id": ME },
+            "assignee": { "id": ME },
+            "children": { "pageInfo": page_info.clone(), "nodes": [] },
+            "relations": { "pageInfo": page_info.clone(), "nodes": [] },
+            "inverseRelations": { "pageInfo": page_info, "nodes": [] }
+        }]}}
+    })
+}
+
+/// The fake Linear GraphQL server: `viewer`, one page of issues — or, when
+/// `fail_status` is set, that HTTP status for every request.
+async fn fake_linear(fail_status: Option<u16>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |request: &wiremock::Request| {
+            if let Some(status) = fail_status {
+                return ResponseTemplate::new(status)
+                    .set_body_string(r#"{"errors":[{"message":"Unauthorized"}]}"#);
+            }
+            let body: serde_json::Value = request.body_json().unwrap_or_default();
+            let query = body["query"].as_str().unwrap_or_default();
+            if query.contains("viewer") {
+                ResponseTemplate::new(200).set_body_json(viewer())
+            } else {
+                ResponseTemplate::new(200).set_body_json(mine_page())
+            }
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The clients a test runs with: FakeLinear (a local server), the offline
+/// estimator, and `backup`.
+fn clients_for(server: &MockServer, backup: Arc<dyn Backup>) -> Arc<dyn JobClients> {
+    Arc::new(FakeJobClients::new(
+        format!("{}/graphql", server.uri()),
+        backup,
+    ))
+}
+
+/// A fake shipper that never ships anything (the jobs other than Backup).
+fn no_backup(clock: Arc<dyn Clock>) -> Arc<dyn Backup> {
+    Arc::new(FakeBackup::new("/nonexistent/autosched.db", clock))
+}
+
+/// The runner under test, on its own runtime task.
+struct Harness {
+    runner: Arc<JobRunner>,
+    status: watch::Receiver<StatusSnapshot>,
+    events: broadcast::Receiver<JobEvent>,
+    changes: broadcast::Sender<DataChanged>,
+    config: watch::Sender<u64>,
+    timer: Arc<ManualTimer>,
+    reopen: Arc<ReopenRequest>,
+    secrets: Arc<MemorySecrets>,
+    database: DatabaseConnection,
+}
+
+impl Harness {
+    /// Start a runner on `database`, with `clients` and the standard test
+    /// doubles.
+    fn start(
+        database: DatabaseConnection,
+        database_path: Option<PathBuf>,
+        settings: Settings,
+        clients: Arc<dyn JobClients>,
+        secrets: Arc<MemorySecrets>,
+    ) -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+        let settings = Arc::new(SettingsStore::new(settings));
+        let (changes, _) = broadcast::channel(64);
+        let (config, config_receiver) = watch::channel(0_u64);
+        let reopen = Arc::new(ReopenRequest::new());
+        let timer = Arc::new(ManualTimer::new());
+
+        let runner = start(
+            JobDeps {
+                database: database.clone(),
+                database_path,
+                home: std::env::temp_dir(),
+                data_dir: std::env::temp_dir(),
+                settings: Arc::clone(&settings),
+                secrets: secrets.clone(),
+                clock,
+                changes: changes.clone(),
+                config: config_receiver,
+                clients,
+                timer: Arc::clone(&timer) as Arc<dyn crate::jobs::Timer>,
+                reopen: Arc::clone(&reopen),
+            },
+            &tokio::runtime::Handle::current(),
+        );
+
+        Self {
+            status: runner.status(),
+            events: runner.subscribe(),
+            runner,
+            changes,
+            config,
+            timer,
+            reopen,
+            secrets,
+            database,
+        }
+    }
+
+    /// Add a Linear account pointed at `base_url` and return its id.
+    async fn add_account(&self, name: &str, base_url: &str) -> i32 {
+        repo::accounts::create_linear(&self.database, name, base_url, now())
+            .await
+            .expect("the account is created")
+            .id
+    }
+
+    /// Store a secret, as the Settings window does.
+    async fn set_secret(&self, name: &str, value: &str) {
+        self.secrets
+            .set(name, value)
+            .await
+            .expect("the secret store accepts a value");
+    }
+
+    /// Wake the runner, as its timer would.
+    fn release(&self) {
+        self.timer.release();
+    }
+
+    /// Announce a configuration change, as a Settings save does
+    /// (`Services::notify(DataChanged::Settings)`).
+    fn settings_changed(&self) {
+        self.config
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Wait for the status to say `what`.
+    async fn wait_status(
+        &mut self,
+        what: &str,
+        ready: impl Fn(&StatusSnapshot) -> bool,
+    ) -> StatusSnapshot {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let current = self.status.borrow_and_update().clone();
+            if ready(&current) {
+                return current;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the status never said {what}; it says {current:?}"
+            );
+            let _ = tokio::time::timeout(TIMEOUT, self.status.changed()).await;
+        }
+    }
+
+    /// Wait for an event satisfying `ready`.
+    async fn wait_event(&mut self, what: &str, ready: impl Fn(&JobEvent) -> bool) -> JobEvent {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no job event ever {what}"
+            );
+            match tokio::time::timeout(Duration::from_millis(50), self.events.recv()).await {
+                Ok(Ok(event)) if ready(&event) => return event,
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => {}
+                Ok(Err(broadcast::error::RecvError::Closed)) => panic!("the runner stopped"),
+            }
+        }
+    }
+
+    /// The stored runs, newest first.
+    async fn runs(&self) -> Vec<JobRunRow> {
+        repo::jobs::list(&self.database, &repo::jobs::RunFilter::new())
+            .await
+            .expect("the runs are readable")
+    }
+
+    /// Wait for a run of `job` satisfying `ready`.
+    async fn wait_run(
+        &self,
+        job: &str,
+        what: &str,
+        ready: impl Fn(&JobRunRow) -> bool,
+    ) -> JobRunRow {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let run = repo::jobs::latest(&self.database, job)
+                .await
+                .expect("the runs are readable");
+            if let Some(latest) = run.as_ref()
+                && ready(latest)
+            {
+                return latest.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{job} never {what}; the last run is {run:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The state of `job` right now.
+    fn state_of(&self, job: JobId) -> JobState {
+        self.status
+            .borrow()
+            .get(job)
+            .expect("the runner knows the job")
+            .state()
+            .clone()
+    }
+
+    /// Whether the registry has a row for `job`.
+    fn knows(&self, job: JobId) -> bool {
+        self.status.borrow().get(job).is_some()
+    }
+}
+
+/// An in-memory database whose machine has a name, so the reports job is
+/// configured.
+async fn database() -> (DatabaseConnection, Settings) {
+    let db = autosched_db::testing::memory_db().await;
+    let mut settings = Settings::default();
+    settings.work_reports.machine_name = "testmachine".to_owned();
+    (db, settings)
+}
+
+/// A harness with one account, no keys and no backup: the "not configured"
+/// state of spec 12 §1.
+async fn unconfigured_harness() -> (Harness, MockServer) {
+    let server = fake_linear(None).await;
+    let (db, settings) = database().await;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let harness = Harness::start(
+        db,
+        None,
+        settings,
+        clients_for(&server, no_backup(clock)),
+        Arc::new(MemorySecrets::new()),
+    );
+    harness
+        .add_account("work", &format!("{}/graphql", server.uri()))
+        .await;
+    (harness, server)
+}
+
+/// A harness whose Linear account and OpenRouter key are configured, so every
+/// job of spec 12 §5 is.
+async fn configured_harness(fail_status: Option<u16>) -> (Harness, MockServer) {
+    let server = fake_linear(fail_status).await;
+    let (db, settings) = database().await;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let secrets = Arc::new(MemorySecrets::new());
+    let account =
+        repo::accounts::create_linear(&db, "work", &format!("{}/graphql", server.uri()), now())
+            .await
+            .expect("the account is created")
+            .id;
+    secrets
+        .set(&secret::linear(account), "test-key")
+        .await
+        .expect("the key is stored");
+    secrets
+        .set(secret::OPENROUTER, "test-key")
+        .await
+        .expect("the key is stored");
+    let harness = Harness::start(
+        db,
+        None,
+        settings,
+        clients_for(&server, no_backup(clock)),
+        secrets,
+    );
+    (harness, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_background_job_has_a_row_and_says_why_it_cannot_run() {
+    let (mut harness, _server) = unconfigured_harness().await;
+
+    let status = harness
+        .wait_status("the job set", |status| !status.is_empty())
+        .await;
+
+    assert_eq!(
+        status.rows().len(),
+        4,
+        "one row per background job: {:?}",
+        status.rows()
+    );
+
+    // The account exists but has no API key, and neither OpenRouter nor the
+    // backup is configured: three rows link to the Settings that would fix
+    // them (spec 12 §1).
+    assert_eq!(
+        harness.state_of(JobId::LinearSync { account_id: 1 }),
+        JobState::NotConfigured {
+            section: SettingsSection::Linear
+        }
+    );
+    assert_eq!(
+        harness.state_of(JobId::Estimates),
+        JobState::NotConfigured {
+            section: SettingsSection::Estimation
+        }
+    );
+    assert_eq!(
+        harness.state_of(JobId::Backup),
+        JobState::NotConfigured {
+            section: SettingsSection::Backup
+        }
+    );
+    assert_eq!(
+        harness.state_of(JobId::WorkReports),
+        JobState::Idle { last_ok_at: None },
+        "the reports job is configured: this machine has a name"
+    );
+
+    // A restore is an action, not a background job: its runs are in Activity,
+    // but it carries no row.
+    assert!(!harness.knows(JobId::Restore));
+
+    // Nothing that is not configured runs: releasing the timer runs the
+    // reports job (this machine has a name) and nothing else.
+    harness.release();
+    let reports = harness
+        .wait_run("work-reports", "ran", |run| !run.is_running())
+        .await;
+    assert_eq!(reports.trigger, "startup");
+    assert_eq!(harness.runs().await.len(), 1, "only the configured job ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configured_account_syncs_at_the_startup_tick() {
+    let (mut harness, _server) = configured_harness(None).await;
+    let mut changes = harness.changes.subscribe();
+    harness
+        .wait_status("the configured account", |status| {
+            status.get(JobId::LinearSync { account_id: 1 }).is_some()
+        })
+        .await;
+
+    harness.release();
+    let run = harness
+        .wait_run("linear-sync:1", "finished", |run| !run.is_running())
+        .await;
+
+    assert_eq!(run.status, repo::jobs::OK, "{run:?}");
+    assert_eq!(run.trigger, "startup", "the first run of the process");
+    assert_eq!(
+        run.summary().as_deref(),
+        Some("synced 1 issues, 0 relations")
+    );
+
+    // The issue landed, stamped with the account it came from (spec 13), and
+    // the pages were told to reload.
+    let issues = repo::issues::list(&harness.database).await.unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].identifier, "KFF-1");
+    assert_eq!(issues[0].account_id, Some(1));
+    assert_eq!(
+        changes.try_recv().ok(),
+        Some(DataChanged::Sync),
+        "a sync announces that it happened"
+    );
+    assert_eq!(changes.try_recv().ok(), Some(DataChanged::Issues));
+
+    // The panel shows the success.
+    harness
+        .wait_status("the last success", |status| {
+            matches!(
+                status
+                    .get(JobId::LinearSync { account_id: 1 })
+                    .map(|row| row.state()),
+                Some(JobState::Idle {
+                    last_ok_at: Some(_)
+                })
+            )
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_startup_run_happens_on_the_injected_timer() {
+    let (mut harness, _server) = configured_harness(None).await;
+    harness
+        .wait_status("the job set", |status| !status.is_empty())
+        .await;
+
+    // The startup run is due, but nothing runs until the test releases the
+    // timer: no period of a background job is wall-clock bound.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        harness.runs().await.is_empty(),
+        "the timer was not released"
+    );
+    assert!(
+        harness.timer.waits() > 0,
+        "the runner waits on the injected timer"
+    );
+
+    harness.release();
+    harness
+        .wait_run("linear-sync:1", "ran", |run| !run.is_running())
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_now_runs_the_accounts_and_the_work_reports() {
+    let (mut harness, _server) = configured_harness(None).await;
+    harness
+        .wait_status("the job set", |status| !status.is_empty())
+        .await;
+
+    harness.runner.sync_now();
+
+    let reports = harness
+        .wait_run("work-reports", "finished", |run| !run.is_running())
+        .await;
+    let sync = harness
+        .wait_run("linear-sync:1", "finished", |run| !run.is_running())
+        .await;
+
+    assert_eq!(sync.trigger, "manual", "the user asked for it");
+    assert_eq!(reports.trigger, "manual");
+    assert_eq!(reports.status, repo::jobs::OK, "{reports:?}");
+    assert_eq!(
+        reports.summary().as_deref(),
+        Some("no work reports to ingest yet"),
+        "this machine has written no report yet (spec 05 §1)"
+    );
+
+    let runs = harness.runs().await;
+    let jobs: Vec<String> = runs.iter().map(|run| run.job.clone()).collect();
+    assert_eq!(
+        jobs,
+        vec!["work-reports", "linear-sync:1"],
+        "**Sync now** runs the accounts first, then the reports; Activity lists \
+         the newest first"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_that_changed_issues_makes_the_estimation_run_after_it() {
+    let (mut harness, _server) = configured_harness(None).await;
+    harness
+        .wait_status("the job set", |status| !status.is_empty())
+        .await;
+
+    harness.runner.sync_now();
+    harness
+        .wait_run("linear-sync:1", "finished", |run| !run.is_running())
+        .await;
+
+    // The estimation is due; the runner picks it up on its next tick
+    // (spec 06 §6).
+    harness.release();
+    let estimates = harness
+        .wait_run("estimates", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(estimates.status, repo::jobs::OK, "{estimates:?}");
+    assert_eq!(estimates.trigger, "schedule");
+
+    let stored = repo::estimates::estimates(&harness.database).await.unwrap();
+    assert_eq!(stored.len(), 1, "the issue the sync found is estimated");
+    assert_eq!(stored[0].issue_id, ISSUE);
+    assert!(stored[0].hours > 0.0, "{:?}", stored[0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_run_is_recorded_notified_and_hinted() {
+    let (mut harness, _server) = configured_harness(Some(401)).await;
+    harness
+        .wait_status("the job set", |status| !status.is_empty())
+        .await;
+
+    harness.release();
+    let event = harness
+        .wait_event("reported the failure", |event| {
+            matches!(event.outcome(), Outcome::Failed { .. })
+        })
+        .await;
+    let run = harness
+        .wait_run("linear-sync:1", "failed", |run| {
+            run.status == repo::jobs::ERROR
+        })
+        .await;
+
+    assert_eq!(event.run_id(), run.id, "the notification points at the run");
+    assert_eq!(event.job(), JobId::LinearSync { account_id: 1 });
+    let Outcome::Failed { message, hint } = event.outcome() else {
+        panic!("a failure");
+    };
+    assert!(
+        message.contains("401"),
+        "one line names the failure: {message}"
+    );
+    assert!(
+        hint.as_deref()
+            .is_some_and(|hint| hint.contains("Settings › Linear")),
+        "spec 12 §4: a 401 points at the key, got {hint:?}"
+    );
+    let chain = run.error_chain.as_deref().unwrap_or_default();
+    assert!(chain.contains("401"), "{chain}");
+    assert!(matches!(
+        harness.state_of(JobId::LinearSync { account_id: 1 }),
+        JobState::Failing { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_panel_remembers_what_a_previous_process_did() {
+    let (db, settings) = database().await;
+    // The account is configured, so it carries a row; the previous process
+    // left it failing and the reports job succeeding.
+    let account = repo::accounts::create_linear(&db, "work", "http://localhost:9/graphql", now())
+        .await
+        .unwrap()
+        .id;
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(&secret::linear(account), "test-key")
+        .await
+        .unwrap();
+    let succeeded = repo::jobs::start(
+        &db,
+        "work-reports",
+        "schedule",
+        now() - TimeDelta::minutes(3),
+    )
+    .await
+    .unwrap();
+    repo::jobs::finish_ok(&db, succeeded, now() - TimeDelta::minutes(2), None)
+        .await
+        .unwrap();
+    let failed = repo::jobs::start(
+        &db,
+        "linear-sync:1",
+        "schedule",
+        now() - TimeDelta::minutes(3),
+    )
+    .await
+    .unwrap();
+    repo::jobs::finish_error(
+        &db,
+        failed,
+        now() - TimeDelta::minutes(2),
+        "S3 error: 403 Forbidden",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let server = fake_linear(None).await;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let mut harness = Harness::start(
+        db,
+        None,
+        settings,
+        clients_for(&server, no_backup(clock)),
+        secrets,
+    );
+
+    harness
+        .wait_status("what the previous process did", |status| {
+            matches!(
+                status.get(JobId::WorkReports).map(|row| row.state()),
+                Some(JobState::Idle { last_ok_at: Some(at) })
+                    if *at == now() - TimeDelta::minutes(2)
+            ) && matches!(
+                status
+                    .get(JobId::LinearSync { account_id: 1 })
+                    .map(|row| row.state()),
+                Some(JobState::Failing { message, .. }) if message.contains("403")
+            )
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_left_running_by_a_previous_process_is_closed_at_startup() {
+    let (db, settings) = database().await;
+    let stale = repo::jobs::start(&db, "work-reports", "schedule", now())
+        .await
+        .unwrap();
+
+    let server = fake_linear(None).await;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let harness = Harness::start(
+        db,
+        None,
+        settings,
+        clients_for(&server, no_backup(clock)),
+        Arc::new(MemorySecrets::new()),
+    );
+
+    let run = harness
+        .wait_run("work-reports", "was closed", |run| !run.is_running())
+        .await;
+    assert_eq!(run.id, stale);
+    assert_eq!(run.status, repo::jobs::ERROR);
+    assert!(run.error_chain.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_account_is_its_own_job_and_runs_when_it_becomes_configured() {
+    let (mut harness, server) = configured_harness(None).await;
+    harness
+        .wait_status("the first account", |status| {
+            status.get(JobId::LinearSync { account_id: 1 }).is_some()
+        })
+        .await;
+
+    // A second account, added the way the Settings window adds one: a row, a
+    // key, and the change announcement (spec 12 §2: applied live).
+    let second = harness
+        .add_account("second", &format!("{}/graphql", server.uri()))
+        .await;
+    harness
+        .set_secret(&secret::linear(second), "test-key")
+        .await;
+    harness.settings_changed();
+
+    harness
+        .wait_status("the second account", |status| {
+            status
+                .get(JobId::LinearSync { account_id: second })
+                .is_some()
+        })
+        .await;
+
+    // It became configured, so it runs at once (trigger `settings`).
+    harness.release();
+    let run = harness
+        .wait_run(&format!("linear-sync:{second}"), "finished", |run| {
+            !run.is_running()
+        })
+        .await;
+    assert_eq!(run.status, repo::jobs::OK, "{run:?}");
+    assert_eq!(run.trigger, "settings");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_is_not_configured_is_never_run_by_sync_now() {
+    let (mut harness, _server) = unconfigured_harness().await;
+    harness
+        .wait_status("the job set", |status| !status.is_empty())
+        .await;
+
+    harness.runner.sync_now();
+    harness.release();
+    harness
+        .wait_run("work-reports", "ran", |run| !run.is_running())
+        .await;
+
+    assert!(
+        repo::jobs::latest(&harness.database, "linear-sync:1")
+            .await
+            .unwrap()
+            .is_none(),
+        "the account has no key: **Sync now** skips it"
+    );
+    assert_eq!(
+        harness.state_of(JobId::LinearSync { account_id: 1 }),
+        JobState::NotConfigured {
+            section: SettingsSection::Linear
+        },
+        "and the row still says so"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn back_up_now_ships_through_the_real_shipper() {
+    // The real WAL shipper (spec 07) over an in-memory bucket: a file
+    // database, so there is a WAL to ship (spec 09 §Replication).
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("autosched.db");
+    let db = autosched_db::connect(&path).await.unwrap();
+    let store = Arc::new(object_store::memory::InMemory::new());
+
+    let mut settings = Settings::default();
+    settings.work_reports.machine_name = "testmachine".to_owned();
+    settings.backup.enabled = true;
+    settings.backup.bucket = "autosched-test".to_owned();
+    settings.backup.endpoint = "http://localhost:8333".to_owned();
+    settings.backup.prefix = "autosched".to_owned();
+
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(secret::BACKUP_ACCESS_KEY, "access")
+        .await
+        .unwrap();
+    secrets
+        .set(secret::BACKUP_SECRET_KEY, "secret")
+        .await
+        .unwrap();
+
+    let server = fake_linear(None).await;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let clients: Arc<dyn JobClients> = Arc::new(ReplicatorClients {
+        clients: FakeJobClients::new(
+            format!("{}/graphql", server.uri()),
+            no_backup(Arc::clone(&clock)),
+        ),
+        store: Arc::clone(&store),
+        clock,
+    });
+
+    let mut harness = Harness::start(db, Some(path.clone()), settings, clients, secrets);
+
+    // The shipper starts with the job set and reports its first cycle: the row
+    // shows the shipping task's own status (spec 12 §1, spec 07 §Shipping).
+    harness
+        .wait_status("the shipper's first cycle", |status| {
+            matches!(
+                status.get(JobId::Backup).map(|row| row.state()),
+                Some(JobState::Idle {
+                    last_ok_at: Some(_)
+                })
+            )
+        })
+        .await;
+
+    // **Back up now** goes through the runner, so it is in Activity too.
+    harness.runner.run_now(JobId::Backup);
+    let run = harness
+        .wait_run("backup", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::OK, "{run:?}");
+    assert_eq!(run.trigger, "manual");
+    assert!(
+        run.summary()
+            .as_deref()
+            .unwrap_or_default()
+            .contains("shipped"),
+        "{:?}",
+        run.summary()
+    );
+
+    // The bucket holds what the shipper uploaded.
+    let objects: Vec<String> = store
+        .list(None)
+        .map_ok(|object| object.location.to_string())
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        objects.iter().any(|key| key.contains("/generations/")),
+        "the snapshot is in the bucket: {objects:?}"
+    );
+}
+
+/// The clients of the backup test: the real shipper over an in-memory store,
+/// and the fake Linear and estimation pair for everything else.
+struct ReplicatorClients {
+    clients: FakeJobClients,
+    store: Arc<object_store::memory::InMemory>,
+    clock: Arc<dyn Clock>,
+}
+
+#[async_trait::async_trait]
+impl JobClients for ReplicatorClients {
+    fn linear(
+        &self,
+        base_url: &str,
+        api_key: &str,
+    ) -> anyhow::Result<autosched_linear::LinearClient> {
+        self.clients.linear(base_url, api_key)
+    }
+
+    fn estimation(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        chat_model: &str,
+        embedding_model: &str,
+    ) -> anyhow::Result<Estimation> {
+        self.clients
+            .estimation(base_url, api_key, chat_model, embedding_model)
+    }
+
+    fn backup(&self, request: &BackupSpecRef<'_>) -> anyhow::Result<Arc<dyn Backup>> {
+        Ok(Arc::new(LiveBackup::new(
+            request.database_path.to_path_buf(),
+            request.database.clone(),
+            Arc::clone(&self.store) as Arc<dyn object_store::ObjectStore>,
+            request.spec.settings().prefix.clone(),
+            Arc::clone(&self.clock),
+            Duration::from_millis(20),
+        )))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_is_a_run_and_asks_the_process_to_reopen() {
+    let (mut harness, backup) = configured_backup_harness().await;
+    let _ = &backup;
+
+    // The dialog's list, newest first.
+    let generations = harness
+        .runner
+        .generations()
+        .await
+        .expect("the query runs")
+        .expect("the generations are listed");
+    assert_eq!(generations.len(), 2);
+    assert_eq!(generations[0], "20261027T090000-bbbbbbbb");
+
+    harness
+        .runner
+        .restore(Some("20261027T080000-aaaaaaaa".to_owned()));
+    let event = harness
+        .wait_event("finished the restore", |event| {
+            event.job() == JobId::Restore
+        })
+        .await;
+    assert!(matches!(event.outcome(), Outcome::Ok { .. }), "{event:?}");
+    assert!(
+        harness.reopen.is_requested(),
+        "spec 12 §2: a restore reopens the restored database"
+    );
+
+    let run = harness
+        .wait_run("restore", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::OK);
+    assert_eq!(run.trigger, "manual");
+    assert!(
+        run.summary()
+            .as_deref()
+            .unwrap_or_default()
+            .contains("20261027T080000-aaaaaaaa"),
+        "{:?}",
+        run.summary()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_restore_is_recorded_and_does_not_ask_for_a_reopen() {
+    let (db, mut settings) = database().await;
+    settings.backup.enabled = true;
+    settings.backup.bucket = "autosched-test".to_owned();
+
+    let server = fake_linear(None).await;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let backup = Arc::new(
+        FakeBackup::new("/tmp/autosched-restored.db", clock)
+            .with_restore_failure("the snapshot object is missing"),
+    );
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(secret::BACKUP_ACCESS_KEY, "access")
+        .await
+        .unwrap();
+    secrets
+        .set(secret::BACKUP_SECRET_KEY, "secret")
+        .await
+        .unwrap();
+    let clients = clients_for(&server, backup as Arc<dyn Backup>);
+
+    let mut harness = Harness::start(
+        db,
+        Some(PathBuf::from("/tmp/autosched-restored.db")),
+        settings,
+        clients,
+        secrets,
+    );
+    harness
+        .wait_status("the configured backup", |status| {
+            status
+                .get(JobId::Backup)
+                .is_some_and(|row| !matches!(row.state(), JobState::NotConfigured { .. }))
+        })
+        .await;
+
+    harness.runner.restore(None);
+    let run = harness
+        .wait_run("restore", "failed", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::ERROR);
+    assert!(
+        run.error_chain
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing")
+    );
+    assert!(
+        !harness.reopen.is_requested(),
+        "a failed restore must not restart the app"
+    );
+}
+
+/// A harness whose configured backup is the fake shipper with two
+/// generations.
+async fn configured_backup_harness() -> (Harness, Arc<FakeBackup>) {
+    let (db, mut settings) = database().await;
+    settings.backup.enabled = true;
+    settings.backup.bucket = "autosched-test".to_owned();
+
+    let server = fake_linear(None).await;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let backup = Arc::new(
+        FakeBackup::new("/tmp/autosched-restored.db", clock)
+            .with_generations(&["20261027T090000-bbbbbbbb", "20261027T080000-aaaaaaaa"]),
+    );
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(secret::BACKUP_ACCESS_KEY, "access")
+        .await
+        .unwrap();
+    secrets
+        .set(secret::BACKUP_SECRET_KEY, "secret")
+        .await
+        .unwrap();
+    let clients = clients_for(&server, Arc::clone(&backup) as Arc<dyn Backup>);
+
+    let mut harness = Harness::start(
+        db,
+        Some(PathBuf::from("/tmp/autosched-restored.db")),
+        settings,
+        clients,
+        secrets,
+    );
+    harness
+        .wait_status("the configured backup", |status| {
+            status.get(JobId::Backup).is_some_and(|row| {
+                !matches!(row.state(), JobState::NotConfigured { .. }) || backup.is_started()
+            })
+        })
+        .await;
+    (harness, backup)
+}

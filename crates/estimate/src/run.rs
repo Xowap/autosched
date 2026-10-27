@@ -5,6 +5,8 @@
 //! knows the pipeline and the [`RunReport`] it produces.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 
 use autosched_db::repo;
 use autosched_db::row::{EmbeddingRow, EstimateAspectRow, EstimateRow};
@@ -208,16 +210,22 @@ pub async fn run(
         .map(|index| prompt_tokens(&cached[*index]))
         .sum();
     let mut failures = Vec::new();
-    let results = stream::iter(plan.extract.iter().map(|index| {
-        let issue = &cached[*index];
-        async move { (index, extractor.extract(&issue.content).await) }
+    // The indices are copied into the closure and the futures are boxed, so the
+    // closure takes a value and returns one concrete type: an async block
+    // inferred over a borrowed argument does not survive another crate's
+    // higher-ranked `Send` check (rustc's "`FnOnce` is not general enough").
+    let cached_issues = &cached;
+    let results = stream::iter(plan.extract.iter().copied().map(|index| {
+        let issue = &cached_issues[index];
+        Box::pin(async move { (index, extractor.extract(&issue.content).await) })
+            as Pin<Box<dyn Future<Output = (usize, Result<Aspects>)> + Send + '_>>
     }))
     .buffered(CONCURRENCY)
     .collect::<Vec<_>>()
     .await;
 
     for (index, result) in results {
-        let issue = &cached[*index];
+        let issue = &cached[index];
         match result {
             Ok(aspects) => {
                 let key = issue.content.extraction_key(extractor.model());
@@ -256,10 +264,11 @@ pub async fn run(
             .iter()
             .map(|index| work.requests[*index].1.clone())
             .collect();
-        async move {
+        Box::pin(async move {
             let count = inputs.len();
             (batch, count, embedder.embed(&inputs).await)
-        }
+        })
+            as Pin<Box<dyn Future<Output = (Vec<usize>, usize, Result<Vec<Vec<f32>>>)> + Send + '_>>
     }))
     .buffered(CONCURRENCY)
     .collect::<Vec<_>>()

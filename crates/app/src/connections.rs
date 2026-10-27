@@ -16,7 +16,8 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use autosched_db::settings::{Backup, RemoteMachine};
 use object_store::ObjectStore as _;
-use object_store::aws::AmazonS3Builder;
+
+use crate::clients;
 
 /// The authenticated Linear user a Test connection reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,8 +82,7 @@ const PROBE_USER: &str = "Reply now.";
 #[async_trait]
 impl Connections for LiveConnections {
     async fn linear(&self, base_url: &str, api_key: &str) -> Result<LinearViewer> {
-        let client = autosched_linear::LinearClient::new(base_url, api_key)
-            .with_context(|| format!("Linear client for {base_url}"))?;
+        let client = clients::linear(base_url, api_key)?;
         let viewer = client
             .viewer()
             .await
@@ -106,8 +106,7 @@ impl Connections for LiveConnections {
     }
 
     async fn openrouter(&self, base_url: &str, api_key: &str, model: &str) -> Result<String> {
-        let client = autosched_estimate::OpenRouterClient::new(base_url, api_key)
-            .with_context(|| format!("OpenRouter client for {base_url}"))?;
+        let client = clients::openrouter(base_url, api_key)?;
         let reply = client
             .chat(
                 model,
@@ -124,7 +123,7 @@ impl Connections for LiveConnections {
     async fn backup(&self, backup: &Backup, access_key: &str, secret_key: &str) -> Result<usize> {
         use futures::TryStreamExt as _;
 
-        let store = store(backup, access_key, secret_key)?;
+        let store = clients::s3(backup, access_key, secret_key)?;
         let prefix = object_store::path::Path::from(backup.prefix.as_str());
         let objects: Vec<_> = store
             .list(Some(&prefix))
@@ -145,33 +144,6 @@ impl Connections for LiveConnections {
             bytes: files.iter().map(|(_, size)| size).sum(),
         })
     }
-}
-
-/// The S3 store of a configured backup (`docs/spec/07-replication.md`: path
-/// style requests, so a self-hosted S3 gateway works too).
-///
-/// The WAL shipper of `docs/spec/12` §5 builds its store with this as well.
-pub fn store(
-    backup: &Backup,
-    access_key: &str,
-    secret_key: &str,
-) -> Result<object_store::aws::AmazonS3> {
-    AmazonS3Builder::new()
-        .with_endpoint(&backup.endpoint)
-        .with_region(&backup.region)
-        .with_bucket_name(&backup.bucket)
-        .with_virtual_hosted_style_request(false)
-        // A local gateway (the e2e SeaweedFS of spec 10) speaks plain HTTP.
-        .with_allow_http(true)
-        .with_access_key_id(access_key)
-        .with_secret_access_key(secret_key)
-        .build()
-        .with_context(|| {
-            format!(
-                "S3 store for bucket {} at {}",
-                backup.bucket, backup.endpoint
-            )
-        })
 }
 
 /// The connections the tests and the screenshot runs use: they answer without
@@ -324,6 +296,6 @@ mod tests {
             bucket: "autosched".to_owned(),
             prefix: "autosched".to_owned(),
         };
-        assert!(store(&backup, "key", "secret").is_ok());
+        assert!(crate::clients::s3(&backup, "key", "secret").is_ok());
     }
 }
