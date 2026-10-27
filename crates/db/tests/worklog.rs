@@ -3,7 +3,7 @@
 
 mod common;
 
-use autosched_core::worklog::EventKind;
+use autosched_core::worklog::{EventKind, MarkerSource};
 use autosched_db::repo::worklog;
 use autosched_db::testing::memory_db;
 use common::{at, interval, now, work_event};
@@ -40,6 +40,102 @@ async fn inserting_events_is_idempotent() {
         "ordered by timestamp"
     );
     assert_eq!(stored, events, "round trip through `payload_json`");
+}
+
+/// The marker `id` at `confidence`/`source` with `evidence`.
+///
+/// The `id` of a marker is a function of session, message, ticket, kind and
+/// role (spec 05 §1), not of its confidence or source: the *same* marker can
+/// legitimately arrive twice with different confidence and source.
+fn mention_at(
+    id: &str,
+    confidence: f64,
+    source: MarkerSource,
+    evidence: &str,
+) -> autosched_core::worklog::WorkEvent {
+    let mut event = work_event("zbook", id, EventKind::Marker, at(10));
+    event.confidence = Some(confidence);
+    event.source = Some(source);
+    event.evidence = Some(evidence.to_owned());
+    event
+}
+
+#[tokio::test]
+async fn a_repeated_event_keeps_the_highest_confidence() {
+    // The message first yields a cheap `user_mention` (0.4); once the session
+    // title is known the detector recognises R6 and emits the same marker id
+    // as a `user_intent` at 0.65 (spec 05 §5, §2 R6).
+    let db = memory_db().await;
+    let mention = mention_at(
+        "abc",
+        0.4,
+        MarkerSource::UserMention,
+        "as discussed in KFF-1 we should…",
+    );
+    let intent = mention_at("abc", 0.65, MarkerSource::UserIntent, "Implement KFF-1");
+
+    assert_eq!(
+        worklog::insert_events(&db, std::slice::from_ref(&mention))
+            .await
+            .expect("first insert"),
+        1
+    );
+    assert_eq!(
+        worklog::insert_events(&db, std::slice::from_ref(&intent))
+            .await
+            .expect("upgrade"),
+        1,
+        "the upgrade rewrites the stored row"
+    );
+
+    let stored = worklog::events(&db).await.expect("events");
+    assert_eq!(stored.len(), 1, "one row per `machine:id`");
+    assert_eq!(
+        stored[0], intent,
+        "the whole event is upgraded, not just the confidence: the source and \
+         evidence of the recognised marker replace the mention"
+    );
+
+    // A lower or equal confidence changes nothing: the row stays put and the
+    // statement writes no row at all.
+    assert_eq!(
+        worklog::insert_events(&db, std::slice::from_ref(&mention))
+            .await
+            .expect("downgrade"),
+        0
+    );
+    assert_eq!(
+        worklog::insert_events(&db, std::slice::from_ref(&intent))
+            .await
+            .expect("same confidence"),
+        0
+    );
+    assert_eq!(worklog::events(&db).await.expect("events")[0], intent);
+}
+
+#[tokio::test]
+async fn an_event_without_confidence_is_never_rewritten() {
+    // `activity` and `end` events carry no confidence; the comparison is
+    // false for them, so a re-read leaves the stored row alone (spec 05 §5).
+    let db = memory_db().await;
+    let mut event = work_event("zbook", "a1", EventKind::Activity, at(10));
+    event.confidence = None;
+    let mut again = event.clone();
+    again.directory = Some("/somewhere/else".to_owned());
+
+    assert_eq!(
+        worklog::insert_events(&db, std::slice::from_ref(&event))
+            .await
+            .expect("insert"),
+        1
+    );
+    assert_eq!(
+        worklog::insert_events(&db, std::slice::from_ref(&again))
+            .await
+            .expect("re-read"),
+        0
+    );
+    assert_eq!(worklog::events(&db).await.expect("events")[0], event);
 }
 
 #[tokio::test]

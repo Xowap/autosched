@@ -103,6 +103,11 @@ pub struct WorklogConfig {
     pub idle_gap_minutes: i64,
     /// Padding added after the last event of a run.
     pub trailing_pad_minutes: i64,
+    /// Directories whose sessions are not work on a ticket, `~` expanded at
+    /// the composition root (spec 05 §6 rule 0): a session running in one of
+    /// these trees or under it is ignored at interval derivation.
+    /// `~/offworld-nexus/autosched` unless configured otherwise.
+    pub exclude_directories: Vec<String>,
     /// Machines whose work reports are pulled over ssh.
     pub remote: Vec<RemoteWorklogConfig>,
 }
@@ -201,6 +206,10 @@ impl Default for WorklogConfig {
         Self {
             idle_gap_minutes: 20,
             trailing_pad_minutes: 5,
+            // The Autosched repository itself (docs/spec/00-overview.md
+            // §Configuration): agents working on Autosched mention tickets
+            // without working on them (spec 05 §6 rule 0).
+            exclude_directories: vec!["~/offworld-nexus/autosched".to_owned()],
             remote: Vec::new(),
         }
     }

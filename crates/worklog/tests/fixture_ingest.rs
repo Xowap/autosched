@@ -38,7 +38,7 @@ async fn ingest_fixture() -> sea_orm::DatabaseConnection {
     assert_eq!(summary.lines, 246);
     assert_eq!(summary.invalid, 0, "the fixture is valid JSONL");
     assert_eq!(summary.events, 246);
-    assert_eq!(summary.inserted, 246);
+    assert_eq!(summary.written, 246);
     db
 }
 
