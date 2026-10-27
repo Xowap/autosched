@@ -16,4 +16,7 @@ cd "$(dirname "$0")/.."
 E2E_TIMEOUT="${E2E_TIMEOUT:-900}"
 
 timeout "$E2E_TIMEOUT" scripts/limited.sh cargo build -p autosched-app
+# Prerequisites first: a machine that cannot run the suite fails in seconds
+# with a message naming what is missing, instead of inside a scenario.
+timeout "$E2E_TIMEOUT" scripts/limited.sh cargo test -p autosched-e2e --test prerequisites
 timeout "$E2E_TIMEOUT" scripts/limited.sh cargo test -p autosched-e2e -- --test-threads=1 "$@"

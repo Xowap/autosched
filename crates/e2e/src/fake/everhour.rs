@@ -10,6 +10,13 @@
 //!
 //! Its state is inspectable: which records it holds ([`FakeEverhour::times`])
 //! and what was posted to it ([`FakeEverhour::posts`]).
+//!
+//! Only `GET /users/me` has a real client today ([`crates/everhour`] exposes
+//! just `user()`); the time records, tasks `li:<id>` and `POST /time` are the
+//! envelopes of `docs/spec/11-everhour-export.md` §2 as it stands, and the
+//! export client of T18 may describe them differently. **E1 aligns this fake
+//! with `crates/everhour` once it exists**, so the fixture test drives every
+//! endpoint through the real client instead of raw `reqwest` calls.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

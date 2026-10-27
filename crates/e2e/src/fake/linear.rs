@@ -38,9 +38,10 @@ struct Workspace {
     viewer: Value,
     me: String,
     issues: Vec<Issue>,
-    /// How many nodes one page holds. The client asks `first: 100`; a server
-    /// may return fewer, which is how a scenario exercises the follow-up pages
-    /// without inventing a bigger workspace.
+    /// The largest page this fixture serves. A server may return fewer nodes
+    /// than the client asked for, which is how a scenario exercises the
+    /// follow-up pages without inventing a bigger workspace; a scenario lowers
+    /// it with [`FakeLinear::with_page_size`].
     page_size: usize,
     /// Minutes the mutations of this fixture are ahead of the demo instant, so
     /// an incremental sync sees them (spec 02 §Incremental).
@@ -144,15 +145,6 @@ impl FakeLinear {
     /// The endpoint a Linear account is pointed at (`base_url`).
     pub fn base_url(&self) -> String {
         format!("{}/graphql", self.server.uri())
-    }
-
-    /// What the `viewer` query yields, as the account's detected user.
-    pub fn viewer(&self) -> Value {
-        self.state
-            .lock()
-            .expect("the workspace lock")
-            .viewer
-            .clone()
     }
 
     /// Close `identifier` (→ done), as if somebody had finished it.
@@ -283,7 +275,7 @@ impl NewIssue {
 impl Workspace {
     /// The demo workspace, in Linear's wire shape.
     fn demo(page_size: usize) -> Result<Self> {
-        let rows = demo::issue_rows(demo::ACCOUNT_ID);
+        let rows = demo::issue_rows(demo::ACCOUNT_ID)?;
         let relations = demo::blockers()
             .iter()
             .map(|(blocker, blocked)| {
@@ -338,18 +330,19 @@ impl Workspace {
             .and_then(Value::as_str)
             .ok_or("the request carries no GraphQL document")?;
         let variables = request.get("variables").cloned().unwrap_or(Value::Null);
+        let limit = self.page_limit(document);
 
         if document.contains("query Viewer") {
             return Ok(json!({ "data": { "viewer": self.viewer } }));
         }
         if document.contains("query Mine") {
-            return Ok(json!({ "data": { "issues": self.mine(&variables)? } }));
+            return Ok(json!({ "data": { "issues": self.mine(&variables, limit)? } }));
         }
         if document.contains("query Nested") {
-            return Ok(json!({ "data": { "issue": self.nested(&variables)? } }));
+            return Ok(json!({ "data": { "issue": self.nested(&variables, limit)? } }));
         }
         if document.contains("query Issues") {
-            return self.batch(document, &variables);
+            return self.batch(document, &variables, limit);
         }
         Err(format!(
             "FakeLinear does not implement this document: {}",
@@ -357,27 +350,37 @@ impl Workspace {
         ))
     }
 
+    /// The page this fixture serves for a request: its own size, never more
+    /// nodes than the `first:` the document asks for.
+    fn page_limit(&self, document: &str) -> usize {
+        requested_first(document).map_or(self.page_size, |first| self.page_size.min(first))
+    }
+
     /// `issues(filter:, after:, first:)`.
-    fn mine(&self, variables: &Value) -> std::result::Result<Value, String> {
+    fn mine(&self, variables: &Value, limit: usize) -> std::result::Result<Value, String> {
         let filter = MineFilter::parse(variables.get("filter").unwrap_or(&Value::Null))?;
         let matching: Vec<&Issue> = self
             .issues
             .iter()
             .filter(|issue| filter.accepts(issue, &self.me))
             .collect();
-        let page = self.page(&matching, variables.get("after").and_then(Value::as_str))?;
+        let page = self.page(
+            &matching,
+            variables.get("after").and_then(Value::as_str),
+            limit,
+        )?;
         Ok(json!({
             "pageInfo": { "hasNextPage": page.has_next, "endCursor": page.end_cursor },
             "nodes": page
                 .nodes
                 .iter()
-                .map(|issue| self.node(issue))
+                .map(|issue| self.node(issue, limit))
                 .collect::<Vec<_>>(),
         }))
     }
 
     /// `issue(id:, children:, relations:, inverseRelations:)`.
-    fn nested(&self, variables: &Value) -> std::result::Result<Value, String> {
+    fn nested(&self, variables: &Value, limit: usize) -> std::result::Result<Value, String> {
         let id = variables
             .get("id")
             .and_then(Value::as_str)
@@ -387,17 +390,31 @@ impl Workspace {
             .ok_or_else(|| format!("Entity not found: Issue {id}"))?;
         Ok(json!({
             "id": issue.id,
-            "children": self.children(issue, variables.get("children").and_then(Value::as_str))?,
-            "relations": self.relations(issue, variables.get("relations").and_then(Value::as_str))?,
+            "children": self.children(
+                issue,
+                variables.get("children").and_then(Value::as_str),
+                limit,
+            )?,
+            "relations": self.relations(
+                issue,
+                variables.get("relations").and_then(Value::as_str),
+                limit,
+            )?,
             "inverseRelations": self.inverse_relations(
                 issue,
                 variables.get("inverseRelations").and_then(Value::as_str),
+                limit,
             )?,
         }))
     }
 
     /// The aliased `issue(id: $iN)` batch lookups.
-    fn batch(&self, document: &str, variables: &Value) -> std::result::Result<Value, String> {
+    fn batch(
+        &self,
+        document: &str,
+        variables: &Value,
+        limit: usize,
+    ) -> std::result::Result<Value, String> {
         let aliases = aliases_of(document);
         if aliases.is_empty() {
             return Err("the Issues document has no aliased lookups".to_owned());
@@ -412,7 +429,7 @@ impl Workspace {
                 .ok_or_else(|| format!("the batch binds no value to ${variable}"))?;
             match self.lookup(value) {
                 Some(issue) => {
-                    data.insert(alias, self.node(issue));
+                    data.insert(alias, self.node(issue, limit));
                 }
                 None => {
                     // Linear declares `issue(id:): Issue!`: an unknown value is
@@ -451,7 +468,7 @@ impl Workspace {
     }
 
     /// One issue, with the connections of the `IssueFields` fragment.
-    fn node(&self, issue: &Issue) -> Value {
+    fn node(&self, issue: &Issue, limit: usize) -> Value {
         json!({
             "id": issue.id,
             "identifier": issue.identifier,
@@ -483,19 +500,24 @@ impl Workspace {
             "creator": issue.creator_id.as_ref().map(|id| json!({ "id": id })),
             "assignee": issue.assignee_id.as_ref().map(|id| json!({ "id": id })),
             "children": self
-                .children(issue, None)
+                .children(issue, None, limit)
                 .expect("an unambiguous inner page"),
             "relations": self
-                .relations(issue, None)
+                .relations(issue, None, limit)
                 .expect("an unambiguous inner page"),
             "inverseRelations": self
-                .inverse_relations(issue, None)
+                .inverse_relations(issue, None, limit)
                 .expect("an unambiguous inner page"),
         })
     }
 
-    fn children(&self, issue: &Issue, after: Option<&str>) -> std::result::Result<Value, String> {
-        let page = self.page(&issue.children, after)?;
+    fn children(
+        &self,
+        issue: &Issue,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<Value, String> {
+        let page = self.page(&issue.children, after, limit)?;
         Ok(json!({
             "pageInfo": { "hasNextPage": page.has_next, "endCursor": page.end_cursor },
             "nodes": page
@@ -506,8 +528,13 @@ impl Workspace {
         }))
     }
 
-    fn relations(&self, issue: &Issue, after: Option<&str>) -> std::result::Result<Value, String> {
-        let page = self.page(&issue.relations, after)?;
+    fn relations(
+        &self,
+        issue: &Issue,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<Value, String> {
+        let page = self.page(&issue.relations, after, limit)?;
         Ok(json!({
             "pageInfo": { "hasNextPage": page.has_next, "endCursor": page.end_cursor },
             "nodes": page
@@ -526,8 +553,9 @@ impl Workspace {
         &self,
         issue: &Issue,
         after: Option<&str>,
+        limit: usize,
     ) -> std::result::Result<Value, String> {
-        let page = self.page(&issue.inverse_relations, after)?;
+        let page = self.page(&issue.inverse_relations, after, limit)?;
         Ok(json!({
             "pageInfo": { "hasNextPage": page.has_next, "endCursor": page.end_cursor },
             "nodes": page
@@ -547,6 +575,7 @@ impl Workspace {
         &self,
         items: &'a [T],
         after: Option<&str>,
+        limit: usize,
     ) -> std::result::Result<Page<'a, T>, String> {
         let start = match after {
             None => 0,
@@ -558,7 +587,7 @@ impl Workspace {
                     format!("unknown cursor {cursor:?}: this fake pages by {CURSOR_PREFIX}<index>")
                 })?,
         };
-        let end = (start + self.page_size).min(items.len());
+        let end = (start + limit).min(items.len());
         Ok(Page {
             nodes: &items[start..end],
             has_next: end < items.len(),
@@ -661,6 +690,27 @@ impl MineFilter {
             Some(after) => issue.updated_at > after,
         }
     }
+}
+
+/// The smallest `first:` a GraphQL document asks for, when it names one.
+///
+/// The client hard-codes its page sizes in the documents (`first: 25` for the
+/// issues connection, `50` per nested connection and the labels of a fragment,
+/// spec 02) rather than passing them as variables, and Linear answers a
+/// connection with at most that many nodes: a fixture that served more would
+/// let a client bug through.
+fn requested_first(document: &str) -> Option<usize> {
+    let mut smallest: Option<usize> = None;
+    let mut rest = document;
+    while let Some(at) = rest.find("first: ") {
+        let after = &rest[at + "first: ".len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(value) = digits.parse::<usize>() {
+            smallest = Some(smallest.map_or(value, |current| current.min(value)));
+        }
+        rest = after;
+    }
+    smallest
 }
 
 /// `i3: issue(id: $i3) { … }` of a batch document → `("i3", "i3")`.

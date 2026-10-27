@@ -10,7 +10,6 @@ Commands (each prints JSON on stdout, and a message on stderr with a non-zero
 exit code when it cannot answer):
 
     dump <app> [max_nodes]
-    find <app> <role|*> <name>
     click <app> <role|*> <name>
     wait <app> <role|*> <name> <timeout_ms>
 
@@ -61,7 +60,7 @@ def application(name):
 
 
 def describe(node, path):
-    """One node as JSON: role, name, states, box and the actions it supports."""
+    """One node as JSON: its role, name and states."""
     try:
         role = node.getRoleName()
     except Exception:  # noqa: BLE001
@@ -70,36 +69,16 @@ def describe(node, path):
         name = node.name or ""
     except Exception:  # noqa: BLE001
         name = ""
-    try:
-        description = node.description or ""
-    except Exception:  # noqa: BLE001
-        description = ""
     states = []
     try:
         states = [state.value_nick for state in node.getState().getStates()]
-    except Exception:  # noqa: BLE001
-        pass
-    box = None
-    try:
-        extents = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-        box = [extents.x, extents.y, extents.width, extents.height]
-    except Exception:  # noqa: BLE001
-        pass
-    actions = []
-    try:
-        action = node.queryAction()
-        if action is not None:
-            actions = [action.getName(index) for index in range(action.nActions)]
     except Exception:  # noqa: BLE001
         pass
     return {
         "path": path,
         "role": role,
         "name": name,
-        "description": description,
         "states": states,
-        "box": box,
-        "actions": actions,
     }
 
 
@@ -161,12 +140,6 @@ def command_dump(args):
     print(json.dumps({"nodes": nodes(app, 12, max_nodes)}))
 
 
-def command_find(args):
-    app = application(args[0])
-    _, node = unique(app, args[1], args[2])
-    print(json.dumps(describe(node, "0")))
-
-
 def command_click(args):
     app = application(args[0])
     path, node = unique(app, args[1], args[2])
@@ -203,7 +176,6 @@ def command_wait(args):
 
 COMMANDS = {
     "dump": command_dump,
-    "find": command_find,
     "click": command_click,
     "wait": command_wait,
 }

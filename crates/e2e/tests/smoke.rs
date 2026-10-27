@@ -72,7 +72,7 @@ fn the_window_shows_every_page_and_quits_cleanly() -> Result<()> {
         "Settings did not open on the Linear section: {section:?}"
     );
     ui.wait_for("push button", "Add Linear account", STEP)?;
-    let settings_window = scenario.window(&app, autosched_app::settings::window::TITLE, STEP)?;
+    let settings_window = app.window_titled(autosched_app::settings::window::TITLE, STEP)?;
     scenario.screenshot(&app, 7, "settings", settings_window)?;
 
     // 4. Closing both windows quits the application on its own, with a

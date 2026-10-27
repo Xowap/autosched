@@ -13,13 +13,8 @@ workspace = true
 anyhow.workspace = true
 autosched-app.workspace = true
 autosched-db.workspace = true
-autosched-estimate.workspace = true
-autosched-everhour.workspace = true
-autosched-linear.workspace = true
 chrono.workspace = true
 futures.workspace = true
-object_store.workspace = true
-reqwest.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,3 +22,13 @@ tempfile.workspace = true
 tokio.workspace = true
 wiremock.workspace = true
 x11rb.workspace = true
+
+# The **real** clients: `tests/fixtures.rs` drives each fake with the client
+# that talks to it in production (`docs/spec/10-e2e.md`), and one scenario
+# checks the S3 gateway through `object_store` itself.
+[dev-dependencies]
+autosched-estimate.workspace = true
+autosched-everhour.workspace = true
+autosched-linear.workspace = true
+object_store.workspace = true
+reqwest.workspace = true

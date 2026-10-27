@@ -6,11 +6,13 @@
 //! ([`crate::session::Session`]) with roles, names, supported actions and
 //! desktop-coordinate bounds — `docs/spec/10-e2e.md` asks for the spike and the
 //! fallback to `xdotool` only if AT-SPI cannot reach the widgets. It can, so
-//! this driver speaks AT-SPI only: [`UiDriver::click`] performs the node's own
-//! `click` action, which is the same action a screen reader would invoke. The
-//! fallback was therefore not needed and is not implemented; `xdotool` is used
-//! only for what AT-SPI does not cover here (finding the window id and
-//! screenshots, see [`crate::app::App`]).
+//! this driver speaks AT-SPI only: it reads the role, the accessible name and
+//! the states of every node ([`Node`], what the strict lookups need) and
+//! [`UiDriver::click`] performs the node's own `click` action, which is the same
+//! action a screen reader would invoke. The fallback was therefore not needed
+//! and is not implemented; `xdotool` is used only for what AT-SPI does not
+//! cover here (finding the window id and screenshots, see
+//! [`crate::app::App`]).
 //!
 //! The lookups are deliberately strict: a name that matches no node, or more
 //! than one, is an error naming what was found. A scenario must never click
@@ -32,24 +34,13 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// One node of the accessibility tree.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Node {
-    /// Position in the tree, for messages.
-    pub path: String,
     /// AT-SPI role, as its name (`push button`, `tree item`, `heading` …).
     pub role: String,
     /// The accessible name: what a screen reader announces.
     pub name: String,
-    /// The accessible description, when the widget has one.
-    #[serde(default)]
-    pub description: String,
     /// The AT-SPI states (`showing`, `enabled`, …).
     #[serde(default)]
     pub states: Vec<String>,
-    /// Desktop coordinates as `[x, y, width, height]`, when known.
-    #[serde(rename = "box", default)]
-    pub bounds: Option<Vec<i64>>,
-    /// The actions the node supports (`click` for a button).
-    #[serde(default)]
-    pub actions: Vec<String>,
 }
 
 impl Node {
@@ -85,7 +76,7 @@ impl UiDriver {
     }
 
     /// The names of every node of `role`, for assertions and messages.
-    pub fn names(&self, role: &str) -> Result<Vec<String>> {
+    fn names(&self, role: &str) -> Result<Vec<String>> {
         Ok(self
             .nodes()?
             .into_iter()

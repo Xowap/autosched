@@ -45,8 +45,8 @@ pub fn artifacts_root() -> PathBuf {
     }
 }
 
-/// `true` when `program` is on `PATH` and runs `--version`-style successfully.
-pub fn has_program(program: &str) -> bool {
+/// `true` when `program` is on `PATH`.
+fn has_program(program: &str) -> bool {
     Command::new("sh")
         .arg("-c")
         .arg(format!("command -v {program} >/dev/null 2>&1"))
@@ -60,12 +60,11 @@ pub fn has_program(program: &str) -> bool {
 /// The message names what is missing and why the suite needs it, so a failure
 /// here is actionable instead of a mysterious hang later.
 pub fn require(needs: &[Need]) -> Result<()> {
-    let mut missing = Vec::new();
-    for need in needs {
-        if !(need.available)() {
-            missing.push(format!("{}: {}", need.name, need.why));
-        }
-    }
+    let missing: Vec<String> = needs
+        .iter()
+        .filter(|need| !need.available)
+        .map(|need| format!("{}: {}", need.name, need.why))
+        .collect();
     if !missing.is_empty() {
         bail!(
             "the end-to-end suite cannot run here:\n  - {}",
@@ -75,33 +74,34 @@ pub fn require(needs: &[Need]) -> Result<()> {
     Ok(())
 }
 
-/// One prerequisite: what it is, how to see whether it is there, and why the
-/// suite needs it.
+/// One prerequisite: what it is, why the suite needs it, and whether it is
+/// there.
 pub struct Need {
     /// Short name, as the failure message shows it.
-    pub name: &'static str,
+    name: &'static str,
     /// Why the suite cannot run without it.
-    pub why: &'static str,
-    available: Box<dyn Fn() -> bool>,
+    why: &'static str,
+    /// The answer of the check, taken when the list is built.
+    available: bool,
 }
 
 impl Need {
-    /// A prerequisite checked by a predicate.
-    pub fn new(
-        name: &'static str,
-        why: &'static str,
-        available: impl Fn() -> bool + 'static,
-    ) -> Self {
+    /// A prerequisite that is a program on `PATH`.
+    fn program(program: &'static str, why: &'static str) -> Self {
         Self {
-            name,
+            name: program,
             why,
-            available: Box::new(available),
+            available: has_program(program),
         }
     }
 
-    /// A prerequisite that is a program on `PATH`.
-    pub fn program(program: &'static str, why: &'static str) -> Self {
-        Self::new(program, why, move || has_program(program))
+    /// A prerequisite with a name of its own, checked by `available`.
+    fn checked(name: &'static str, why: &'static str, available: bool) -> Self {
+        Self {
+            name,
+            why,
+            available,
+        }
     }
 }
 
@@ -119,28 +119,26 @@ pub fn display_and_accessibility() -> Vec<Need> {
         ),
         Need::program(
             "xdotool",
-            "window lookup, screenshots and keyboard input go through xdotool",
+            "the X window id of a window and its title come from xdotool",
         ),
         Need::program("import", "screenshots of the real window (ImageMagick)"),
         Need::program(
-            "python3",
-            "the accessibility tree is read with pyatspi (python3-pyatspi)",
+            "dconf",
+            "the private session turns accessibility on in its own home",
         ),
-        Need::new(
+        Need::checked(
             "/usr/libexec/at-spi-bus-launcher",
             "GPUI exposes its widgets through AccessKit on the AT-SPI bus",
-            || Path::new("/usr/libexec/at-spi-bus-launcher").exists(),
+            Path::new("/usr/libexec/at-spi-bus-launcher").exists(),
         ),
-        Need::new(
-            "python3 + pyatspi",
+        Need::checked(
+            "python3 with pyatspi",
             "install python3-pyatspi: the UI driver reads the AT-SPI tree",
-            || {
-                Command::new("python3")
-                    .args(["-c", "import pyatspi; pyatspi.Registry"])
-                    .output()
-                    .map(|out| out.status.success())
-                    .unwrap_or(false)
-            },
+            Command::new("python3")
+                .args(["-c", "import pyatspi; pyatspi.Registry"])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false),
         ),
     ]
 }
@@ -153,16 +151,14 @@ pub fn docker() -> Vec<Need> {
             "curl",
             "the S3 bucket of the container is created through the S3 API (--aws-sigv4)",
         ),
-        Need::new(
+        Need::checked(
             "chrislusf/seaweedfs image",
             "docker pull chrislusf/seaweedfs",
-            || {
-                Command::new("docker")
-                    .args(["image", "inspect", "chrislusf/seaweedfs"])
-                    .output()
-                    .map(|out| out.status.success())
-                    .unwrap_or(false)
-            },
+            Command::new("docker")
+                .args(["image", "inspect", "chrislusf/seaweedfs"])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false),
         ),
     ]
 }

@@ -15,6 +15,9 @@
 # * `XDG_RUNTIME_DIR` is a directory inside `<dir>`, so the D-Bus sockets, the
 #   AT-SPI socket and any portal socket of this session land there and nothing
 #   is written under `/run/user/<uid>`;
+# * `HOME` of the daemons is a directory inside `<dir>` too: `dbus-launch`
+#   keeps a per-display file under `$HOME/.dbus/session-bus`, which must not
+#   appear in the user's home;
 # * the session bus is a new `dbus-daemon`, so the private AT-SPI bus is a new
 #   `at-spi-bus-launcher` on that bus: the user's own accessibility bus is
 #   never contacted, activated or killed;
@@ -52,6 +55,26 @@ session_runtime_pids() {
   grep -l "XDG_RUNTIME_DIR=$dir\$" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3 || true
 }
 
+# Turn accessibility on for the session's own home.
+#
+# An AccessKit client only registers its windows when
+# `org.a11y.Status.IsEnabled` is true on the accessibility bus, and
+# `at-spi-bus-launcher` reports that from `org.gnome.desktop.interface
+# toolkit-accessibility`, whose schema default is false. The setting therefore
+# has to be made in the home of this session: what the user chose for his own
+# desktop is none of our business, and depending on it would silently give a
+# scenario no accessibility tree at all.
+session_enable_accessibility() {
+  local home="$1" runtime="$2" bus="$3"
+  if ! command -v dconf >/dev/null; then
+    echo "dconf is missing (at-spi2-core needs it): the private session cannot enable accessibility" >&2
+    return 1
+  fi
+  env -i PATH="$PATH" HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="$bus" \
+    dconf write /org/gnome/desktop/interface/toolkit-accessibility true
+}
+
 # Start the private session in `dir` and write `<dir>/env` plus one PID file
 # per process. Idempotent: an existing session is stopped first.
 session_start() {
@@ -68,8 +91,14 @@ session_start() {
   local runtime="$dir/runtime"
   mkdir -p "$runtime"
   chmod 700 "$runtime"
+  # The home of the daemons of this session: `dbus-launch` writes
+  # `$HOME/.dbus/session-bus/<machine id>-<display>` for the clients that look
+  # a session bus up by display, and that file has no business in the user's
+  # home (its display is ours and its bus dies with the session).
+  local home="$dir/home"
+  mkdir -p "$home"
   local priv bus_addr bus_pid
-  priv="$(env -i PATH="$PATH" HOME="$HOME" XDG_RUNTIME_DIR="$runtime" DISPLAY="$disp" \
+  priv="$(env -i PATH="$PATH" HOME="$home" XDG_RUNTIME_DIR="$runtime" DISPLAY="$disp" \
     dbus-launch --sh-syntax)"
   bus_addr="$(sed -n "s/^DBUS_SESSION_BUS_ADDRESS='\(.*\)';\$/\1/p" <<<"$priv")"
   bus_pid="$(sed -n "s/^DBUS_SESSION_BUS_PID=\([0-9]*\);\$/\1/p" <<<"$priv")"
@@ -79,13 +108,17 @@ session_start() {
   }
   echo "$bus_pid" >"$dir/dbus.pid"
 
+  # Before anything asks for the accessibility bus: the bus launcher reads the
+  # setting once, at startup.
+  session_enable_accessibility "$home" "$runtime" "$bus_addr"
+
   # The accessibility bus: GPUI exposes its widgets through AccessKit, which
   # registers the windows on the AT-SPI bus. Asking `org.a11y.Bus` for its
   # address activates `at-spi-bus-launcher` on *our* session bus, so the bus
   # and its registry daemon live in our runtime directory only. A missing
   # launcher is a failure here, never a silent no-accessibility run.
   local a11y_addr a11y_reply
-  a11y_reply="$(env -i PATH="$PATH" HOME="$HOME" XDG_RUNTIME_DIR="$runtime" DISPLAY="$disp" \
+  a11y_reply="$(env -i PATH="$PATH" HOME="$home" XDG_RUNTIME_DIR="$runtime" DISPLAY="$disp" \
     DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
     dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
     org.a11y.Bus.GetAddress 2>&1)"

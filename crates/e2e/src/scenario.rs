@@ -19,7 +19,6 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use autosched_db::repo;
@@ -51,18 +50,12 @@ impl Scenario {
     /// Create (or re-create) the scenario called `name`.
     pub fn new(name: &str) -> Result<Self> {
         let dir = prereq::artifacts_root().join(name);
-        // A previous run may have left a session behind: stop it by PID before
-        // anything else. Its runtime directory is never deleted (`stop` says
-        // so), which is what keeps a stale AT-SPI socket from being removed
-        // under a live bus.
+        // The session directory outlives one run: a previous run may have left
+        // a session behind, and `session_start` stops it by PID before it
+        // starts the new one. Its runtime directory is never deleted (`stop`
+        // says so), which is what keeps a stale AT-SPI socket from being
+        // removed under a live bus.
         let session_dir = dir.join("session");
-        if session_dir.is_dir() {
-            let _ = std::process::Command::new("bash")
-                .arg(prereq::session_script())
-                .arg("stop")
-                .arg(&session_dir)
-                .output();
-        }
         clear_dir(&dir)?;
 
         let session = Rc::new(Session::start(&session_dir)?);
@@ -161,7 +154,7 @@ impl Scenario {
             &self.dir,
             &binary,
             &all,
-            &self.env(),
+            &self.env()?,
             autosched_app::window::TITLE,
         )
     }
@@ -180,16 +173,10 @@ impl Scenario {
         Ok(path)
     }
 
-    /// Wait for a window of the app whose title is `title` (e.g. the Settings
-    /// window).
-    pub fn window(&self, app: &App, title: &str, timeout: Duration) -> Result<u32> {
-        app.window_titled(title, timeout)
-    }
-
     /// The environment of the app process: the private session, the isolated
     /// home, the test keyring, the frozen clock. Nothing of the user's session
     /// is passed through.
-    fn env(&self) -> Vec<(String, String)> {
+    fn env(&self) -> Result<Vec<(String, String)>> {
         let mut env = self.session.env();
         env.extend(
             self.home
@@ -197,14 +184,18 @@ impl Scenario {
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value)),
         );
-        env.push(("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()));
+        // The app spawns `opencode`, `git` and `ssh` (`docs/spec/05`, `06`), so
+        // it needs the PATH of this process; without one the scenario would
+        // test an app that cannot do its work.
+        let path = std::env::var("PATH").context("the harness has no PATH to give the app")?;
+        env.push(("PATH".to_owned(), path));
         env.push(("XDG_SESSION_TYPE".to_owned(), "x11".to_owned()));
         env.push((
             "AUTOSCHED_TEST_KEYRING".to_owned(),
             self.keyring.path().display().to_string(),
         ));
         env.push(("AUTOSCHED_NOW".to_owned(), self.now.clone()));
-        env
+        Ok(env)
     }
 }
 

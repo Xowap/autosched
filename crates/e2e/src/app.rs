@@ -77,7 +77,7 @@ impl App {
     }
 
     /// The process id.
-    pub fn pid(&self) -> u32 {
+    fn pid(&self) -> u32 {
         self.child.id()
     }
 
@@ -112,7 +112,7 @@ impl App {
     }
 
     /// The windows of this process: `(X window id, title)`.
-    pub fn windows(&self) -> Result<Vec<(u32, String)>> {
+    fn windows(&self) -> Result<Vec<(u32, String)>> {
         let out = self.xdotool(&["search", "--pid", &self.pid().to_string()])?;
         let mut windows = Vec::new();
         for id in out
@@ -226,7 +226,7 @@ impl App {
 
     /// Kill the process (only ever the PID this fixture started) and reap it,
     /// so a failed scenario leaves neither a window nor a zombie behind.
-    pub fn kill(&mut self) {
+    fn kill(&mut self) {
         if self.exited.is_some() {
             return;
         }
@@ -235,7 +235,7 @@ impl App {
     }
 
     /// Everything the process wrote to stdout and stderr so far.
-    pub fn log(&self) -> Result<String> {
+    fn log(&self) -> Result<String> {
         std::fs::read_to_string(&self.log)
             .with_context(|| format!("reading {}", self.log.display()))
     }

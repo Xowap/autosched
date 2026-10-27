@@ -41,11 +41,4 @@ impl TestKeyring {
             .with_context(|| format!("storing the secret {name}"))?;
         Ok(())
     }
-
-    /// Whether `name` holds a secret.
-    pub fn has(&self, name: &str) -> Result<bool> {
-        let found = futures::executor::block_on(self.secrets.has(name))
-            .with_context(|| format!("reading the secret {name}"))?;
-        Ok(found)
-    }
 }

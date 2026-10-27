@@ -71,7 +71,7 @@ impl Session {
     }
 
     /// Stop the session (idempotent).
-    pub fn stop(&mut self) -> Result<()> {
+    fn stop(&mut self) -> Result<()> {
         if self.stopped {
             return Ok(());
         }

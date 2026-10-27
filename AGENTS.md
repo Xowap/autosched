@@ -98,9 +98,9 @@ all state including configuration is in SQLite, secrets in the OS keyring.
 ```bash
 cargo build -p autosched-app                       # build the app
 cargo test -p <crate>                              # test one crate (fast loop)
-scripts/check.sh                                   # full gate: fmt, clippy, tests, plugin tests
+scripts/check.sh                                   # full gate: fmt, clippy, all tests except crates/e2e, plugin tests
 scripts/isolated-app.sh start                      # live app (demo data) on a private invisible display
-scripts/e2e.sh                                     # end-to-end scenarios (spec 10)
+scripts/e2e.sh                                     # end-to-end gate (spec 10): private display + Docker; check.sh skips this package
 cargo run -p autosched-app --features test-support --bin autosched-shots -- --out target/shots
 cd plugins/work-report && bun test                 # plugin tests
 ```

@@ -102,7 +102,7 @@ impl Seaweed {
     }
 
     /// Remove the container (idempotent).
-    pub fn stop(&mut self) -> Result<()> {
+    fn stop(&mut self) -> Result<()> {
         if self.stopped {
             return Ok(());
         }

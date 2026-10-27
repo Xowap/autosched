@@ -910,7 +910,7 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
     accounts::set_linear_viewer(db, account.id, USER, USER_NAME).await?;
     accounts::set_linear_workspace(db, account.id, WORKSPACE_ID, WORKSPACE_URL_KEY).await?;
 
-    let rows = issue_rows(account.id);
+    let rows = issue_rows(account.id)?;
     issues::upsert_many(db, &rows).await?;
 
     let relation_rows: Vec<IssueRelationRow> = blockers()
@@ -1015,14 +1015,12 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
 /// writes these rows, and the e2e `FakeLinear` server (`docs/spec/10-e2e.md`)
 /// serves the same workspace over GraphQL instead of holding a second copy of
 /// it. The order is the order of [`workspace`].
-pub fn issue_rows(account_id: i32) -> Vec<IssueRow> {
+pub fn issue_rows(account_id: i32) -> Result<Vec<IssueRow>> {
     let now = self::now();
     workspace()
         .iter()
         .enumerate()
-        .map(|(index, fixture)| {
-            issue_row(index, fixture, account_id, now).expect("the demo workspace is well formed")
-        })
+        .map(|(index, fixture)| issue_row(index, fixture, account_id, now))
         .collect()
 }
 
