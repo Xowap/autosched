@@ -14,14 +14,19 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use autosched_core::sequence;
+use autosched_db::repo;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Window};
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Window};
 
 use crate::app_view::{AppView, MainTab};
+use crate::data::Dataset;
 use crate::services::Services;
+use crate::views::triage::{ASSIGN_BUCKET_ID, DISCARD_ID, EMPTY_ID};
 use crate::window;
 
 /// One screenshot: a name, and the function that drives the shell into the
@@ -29,6 +34,12 @@ use crate::window;
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario {
     name: &'static str,
+    /// Database setup the scenario needs before its window opens, when the
+    /// demo dataset does not already describe the state.
+    setup: Option<fn(&Services)>,
+    /// Whether the window already shows what `drive` acts on. Leaving this
+    /// `None` means the window is ready as soon as it is open.
+    ready: Option<fn(&mut Window, &mut App) -> bool>,
     drive: fn(&mut Window, &mut App, &Entity<AppView>),
 }
 
@@ -44,19 +55,45 @@ impl Scenario {
 /// T01 renders one scenario per tab while the tab views are empty shells; the
 /// tab tasks add the interaction scenarios (`triage-assign-open`,
 /// `buckets-drag-over`, …) beside them.
+///
+/// A scenario that leaves the database in a state the others do not expect
+/// (`empty-triage` places everything) comes last.
 pub fn scenarios() -> &'static [Scenario] {
     static SCENARIOS: &[Scenario] = &[
         Scenario {
             name: "triage",
-            drive: |window, cx, app_view| show_tab(MainTab::Triage, window, cx, app_view),
+            setup: None,
+            ready: Some(triage_loaded),
+            drive: show_triage,
+        },
+        Scenario {
+            name: "triage-assign-open",
+            setup: None,
+            ready: Some(triage_loaded),
+            drive: |window, cx, app_view| {
+                show_triage(window, cx, app_view);
+                window.click(ASSIGN_BUCKET_ID, cx);
+                window.render_frame(cx);
+            },
         },
         Scenario {
             name: "buckets",
+            setup: None,
+            ready: None,
             drive: |window, cx, app_view| show_tab(MainTab::Buckets, window, cx, app_view),
         },
         Scenario {
             name: "schedule",
+            setup: None,
+            ready: None,
             drive: |window, cx, app_view| show_tab(MainTab::Schedule, window, cx, app_view),
+        },
+        // Everything placed: the tab's empty state (spec 09).
+        Scenario {
+            name: "empty-triage",
+            setup: Some(place_every_sequence),
+            ready: Some(|window, _| window.try_find(EMPTY_ID).is_some()),
+            drive: show_triage,
         },
     ];
     SCENARIOS
@@ -71,6 +108,43 @@ fn show_tab(tab: MainTab, window: &mut Window, cx: &mut App, app_view: &Entity<A
     window.render_frame(cx);
     window.render_frame(cx);
 }
+
+/// Show the Triage tab.
+fn show_triage(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
+    show_tab(MainTab::Triage, window, cx, app_view);
+}
+
+/// Whether the Triage tab has its rows: it enables "Discard" once a row is
+/// loaded and selected.
+fn triage_loaded(window: &mut Window, _: &mut App) -> bool {
+    window
+        .try_find(DISCARD_ID)
+        .is_some_and(|button| button.disabled() != Some(true))
+}
+
+/// Put every triage sequence in the root of the tree, so triage is empty.
+fn place_every_sequence(services: &Services) {
+    let database = services.database().clone();
+    let config = services.config().clone();
+    let now = services.now();
+    let receiver = services.spawn(async move {
+        let dataset = Dataset::load(&database, &config).await?;
+        for sequence in sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded) {
+            repo::placements::append(&database, &sequence.root_id, None, now).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
+    futures::executor::block_on(receiver)
+        .expect("the setup task runs")
+        .expect("every sequence is placed");
+}
+
+/// How long a scenario waits for the view it drives.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a scenario waits for a surface it opened to finish animating.
+const SETTLE_MOTION: Duration = Duration::from_millis(300);
 
 /// What to render.
 pub struct Options {
@@ -88,6 +162,10 @@ pub struct Options {
 /// The services come from the caller (the `autosched-shots` binary, which is
 /// its own composition root and seeds the demo dataset), exactly as the live
 /// binary receives them.
+///
+/// Each scenario gets its own window over its own database state: a scenario
+/// that needs something the demo dataset does not have prepares it first, and
+/// no scenario ever captures what another one left behind.
 pub fn run(services: Services, options: &Options) -> Result<()> {
     let selected = select_scenarios(&options.scenarios)?;
 
@@ -96,23 +174,45 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
 
     let mut cx = headless_context();
 
-    let (handle, app_view) = cx
-        .update(|cx| {
-            gpui_kit::open_window(window::options(), cx, |window, cx| {
-                window.set_window_title(window::TITLE);
-                cx.new(|cx| AppView::new(services.clone(), window, cx))
+    for scenario in &selected {
+        if let Some(setup) = scenario.setup {
+            setup(&services);
+        }
+
+        let (handle, app_view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(window::options(), cx, |window, cx| {
+                    window.set_window_title(window::TITLE);
+                    cx.new(|cx| AppView::new(services.clone(), window, cx))
+                })
             })
+            .with_context(|| format!("cannot open the window of {}", scenario.name()))?;
+
+        // The views load from the database on their own task and this context
+        // runs a task only when it is pumped, so the scenario waits for its
+        // window to show what it drives before driving it.
+        if let Some(ready) = scenario.ready {
+            pump_until(&mut cx, handle, ready, scenario.name())?;
+        }
+
+        cx.update_window(handle, |_, window, cx| {
+            (scenario.drive)(window, cx, &app_view);
         })
-        .context("cannot open the headless window")?;
+        .with_context(|| format!("cannot drive scenario {}", scenario.name()))?;
 
-    for theme in &options.themes {
-        cx.update(|cx| Theme::change(*theme, None, cx));
+        // Past the enter motion of the surface a scenario opened.
+        std::thread::sleep(SETTLE_MOTION);
+        cx.run_until_parked();
 
-        for scenario in &selected {
+        for theme in &options.themes {
+            cx.update(|cx| Theme::change(*theme, None, cx));
+            // The window repaints with the theme of the capture, so the image
+            // shows the theme it is named after.
             cx.update_window(handle, |_, window, cx| {
-                (scenario.drive)(window, cx, &app_view);
+                window.render_frame(cx);
+                window.render_frame(cx);
             })
-            .with_context(|| format!("cannot drive scenario {}", scenario.name()))?;
+            .context("cannot repaint the scenario's window")?;
 
             let image = cx
                 .capture_screenshot(handle)
@@ -130,6 +230,35 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Pump the executor and render frames until `ready` accepts the window.
+///
+/// A scenario that never reaches its state is an error: a screenshot of the
+/// wrong state is worse than a failed run.
+fn pump_until(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    mut ready: impl FnMut(&mut Window, &mut App) -> bool,
+    scenario: &str,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        cx.run_until_parked();
+        let shown = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                ready(window, cx)
+            })
+            .with_context(|| format!("cannot drive scenario {scenario}"))?;
+        if shown {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("scenario {scenario} did not reach its state within {SETTLE_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Resolve requested scenario names, failing on a typo instead of silently
