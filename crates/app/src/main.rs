@@ -104,7 +104,11 @@ fn run_ui(options: &cli::Options, handle: Handle) -> Result<()> {
     let services = Services::new(handle, database, clock, config);
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // The full Lucide catalog: the default bundle misses icons the pages
+        // use (sequence check marks, issue state circles, menu actions), and a
+        // missing icon renders as nothing at all (Design Guides §Visual
+        // language).
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             app_view::bind_keys(cx);

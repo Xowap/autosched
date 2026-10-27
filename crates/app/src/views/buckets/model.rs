@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use autosched_core::issue::{IssueGraph, IssueNode, StateType};
+use autosched_core::issue::{IssueGraph, StateType};
 use autosched_core::schedule::{
     FocusHours as _, HeadInfo, ScheduleFocusHours, StrategyParams, sequence_urgency,
 };
@@ -45,6 +45,14 @@ pub struct PlacedSequence {
     pub identifier: String,
     /// Title of the root.
     pub title: String,
+    /// Linear URL of the root, for the link back to the issue.
+    pub url: String,
+    /// State of the root as configured in Linear, e.g. `In Progress`.
+    pub state_name: String,
+    /// State kind of the root.
+    pub state_type: StateType,
+    /// Labels of the root.
+    pub labels: Vec<String>,
     /// The actionable head, or `None` when the sequence is idle (spec 03).
     pub head: Option<HeadInfo>,
     /// Deadlines of the sequence (spec 03), earliest first.
@@ -383,11 +391,6 @@ impl BucketModel {
         (date - self.now.with_timezone(&self.schedule.tz).date_naive()).num_days()
     }
 
-    /// The cached issue with this Linear UUID.
-    pub fn issue(&self, issue_id: &str) -> Option<&IssueNode> {
-        self.graph.node(issue_id)
-    }
-
     /// Worked hours of a ticket, all time (spec 05).
     pub fn worked(&self, identifier: &str) -> f64 {
         self.worked.get(identifier).copied().unwrap_or(0.0)
@@ -420,10 +423,20 @@ impl BucketModel {
         self.rebuild();
     }
 
-    /// Buckets a drag of `id` may not land in: the bucket itself and every
-    /// descendant (spec 08: "Forbid dropping a bucket into itself or its
-    /// descendants").
-    pub fn forbidden_targets(&self, id: i32) -> Vec<i32> {
+    /// Whether a drag of `row` may land inside `parent` (`None` = the implicit
+    /// root). A bucket cannot go into itself or into one of its descendants
+    /// (spec 08 §Work buckets).
+    pub fn can_hold(&self, row: &RowId, parent: Option<i32>) -> bool {
+        match (row, parent) {
+            // Only a bucket can be dropped into something it contains; the
+            // implicit root is never dragged anywhere.
+            (RowId::Bucket(id), Some(parent)) => !self.descendants(*id).contains(&parent),
+            _ => true,
+        }
+    }
+
+    /// Every bucket below `id`, `id` included.
+    fn descendants(&self, id: i32) -> Vec<i32> {
         let mut ids = vec![id];
         let mut queue = vec![id];
         while let Some(bucket) = queue.pop() {
@@ -440,8 +453,8 @@ impl BucketModel {
     }
 
     /// Where dropping `source` on `target` lands, or `None` when the drop
-    /// changes nothing (dropped on its own edge, or on a row that is no longer
-    /// there).
+    /// changes nothing — dropped on its own edge, on a row that is no longer
+    /// there, or into a bucket [`BucketModel::can_hold`] refuses.
     ///
     /// `Into` appends the row last among the children of the bucket (spec 08);
     /// an `Order` drop takes the midpoint between the two neighbours it lands
@@ -452,6 +465,9 @@ impl BucketModel {
             DropTarget::Order { row, .. } if row == source => return None,
             DropTarget::Order { row, .. } => self.parent_of(row)?,
         };
+        if !self.can_hold(source, parent) {
+            return None;
+        }
 
         // The siblings without the dragged row: a move inside its own bucket
         // must not count itself as a neighbour.
@@ -492,10 +508,10 @@ impl BucketModel {
     }
 
     /// Number the children of `parent` as `order`, a position per slot
-    /// (`1.0, 2.0, …`; spec 01 §positions).
+    /// (spec 01 §positions). The same `position::spaced` the database uses, so
+    /// the optimistic tree shows exactly what the next load will read.
     pub fn set_positions(&mut self, parent: Option<i32>, order: &[RowId]) {
-        for (index, row) in order.iter().enumerate() {
-            let position = (index + 1) as f64;
+        for (row, position) in order.iter().zip(position::spaced(order.len())) {
             self.set_position(row, parent, position);
         }
         self.rebuild();
@@ -548,6 +564,9 @@ impl BucketModel {
             );
             return None;
         };
+        // `sequence_for_root` only builds a sequence whose root is cached, so
+        // the node below is the one it started from.
+        let root = self.graph.node(&sequence.root_id)?;
         let head = sequence::head(&self.graph, &sequence);
         let head = head
             .and_then(|issue_id| self.graph.node(&issue_id))
@@ -567,14 +586,17 @@ impl BucketModel {
             .iter()
             .filter_map(|issue_id| self.member(&sequence, issue_id, head.as_ref()))
             .collect();
-        let root = self.graph.node(&sequence.root_id);
 
         Some((
             root_id.to_owned(),
             PlacedSequence {
                 root_id: sequence.root_id.clone(),
-                identifier: root.map(|root| root.identifier.clone()).unwrap_or_default(),
-                title: root.map(|root| root.title.clone()).unwrap_or_default(),
+                identifier: root.identifier.clone(),
+                title: root.title.clone(),
+                url: root.url.clone(),
+                state_name: root.state_name.clone(),
+                state_type: root.state_type,
+                labels: root.labels.clone(),
                 head,
                 deadlines: sequence::sequence_deadlines(&self.graph, &sequence),
                 priority: sequence::sequence_priority(&self.graph, &sequence),
@@ -652,6 +674,16 @@ mod tests {
             .await
             .expect("bucket data");
         BucketModel::new(data)
+    }
+
+    /// The id of a demo bucket, by name.
+    fn bucket_id(model: &BucketModel, name: &str) -> i32 {
+        model
+            .buckets()
+            .iter()
+            .find(|bucket| bucket.name == name)
+            .unwrap_or_else(|| panic!("the demo has no bucket called {name}"))
+            .id
     }
 
     fn everything(model: &BucketModel) -> HashSet<i32> {
@@ -748,19 +780,10 @@ mod tests {
         assert!(!rows[1].expanded, "and the user collapsed it");
         let someday = rows
             .iter()
-            .position(|row| row.id == RowId::Bucket(someday_id(&model)))
+            .position(|row| row.id == RowId::Bucket(bucket_id(&model, "Someday")))
             .expect("Someday is there");
         assert!(rows[someday].expandable, "Someday holds a sequence");
         assert!(rows[someday].expanded);
-    }
-
-    fn someday_id(model: &BucketModel) -> i32 {
-        model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Someday")
-            .expect("the demo has Someday")
-            .id
     }
 
     #[tokio::test]
@@ -884,16 +907,11 @@ mod tests {
 
         // Someday is killed (weight 0): its sequence stops counting as
         // schedulable, and so does anything below it.
-        let someday = model.stats(Some(someday_id(&model)));
+        let someday = model.stats(Some(bucket_id(&model, "Someday")));
         assert_eq!(someday.sequences, 1);
         assert_eq!(someday.schedulable_heads, 0);
 
-        let clients = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Clients")
-            .expect("Clients")
-            .id;
+        let clients = bucket_id(&model, "Clients");
         let clients_stats = model.stats(Some(clients));
         assert_eq!(clients_stats.sequences, 2);
         assert_eq!(clients_stats.schedulable_heads, 2);
@@ -915,18 +933,8 @@ mod tests {
     #[tokio::test]
     async fn parent_of_finds_the_bucket_a_row_lives_in() {
         let model = demo_model().await;
-        let clients = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Clients")
-            .expect("Clients")
-            .id;
-        let primagaz = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Primagaz")
-            .expect("Primagaz")
-            .id;
+        let clients = bucket_id(&model, "Clients");
+        let primagaz = bucket_id(&model, "Primagaz");
 
         assert_eq!(model.parent_of(&RowId::Bucket(clients)), Some(None));
         assert_eq!(
@@ -945,48 +953,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bucket_forbids_dropping_into_itself_and_its_descendants() {
+    async fn a_bucket_holds_no_bucket_that_is_inside_it() {
         let model = demo_model().await;
-        let clients = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Clients")
-            .expect("Clients")
-            .id;
-        let primagaz = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Primagaz")
-            .expect("Primagaz")
-            .id;
+        let clients = RowId::Bucket(bucket_id(&model, "Clients"));
+        let primagaz = RowId::Bucket(bucket_id(&model, "Primagaz"));
+        let food = RowId::Bucket(bucket_id(&model, "Food@Home"));
 
-        let mut forbidden = model.forbidden_targets(clients);
-        forbidden.sort_unstable();
-        let mut expected = vec![clients, primagaz];
-        expected.extend(
+        // Itself and both of its descendants are refused, wherever they are
+        // (spec 08: "no highlight, no-op").
+        for target in [&clients, &primagaz, &food] {
+            assert!(!model.can_hold(&clients, Some(id_of(target))), "{target:?}");
+        }
+        // A sibling bucket, a sequence and the root are fine.
+        assert!(model.can_hold(&clients, Some(bucket_id(&model, "Internal"))));
+        assert!(model.can_hold(&clients, None));
+
+        // A leaf bucket only refuses itself.
+        let someday = RowId::Bucket(bucket_id(&model, "Someday"));
+        assert!(!model.can_hold(&someday, Some(bucket_id(&model, "Someday"))));
+        assert!(model.can_hold(&someday, Some(bucket_id(&model, "Internal"))));
+
+        // A sequence can go anywhere.
+        let sequence = RowId::Sequence(demo::issue_id("REMY-5"));
+        assert!(model.can_hold(&sequence, Some(bucket_id(&model, "Someday"))));
+        assert!(model.can_hold(&sequence, None));
+    }
+
+    /// The bucket id a `RowId` names, for the cycle assertions.
+    fn id_of(row: &RowId) -> i32 {
+        match row {
+            RowId::Bucket(id) => *id,
+            other => panic!("{other:?} is not a bucket"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drop_into_a_bucket_of_its_own_subtree_is_refused() {
+        let model = demo_model().await;
+        let clients = RowId::Bucket(bucket_id(&model, "Clients"));
+        let primagaz = RowId::Bucket(bucket_id(&model, "Primagaz"));
+
+        assert!(
             model
-                .buckets()
-                .iter()
-                .find(|bucket| bucket.name == "Food@Home")
-                .map(|bucket| bucket.id),
+                .drop_placement(&clients, &DropTarget::Into(Some(id_of(&primagaz))))
+                .is_none(),
+            "Clients cannot become a child of its own child"
         );
-        expected.sort_unstable();
-        assert_eq!(forbidden, expected);
-
-        // A leaf bucket only forbids itself.
-        let someday = someday_id(&model);
-        assert_eq!(model.forbidden_targets(someday), vec![someday]);
+        assert!(
+            model
+                .drop_placement(
+                    &clients,
+                    &DropTarget::Order {
+                        row: primagaz.clone(),
+                        after: true
+                    }
+                )
+                .is_none(),
+            "and not a sibling of it either: that is still inside Clients"
+        );
     }
 
     #[tokio::test]
     async fn dropping_into_a_bucket_appends_last() {
         let model = demo_model().await;
-        let internal = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Internal")
-            .expect("Internal")
-            .id;
+        let internal = bucket_id(&model, "Internal");
         let sequence = RowId::Sequence(demo::issue_id("REMY-5"));
 
         let drop = model
@@ -1011,12 +1041,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_on_a_quarter_inserts_between_the_neighbours() {
         let model = demo_model().await;
-        let clients = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Clients")
-            .expect("Clients")
-            .id;
+        let clients = bucket_id(&model, "Clients");
         let food = match model.children_of(Some(clients))[1].row.clone() {
             RowId::Bucket(id) => RowId::Bucket(id),
             _ => panic!("the second child of Clients is Food@Home"),
@@ -1086,12 +1111,7 @@ mod tests {
     async fn a_move_and_a_renumbering_rebuild_the_tree() {
         let mut model = demo_model().await;
         let sequence = RowId::Sequence(demo::issue_id("REMY-5"));
-        let internal = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Internal")
-            .expect("Internal")
-            .id;
+        let internal = bucket_id(&model, "Internal");
 
         model.move_row(&sequence, Some(internal), 99.0);
         assert_eq!(model.parent_of(&sequence), Some(Some(internal)));
@@ -1139,12 +1159,7 @@ mod tests {
     async fn a_snapshot_puts_the_rows_back() {
         let mut model = demo_model().await;
         let before = model.snapshot();
-        let internal = model
-            .buckets()
-            .iter()
-            .find(|bucket| bucket.name == "Internal")
-            .expect("Internal")
-            .id;
+        let internal = bucket_id(&model, "Internal");
         model.set_weight(internal, 0);
         assert_eq!(model.bucket(internal).expect("Internal").weight, 0);
 

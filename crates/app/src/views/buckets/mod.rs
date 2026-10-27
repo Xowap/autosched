@@ -40,9 +40,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, rems,
 };
 
-use autosched_db::position;
 use autosched_db::repo;
 use autosched_db::repo::buckets::{MAX_WEIGHT, MIN_WEIGHT};
+use autosched_db::repo::tree::ChildRef;
 
 use crate::data::{self, RowId};
 use crate::services::{DataChanged, Services};
@@ -96,12 +96,14 @@ pub const SPLIT_ID: &str = "buckets-split";
 /// Setting that holds the expanded buckets (spec 08 §Work buckets).
 const EXPANDED_KEY: &str = "ui.expanded_buckets";
 
-/// Height of one tree row, in rem steps: dense list rows (Design Guides
+/// Height of one tree row, in rem steps: a dense list row (Design Guides
 /// §Density tiers).
-const ROW_HEIGHT: f32 = 7.;
+const ROW_HEIGHT: f32 = 2.;
 
-/// Width the tree keeps when the window is resized, in rem steps.
-const TREE_WIDTH: f32 = 21.;
+/// Width the tree keeps when the window is resized, in rem steps: the scannable
+/// side of a master–detail split (Design Guides §Proportion and layer
+/// hierarchy).
+const TREE_WIDTH: f32 = 25.;
 
 /// The name a bucket created by the toolbar gets (spec 08 §Work buckets).
 const NEW_BUCKET_NAME: &str = "New bucket";
@@ -272,7 +274,7 @@ impl BucketsView {
     }
 
     /// The selected row.
-    pub fn selection(&self) -> Option<&RowId> {
+    pub(super) fn selection(&self) -> Option<&RowId> {
         self.selection.as_ref()
     }
 
@@ -370,7 +372,7 @@ impl BucketsView {
     }
 
     /// Select a row, keeping the inspector and the inline editors in step.
-    pub fn select(
+    pub(crate) fn select(
         &mut self,
         selection: Option<RowId>,
         window: &mut Window,
@@ -406,16 +408,6 @@ impl BucketsView {
             input.select_all(window, cx);
             input.focus(window, cx);
         });
-    }
-
-    /// The field of the inspector that edits the selected bucket's name.
-    pub fn name_input(&self) -> &Entity<InputState> {
-        &self.name_input
-    }
-
-    /// The field of the inspector that edits the selected bucket's weight.
-    pub fn weight_input(&self) -> &Entity<InputState> {
-        &self.weight_input
     }
 
     /// The bucket the inspector's fields edit.
@@ -545,7 +537,7 @@ impl BucketsView {
     }
 
     /// Forget where a drag would land: the next one says again.
-    pub fn clear_drop_target(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn clear_drop_target(&mut self, cx: &mut Context<Self>) {
         if self.drop_target.take().is_some() {
             cx.notify();
         }
@@ -820,6 +812,8 @@ impl BucketsView {
         cx: &mut Context<Self>,
     ) {
         self.drop_target = None;
+        // A refused drop (into itself or a descendant) and a drop that changes
+        // nothing are both no-ops here: the interface already showed no target.
         let Some(drop) = self
             .model()
             .and_then(|model| model.drop_placement(drag.source(), target))
@@ -830,34 +824,15 @@ impl BucketsView {
         let parent = match &drop {
             Drop::Between { parent, .. } | Drop::Renumber { parent, .. } => *parent,
         };
-        if !drag.allows(parent) {
-            cx.notify();
-            return;
-        }
 
         let before = self.model().map(BucketModel::snapshot);
         let source = drag.source().clone();
-        let (position, order) = match &drop {
-            Drop::Between { position, .. } => (*position, None),
-            Drop::Renumber { order, .. } => {
-                // The row has to be inside its new bucket before the siblings
-                // are numbered; the provisional position is what the
-                // renumbering replaces.
-                let last = self.model().and_then(|model| {
-                    model
-                        .children_of(parent)
-                        .iter()
-                        .map(|child| child.position)
-                        .reduce(f64::max)
-                });
-                (position::append(last), Some(order.clone()))
-            }
-        };
-
         if let Some(model) = self.model_mut() {
-            match &order {
-                Some(order) => model.set_positions(parent, order),
-                None => model.move_row(&source, parent, position),
+            match &drop {
+                Drop::Between { position, .. } => model.move_row(&source, parent, *position),
+                // The renumbering writes every child of the bucket, the dropped
+                // row included, so it moves it too.
+                Drop::Renumber { order, .. } => model.set_positions(parent, order),
             }
         }
         self.expand_into(parent, cx);
@@ -865,13 +840,13 @@ impl BucketsView {
 
         let db = self.services.database().clone();
         let now = self.services.now();
-        let moved = source.clone();
         let receiver = self.services.spawn(async move {
-            move_row(&db, &moved, parent, position, now).await?;
-            if let Some(order) = order {
-                renumber(&db, parent, &order, now).await?;
+            match drop {
+                Drop::Between { position, .. } => {
+                    move_row(&db, &source, parent, position, now).await
+                }
+                Drop::Renumber { order, .. } => renumber(&db, parent, &order, now).await,
             }
-            Ok::<_, anyhow::Error>(())
         });
         self.persist(before, "Couldn't move it", receiver, window, cx);
     }
@@ -1081,34 +1056,29 @@ async fn move_row(
     Ok(())
 }
 
-/// Number the children of `parent` as `order`, a position per slot
-/// (spec 01 §positions).
+/// Make `order` the children of `parent` (spec 01 §positions).
 ///
-/// Buckets and placements are two tables with two position spaces, so each kind
-/// is renumbered by its own repository call.
+/// Buckets and placements are two tables but one sibling order, so the whole
+/// list — the row the drag moved included — is numbered in one write
+/// (`repo::tree`).
 async fn renumber(
     db: &sea_orm::DatabaseConnection,
     parent: Option<i32>,
     order: &[RowId],
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<()> {
-    let buckets: Vec<i32> = order
-        .iter()
-        .filter_map(|row| match row {
-            RowId::Bucket(id) => Some(*id),
-            _ => None,
-        })
-        .collect();
-    let sequences: Vec<String> = order
-        .iter()
-        .filter_map(|row| match row {
-            RowId::Sequence(root_id) => Some(root_id.clone()),
-            _ => None,
-        })
-        .collect();
-    repo::buckets::reorder(db, parent, &buckets, now).await?;
-    repo::placements::reorder(db, parent, &sequences, now).await?;
-    Ok(())
+    let order: Vec<ChildRef> = order.iter().map(child_ref).collect::<anyhow::Result<_>>()?;
+    Ok(repo::tree::reorder(db, parent, &order, now).await?)
+}
+
+/// How the database names a child row. The implicit root is not a child of any
+/// bucket (spec 00 §Glossary), so an order never holds one.
+fn child_ref(row: &RowId) -> anyhow::Result<ChildRef> {
+    Ok(match row {
+        RowId::Bucket(id) => ChildRef::Bucket(*id),
+        RowId::Sequence(root_id) => ChildRef::Placement(root_id.clone()),
+        RowId::Root => anyhow::bail!("the implicit root is never a child of a bucket"),
+    })
 }
 
 /// Element id of a bucket row: `("bucket-row", id)` (spec 08 §Work buckets),

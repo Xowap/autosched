@@ -13,5 +13,6 @@ pub mod issues;
 pub mod placements;
 pub mod relations;
 pub mod settings;
+pub mod tree;
 pub(crate) mod util;
 pub mod worklog;

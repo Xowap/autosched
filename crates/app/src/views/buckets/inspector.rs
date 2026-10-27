@@ -19,7 +19,7 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
     prelude::FluentBuilder as _, rems,
 };
 
@@ -32,6 +32,13 @@ use crate::views::buckets::{
     BUCKET_DELETE_ID, BUCKET_INSPECTOR_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, BucketsView,
     INSPECTOR_SCROLL_ID, RETRY_ID, SEQ_INSPECTOR_ID, SEQ_TO_TRIAGE_ID,
 };
+
+/// Lane a member row keeps for its state name, so the states line up on every
+/// row (Design Guides §Alignment details).
+const MEMBER_STATE_LANE: f32 = 6.;
+
+/// Lane a member row keeps for its estimate and worked hours, right aligned.
+const MEMBER_WORK_LANE: f32 = 11.;
 
 /// The inspector of the selected row (spec 08 §Work buckets).
 pub(super) fn render_inspector(
@@ -163,7 +170,7 @@ fn stats_section(stats: crate::views::buckets::model::BucketStats, cx: &App) -> 
             cx,
         ))
         .child(stat_row(
-            "Worked, last 14 days",
+            format!("Worked, last {} days", crate::data::WORKED_WINDOW_DAYS),
             format_hours(stats.worked_hours),
             cx,
         ))
@@ -176,11 +183,6 @@ fn render_sequence(
     sequence: &PlacedSequence,
     cx: &mut Context<BucketsView>,
 ) -> AnyElement {
-    let root = model.issue(&sequence.root_id);
-    let url = root.map(|root| root.url.clone());
-    let state = root.map(|root| (root.state_name.clone(), root.state_type));
-    let labels = root.map(|root| root.labels.clone()).unwrap_or_default();
-
     let panel = div()
         .id(SEQ_INSPECTOR_ID)
         .test_support()
@@ -198,26 +200,19 @@ fn render_sequence(
         .child(
             h_flex()
                 .gap_2()
-                .child(match url {
-                    Some(url) => Link::new(link_id(&sequence.identifier))
-                        .href(url)
-                        .child(sequence.identifier.clone())
-                        .into_any_element(),
-                    None => div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(sequence.identifier.clone())
-                        .into_any_element(),
-                })
-                .when_some(state, |this, (state_name, state_type)| {
-                    this.child(
-                        h_flex()
-                            .gap_1()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(state_icon(state_type, cx))
-                            .child(state_name),
-                    )
-                })
+                .child(
+                    Link::new(link_id(&sequence.identifier))
+                        .href(sequence.url.clone())
+                        .child(sequence.identifier.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(state_icon(sequence.state_type, cx))
+                        .child(sequence.state_name.clone()),
+                )
                 .child(
                     div()
                         .text_sm()
@@ -229,12 +224,12 @@ fn render_sequence(
                         )),
                 ),
         )
-        .when(!labels.is_empty(), |this| {
+        .when(!sequence.labels.is_empty(), |this| {
             this.child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("Labels: {}", labels.join(", "))),
+                    .child(format!("Labels: {}", sequence.labels.join(", "))),
             )
         })
         .child(work_section(sequence, cx))
@@ -403,6 +398,11 @@ fn member_row(member: &SequenceMember, cx: &App) -> AnyElement {
         .child(
             div()
                 .flex_shrink_0()
+                .w(rems(MEMBER_STATE_LANE))
+                .text_right()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(member.state_name.clone()),
@@ -410,6 +410,11 @@ fn member_row(member: &SequenceMember, cx: &App) -> AnyElement {
         .child(
             div()
                 .flex_shrink_0()
+                .w(rems(MEMBER_WORK_LANE))
+                .text_right()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(match member.estimate_hours {
@@ -530,7 +535,7 @@ fn field(
 
 /// A label/value row: labels lead, numbers follow (Design Guides §Alignment
 /// details).
-fn stat_row(label: &'static str, value: String, cx: &App) -> AnyElement {
+fn stat_row(label: impl Into<SharedString>, value: String, cx: &App) -> AnyElement {
     h_flex()
         .justify_between()
         .gap_2()
@@ -539,7 +544,7 @@ fn stat_row(label: &'static str, value: String, cx: &App) -> AnyElement {
             div()
                 .flex_shrink_0()
                 .text_color(cx.theme().muted_foreground)
-                .child(label),
+                .child(label.into()),
         )
         .child(div().text_right().child(value))
         .into_any_element()

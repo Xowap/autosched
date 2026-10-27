@@ -23,7 +23,14 @@ use crate::window;
 /// The returned services run on their own tokio runtime and freeze the clock
 /// at the demo instant, so a test can assert both what the UI shows and what
 /// the views would persist.
+///
+/// The shell's tabs load from the database on that runtime (spec 00 §Runtime
+/// model), so their tasks finish on another thread and wake the GPUI task from
+/// there; GPUI's test scheduler only accepts that when the test allows
+/// parking (gpui-kit, "External I/O Testing").
 pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    cx.dispatcher.allow_parking();
+
     let services = demo_services();
     // The views load their rows on the tokio runtime, outside the test
     // executor: parking has to be allowed for the wake-up that comes back.

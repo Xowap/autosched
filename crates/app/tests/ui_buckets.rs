@@ -121,6 +121,35 @@ fn stored_parent(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> Op
     })
 }
 
+/// The position a bucket has in the database.
+fn stored_position(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> f64 {
+    let db = query(cx, app_view, |db| db);
+    runtime::start().expect("a tokio runtime").block_on(async {
+        repo::buckets::require(&db, id)
+            .await
+            .expect("bucket")
+            .position
+    })
+}
+
+/// The position of a placed sequence in the database, if it is placed.
+fn stored_placement_position(
+    cx: &TestAppContext,
+    app_view: &Entity<AppView>,
+    identifier: &str,
+) -> Option<f64> {
+    let db = query(cx, app_view, |db| db);
+    let issue_id = demo::issue_id(identifier);
+    runtime::start().expect("a tokio runtime").block_on(async {
+        repo::placements::list(&db)
+            .await
+            .expect("placements")
+            .into_iter()
+            .find(|placement| placement.issue_id == issue_id)
+            .map(|placement| placement.position)
+    })
+}
+
 /// The id of a demo bucket, by name, as the view knows it.
 fn bucket_id(cx: &TestAppContext, app_view: &Entity<AppView>, name: &str) -> i32 {
     cx.update(|cx| {
@@ -695,6 +724,87 @@ async fn dropping_on_a_rows_lower_quarter_reorders_the_siblings(cx: &mut TestApp
                 RowId::Bucket(food_at_home),
             ],
             "the sequence sits between Primagaz and Food@Home"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn a_drop_that_needs_a_renumber_numbers_both_tables_together(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let db = query(cx, &app_view, |db| db);
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let primagaz = bucket_id(cx, &app_view, "Primagaz");
+    let food_at_home = bucket_id(cx, &app_view, "Food@Home");
+
+    // Squeeze the two children of Clients onto the same position: the next
+    // drop between them leaves no room to aim at, so the drop has to renumber
+    // the siblings (spec 01 §positions, `Error::NoSpaceBetween`).
+    let position = stored_position(cx, &app_view, primagaz);
+    runtime::start().expect("a tokio runtime").block_on(async {
+        repo::buckets::move_bucket_to(&db, food_at_home, Some(clients), position, demo::now())
+            .await
+            .expect("squeeze Food@Home onto Primagaz");
+    });
+    cx.update(|cx| app_view.read(cx).services().notify(DataChanged::Buckets));
+    wait_until(cx, |cx| {
+        stored_position(cx, &app_view, food_at_home) == position
+    });
+
+    // Drop KFF-300 on the upper quarter of Food@Home: it lands between
+    // Primagaz and Food@Home.
+    cx.update_window(handle, |_, window, cx| {
+        let from = window.find(sequence_row_id("KFF-300")).bounds().center();
+        let to = quarter_point(window.find(bucket_row_id(food_at_home)).bounds(), false);
+        window.pointer_down(from, MouseButton::Left, cx);
+        for step in 1..=8 {
+            let fraction = step as f32 / 8.;
+            window.pointer_move(
+                point(
+                    from.x + (to.x - from.x) * fraction,
+                    from.y + (to.y - from.y) * fraction,
+                ),
+                Some(MouseButton::Left),
+                cx,
+            );
+        }
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        stored_placement_position(cx, &app_view, "KFF-300") == Some(2.0)
+    });
+
+    // The renumbering wrote one position space for both tables (spec 04
+    // §Inputs): were the buckets and the placements numbered apart, the
+    // sequence would share its position with a bucket and the order would
+    // change on the next load.
+    assert_eq!(placed_bucket(cx, &app_view, "KFF-300"), Some(Some(clients)));
+    assert_eq!(stored_position(cx, &app_view, primagaz), 1.0);
+    assert_eq!(stored_position(cx, &app_view, food_at_home), 3.0);
+
+    // And the tree the user saw is the order the database now holds.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded");
+        let order: Vec<RowId> = model
+            .children_of(Some(clients))
+            .iter()
+            .map(|child| child.row.clone())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                RowId::Bucket(primagaz),
+                RowId::Sequence(demo::issue_id("KFF-300")),
+                RowId::Bucket(food_at_home),
+            ]
         );
     })
     .expect("window update");

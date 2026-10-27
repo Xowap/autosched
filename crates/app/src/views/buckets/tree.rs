@@ -83,21 +83,12 @@ pub fn quarter_point(bounds: Bounds<Pixels>, lower: bool) -> gpui_kit::Point<Pix
 pub struct RowDrag {
     source: RowId,
     label: SharedString,
-    /// Buckets the drag may not land in: the dragged bucket itself and every
-    /// descendant (spec 08: "Forbid dropping a bucket into itself or its
-    /// descendants").
-    forbidden: Vec<i32>,
 }
 
 impl RowDrag {
     /// The dragged row.
     pub fn source(&self) -> &RowId {
         &self.source
-    }
-
-    /// Whether the drag may land inside `parent` (`None` = the implicit root).
-    pub fn allows(&self, parent: Option<i32>) -> bool {
-        !parent.is_some_and(|parent| self.forbidden.contains(&parent))
     }
 }
 
@@ -136,9 +127,10 @@ pub(super) fn render_tree(
 ) -> AnyElement {
     let rows = model.rows(&view.expanded);
     let empty = model.is_empty();
-    // Every row is `ROW_HEIGHT` rem tall, so the space below the last one is
-    // the "tree background" (spec 08 §Work buckets).
-    let rows_height = window.rem_size() * (ROW_HEIGHT * 0.25) * rows.len() as f32;
+    // Every row is `ROW_HEIGHT` rem tall and does not shrink, so the space
+    // below the last one is the "tree background" (spec 08 §Work buckets) and
+    // a long tree scrolls instead of squashing its rows.
+    let rows_height = window.rem_size() * ROW_HEIGHT * rows.len() as f32;
 
     div()
         .id(TREE_ID)
@@ -161,11 +153,7 @@ pub(super) fn render_tree(
                 if event.event.position.y - event.bounds.origin.y < rows_height {
                     return;
                 }
-                let allowed = event
-                    .dragged_item()
-                    .downcast_ref::<RowDrag>()
-                    .is_some_and(|drag| drag.allows(None));
-                this.set_drop_target(allowed.then_some(DropTarget::Into(None)), cx);
+                this.set_drop_target(Some(DropTarget::Into(None)), cx);
             }),
         )
         .on_drop(cx.listener(|this, drag: &RowDrag, window, cx| {
@@ -228,6 +216,9 @@ fn render_row(
         .when(row.expandable, |this| this.aria_expanded(row.expanded))
         .py_0()
         .h(rems(ROW_HEIGHT))
+        // A row keeps its height: a long tree scrolls, it does not squash its
+        // rows into the viewport (Design Guides §Density tiers).
+        .flex_none()
         .px_2()
         .child(content)
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -259,7 +250,7 @@ fn render_row(
     if let Some(target) = target {
         item = match target {
             DropTarget::Into(bucket) if row_holds_bucket(row, *bucket) => {
-                item.child(div().absolute().inset_0().bg(cx.theme().drop_target))
+                item.child(drop_highlight(cx))
             }
             DropTarget::Order {
                 row: target_row,
@@ -283,6 +274,18 @@ fn row_holds_bucket(row: &TreeRow, bucket: Option<i32>) -> bool {
         (RowId::Bucket(id), Some(bucket)) => *id == bucket,
         _ => false,
     }
+}
+
+/// The fill that shows the bucket a drop would land inside: it has to read in
+/// both themes, so it carries the accent border as well as the tint.
+fn drop_highlight(cx: &App) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .bg(cx.theme().drop_target)
+        .border_1()
+        .border_color(cx.theme().drag_border)
+        .into_any_element()
 }
 
 /// The line that shows where an ordered drop inserts the dragged row.
@@ -341,6 +344,12 @@ fn bucket_content(
                 .when(killed, |this| this.text_color(cx.theme().muted_foreground))
                 .child(SharedString::from(name)),
         )
+        // The killed tag comes before the weight, so the weight — the value
+        // that is compared across rows — keeps the trailing edge (Design
+        // Guides §Alignment details).
+        .when(killed, |this| {
+            this.child(Tag::new().outline().xsmall().child("killed"))
+        })
         // The implicit root has no weight of its own to show (it is 1).
         .when_some(bucket, |this, bucket| {
             this.child(
@@ -348,9 +357,6 @@ fn bucket_content(
                     .xsmall()
                     .child(SharedString::from(format!("\u{d7}{}", bucket.weight))),
             )
-        })
-        .when(killed, |this| {
-            this.child(Tag::new().outline().xsmall().child("killed"))
         })
         .into_any_element()
 }
@@ -466,27 +472,20 @@ fn accessibility_label(model: &BucketModel, row: &RowId) -> SharedString {
 /// The drag a row starts, or `None` for a row that cannot be dragged (the
 /// implicit root, spec 00 §Glossary).
 fn drag_for(model: &BucketModel, row: &RowId) -> Option<RowDrag> {
-    let (label, forbidden) = match row {
+    let label = match row {
         RowId::Root => return None,
-        RowId::Bucket(id) => (
-            model
-                .bucket(*id)
-                .map(|bucket| SharedString::from(bucket.name.clone()))
-                .unwrap_or_default(),
-            model.forbidden_targets(*id),
-        ),
-        RowId::Sequence(root_id) => (
-            model
-                .sequence(root_id)
-                .map(|sequence| SharedString::from(sequence.identifier.clone()))
-                .unwrap_or_default(),
-            Vec::new(),
-        ),
+        RowId::Bucket(id) => model
+            .bucket(*id)
+            .map(|bucket| SharedString::from(bucket.name.clone()))
+            .unwrap_or_default(),
+        RowId::Sequence(root_id) => model
+            .sequence(root_id)
+            .map(|sequence| SharedString::from(sequence.identifier.clone()))
+            .unwrap_or_default(),
     };
     Some(RowDrag {
         source: row.clone(),
         label,
-        forbidden,
     })
 }
 
@@ -519,7 +518,7 @@ pub(super) fn drop_target_for(
         DropTarget::Into(bucket) => *bucket,
         DropTarget::Order { row, .. } => model.parent_of(row)?,
     };
-    drag.allows(parent).then_some(target)
+    model.can_hold(drag.source(), parent).then_some(target)
 }
 
 /// The context menu of a row (spec 08 §Work buckets).
@@ -725,8 +724,6 @@ mod tests {
         let clients = RowId::Bucket(bucket_id(&model, "Clients"));
         let drag = drag_of(&model, &clients);
         assert_eq!(drag.source(), &clients);
-        let mut forbidden = drag.forbidden.clone();
-        forbidden.sort_unstable();
-        assert_eq!(forbidden.len(), 3, "Clients, Primagaz and Food@Home");
+        assert_eq!(drag.label, "Clients", "the drag carries what it moves");
     }
 }

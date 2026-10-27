@@ -29,10 +29,17 @@ all state including configuration is in SQLite, secrets in the OS keyring.
   (with a message).
 - DB: sea-orm 2.x entities in `crates/db/src/entity/`, migrations in
   `crates/migration/src/` — never edit a committed migration, add a new one.
-- Secrets only via env vars / config (never in code, fixtures or logs).
+- Secrets only in the OS keyring through the `Secrets` trait (never in code,
+  SQLite, fixtures or logs).
 - **Never drive the user's real desktop** (no computer-use MCP, no real
   pointer/keyboard, no screen capture): the user works on this machine. Live
   UI checks run on the private display of `scripts/isolated-app.sh`.
+- **Run every cargo build/test, shot run and app launch through
+  `scripts/limited.sh`** (caps threads at 4096 and RAM at 12 GB). A GPUI test
+  that leaked threads once exhausted the machine's process table and crashed
+  OpenCode and the user's apps. Never leave test binaries or app instances
+  running after you finish; kill what you started (by PID, never `pkill -f`
+  with broad patterns).
 - Never touch `.reference/` (read-only vendored docs) and never modify the
   user's real OpenCode DB or config except through the documented installer.
 - Keep `cargo clippy --workspace --all-targets -- -D warnings` and
