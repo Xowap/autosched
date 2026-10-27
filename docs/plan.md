@@ -89,7 +89,7 @@ Spec 12 §1 (status panel, title bar actions), §3, §4, §5: `job_run` and `log
 ### T20 — Application shell v2 (sidebar) — status: done — deps T12, T13, T14
 Spec 12 §1 now, with only what works today (no fake UI): replace the tab bar by the GPUI Kit `Sidebar` navigation (`("nav", page)`: Triage with its real count badge, Work buckets, Scheduling), `secondary-1…3` shortcuts, last page persisted in `setting["ui.last_page"]`, title bar in the spec's style, page headers (title + page-level actions) per the design guides, first-start welcome only if it can state real facts. Cross-page navigation ("Show in buckets") keeps working. Later tasks add their own pieces to this shell: T15 adds the status panel, Activity nav item + badge, Sync now and the Settings button (with T19); T21 adds Work log; T18 adds Export to Everhour.
 
-### T21 — Work log page — status: todo — deps T15, T10c
+### T21 — Work log page — status: wip — deps T15, T10c
 Spec 14, including the shared day-timeline component (reused by T18).
 
 ### T22 — Multi-account sync & attribution — status: todo — deps T19
