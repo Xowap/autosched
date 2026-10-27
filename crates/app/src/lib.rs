@@ -1,27 +1,31 @@
-//! Autosched application library: the desktop shell, the command line and the
+//! Autosched application library: the desktop shell, its windows and the
 //! services they share.
 //!
-//! The binary ([`cli`]) parses the command line and either runs a subcommand or
-//! opens the window that renders [`app_view::AppView`]. `main.rs` is the
-//! composition root: it builds the tokio runtime, the clock, the database and
-//! [`services::Services`] and injects them into the shell, which passes them to
-//! its page views.
+//! `main.rs` is the composition root: it builds the tokio runtime, the clock,
+//! the database, the settings, the secret store and the clients, and injects
+//! them as [`services::Services`] into the shell, which passes them to its
+//! views. There is no command line for the user (`docs/spec/12-application.md`):
+//! the binary only takes the developer flags `--db` and `--demo`.
 //!
 //! - [`data`]: loading the issue graph, the working week and the scheduling
-//!   tree from the database for the CLI and the views.
+//!   tree from the database for the views.
 //! - [`demo`]: the deterministic dataset of `docs/spec/09-testing.md`
-//!   (`autosched dev seed`, `--demo`).
+//!   (`--demo`).
 //! - [`shell`]: the window chrome of `docs/spec/12-application.md` §1 — the
-//!   sidebar destinations, the page header and the extension points the later
-//!   shell tasks add to.
+//!   sidebar destinations, the page header and the title bar.
+//! - [`settings`]: the Settings window of `docs/spec/12-application.md` §2.
+//! - [`secrets`]: the OS keyring behind the `Secrets` seam.
+//! - [`connections`]: the clients the Settings window tests.
 //! - [`testing`]: the composition root of the UI integration tests.
 
 pub mod app_view;
-pub mod cli;
+pub mod connections;
 pub mod data;
 pub mod demo;
 pub mod runtime;
+pub mod secrets;
 pub mod services;
+pub mod settings;
 pub mod shell;
 pub mod views;
 pub mod window;

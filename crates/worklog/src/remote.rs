@@ -16,7 +16,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use autosched_core::worklog::WorkEvent;
-use autosched_db::config::RemoteWorklogConfig;
+use autosched_db::settings::RemoteMachine;
 use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 
@@ -74,7 +74,7 @@ impl SshShell {
 
     /// The shell of a `[[worklog.remote]]` entry (its `ssh` destination and
     /// `ssh_args`).
-    pub fn for_remote(remote: &RemoteWorklogConfig) -> Self {
+    pub fn for_remote(remote: &RemoteMachine) -> Self {
         Self::new(remote.ssh.clone(), remote.ssh_args.clone())
     }
 
@@ -152,7 +152,7 @@ pub struct RemoteIngestSummary {
 pub async fn ingest_remote(
     db: &DatabaseConnection,
     shell: &dyn RemoteShell,
-    remote: &RemoteWorklogConfig,
+    remote: &RemoteMachine,
     now: DateTime<Utc>,
 ) -> Result<RemoteIngestSummary> {
     let source = format!("remote:{}", remote.name);
@@ -233,6 +233,22 @@ pub fn tail_command(root: &str, rel: &str, offset: u64) -> String {
         offset + 1,
         quote(&format!("{root}/{rel}"))
     )
+}
+
+/// The work-report files of `root` on the machine behind `shell`, as
+/// `(relative path, size)` — what the Settings window's Test button checks
+/// (`docs/spec/12-application.md` §2, "Test per remote (ssh listing)").
+pub async fn list_reports(
+    shell: &dyn RemoteShell,
+    root: &str,
+) -> std::result::Result<Vec<(String, u64)>, RemoteFailure> {
+    let command = listing_command(root);
+    let stdout = shell.run(&command).await?;
+    let files = parse_listing(&command, &stdout)?;
+    Ok(files
+        .into_iter()
+        .map(|file| (file.rel, file.size))
+        .collect())
 }
 
 /// Parse the output of [`listing_command`]. A listing that cannot be read is a
@@ -365,7 +381,7 @@ mod tests {
 
     #[test]
     fn the_shell_of_a_remote_entry_uses_its_ssh_and_ssh_args() {
-        let remote = RemoteWorklogConfig {
+        let remote = RemoteMachine {
             name: "laptop".to_owned(),
             ssh: "remys@laptop.local".to_owned(),
             path: "/wr".to_owned(),

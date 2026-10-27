@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use autosched_db::config::RemoteWorklogConfig;
+use autosched_db::settings::RemoteMachine;
 use autosched_worklog::{SshShell, ingest_remote};
 use common::{activity, append_file, at, jsonl, marker, memory_db, write_file};
 use tempfile::TempDir;
@@ -139,8 +139,8 @@ impl Sshd {
     }
 
     /// The `[[worklog.remote]]` entry of `root` on this server.
-    fn entry(&self, name: &str, root: &Path) -> RemoteWorklogConfig {
-        RemoteWorklogConfig {
+    fn entry(&self, name: &str, root: &Path) -> RemoteMachine {
+        RemoteMachine {
             name: name.to_owned(),
             ssh: self.destination(),
             path: root.display().to_string(),
@@ -266,7 +266,7 @@ async fn ssh_ingests_a_remote_tree_and_resumes_at_the_cursor() {
 async fn a_real_connection_failure_is_surfaced_not_fatal() {
     // Nothing listens on that port: the point is that a real `ssh` failure
     // comes back in the summary instead of ending the run (spec 05 §5).
-    let entry = RemoteWorklogConfig {
+    let entry = RemoteMachine {
         name: "ghost".to_owned(),
         ssh: "127.0.0.1".to_owned(),
         path: "/nonexistent/work-reports".to_owned(),

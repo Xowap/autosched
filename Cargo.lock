@@ -768,9 +768,11 @@ name = "autosched-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "autosched-core",
  "autosched-db",
  "autosched-estimate",
+ "autosched-everhour",
  "autosched-linear",
  "autosched-replicate",
  "autosched-worklog",
@@ -779,8 +781,11 @@ dependencies = [
  "clap",
  "futures",
  "gpui-kit",
+ "object_store",
+ "oo7",
  "rand 0.9.5",
  "sea-orm",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -804,16 +809,17 @@ dependencies = [
 name = "autosched-db"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "autosched-core",
  "autosched-migration",
  "chrono",
+ "chrono-tz",
  "sea-orm",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml 1.1.8+spec-1.1.0",
  "tracing",
 ]
 
@@ -833,6 +839,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
+name = "autosched-everhour"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

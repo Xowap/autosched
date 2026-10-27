@@ -138,6 +138,10 @@ pub struct TriageData {
     pub discarded: Vec<Sequence>,
     /// Every bucket of the tree, depth first, prefixed by the root.
     pub buckets: Vec<BucketPath>,
+    /// Whether a Linear account is connected (`docs/spec/12-application.md`
+    /// §2): the empty state says "connect Linear" instead of "nothing to
+    /// triage" while there is none.
+    pub has_linear_account: bool,
 }
 
 impl TriageData {
@@ -186,6 +190,7 @@ impl TriageData {
             sequences,
             discarded,
             buckets: bucket_paths(buckets)?,
+            has_linear_account: dataset.linear_accounts > 0,
         })
     }
 
@@ -214,9 +219,9 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Load every row the tab needs.
-    pub async fn load(db: &DatabaseConnection, config: &autosched_db::Config) -> Result<Self> {
+    pub async fn load(db: &DatabaseConnection, settings: &autosched_db::Settings) -> Result<Self> {
         Ok(Self {
-            dataset: Dataset::load(db, config).await?,
+            dataset: Dataset::load(db, settings).await?,
             issues: repo::issues::list(db).await?,
             discards: repo::discards::list(db).await?,
             buckets: repo::buckets::list(db).await?,
@@ -488,7 +493,7 @@ mod tests {
     async fn demo_data() -> (DatabaseConnection, TriageData) {
         let db = autosched_db::testing::memory_db().await;
         demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
-        let data = Snapshot::load(&db, &demo::config())
+        let data = Snapshot::load(&db, &demo::settings())
             .await
             .expect("the demo dataset loads")
             .model()
@@ -517,7 +522,9 @@ mod tests {
     async fn the_rows_are_the_core_triage_set_in_order() {
         let (db, data) = demo_data().await;
 
-        let dataset = Dataset::load(&db, &demo::config()).await.expect("dataset");
+        let dataset = Dataset::load(&db, &demo::settings())
+            .await
+            .expect("dataset");
         let expected: Vec<String> =
             sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded)
                 .iter()
@@ -537,7 +544,9 @@ mod tests {
     async fn a_row_carries_the_figures_of_its_sequence() {
         let (db, _) = demo_data().await;
         // GAZ-100 is placed in the demo dataset; put it back in triage.
-        let mut dataset = Dataset::load(&db, &demo::config()).await.expect("dataset");
+        let mut dataset = Dataset::load(&db, &demo::settings())
+            .await
+            .expect("dataset");
         dataset.placed.remove(&demo::issue_id("GAZ-100"));
         let data = build(&db, &dataset).await;
         let gaz = data
@@ -584,7 +593,9 @@ mod tests {
     #[tokio::test]
     async fn a_hard_deadline_reaches_the_row() {
         let (db, _) = demo_data().await;
-        let mut dataset = Dataset::load(&db, &demo::config()).await.expect("dataset");
+        let mut dataset = Dataset::load(&db, &demo::settings())
+            .await
+            .expect("dataset");
         dataset.placed.remove(&demo::issue_id("FAH-50"));
         let data = build(&db, &dataset).await;
         let food = data
@@ -608,7 +619,9 @@ mod tests {
     #[tokio::test]
     async fn a_sequence_without_estimates_shows_no_figure() {
         let (db, _) = demo_data().await;
-        let mut dataset = Dataset::load(&db, &demo::config()).await.expect("dataset");
+        let mut dataset = Dataset::load(&db, &demo::settings())
+            .await
+            .expect("dataset");
         dataset.placed.remove(&demo::issue_id("FAH-50"));
         dataset.estimates.clear();
         let data = build(&db, &dataset).await;

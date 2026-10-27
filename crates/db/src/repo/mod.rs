@@ -5,6 +5,7 @@
 //! express (bucket cycles, positions with no room) are enforced here and
 //! reported as typed [`crate::error::Error`] variants.
 
+pub mod accounts;
 pub mod buckets;
 pub mod cursors;
 pub mod discards;

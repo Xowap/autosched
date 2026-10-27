@@ -373,6 +373,7 @@ mod tests {
             canceled_at: None,
             archived_at: None,
             is_mine: true,
+            account_id: None,
             raw_json: "{}".to_owned(),
             synced_at: DateTime::from_timestamp(0, 0).expect("ts"),
         }

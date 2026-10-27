@@ -283,13 +283,13 @@ impl BucketsView {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let services = self.services.clone();
         let db = services.database().clone();
-        let config = services.config().clone();
+        let settings = services.settings();
         let now = services.now();
         self.load_generation += 1;
         let generation = self.load_generation;
 
         let receiver = services.spawn(async move {
-            let rows = data::BucketData::load(&db, &config, now).await?;
+            let rows = data::BucketData::load(&db, &settings, now).await?;
             let expanded: Option<Vec<i32>> = repo::settings::get(&db, EXPANDED_KEY).await?;
             Ok::<_, anyhow::Error>((rows, expanded))
         });
@@ -1037,7 +1037,13 @@ impl BucketsView {
 fn reloads_on(kind: DataChanged) -> bool {
     matches!(
         kind,
-        DataChanged::Buckets | DataChanged::Issues | DataChanged::Work | DataChanged::Estimates
+        DataChanged::Buckets
+            | DataChanged::Issues
+            | DataChanged::Work
+            | DataChanged::Estimates
+            // A saved settings section changes the working week the inspector
+            // reports (spec 12 §2: applied live).
+            | DataChanged::Settings
     )
 }
 

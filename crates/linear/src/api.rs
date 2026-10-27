@@ -24,13 +24,27 @@ use crate::client::{Envelope, LinearClient};
 use crate::error::{Error, GraphQlError, Result};
 use crate::model::{Connection, IdOnly, InverseRelationRaw, IssueRaw, RelationRaw};
 
-/// The authenticated user (`viewer { id name }`).
+/// The authenticated user (`viewer { id name organization }`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Viewer {
     /// Linear UUID.
     pub id: String,
     /// Display name.
     pub name: String,
+    /// The workspace the user belongs to (spec 13: the account's detected
+    /// workspace).
+    pub organization: Organization,
+}
+
+/// The workspace of a viewer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Organization {
+    /// Linear UUID of the workspace.
+    pub id: String,
+    /// Short name of the workspace in its Linear URLs
+    /// (`organization.urlKey`), the one the Settings window shows.
+    pub url_key: String,
 }
 
 /// GraphQL alias batch size of the spec.
@@ -82,7 +96,7 @@ fragment RelationFields on Issue {
 
 const VIEWER_QUERY: &str = r#"
 query Viewer {
-  viewer { id name }
+  viewer { id name organization { id urlKey } }
 }
 "#;
 
@@ -157,7 +171,11 @@ pub(crate) struct Unavailable {
 
 impl LinearClient {
     /// The authenticated user (`viewer`).
-    pub(crate) async fn viewer(&self) -> Result<Viewer> {
+    ///
+    /// The Settings window's **Test connection** button runs exactly this
+    /// (`docs/spec/12-application.md` §2); `sync` stores the same viewer as the
+    /// account's detected user (`docs/spec/13-multi-account.md`).
+    pub async fn viewer(&self) -> Result<Viewer> {
         let envelope: Envelope<ViewerData> =
             self.query("Viewer", VIEWER_QUERY, Value::Null).await?;
         Ok(envelope.into_data("Viewer")?.viewer)

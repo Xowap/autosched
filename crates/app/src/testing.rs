@@ -13,10 +13,14 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
 
 use autosched_core::clock::FixedClock;
+use autosched_db::Settings;
+use autosched_db::secrets::{MemorySecrets, Secrets as _};
 
 use crate::app_view::{self, AppView};
+use crate::connections::FakeConnections;
 use crate::demo;
 use crate::runtime;
+use crate::services::DataChanged;
 use crate::services::Services;
 use crate::shell::{Page, nav_id};
 use crate::window;
@@ -54,7 +58,13 @@ pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle
 }
 
 /// The services of a seeded demo database, as `main.rs` builds them for
-/// `--demo`.
+/// `--demo`, with the test doubles.
+///
+/// The seeded account has a demo API key in the in-memory store, so the
+/// screenshots can show a connection that works: the key never leaves this
+/// process, and the live `--demo` app starts without one (its store is its own).
+/// The fake connections report the demo account's own viewer and workspace, so
+/// a Test connection leaves the seeded database alone.
 pub fn demo_services() -> Services {
     let runtime = runtime::start().expect("start the tokio runtime");
     let database = runtime.block_on(async {
@@ -64,8 +74,61 @@ pub fn demo_services() -> Services {
             .expect("seed the demo dataset");
         db
     });
-    let clock = Arc::new(FixedClock::new(demo::now()));
-    Services::new(runtime, database, clock, Arc::new(demo::config()))
+    let secrets = Arc::new(MemorySecrets::new());
+    futures::executor::block_on(secrets.set(
+        &autosched_db::settings::secret::linear(demo::ACCOUNT_ID),
+        "demo-key",
+    ))
+    .expect("the in-memory store accepts a secret");
+    services(
+        runtime,
+        database,
+        Arc::new(FixedClock::new(demo::now())),
+        demo::settings(),
+        secrets as Arc<dyn autosched_db::secrets::Secrets>,
+        Arc::new(FakeConnections::demo()),
+    )
+}
+
+/// The services of `database` on `clock` with `settings`, plus the test
+/// doubles: an in-memory secret store (a test never touches the user's
+/// keyring) and fake connections (no Test button reaches a network).
+pub fn services(
+    runtime: tokio::runtime::Handle,
+    database: sea_orm::DatabaseConnection,
+    clock: Arc<FixedClock>,
+    settings: Settings,
+    secrets: Arc<dyn autosched_db::secrets::Secrets>,
+    connections: Arc<dyn crate::connections::Connections>,
+) -> Services {
+    Services::new(runtime, database, clock, settings, secrets, connections)
+}
+
+/// The services of a database on the demo clock, with the standard test
+/// doubles.
+pub fn demo_clock_services(
+    runtime: tokio::runtime::Handle,
+    database: sea_orm::DatabaseConnection,
+    settings: Settings,
+) -> Services {
+    services(
+        runtime,
+        database,
+        Arc::new(FixedClock::new(demo::now())),
+        settings,
+        Arc::new(MemorySecrets::new()),
+        Arc::new(FakeConnections::default()),
+    )
+}
+
+/// Apply `settings` to a running shell, the way the Settings window's Save
+/// does: the store holds them and the pages are told to reload
+/// (`docs/spec/12-application.md` §2, "applied live").
+pub fn apply_settings(cx: &mut TestAppContext, app_view: &Entity<AppView>, settings: Settings) {
+    app_view.read_with(cx, |view, _| {
+        view.services().settings_store().replace(settings);
+        view.services().notify(DataChanged::Settings);
+    });
 }
 
 /// Show `page` the way a user does: click its row in the sidebar (spec 12 §1).

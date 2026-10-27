@@ -215,10 +215,10 @@ fn scheduled_list(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<Strin
 fn expected_schedule(cx: &TestAppContext, app_view: &Entity<AppView>) -> Vec<String> {
     let services = services(cx, app_view);
     let db = services.database().clone();
-    let config = services.config().clone();
+    let settings = services.settings();
     let now = services.now();
     let receiver = services.spawn(async move {
-        let data = autosched_app::data::BucketData::load(&db, &config, now).await?;
+        let data = autosched_app::data::BucketData::load(&db, &settings, now).await?;
         let params = StrategyParams::default();
         let tree = data.sched_tree(&params)?;
         let focus = ScheduleFocusHours::new(now, &data.schedule);
@@ -941,16 +941,35 @@ async fn renaming_a_bucket_writes_the_new_name(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn a_load_that_fails_says_so_and_can_be_retried(cx: &mut TestAppContext) {
-    // A database without a Linear user cannot describe "mine": the tab says so
-    // instead of showing an empty tree (spec 08 §Work buckets, "No fake UI").
+    // A working week that ends before it starts cannot describe the day, so the
+    // tab says so instead of showing figures computed from it (spec 08 §Work
+    // buckets, "No fake UI"). The stored section is what the Settings window
+    // writes and what a save applies to the running app.
     let runtime = runtime::start().expect("a tokio runtime");
     let database = runtime.block_on(autosched_db::testing::memory_db());
+    let broken = autosched_db::settings::WorkHours {
+        end: "08:00".to_owned(),
+        ..Default::default()
+    };
+    runtime
+        .block_on(autosched_db::repo::settings::set_raw(
+            &database,
+            autosched_db::settings::Section::WorkHours.key(),
+            &serde_json::to_string(&broken).expect("json"),
+        ))
+        .expect("the broken week is stored");
+    let mut settings = autosched_db::Settings {
+        work_hours: broken,
+        ..Default::default()
+    };
     let (handle, app_view) = {
-        let services = autosched_app::services::Services::new(
+        let services = autosched_app::testing::services(
             runtime.clone(),
             database.clone(),
             std::sync::Arc::new(autosched_core::clock::FixedClock::new(demo::now())),
-            std::sync::Arc::new(autosched_db::Config::default()),
+            settings.clone(),
+            std::sync::Arc::new(autosched_db::secrets::MemorySecrets::new()),
+            std::sync::Arc::new(autosched_app::connections::FakeConnections::default()),
         );
         cx.executor().allow_parking();
         cx.update(gpui_kit::init);
@@ -978,16 +997,18 @@ async fn a_load_that_fails_says_so_and_can_be_retried(cx: &mut TestAppContext) {
         .unwrap_or(false)
     });
 
-    // Connect Linear (as Settings would), then ask the tab to try again.
-    runtime.block_on(async {
-        repo::settings::set(
+    // Save a working week that works (what the Settings window does), then ask
+    // the tab to try again.
+    let fixed = autosched_db::settings::WorkHours::default();
+    settings.work_hours = fixed.clone();
+    runtime
+        .block_on(autosched_db::repo::settings::set(
             &database,
-            autosched_linear::VIEWER_KEY,
-            &serde_json::json!({ "id": demo::USER, "name": "me" }),
-        )
-        .await
-        .expect("viewer");
-    });
+            autosched_db::settings::Section::WorkHours.key(),
+            &fixed,
+        ))
+        .expect("the working week is stored");
+    autosched_app::testing::apply_settings(cx, &app_view, settings);
 
     cx.update_window(handle, |_, window, cx| {
         window.click(RETRY_ID, cx);

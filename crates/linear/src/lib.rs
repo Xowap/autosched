@@ -26,7 +26,7 @@ mod error;
 mod model;
 mod sync;
 
-pub use api::Viewer;
+pub use api::{Organization, Viewer};
 pub use client::LinearClient;
 pub use error::{Error, GraphQlError, Result};
 pub use sync::{

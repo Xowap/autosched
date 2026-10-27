@@ -41,11 +41,13 @@ fn fixed_now() -> DateTime<Utc> {
 fn empty_services() -> Services {
     let runtime = runtime::start().expect("a tokio runtime");
     let database = runtime.block_on(autosched_db::testing::memory_db());
-    Services::new(
+    autosched_app::testing::services(
         runtime,
         database,
         Arc::new(FixedClock::new(fixed_now())),
-        Arc::new(autosched_db::Config::default()),
+        autosched_db::Settings::default(),
+        Arc::new(autosched_db::secrets::MemorySecrets::new()),
+        Arc::new(autosched_app::connections::FakeConnections::default()),
     )
 }
 
@@ -263,9 +265,9 @@ fn stored_page(services: &Services) -> Option<String> {
 /// the view that draws the badge.
 fn triage_count(services: &Services) -> usize {
     let database = services.database().clone();
-    let config = services.config().clone();
+    let settings = services.settings();
     let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &config).await?;
+        let dataset = Dataset::load(&database, &settings).await?;
         let sequences = sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded);
         Ok::<usize, anyhow::Error>(sequences.len())
     });
@@ -278,10 +280,10 @@ fn triage_count(services: &Services) -> usize {
 /// (the staged dataset of the `empty-triage` screenshot).
 fn place_every_sequence(services: &Services) {
     let database = services.database().clone();
-    let config = services.config().clone();
+    let settings = services.settings();
     let now = services.now();
     let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &config).await?;
+        let dataset = Dataset::load(&database, &settings).await?;
         for sequence in sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded) {
             repo::placements::append(&database, &sequence.root_id, None, now).await?;
         }

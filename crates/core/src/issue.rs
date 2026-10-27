@@ -127,8 +127,9 @@ impl IssueNode {
 /// Configuration that is not part of the cached issue rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphConfig {
-    /// The configured user ("me").
-    pub me: String,
+    /// The Linear user ids that are "me" — one per connected Linear account
+    /// (`docs/spec/13-multi-account.md`: "Mine" is per account).
+    pub me: Vec<String>,
     /// State names counted as "in review" (case-insensitive).
     pub review_state_names: Vec<String>,
     /// Label name marking a hard deadline (case-insensitive).
@@ -138,7 +139,7 @@ pub struct GraphConfig {
 impl Default for GraphConfig {
     fn default() -> Self {
         Self {
-            me: String::new(),
+            me: Vec::new(),
             review_state_names: vec![
                 "In Review".to_string(),
                 "Review".to_string(),
@@ -151,6 +152,12 @@ impl Default for GraphConfig {
 }
 
 impl GraphConfig {
+    /// `true` if `user_id` is one of the connected accounts' viewers
+    /// (`docs/spec/13-multi-account.md`).
+    pub fn is_me(&self, user_id: &str) -> bool {
+        self.me.iter().any(|me| me == user_id)
+    }
+
     /// `true` if `state_name` is one of [`GraphConfig::review_state_names`]
     /// (case-insensitive).
     pub fn is_review_state(&self, state_name: &str) -> bool {
@@ -359,7 +366,19 @@ mod testing {
         /// otherwise become `is_mine` when their assignee or creator is `me`
         /// (the same rule the sync uses).
         pub fn me(mut self, me: impl Into<String>) -> Self {
-            self.config.me = me.into();
+            self.config.me = vec![me.into()];
+            self
+        }
+
+        /// Sets the viewers of every connected account: a node that does not
+        /// explicitly say otherwise is mine when its assignee or creator is one
+        /// of them (spec 13).
+        pub fn viewers<I, S>(mut self, me: I) -> Self
+        where
+            I: IntoIterator<Item = S>,
+            S: Into<String>,
+        {
+            self.config.me = me.into_iter().map(Into::into).collect();
             self
         }
 
@@ -407,13 +426,19 @@ mod testing {
 
         /// Builds the graph.
         pub fn build(self) -> IssueGraph {
-            let me = self.config.me.clone();
+            let config = self.config.clone();
             let nodes: Vec<IssueNode> = self
                 .nodes
                 .into_iter()
                 .map(|builder| {
-                    let computed_mine = builder.assignee_id.as_deref() == Some(me.as_str())
-                        || builder.creator_id.as_deref() == Some(me.as_str());
+                    let computed_mine = builder
+                        .assignee_id
+                        .as_deref()
+                        .is_some_and(|id| config.is_me(id))
+                        || builder
+                            .creator_id
+                            .as_deref()
+                            .is_some_and(|id| config.is_me(id));
                     let is_mine = builder.mine.unwrap_or(computed_mine);
                     IssueNode {
                         id: builder.id,

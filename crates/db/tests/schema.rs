@@ -36,9 +36,11 @@ const TABLES: &[&str] = &[
     "embedding",
     "estimate",
     "estimate_aspect",
+    "everhour_account",
     "ingest_cursor",
     "issue",
     "issue_relation",
+    "linear_account",
     "model_artifact",
     "placement",
     "setting",
@@ -85,6 +87,33 @@ async fn issue_columns_match_the_spec() {
             "is_mine",
             "raw_json",
             "synced_at",
+            "account_id",
+        ]
+    );
+    assert_eq!(
+        column_names(&db, "linear_account").await,
+        vec![
+            "id",
+            "name",
+            "enabled",
+            "base_url",
+            "workspace_id",
+            "workspace_url_key",
+            "viewer_id",
+            "viewer_name",
+            "created_at",
+        ]
+    );
+    assert_eq!(
+        column_names(&db, "everhour_account").await,
+        vec![
+            "id",
+            "name",
+            "enabled",
+            "base_url",
+            "user_id",
+            "user_name",
+            "created_at",
         ]
     );
     assert_eq!(
@@ -217,6 +246,8 @@ async fn creates_the_indexes_of_the_spec() {
         vec![
             "idx_bucket_parent_id",
             "idx_embedding_text_hash_model",
+            "idx_issue_account_id",
+            "idx_issue_account_identifier",
             "idx_issue_parent_id",
             "idx_issue_relation_related_issue_id",
             "idx_placement_bucket_id",

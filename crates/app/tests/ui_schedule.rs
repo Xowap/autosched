@@ -13,7 +13,7 @@
 use autosched_app::app_view::AppView;
 use autosched_app::demo;
 use autosched_app::runtime;
-use autosched_app::services::{DataChanged, Services};
+use autosched_app::services::DataChanged;
 use autosched_app::shell::Page;
 use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::BUCKETS_VIEW_ID;
@@ -21,13 +21,11 @@ use autosched_app::views::schedule::{
     EXPLAIN_ID, LOADING_ID, PARAMS_SETTING, Param, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID,
     SHOW_IN_BUCKETS_ID, STRATEGY_ID, TOP_PICKS_ID, TUNE_ID, TUNE_PANEL_ID, WORKING_NOW_ID, pick_id,
 };
-use autosched_core::clock::FixedClock;
 use autosched_core::schedule::{StrategyParams, StrategyPreset};
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Role, TestAppContext, Window};
 use sea_orm::DatabaseConnection;
-use std::sync::Arc;
 
 /// A suggestion row (spec 08: `("suggestion", rank)`).
 fn row(rank: usize) -> (&'static str, usize) {
@@ -657,12 +655,7 @@ fn an_empty_schedule_explains_why(cx: &mut TestAppContext) {
         }
         database
     });
-    let services = Services::new(
-        runtime,
-        database,
-        Arc::new(FixedClock::new(demo::now())),
-        Arc::new(demo::config()),
-    );
+    let services = autosched_app::testing::demo_clock_services(runtime, database, demo::settings());
 
     let (handle, _app_view) = open_app(services, cx);
 

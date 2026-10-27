@@ -45,8 +45,10 @@ row_dto! {
         completed_at: Option<DateTimeUtc>,
         canceled_at: Option<DateTimeUtc>,
         archived_at: Option<DateTimeUtc>,
-        /// Creator or assignee == me (computed at sync).
+        /// Creator or assignee == the account's viewer (computed at sync).
         is_mine: bool,
+        /// The Linear account this issue came from (spec 13).
+        account_id: Option<i32>,
         /// Full GraphQL node, for future use.
         raw_json: String,
         synced_at: DateTimeUtc,
@@ -240,5 +242,49 @@ row_dto! {
         trained_at: DateTimeUtc,
         n_samples: i32,
         is_active: bool,
+    }
+}
+
+row_dto! {
+    /// A connected Linear workspace (`linear_account` table,
+    /// `docs/spec/13-multi-account.md`).
+    entity::linear_account::Entity => LinearAccountRow {
+        /// Row id; the keyring name of the API key is `linear/<id>`.
+        id: i32,
+        /// Display name the user gave the account.
+        name: String,
+        /// Whether sync runs for this account.
+        enabled: bool,
+        /// GraphQL endpoint.
+        base_url: String,
+        /// Linear workspace UUID, once known.
+        workspace_id: Option<String>,
+        /// Linear `organization.urlKey`, once known.
+        workspace_url_key: Option<String>,
+        /// Linear UUID of the account's viewer.
+        viewer_id: Option<String>,
+        /// Display name of the account's viewer.
+        viewer_name: Option<String>,
+        created_at: DateTimeUtc,
+    }
+}
+
+row_dto! {
+    /// A connected Everhour account (`everhour_account` table,
+    /// `docs/spec/13-multi-account.md`).
+    entity::everhour_account::Entity => EverhourAccountRow {
+        /// Row id; the keyring name of the API key is `everhour/<id>`.
+        id: i32,
+        /// Display name the user gave the account.
+        name: String,
+        /// Whether export runs for this account.
+        enabled: bool,
+        /// REST endpoint.
+        base_url: String,
+        /// Everhour user id, from the `users/me` endpoint.
+        user_id: Option<String>,
+        /// Everhour user name, from the `users/me` endpoint.
+        user_name: Option<String>,
+        created_at: DateTimeUtc,
     }
 }

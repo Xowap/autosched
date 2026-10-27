@@ -29,7 +29,10 @@ pub const KEY_CONTEXT: &str = "Autosched";
 /// The setting the shell remembers the last page in (spec 12 §1).
 pub const LAST_PAGE_KEY: &str = "ui.last_page";
 
-gpui_kit::actions!(autosched, [ShowTriage, ShowBuckets, ShowSchedule]);
+gpui_kit::actions!(
+    autosched,
+    [ShowTriage, ShowBuckets, ShowSchedule, OpenSettings]
+);
 
 /// A destination of the sidebar (spec 12 §1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

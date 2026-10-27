@@ -7,7 +7,6 @@
 
 #![cfg(feature = "test-support")]
 
-use autosched_app::data;
 use autosched_app::demo;
 use autosched_app::runtime;
 use autosched_app::shell::{Page, PageHeader, nav_id};
@@ -63,20 +62,26 @@ fn the_demo_app_opens_on_the_seeded_dataset(cx: &mut TestAppContext) {
 
     // The services the views received describe the demo dataset: the frozen
     // demo instant, the demo user and the seeded rows.
-    let (now, database, config) = cx.read_entity(&app_view, |view, _| {
+    let (now, database, settings) = cx.read_entity(&app_view, |view, _| {
         let services = view.services();
         (
             services.now(),
             services.database().clone(),
-            services.config().clone(),
+            services.settings(),
         )
     });
     assert_eq!(now, demo::now());
-    assert_eq!(config.user.linear_user_id, demo::USER);
+    assert_eq!(
+        settings.work_reports.machine_name,
+        demo::MACHINES[0],
+        "the demo settings name this machine"
+    );
 
     let runtime = runtime::start().expect("a tokio runtime");
-    let (user, issues, placements) = runtime.block_on(async {
-        let user = data::user(&database, &config).await.expect("a user");
+    let (viewers, issues, placements) = runtime.block_on(async {
+        let viewers = autosched_db::repo::accounts::viewers(&database)
+            .await
+            .expect("the viewers of the demo account");
         let issues = autosched_db::repo::issues::list(&database)
             .await
             .expect("issues")
@@ -85,9 +90,9 @@ fn the_demo_app_opens_on_the_seeded_dataset(cx: &mut TestAppContext) {
             .await
             .expect("placements")
             .len();
-        (user, issues, placements)
+        (viewers, issues, placements)
     });
-    assert_eq!(user, demo::USER);
+    assert_eq!(viewers, vec![demo::USER.to_owned()]);
     assert_eq!(issues, demo::workspace().len());
     assert_eq!(placements, 8);
 }

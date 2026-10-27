@@ -8,26 +8,31 @@
 //!   (`IssueGraph`, `WorkEvent`, `WorkInterval`).
 //! * [`repo`] holds the repositories themselves (Repository pattern: all SQL
 //!   lives there).
-//! * [`config`] parses `config.toml`; the environment is read by the
-//!   composition root (`autosched-app`), never here.
+//! * [`settings`] is the typed configuration model stored in the `setting`
+//!   table under `config.<section>` (`docs/spec/12-application.md` §2);
+//!   [`secrets`] is the `Secrets` seam the API keys go through (OS keyring, or
+//!   the in-memory/file implementations of the tests), and [`paths`] locates
+//!   the files Autosched owns.
 //! * [`testing::memory_db`] is the migrated in-memory database used by tests.
 
 #[macro_use]
 mod macros;
 
-pub mod config;
 pub mod connect;
 pub mod entity;
 pub mod error;
+pub mod paths;
 pub mod position;
 pub mod repo;
 pub mod row;
+pub mod secrets;
+pub mod settings;
 pub mod testing;
 pub mod vector;
 
 /// The migration crate, re-exported so callers can reach [`migration::Migrator`].
 pub use autosched_migration as migration;
 
-pub use config::Config;
 pub use connect::{checkpoint_truncate, connect, connect_url};
 pub use error::{Error, Result};
+pub use settings::Settings;

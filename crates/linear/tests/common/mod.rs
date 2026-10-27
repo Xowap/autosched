@@ -33,6 +33,8 @@ pub const N: &str = "bbbbbbbb-0000-4000-8000-000000000001";
 pub const C1: &str = "cccccccc-0000-4000-8000-000000000001";
 pub const C2: &str = "dddddddd-0000-4000-8000-000000000001";
 pub const X: &str = "eeeeeeee-0000-4000-8000-000000000001";
+/// UUID of the workspace the recorded viewer belongs to.
+pub const WORKSPACE: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 
 /// `now` of every test: 2027-01-15T08:00:00Z.
 pub const NOW: i64 = 1_800_000_000;

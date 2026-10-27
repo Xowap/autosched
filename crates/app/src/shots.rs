@@ -31,6 +31,8 @@ use crate::app_view::AppView;
 use crate::data::{Dataset, RowId};
 use crate::demo;
 use crate::services::Services;
+use crate::settings::window::AccountKind;
+use crate::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
 use crate::shell::{Page, nav_id};
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
 use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
@@ -209,6 +211,97 @@ pub fn scenarios() -> &'static [Scenario] {
             setup: Some(place_every_sequence),
             ready: Some(|window, _, _| window.try_find(EMPTY_ID).is_some()),
             drive: nothing,
+        },
+    ];
+    SCENARIOS
+}
+
+/// One screenshot of the Settings window (`docs/spec/12-application.md` §2):
+/// the section it shows, and what it does to that section before the capture.
+#[derive(Clone, Copy)]
+pub struct SettingsScenario {
+    name: &'static str,
+    /// The section the window opens on.
+    section: SettingsSection,
+    /// What the scenario does to the form, once it is loaded.
+    drive: fn(&mut Window, &mut App, &Entity<SettingsWindow>),
+}
+
+impl SettingsScenario {
+    /// The scenario's name, as used by `--scenario` and in file names.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+/// A settings scenario whose shot is its section exactly as it opens.
+fn settings_nothing(_: &mut Window, _: &mut App, _: &Entity<SettingsWindow>) {}
+
+/// One screenshot per section of the Settings window, plus the Test button of a
+/// Linear account, the remote-machine table and the estimation form with an API
+/// key typed into it.
+pub fn settings_scenarios() -> &'static [SettingsScenario] {
+    static SCENARIOS: &[SettingsScenario] = &[
+        SettingsScenario {
+            name: "settings-linear",
+            section: SettingsSection::Linear,
+            drive: settings_nothing,
+        },
+        // A Test connection that reported what the fake service said
+        // (spec 12 §2: "runs `viewer`, shows workspace/user or the error").
+        SettingsScenario {
+            name: "settings-linear-connected",
+            section: SettingsSection::Linear,
+            drive: |window, cx, view| {
+                let account = view.read(cx).accounts().of_kind(AccountKind::Linear)[0];
+                window.click(
+                    crate::settings::window::account_button_id(account, "test"),
+                    cx,
+                );
+            },
+        },
+        SettingsScenario {
+            name: "settings-general",
+            section: SettingsSection::General,
+            drive: settings_nothing,
+        },
+        // The working week with its live preview of the focus hours left.
+        SettingsScenario {
+            name: "settings-work-hours",
+            section: SettingsSection::WorkHours,
+            drive: settings_nothing,
+        },
+        SettingsScenario {
+            name: "settings-work-reports",
+            section: SettingsSection::WorkReports,
+            drive: |window, cx, _| {
+                window.click(crate::settings::window::ADD_REMOTE_ID, cx);
+            },
+        },
+        SettingsScenario {
+            name: "settings-estimation",
+            section: SettingsSection::Estimation,
+            drive: settings_nothing,
+        },
+        SettingsScenario {
+            name: "settings-scheduling",
+            section: SettingsSection::Scheduling,
+            drive: settings_nothing,
+        },
+        SettingsScenario {
+            name: "settings-backup",
+            section: SettingsSection::Backup,
+            drive: settings_nothing,
+        },
+        SettingsScenario {
+            name: "settings-everhour",
+            section: SettingsSection::Everhour,
+            drive: settings_nothing,
+        },
+        SettingsScenario {
+            name: "settings-about",
+            section: SettingsSection::About,
+            drive: settings_nothing,
         },
     ];
     SCENARIOS
@@ -400,10 +493,10 @@ fn keep_placements(services: &Services) -> Undo {
 fn place_every_sequence(services: &Services) -> Undo {
     let previous = placements_snapshot(services).expect("the shot cannot read the placements");
     let db = services.database().clone();
-    let config = services.config().clone();
+    let settings = services.settings();
     let now = services.now();
     blocking(services, async move {
-        let dataset = Dataset::load(&db, &config).await?;
+        let dataset = Dataset::load(&db, &settings).await?;
         for sequence in sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded) {
             repo::placements::append(&db, &sequence.root_id, None, now).await?;
         }
@@ -564,11 +657,16 @@ pub struct Options {
 /// and controls alive, start clean every time.
 pub fn run(services: Services, options: &Options) -> Result<()> {
     let selected = select_scenarios(&options.scenarios)?;
+    let settings = select_settings_scenarios(&options.scenarios)?;
 
     std::fs::create_dir_all(&options.out)
         .with_context(|| format!("cannot create {}", options.out.display()))?;
 
     let mut cx = headless_context();
+
+    for scenario in &settings {
+        run_settings(&mut cx, &services, scenario, options)?;
+    }
 
     for scenario in &selected {
         let undo = scenario.setup.map(|setup| setup(&services));
@@ -641,6 +739,52 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
     Ok(())
 }
 
+/// Render one Settings-window scenario in every selected theme.
+fn run_settings(
+    cx: &mut HeadlessAppContext,
+    services: &Services,
+    scenario: &SettingsScenario,
+    options: &Options,
+) -> Result<()> {
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(crate::settings::options(), cx, |window, cx| {
+                window.set_window_title(crate::settings::window::TITLE);
+                cx.new(|cx| SettingsWindow::new(services.clone(), scenario.section, window, cx))
+            })
+        })
+        .with_context(|| format!("cannot open the window of {}", scenario.name()))?;
+
+    // The window loads the settings and the accounts on its own task, so the
+    // scenario waits until the form holds them.
+    pump_until(
+        cx,
+        handle,
+        |window, cx| view.read(cx).is_loaded() && window.try_find(SETTINGS_WINDOW_ID).is_some(),
+        scenario.name(),
+    )?;
+
+    cx.update_window(handle, |_, window, cx| {
+        (scenario.drive)(window, cx, &view);
+    })
+    .with_context(|| format!("cannot drive scenario {}", scenario.name()))?;
+
+    std::thread::sleep(SETTLE_MOTION);
+    cx.run_until_parked();
+
+    for theme in &options.themes {
+        cx.update(|cx| Theme::change(*theme, None, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .context("cannot repaint the scenario's window")?;
+        capture(cx, handle, scenario.name(), *theme, &options.out)?;
+    }
+
+    Ok(())
+}
+
 /// Capture `scenario` in `theme` and write it to `out`.
 fn capture(
     cx: &mut HeadlessAppContext,
@@ -695,6 +839,7 @@ fn pump_until(
 /// rendering something else.
 fn select_scenarios(requested: &[String]) -> Result<Vec<&'static Scenario>> {
     let all = scenarios();
+    let settings = settings_scenarios();
     if requested.is_empty() {
         return Ok(all.iter().collect());
     }
@@ -703,13 +848,36 @@ fn select_scenarios(requested: &[String]) -> Result<Vec<&'static Scenario>> {
     for name in requested {
         match all.iter().find(|scenario| scenario.name == name) {
             Some(scenario) => selected.push(scenario),
+            // The Settings window has its own list of scenarios; a name from
+            // there only needs the page scenarios to stay unselected.
+            None if settings.iter().any(|scenario| scenario.name == name) => {}
             None => bail!(
                 "unknown scenario {name:?}; available: {}",
                 all.iter()
                     .map(Scenario::name)
+                    .chain(settings.iter().map(SettingsScenario::name))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+        }
+    }
+    Ok(selected)
+}
+
+/// The requested settings scenarios.
+fn select_settings_scenarios(requested: &[String]) -> Result<Vec<&'static SettingsScenario>> {
+    let all = settings_scenarios();
+    if requested.is_empty() {
+        return Ok(all.iter().collect());
+    }
+
+    let mut selected = Vec::with_capacity(requested.len());
+    for name in requested {
+        match all.iter().find(|scenario| scenario.name == name) {
+            Some(scenario) => selected.push(scenario),
+            // A page scenario's name: it is rendered by the other list.
+            None if scenarios().iter().any(|scenario| scenario.name == name) => {}
+            None => bail!("unknown scenario {name:?}"),
         }
     }
     Ok(selected)
@@ -746,6 +914,7 @@ fn display_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Field;
 
     #[test]
     fn every_scenario_has_a_name() {
@@ -775,6 +944,43 @@ mod tests {
         assert_eq!(
             select_scenarios(&[]).expect("all scenarios").len(),
             scenarios().len()
+        );
+        assert_eq!(
+            select_settings_scenarios(&[]).expect("all scenarios").len(),
+            settings_scenarios().len()
+        );
+    }
+
+    #[test]
+    fn every_section_of_the_settings_window_has_a_scenario() {
+        for section in SettingsSection::ALL {
+            assert!(
+                settings_scenarios()
+                    .iter()
+                    .any(|scenario| { scenario.section == section }),
+                "the {} section has no screenshot",
+                section.label()
+            );
+        }
+    }
+
+    #[test]
+    fn a_settings_scenario_is_selected_by_its_name() {
+        let selected =
+            select_settings_scenarios(&["settings-linear".to_owned()]).expect("a known scenario");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name(), "settings-linear");
+        assert!(
+            select_settings_scenarios(&["settings-nope".to_owned()]).is_err(),
+            "a typo is an error"
+        );
+    }
+
+    #[test]
+    fn the_settings_form_ids_are_the_ones_the_scenarios_wait_for() {
+        assert_eq!(
+            Field::Timezone.input_id().to_string(),
+            "settings-field-general.timezone"
         );
     }
 }

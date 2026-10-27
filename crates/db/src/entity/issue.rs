@@ -50,8 +50,11 @@ pub struct Model {
     pub canceled_at: Option<DateTimeUtc>,
     #[sea_orm(column_type = "Text")]
     pub archived_at: Option<DateTimeUtc>,
-    /// Creator or assignee == me (computed at sync).
+    /// Creator or assignee == the account's viewer (computed at sync).
     pub is_mine: bool,
+    /// The Linear account this issue was synced from (`docs/spec/13`);
+    /// `None` for issues cached before accounts existed.
+    pub account_id: Option<i32>,
     /// Full GraphQL node, for future use.
     #[sea_orm(column_type = "Text")]
     pub raw_json: String,

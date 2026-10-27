@@ -24,9 +24,15 @@ pub enum Error {
         source: std::io::Error,
     },
 
-    /// Parsing the configuration TOML.
-    #[error("invalid config: {0}")]
-    ConfigParse(#[from] toml::de::Error),
+    /// Parsing a settings section that does not match its model, or a stored
+    /// value that is not JSON (see [`Error::Json`] for the latter).
+    #[error("{field}: {message}")]
+    InvalidSetting {
+        /// The field inside its section (`work_hours.start`).
+        field: String,
+        /// What is wrong with it.
+        message: String,
+    },
 
     /// JSON (de)serialization of setting values and JSON payloads.
     #[error("invalid json: {0}")]
@@ -58,6 +64,16 @@ pub enum Error {
     /// A bucket referenced by id does not exist.
     #[error("bucket {0} does not exist")]
     BucketNotFound(i32),
+
+    /// An account row referenced by id does not exist (`kind` is `linear` or
+    /// `everhour`).
+    #[error("{kind} account {id} does not exist")]
+    AccountNotFound {
+        /// Which account table.
+        kind: &'static str,
+        /// The row id.
+        id: i32,
+    },
 
     /// Weight outside `0..=1000`.
     #[error("bucket weight {0} is out of range 0..=1000")]

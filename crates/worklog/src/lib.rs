@@ -36,6 +36,6 @@ pub use intervals::{RecomputeSummary, recompute_intervals};
 pub use local::{IngestSummary, LOCAL_SOURCE, ingest_local, work_reports_root};
 pub use remote::{
     RemoteFailure, RemoteIngestSummary, RemoteShell, ShellFuture, SshShell, ingest_remote,
-    listing_command, tail_command,
+    list_reports, listing_command, tail_command,
 };
 pub use report::report;
