@@ -16,13 +16,12 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context as _, Result, bail};
 use autosched_core::issue::{GraphConfig, IssueGraph};
 use autosched_core::schedule::{
-    HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams, Suggestion,
-    insertion_position, schedule, served_hours_decayed,
+    HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams, Suggestion, schedule,
+    served_hours_decayed,
 };
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
 use autosched_core::worklog::{Attribution, WorkInterval, worked_hours, worked_hours_between};
-use autosched_db::error::Error;
 use autosched_db::position;
 use autosched_db::row::{BucketRow, PlacementRow};
 use autosched_db::{Config, repo};
@@ -473,40 +472,29 @@ fn row_key(row: &RowId) -> RowKey<'_> {
     }
 }
 
-/// Where a sequence placed with `priority` lands in a bucket's queue
-/// (`docs/spec/04` §Placement order).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Insertion {
-    /// The child the sequence goes *before*; `None` means after the last one.
-    pub before: Option<RowId>,
-    /// The position to write for the new placement.
-    pub position: f64,
-}
-
-/// The insertion of a sequence of priority `placing` into `bucket`
-/// (`None` = the implicit root), `exclude` being the row a move is about — a
-/// sequence dropped on the bucket row is not one of its own neighbours.
+/// The position at which the work sequence rooted at `root_id` is inserted
+/// into `bucket` (`None` = the implicit root) when it is placed there — assigned
+/// from triage or dropped on the bucket's row (`docs/spec/04` §Placement order).
 ///
-/// `priority` resolves the priority of the work sequence rooted at an issue id;
-/// the comparison itself is [`insertion_position`] of `autosched_core`.
-///
-/// The row is the first child whose position is not before the one the core
-/// function picked, and the position is
-/// [`autosched_db::position::between`] of its neighbours: two children of
-/// different kinds can share a position — a bucket and a placement live in two
-/// tables, so an f64 has nothing to put between them — and landing *before* the
-/// first such child is the only place that orders the new sequence above the
-/// whole group.
-pub fn insertion(
+/// The queue of a bucket is its children in `position` order (`docs/spec/04`
+/// §Inputs): [`autosched_core::schedule::insertion_position`] compares the
+/// priority of each placed sequence (`None` for a child bucket, which the
+/// comparison ignores) and picks the slot, and the position written is
+/// [`autosched_db::position::between`] of the children the sequence lands
+/// between. `exclude` is the row a move is about: a sequence dropped inside its
+/// own bucket is not one of its own neighbours.
+pub fn insertion_position(
+    graph: &IssueGraph,
     buckets: &[BucketRow],
     placements: &[PlacementRow],
-    priority: impl Fn(&str) -> Option<u8>,
     bucket: Option<i32>,
     exclude: Option<&RowId>,
-    placing: u8,
-) -> Result<Insertion, Error> {
-    let children_by_parent = children_by_parent(buckets, placements);
-    let children: Vec<&BucketChild> = children_by_parent
+    root_id: &str,
+) -> Result<f64> {
+    let placing = priority(graph, root_id)
+        .with_context(|| format!("the placed sequence {root_id} is not in the issue graph"))?;
+    let by_parent = children_by_parent(buckets, placements);
+    let children: Vec<&BucketChild> = by_parent
         .get(&bucket)
         .map(Vec::as_slice)
         .unwrap_or(&[])
@@ -514,41 +502,37 @@ pub fn insertion(
         .filter(|child| exclude != Some(&child.row))
         .collect();
     // One entry per child, so an index into this list names the child too (the
-    // two lists are parallel). A child bucket carries no priority — the
-    // comparison ignores it — and a placement whose work sequence is unknown
-    // has no row in the tree, so it is not in the queue either.
+    // two lists are parallel).
     let siblings: Vec<(f64, Option<u8>)> = children
         .iter()
         .map(|child| match &child.row {
-            RowId::Bucket(_) => (child.position, None),
-            RowId::Sequence(root_id) => (child.position, priority(root_id)),
-            // `children_by_parent` never yields the implicit root as a child.
-            RowId::Root => (child.position, None),
+            RowId::Sequence(root_id) => (child.position, priority(graph, root_id)),
+            // A child bucket carries no priority: the comparison ignores it.
+            RowId::Bucket(_) | RowId::Root => (child.position, None),
         })
         .collect();
 
-    let position = insertion_position(&siblings, placing);
-    // The first child whose position is not before it: two children of
-    // different kinds can share a position — a bucket and a placement live in
-    // two tables — and such a group has to be entered from the top, the only
-    // place an f64 can order the new sequence above it.
-    let Some(index) = siblings
+    // The slot the core picked, as the child it goes before: the first child
+    // whose position is not before it. Two children of different kinds can
+    // share a position — a bucket and a placement live in two tables — and such
+    // a group is entered from its top, the only place an `f64` orders the new
+    // sequence above the whole group.
+    let slot = autosched_core::schedule::insertion_position(&siblings, placing);
+    let index = siblings
         .iter()
-        .position(|(sibling, _)| *sibling >= position)
-    else {
-        return Ok(Insertion {
-            before: None,
-            position: position::append(children.last().map(|child| child.position)),
-        });
-    };
-    let before = &children[index];
-    Ok(Insertion {
-        before: Some(before.row.clone()),
-        position: position::between(
-            index.checked_sub(1).map(|prev| children[prev].position),
-            Some(before.position),
-        )?,
-    })
+        .position(|(position, _)| *position >= slot)
+        .unwrap_or(children.len());
+    Ok(position::between(
+        index.checked_sub(1).map(|prev| children[prev].position),
+        children.get(index).map(|child| child.position),
+    )?)
+}
+
+/// The priority of the work sequence rooted at `root_id` (spec 04 `SeqInfo`), or
+/// `None` when the root is not cached (spec 03).
+fn priority(graph: &IssueGraph, root_id: &str) -> Option<u8> {
+    sequence::sequence_for_root(graph, root_id)
+        .map(|sequence| sequence::sequence_priority(graph, &sequence))
 }
 
 /// The rows of the bucket tree plus the issue graph and the work history every
@@ -1325,112 +1309,102 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_insertion_puts_a_sequence_in_its_priority_slot() {
-        // A bucket and a sequence share a position: the two tables number
-        // their children apart, so an f64 has nothing between them.
+    /// The issue graph of the demo dataset: the placement order reads the
+    /// priority of each sequence (spec 04 §Placement order).
+    async fn demo_graph() -> IssueGraph {
+        let db = demo_db().await;
+        load_issue_graph(&db, &fresh_config()).await.expect("graph")
+    }
+
+    /// The position the sequence of `identifier` is inserted at among the
+    /// children of the root, `buckets` + `placements` (spec 04 §Placement
+    /// order).
+    fn insertion_position(
+        graph: &IssueGraph,
+        buckets: &[BucketRow],
+        placements: &[PlacementRow],
+        exclude: Option<&RowId>,
+        identifier: &str,
+    ) -> f64 {
+        super::insertion_position(
+            graph,
+            buckets,
+            placements,
+            None,
+            exclude,
+            &demo::issue_id(identifier),
+        )
+        .expect("the demo rows")
+    }
+
+    #[tokio::test]
+    async fn the_insertion_puts_a_sequence_in_its_priority_slot() {
+        // KFF-300 is High (2), LOG-32 Medium (3), FAH-60 Urgent (1), GAZ-100
+        // High (2), KFF-321 has no priority.
+        let graph = demo_graph().await;
         let buckets = vec![test_bucket(1, None, 1.0)];
         let placements = vec![
-            test_placement("high", None, 1.0),
-            test_placement("low", None, 2.0),
+            test_placement(&demo::issue_id("KFF-300"), None, 1.0),
+            test_placement(&demo::issue_id("LOG-32"), None, 2.0),
         ];
-        let priority = |root_id: &str| match root_id {
-            "high" => Some(2),
-            "low" => Some(4),
-            _ => None,
-        };
-        let insertion = |placing| {
-            insertion(&buckets, &placements, priority, None, None, placing).expect("the demo rows")
-        };
 
-        // Urgent goes above everything, the bucket included (the comparison
-        // ignores it).
+        // Urgent goes above everything, the child bucket included: the
+        // comparison ignores a bucket.
         assert_eq!(
-            insertion(1),
-            Insertion {
-                before: Some(RowId::Bucket(1)),
-                position: 0.0,
-            }
+            insertion_position(&graph, &buckets, &placements, None, "FAH-60"),
+            0.0
         );
-        // Medium goes between the High and the Low.
+        // An equal priority keeps arrival order: after the High, before the
+        // Medium.
         assert_eq!(
-            insertion(3),
-            Insertion {
-                before: Some(RowId::Sequence("low".to_owned())),
-                position: 1.5,
-            }
+            insertion_position(&graph, &buckets, &placements, None, "GAZ-100"),
+            1.5
         );
         // No priority goes after the last child, the bucket included.
         assert_eq!(
-            insertion(0),
-            Insertion {
-                before: None,
-                position: 3.0,
-            }
+            insertion_position(&graph, &buckets, &placements, None, "KFF-321"),
+            3.0
         );
-        // An equal priority keeps arrival order: it lands before the Low, after
-        // the existing High.
-        assert_eq!(insertion(2).position, 1.5);
-        assert_eq!(insertion(2).before, Some(RowId::Sequence("low".to_owned())));
     }
 
-    #[test]
-    fn the_insertion_enters_a_shared_position_from_the_top() {
+    #[tokio::test]
+    async fn the_insertion_enters_a_shared_position_from_the_top() {
         // The child bucket and the Medium sequence share position 2.0: a High
-        // ticket lands *before* both, which is the only place an f64 can order
-        // it above the lower priority sequence.
+        // ticket lands *before* both, the only place an f64 orders it above the
+        // whole group.
+        let graph = demo_graph().await;
         let buckets = vec![test_bucket(1, None, 2.0)];
-        let placements = vec![test_placement("medium", None, 2.0)];
-        let insertion =
-            insertion(&buckets, &placements, |_| Some(3), None, None, 2).expect("the rows");
+        let placements = vec![test_placement(&demo::issue_id("LOG-32"), None, 2.0)];
         assert_eq!(
-            insertion,
-            Insertion {
-                before: Some(RowId::Bucket(1)),
-                position: 1.0,
-            }
+            insertion_position(&graph, &buckets, &placements, None, "LOG-20"),
+            1.0
         );
     }
 
-    #[test]
-    fn the_insertion_appends_to_an_empty_bucket() {
-        let insertion = insertion(&[], &[], |_| None, None, None, 3).expect("an empty bucket");
-        assert_eq!(
-            insertion,
-            Insertion {
-                before: None,
-                position: 1.0,
-            }
-        );
+    #[tokio::test]
+    async fn the_insertion_appends_to_an_empty_bucket() {
+        let graph = demo_graph().await;
+        assert_eq!(insertion_position(&graph, &[], &[], None, "KFF-300"), 1.0);
     }
 
-    #[test]
-    fn the_insertion_ignores_the_row_it_moves() {
+    #[tokio::test]
+    async fn the_insertion_ignores_the_row_it_moves() {
         // A sequence dropped inside its own bucket is not one of its own
-        // neighbours: the Medium lands in the slot its own row left.
+        // neighbours: the High lands in the slot its own row left.
+        let graph = demo_graph().await;
         let placements = vec![
-            test_placement("medium", None, 1.0),
-            test_placement("low", None, 2.0),
+            test_placement(&demo::issue_id("KFF-300"), None, 1.0),
+            test_placement(&demo::issue_id("LOG-32"), None, 2.0),
         ];
-        let priority = |root_id: &str| match root_id {
-            "medium" => Some(3),
-            _ => Some(4),
-        };
-        let insertion = insertion(
-            &[],
-            &placements,
-            priority,
-            None,
-            Some(&RowId::Sequence("medium".to_owned())),
-            3,
-        )
-        .expect("the rows");
         assert_eq!(
-            insertion,
-            Insertion {
-                before: Some(RowId::Sequence("low".to_owned())),
-                position: 1.0,
-            }
+            insertion_position(
+                &graph,
+                &[],
+                &placements,
+                Some(&RowId::Sequence(demo::issue_id("KFF-300"))),
+                "KFF-300"
+            ),
+            1.0
         );
     }
 }

@@ -228,22 +228,14 @@ impl Snapshot {
     /// implicit root) when it is assigned from triage: inserted by its
     /// priority among that bucket's sequences (spec 04 §Placement order).
     pub fn insertion_position(&self, root_id: &str, bucket: Option<i32>) -> Result<f64> {
-        let graph = &self.dataset.graph;
-        let sequence = sequence::sequence_for_root(graph, root_id).with_context(|| {
-            format!("the assigned sequence {root_id} is not in the issue graph")
-        })?;
-        let insertion = data::insertion(
+        data::insertion_position(
+            &self.dataset.graph,
             &self.buckets,
             &self.placements,
-            |root_id| {
-                sequence::sequence_for_root(graph, root_id)
-                    .map(|seq| sequence::sequence_priority(graph, &seq))
-            },
             bucket,
             None,
-            sequence::sequence_priority(graph, &sequence),
-        )?;
-        Ok(insertion.position)
+            root_id,
+        )
     }
 
     /// The rows of the tab.

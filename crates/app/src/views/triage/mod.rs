@@ -372,7 +372,12 @@ impl TriageView {
         let bucket_id = target.id;
         let label = target.label.clone();
 
-        let position = match self.insertion_position(&root_id, bucket_id) {
+        // The rows are loaded: `selected_row` reads them (spec 08 §Async &
+        // state rules).
+        let Load::Ready(loaded) = &self.state else {
+            return;
+        };
+        let position = match loaded.snapshot.insertion_position(&root_id, bucket_id) {
             Ok(position) => position,
             Err(error) => {
                 tracing::error!(%error, identifier, "cannot tell where the sequence goes");
@@ -407,15 +412,6 @@ impl TriageView {
             window,
             cx,
         );
-    }
-
-    /// Where the sequence goes inside the target bucket (spec 04 §Placement
-    /// order), from the rows the tab has loaded.
-    fn insertion_position(&self, root_id: &str, bucket: Option<i32>) -> anyhow::Result<f64> {
-        match &self.state {
-            Load::Ready(loaded) => loaded.snapshot.insertion_position(root_id, bucket),
-            _ => anyhow::bail!("the triage rows are not loaded yet"),
-        }
     }
 
     /// Discard the selected sequence (spec 08 `discard`, shortcut `d`).

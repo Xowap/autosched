@@ -462,8 +462,28 @@ impl BucketModel {
     /// neighbours it lands between, and asks for a renumbering when they leave
     /// no room (spec 01).
     pub fn drop_placement(&self, source: &RowId, target: &DropTarget) -> Option<Drop> {
-        let target = self.priority_target(source, target)?;
-        let parent = match &target {
+        // A sequence dropped on a bucket row does not land last like a bucket:
+        // it takes its priority slot in that bucket's queue, the position the
+        // Triage tab writes when it assigns the same sequence there (spec 04
+        // §Placement order).
+        if let (DropTarget::Into(bucket), RowId::Sequence(root_id)) = (target, source) {
+            let position = data::insertion_position(
+                &self.graph,
+                &self.buckets,
+                &self.placements,
+                *bucket,
+                Some(source),
+                root_id,
+            )
+            .inspect_err(|error| tracing::error!(?error, "cannot tell where the row goes"))
+            .ok()?;
+            return Some(Drop::Between {
+                parent: *bucket,
+                position,
+            });
+        }
+
+        let parent = match target {
             DropTarget::Into(bucket) => *bucket,
             DropTarget::Order { row, .. } if row == source => return None,
             DropTarget::Order { row, .. } => self.parent_of(row)?,
@@ -479,7 +499,7 @@ impl BucketModel {
             .iter()
             .filter(|child| &child.row != source)
             .collect();
-        let index = match &target {
+        let index = match target {
             DropTarget::Into(_) => siblings.len(),
             DropTarget::Order { row, after } => {
                 let index = siblings.iter().position(|child| &child.row == row)?;
@@ -508,31 +528,6 @@ impl BucketModel {
                 None
             }
         }
-    }
-
-    /// The drop `target` means for `source`: a sequence dropped *on* a bucket
-    /// row lands in its priority slot (spec 04 §Placement order), which for the
-    /// rest of [`BucketModel::drop_placement`] is the row it goes before. A
-    /// bucket dropped there is appended last (spec 08).
-    fn priority_target(&self, source: &RowId, target: &DropTarget) -> Option<DropTarget> {
-        let (DropTarget::Into(bucket), RowId::Sequence(root_id)) = (target, source) else {
-            return Some(target.clone());
-        };
-        let priority = self.sequence(root_id)?.priority;
-        let insertion = data::insertion(
-            &self.buckets,
-            &self.placements,
-            |root_id| self.sequence(root_id).map(|sequence| sequence.priority),
-            *bucket,
-            Some(source),
-            priority,
-        )
-        .inspect_err(|error| tracing::error!(?error, "cannot tell where the row goes"))
-        .ok()?;
-        Some(match insertion.before {
-            Some(row) => DropTarget::Order { row, after: false },
-            None => DropTarget::Into(*bucket),
-        })
     }
 
     /// The drop that moves `row` one place up (`delta < 0`) or down
