@@ -614,7 +614,7 @@ mod tests {
     async fn demo_model() -> BucketModel {
         let db = autosched_db::testing::memory_db().await;
         demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
-        let data = crate::data::BucketData::load(&db, &demo::config(), demo::now())
+        let data = crate::data::BucketData::load(&db, &demo::settings(), demo::now())
             .await
             .expect("bucket data");
         BucketModel::new(data)

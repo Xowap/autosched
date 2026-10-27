@@ -1,0 +1,570 @@
+//! What the Settings window's buttons do: add, save, test and remove accounts,
+//! the section Test buttons, and About's "Open data folder"
+//! (`docs/spec/12-application.md` §2).
+//!
+//! Every action follows the same shape: take the values the *form* shows, spawn
+//! the work on the runtime, and report the outcome on the card or form it
+//! belongs to — never only in a log (spec 12 §4).
+
+use anyhow::{Context as _, Result, bail};
+use autosched_db::repo;
+use autosched_db::settings::RemoteMachine;
+use futures::channel::oneshot;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{Context, Window};
+
+use crate::connections::{EverhourUser, LinearViewer};
+use crate::services::DataChanged;
+use crate::settings::SettingsSection;
+use crate::settings::window::{AccountKind, AccountRef, SettingsWindow, Status, StatusKey};
+
+impl SettingsWindow {
+    /// Add an account of `kind` with a fresh name, then reload the list.
+    pub(super) fn add_account(
+        &mut self,
+        kind: AccountKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = format!("{} account", kind.label());
+        let base_url = kind.default_base_url().to_owned();
+        let now = self.services.now();
+        let database = self.services.database().clone();
+
+        let key = StatusKey::Section(section_of(kind));
+        self.set_status(key, Status::Working("Adding…".to_owned()), cx);
+
+        let receiver = self.services.spawn(async move {
+            match kind {
+                AccountKind::Linear => {
+                    repo::accounts::create_linear(&database, &name, &base_url, now).await?;
+                }
+                AccountKind::Everhour => {
+                    repo::accounts::create_everhour(&database, &name, &base_url, now).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome(receiver).await.map(|_| "Account added.".to_owned());
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.report(key, result, cx);
+                view.reload_accounts(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Write the account's form: name, endpoint, enabled, and the typed key.
+    pub(super) fn save_account(
+        &mut self,
+        account: AccountRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.accounts.draft(account).cloned() else {
+            return;
+        };
+        if draft.name.trim().is_empty() {
+            self.set_status(
+                StatusKey::Account(account),
+                Status::Failed("Give the account a name.".to_owned()),
+                cx,
+            );
+            return;
+        }
+
+        let key = StatusKey::Account(account);
+        self.set_status(key, Status::Working("Saving…".to_owned()), cx);
+
+        let database = self.services.database().clone();
+        let secrets = self.services.secrets().clone();
+        let name = account.kind.secret_name(account.id);
+        let typed_key = draft.typed_key.clone();
+        let receiver = self.services.spawn(async move {
+            if let Some(key) = &typed_key {
+                secrets.set(&name, key).await?;
+            }
+            match account.kind {
+                AccountKind::Linear => {
+                    repo::accounts::update_linear(
+                        &database,
+                        account.id,
+                        &draft.name,
+                        &draft.base_url,
+                        draft.enabled,
+                    )
+                    .await?;
+                }
+                AccountKind::Everhour => {
+                    repo::accounts::update_everhour(
+                        &database,
+                        account.id,
+                        &draft.name,
+                        &draft.base_url,
+                        draft.enabled,
+                    )
+                    .await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome(receiver).await.map(|_| "Account saved.".to_owned());
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.report(key, result, cx);
+                view.reload_accounts(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Run the account's client against the form's values.
+    ///
+    /// The key is the one the user typed, or the one the keyring holds. The
+    /// check never writes a key: `save_account` does that. What it stores is
+    /// what the service reported about itself (the detected user, spec 12 §2).
+    pub(super) fn test_account(
+        &mut self,
+        account: AccountRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.accounts.draft(account).cloned() else {
+            return;
+        };
+        let key = StatusKey::Account(account);
+        self.set_status(key, Status::Working("Connecting…".to_owned()), cx);
+
+        let database = self.services.database().clone();
+        let secrets = self.services.secrets().clone();
+        let connections = self.services.connections().clone();
+        let secret_name = account.kind.secret_name(account.id);
+        let typed = draft.typed_key.clone();
+        let base_url = draft.base_url.clone();
+
+        let receiver = self.services.spawn(async move {
+            let key = match typed {
+                Some(key) => key,
+                None => secrets.get(&secret_name).await?.unwrap_or_default(),
+            };
+            if key.trim().is_empty() {
+                bail!("no API key is stored for this account: paste one and save");
+            }
+            match account.kind {
+                AccountKind::Linear => {
+                    let viewer: LinearViewer = connections.linear(&base_url, &key).await?;
+                    repo::accounts::set_linear_viewer(
+                        &database,
+                        account.id,
+                        &viewer.id,
+                        &viewer.name,
+                    )
+                    .await?;
+                    Ok::<_, anyhow::Error>(connected(viewer.name.as_str(), &viewer.id))
+                }
+                AccountKind::Everhour => {
+                    let user: EverhourUser = connections.everhour(&base_url, &key).await?;
+                    repo::accounts::set_everhour_user(&database, account.id, &user.id, &user.name)
+                        .await?;
+                    Ok(connected(user.name.as_str(), &user.id))
+                }
+            }
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome(receiver).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.report(key, result, cx);
+                view.reload_accounts(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Ask before deleting an account: the confirmation names what goes with
+    /// it (`docs/spec/13`: the cached tickets leave, the work history stays).
+    pub(super) fn confirm_remove_account(
+        &mut self,
+        account: AccountRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.accounts.draft(account).cloned() else {
+            return;
+        };
+        let issues = self.about.as_ref().map(|about| about.issues).unwrap_or(0);
+        let description = match account.kind {
+            AccountKind::Linear => format!(
+                "Deleting \"{}\" removes the {} tickets cached from it and their triage \
+                 state. Work reports and estimates stay.",
+                draft.name, issues
+            ),
+            AccountKind::Everhour => format!(
+                "Deleting \"{}\" removes the account and its API key. Nothing is exported \
+                 from Autosched yet.",
+                draft.name
+            ),
+        };
+
+        let title = format!("Delete \"{}\"?", draft.name);
+        let weak = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let weak = weak.clone();
+            alert
+                .title(title.clone())
+                .description(description.clone())
+                .confirm()
+                .ok_text("Delete")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |view, cx| view.remove_account(account, window, cx));
+                    }
+                    true
+                })
+        });
+    }
+
+    /// Delete the account and its API key, then reload the list.
+    pub(super) fn remove_account(
+        &mut self,
+        account: AccountRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = StatusKey::Account(account);
+        self.set_status(key, Status::Working("Deleting…".to_owned()), cx);
+
+        let database = self.services.database().clone();
+        let secrets = self.services.secrets().clone();
+        let name = account.kind.secret_name(account.id);
+        let receiver = self.services.spawn(async move {
+            match account.kind {
+                AccountKind::Linear => repo::accounts::delete_linear(&database, account.id).await?,
+                AccountKind::Everhour => {
+                    repo::accounts::delete_everhour(&database, account.id).await?
+                }
+            }
+            secrets.delete(&name).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome(receiver)
+                .await
+                .map(|_| "Account deleted.".to_owned());
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.report(StatusKey::Section(section_of(account.kind)), result, cx);
+                view.services.notify(DataChanged::Accounts);
+                view.services.notify(DataChanged::Issues);
+                view.reload_accounts(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Forget the account's key in the keyring.
+    pub(super) fn clear_account_key(
+        &mut self,
+        account: AccountRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let secrets = self.services.secrets().clone();
+        let name = account.kind.secret_name(account.id);
+        let receiver = self.services.spawn(async move {
+            secrets.delete(&name).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let key = StatusKey::Account(account);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome(receiver)
+                .await
+                .map(|_| "API key removed.".to_owned());
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.report(key, result, cx);
+                view.reload_accounts(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Load the accounts again (after a write, or a Test that stored a detected
+    /// user).
+    pub(super) fn reload_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let database = self.services.database().clone();
+        let secrets = self.services.secrets().clone();
+        let receiver = self
+            .services
+            .spawn(async move { super::window::load_accounts(&database, secrets.as_ref()).await });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = outcome(receiver).await;
+            let _ = this.update_in(cx, |view, window, cx| match loaded {
+                Ok((accounts, keys, keyring)) => {
+                    view.accounts = accounts;
+                    view.keyring_keys = keys;
+                    view.keyring = keyring;
+                    view.rebuild_inputs(window, cx);
+                }
+                Err(error) => {
+                    tracing::error!(%error, "cannot reload the accounts");
+                    let section = view.section;
+                    view.set_status(StatusKey::Section(section), Status::Failed(error), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ----- the section Test buttons ---------------------------------------
+
+    /// Send one chat call to the configured OpenRouter model.
+    pub(super) fn test_estimation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = StatusKey::Section(SettingsSection::Estimation);
+        self.set_status(key, Status::Working("Connecting…".to_owned()), cx);
+
+        let secrets = self.services.secrets().clone();
+        let connections = self.services.connections().clone();
+        let base_url = self.draft.estimation.base_url.clone();
+        let model = self.draft.estimation.chat_model.clone();
+        let typed = self
+            .typed_secrets
+            .get(autosched_db::settings::secret::OPENROUTER)
+            .cloned();
+
+        let receiver = self.services.spawn(async move {
+            let secret = autosched_db::settings::secret::OPENROUTER;
+            let key = match typed {
+                Some(key) => key,
+                None => secrets.get(secret).await?.unwrap_or_default(),
+            };
+            if key.trim().is_empty() {
+                bail!("no OpenRouter API key is set: paste one and save");
+            }
+            let reply = connections.openrouter(&base_url, &key, &model).await?;
+            Ok::<_, anyhow::Error>(format!(
+                "Connected: {model} answered {}",
+                one_line(&reply, 80)
+            ))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome(receiver).await;
+            let _ = this.update_in(cx, |view, _window, cx| view.report(key, result, cx));
+        })
+        .detach();
+    }
+
+    /// List the backup prefix with the form's credentials.
+    pub(super) fn test_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = StatusKey::Section(SettingsSection::Backup);
+        self.set_status(key, Status::Working("Connecting…".to_owned()), cx);
+
+        let secrets = self.services.secrets().clone();
+        let connections = self.services.connections().clone();
+        let backup = self.draft.backup.clone();
+        let typed_access = self
+            .typed_secrets
+            .get(autosched_db::settings::secret::BACKUP_ACCESS_KEY)
+            .cloned();
+        let typed_secret = self
+            .typed_secrets
+            .get(autosched_db::settings::secret::BACKUP_SECRET_KEY)
+            .cloned();
+
+        let receiver = self.services.spawn(async move {
+            let access_name = autosched_db::settings::secret::BACKUP_ACCESS_KEY;
+            let secret_name = autosched_db::settings::secret::BACKUP_SECRET_KEY;
+            let access = match typed_access {
+                Some(access) => access,
+                None => secrets.get(access_name).await?.unwrap_or_default(),
+            };
+            let secret = match typed_secret {
+                Some(secret) => secret,
+                None => secrets.get(secret_name).await?.unwrap_or_default(),
+            };
+            if access.trim().is_empty() || secret.trim().is_empty() {
+                bail!("set the access key and the secret key first");
+            }
+            let objects = connections.backup(&backup, &access, &secret).await?;
+            Ok::<_, anyhow::Error>(format!(
+                "Connected: {objects} object(s) under {}/ in {}",
+                backup.prefix, backup.bucket
+            ))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome(receiver).await;
+            let _ = this.update_in(cx, |view, _window, cx| view.report(key, result, cx));
+        })
+        .detach();
+    }
+
+    /// Add an empty remote machine to the form.
+    pub(super) fn add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft.work_reports.remote.push(RemoteMachine {
+            path: "~/.local/share/autosched/work-reports".to_owned(),
+            ..Default::default()
+        });
+        self.rebuild_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// Remove remote machine `index` from the form.
+    pub(super) fn remove_remote(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index < self.draft.work_reports.remote.len() {
+            self.draft.work_reports.remote.remove(index);
+        }
+        self.rebuild_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// List the work reports of remote machine `index` over `ssh`.
+    pub(super) fn test_remote(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(machine) = self.draft.work_reports.remote.get(index).cloned() else {
+            return;
+        };
+        let key = StatusKey::Remote(index);
+        self.set_status(key, Status::Working("Connecting…".to_owned()), cx);
+
+        let connections = self.services.connections().clone();
+        let receiver = self.services.spawn(async move {
+            let check = connections.reports(&machine).await?;
+            Ok::<_, anyhow::Error>(format!(
+                "Connected: {} report file(s), {} kB",
+                check.files,
+                check.bytes / 1024
+            ))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome(receiver).await;
+            let _ = this.update_in(cx, |view, _window, cx| view.report(key, result, cx));
+        })
+        .detach();
+    }
+
+    // ----- About ----------------------------------------------------------
+
+    /// Open the folder the database lives in, in the desktop's file manager.
+    pub(super) fn open_data_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self
+            .about
+            .as_ref()
+            .and_then(|about| about.path.as_ref())
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+        let Some(folder) = folder else {
+            self.set_status(
+                StatusKey::Section(SettingsSection::About),
+                Status::Failed("this database is not a file".to_owned()),
+                cx,
+            );
+            return;
+        };
+
+        let receiver = self.services.spawn(async move {
+            std::process::Command::new("xdg-open")
+                .arg(&folder)
+                .spawn()
+                .with_context(|| format!("cannot open {}", folder.display()))?;
+            Ok::<_, anyhow::Error>(format!("Opened {}", folder.display()))
+        });
+
+        let key = StatusKey::Section(SettingsSection::About);
+        cx.spawn(async move |this, cx| {
+            let result = outcome(receiver).await;
+            let _ = this.update(cx, |view, cx| view.report(key, result, cx));
+        })
+        .detach();
+    }
+
+    /// Report the outcome of an action on `key`.
+    fn report(
+        &mut self,
+        key: StatusKey,
+        result: std::result::Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let status = match result {
+            Ok(message) => Status::Done(message),
+            Err(error) => Status::Failed(error),
+        };
+        self.set_status(key, status, cx);
+    }
+}
+
+/// The section an account list belongs to.
+fn section_of(kind: AccountKind) -> SettingsSection {
+    match kind {
+        AccountKind::Linear => SettingsSection::Linear,
+        AccountKind::Everhour => SettingsSection::Everhour,
+    }
+}
+
+/// Await a task's result; an error keeps its whole chain, on one line
+/// (`docs/spec/12` §4).
+async fn outcome<T>(receiver: oneshot::Receiver<Result<T>>) -> std::result::Result<T, String> {
+    match receiver.await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(one_line(&format!("{error:#}"), 400)),
+        Err(_) => Err("the task stopped before it reported".to_owned()),
+    }
+}
+
+/// "Connected as Rémy (user-me)".
+fn connected(name: &str, id: &str) -> String {
+    if name.trim().is_empty() {
+        format!("Connected as {id}")
+    } else {
+        format!("Connected as {name} ({id})")
+    }
+}
+
+/// A message as one short line.
+fn one_line(text: &str, limit: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(limit) {
+        Some((index, _)) => format!("{}…", &text[..index]),
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_message_is_folded_into_one_short_line() {
+        assert_eq!(one_line("a\nb   c", 80), "a b c");
+        assert_eq!(one_line("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn an_account_lives_in_the_section_that_lists_it() {
+        assert_eq!(section_of(AccountKind::Linear), SettingsSection::Linear);
+        assert_eq!(section_of(AccountKind::Everhour), SettingsSection::Everhour);
+    }
+
+    #[test]
+    fn a_connected_message_names_the_user_when_the_service_reported_one() {
+        assert_eq!(connected("Rémy", "user-me"), "Connected as Rémy (user-me)");
+        assert_eq!(connected("", "42"), "Connected as 42");
+    }
+}

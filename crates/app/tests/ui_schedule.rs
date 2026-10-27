@@ -405,12 +405,7 @@ fn an_empty_schedule_explains_why(cx: &mut TestAppContext) {
         }
         database
     });
-    let services = Services::new(
-        runtime,
-        database,
-        Arc::new(FixedClock::new(demo::now())),
-        Arc::new(demo::config()),
-    );
+    let services = autosched_app::testing::demo_clock_services(runtime, database, demo::settings());
 
     let (handle, _app_view) = open_app(services, cx);
 

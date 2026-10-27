@@ -22,11 +22,12 @@ use anyhow::{Context as _, Result, bail};
 use autosched_core::worklog::{
     EventKind, IntervalTuning, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent,
 };
-use autosched_db::Config;
+use autosched_db::Settings;
 use autosched_db::repo::{
-    buckets, discards, estimates, issues, placements, relations, settings, worklog,
+    accounts, buckets, discards, estimates, issues, placements, relations, settings, worklog,
 };
 use autosched_db::row::{EstimateRow, IssueRelationRow, IssueRow};
+use autosched_db::settings::DEFAULT_LINEAR_BASE_URL;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, TimeZone as _, Utc};
 use rand::Rng as _;
 use rand::SeedableRng as _;
@@ -83,13 +84,24 @@ pub fn date() -> NaiveDate {
     now().with_timezone(&chrono_tz::Europe::Madrid).date_naive()
 }
 
-/// The configuration the demo runs with: the workspace's user and the default
-/// working week of `docs/spec/00-overview.md`.
-pub fn config() -> Config {
-    let mut config = Config::default();
-    config.user.linear_user_id = USER.to_owned();
-    config
+/// The settings the demo runs with: the defaults of
+/// `docs/spec/00-overview.md` §Configuration plus this machine's name (a
+/// library never reads the machine it runs on).
+///
+/// The demo's Linear account is a *row* [`seed`] writes, not a setting
+/// (`docs/spec/13-multi-account.md`).
+pub fn settings() -> Settings {
+    let mut settings = Settings::default();
+    settings.work_reports.machine_name = MACHINES[0].to_owned();
+    settings
 }
+
+/// The name of the demo's Linear account.
+pub const ACCOUNT_NAME: &str = "Demo workspace";
+
+/// The row id of the demo's Linear account: the database is fresh, so the
+/// first account is `1`.
+pub const ACCOUNT_ID: i32 = 1;
 
 // --------------------------------------------------------------- the table
 
@@ -724,10 +736,15 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
     }
 
     let now = self::now();
+    // The workspace the fixtures come from (`docs/spec/13-multi-account.md`):
+    // one account, with the viewer the `viewer` query would report.
+    let account = accounts::create_linear(db, ACCOUNT_NAME, DEFAULT_LINEAR_BASE_URL, now).await?;
+    accounts::set_linear_viewer(db, account.id, USER, USER_NAME).await?;
+
     let rows: Vec<IssueRow> = workspace()
         .iter()
         .enumerate()
-        .map(|(index, fixture)| issue_row(index, fixture, now))
+        .map(|(index, fixture)| issue_row(index, fixture, account.id, now))
         .collect::<Result<_>>()?;
     issues::upsert_many(db, &rows).await?;
 
@@ -833,7 +850,12 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
 
 /// One `issue` row of a fixture (`docs/spec/01-data-model.md`); `index` is the
 /// fixture's position in [`workspace`], the anchor of its creation timestamp.
-fn issue_row(index: usize, fixture: &IssueFixture, synced_at: DateTime<Utc>) -> Result<IssueRow> {
+fn issue_row(
+    index: usize,
+    fixture: &IssueFixture,
+    account_id: i32,
+    synced_at: DateTime<Utc>,
+) -> Result<IssueRow> {
     let number: f64 = fixture
         .identifier
         .split_once('-')
@@ -894,6 +916,7 @@ fn issue_row(index: usize, fixture: &IssueFixture, synced_at: DateTime<Utc>) -> 
         canceled_at,
         archived_at: None,
         is_mine: fixture.mine.is_mine(),
+        account_id: Some(account_id),
         raw_json: "{}".to_owned(),
         synced_at,
     })
@@ -1431,11 +1454,12 @@ mod tests {
         );
     }
 
-    /// The graph configuration of the demo workspace.
+    /// The graph configuration of the demo workspace: the spec vocabulary plus
+    /// the viewers of the seeded account.
     fn graph_config() -> GraphConfig {
         GraphConfig {
-            me: USER.to_owned(),
-            ..config().graph_config()
+            me: vec![USER.to_owned()],
+            ..settings().graph_config()
         }
     }
 }

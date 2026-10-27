@@ -1,9 +1,9 @@
-//! Loading what the CLI and the views render.
+//! Loading what the views render.
 //!
 //! This is the app's *Assembler* (GoF): `autosched-db` returns rows and core
 //! types, `autosched-core` holds the algorithms, and this module turns the two
-//! into the data the UI and the CLI work on — the issue graph of the
-//! configured user (`docs/spec/03`), the working week of the configuration
+//! into the data the UI works on — the issue graph of the connected accounts
+//! (`docs/spec/03`, `docs/spec/13`), the working week of the settings
 //! (`docs/spec/04` §Work hours) and the scheduling tree of
 //! `docs/spec/04` §Inputs.
 //!
@@ -31,9 +31,8 @@ use autosched_core::worklog::{Attribution, WorkInterval, worked_hours, worked_ho
 use autosched_db::position;
 use autosched_db::repo::tree::ChildRef;
 use autosched_db::row::{BucketRow, PlacementRow};
-use autosched_db::{Config, repo};
-use chrono::{DateTime, Duration, NaiveTime, Utc, Weekday};
-use chrono_tz::Tz;
+use autosched_db::{Settings, repo};
+use chrono::{DateTime, Duration, Utc};
 use sea_orm::DatabaseConnection;
 
 /// Bucket id of the implicit root of the scheduling tree (spec 04: weight 1,
@@ -43,113 +42,30 @@ const ROOT_BUCKET_ID: i64 = 0;
 /// Weight of the implicit root bucket (spec 04).
 const ROOT_BUCKET_WEIGHT: u32 = 1;
 
-/// The Linear user id used as "me" (`docs/spec/03` "Mine").
+/// The issue-graph configuration of `docs/spec/03` for the connected accounts.
 ///
-/// `[user] linear_user_id` wins; when it is still empty — the sync fills it
-/// from the Linear `viewer` query (`docs/spec/02-linear-sync.md`) — the
-/// `linear.viewer` setting of the last sync is used. A configuration without a
-/// user cannot say what is mine, so it is an error instead of an empty answer.
-pub async fn user(db: &DatabaseConnection, config: &Config) -> Result<String> {
-    if !config.user.linear_user_id.is_empty() {
-        return Ok(config.user.linear_user_id.clone());
-    }
-
-    let viewer = repo::settings::get::<autosched_linear::Viewer>(db, autosched_linear::VIEWER_KEY)
-        .await
-        .with_context(|| {
-            format!(
-                "setting {} does not hold the viewer of a sync",
-                autosched_linear::VIEWER_KEY
-            )
-        })?;
-    match viewer.filter(|viewer| !viewer.id.is_empty()) {
-        Some(viewer) => Ok(viewer.id),
-        None => bail!(
-            "no Linear user configured: set [user] linear_user_id in config.toml \
-             or run `autosched sync`"
-        ),
-    }
-}
-
-/// The issue-graph configuration of `docs/spec/03` for the configured user.
-pub async fn graph_config(db: &DatabaseConnection, config: &Config) -> Result<GraphConfig> {
-    let mut graph_config = config.graph_config();
-    graph_config.me = user(db, config).await?;
-    Ok(graph_config)
+/// "Mine" is per account (`docs/spec/13-multi-account.md`): the viewers of the
+/// Linear accounts are what the graph treats as me. A database without
+/// accounts has no viewers — the first-start state, not an error; the pages
+/// then say so (spec 12 §2).
+pub async fn graph_config(db: &DatabaseConnection, settings: &Settings) -> Result<GraphConfig> {
+    let mut config = settings.graph_config();
+    config.me = repo::accounts::viewers(db).await?;
+    Ok(config)
 }
 
 /// The cached issues and their `blocks` relations, as an [`IssueGraph`].
-pub async fn load_issue_graph(db: &DatabaseConnection, config: &Config) -> Result<IssueGraph> {
-    let graph_config = graph_config(db, config).await?;
+pub async fn load_issue_graph(db: &DatabaseConnection, settings: &Settings) -> Result<IssueGraph> {
+    let graph_config = graph_config(db, settings).await?;
     Ok(repo::issues::load_issue_graph(db, &graph_config).await?)
 }
 
-/// The working week of `[work_hours]` (`docs/spec/00-overview.md`
-/// §Configuration), as the core [`WorkSchedule`].
+/// Whether a Linear account is connected.
 ///
-/// Every value is validated: a configuration that cannot describe a working
-/// week is an error, not a silently empty schedule.
-pub fn work_schedule(config: &Config) -> Result<WorkSchedule> {
-    let work_hours = &config.work_hours;
-
-    let tz: Tz = config.user.timezone.parse().with_context(|| {
-        format!(
-            "[user] timezone {:?} is not an IANA time zone",
-            config.user.timezone
-        )
-    })?;
-    let days: Vec<Weekday> = work_hours
-        .days
-        .iter()
-        .map(|day| weekday(day))
-        .collect::<Result<_>>()?;
-    let start = clock_time(&work_hours.start)?;
-    let end = clock_time(&work_hours.end)?;
-
-    if days.is_empty() {
-        bail!("[work_hours] days is empty: no working week");
-    }
-    if end <= start {
-        bail!(
-            "[work_hours] end ({}) must be after start ({})",
-            work_hours.end,
-            work_hours.start
-        );
-    }
-    if !(0.0..=1.0).contains(&work_hours.meeting_fraction) {
-        bail!(
-            "[work_hours] meeting_fraction must be within 0.0..=1.0, got {}",
-            work_hours.meeting_fraction
-        );
-    }
-
-    Ok(WorkSchedule {
-        tz,
-        days,
-        start,
-        end,
-        meeting_fraction: work_hours.meeting_fraction,
-    })
-}
-
-/// A `[work_hours] days` entry (`mon`, `tue`, …).
-fn weekday(day: &str) -> Result<Weekday> {
-    match day.to_ascii_lowercase().as_str() {
-        "mon" => Ok(Weekday::Mon),
-        "tue" => Ok(Weekday::Tue),
-        "wed" => Ok(Weekday::Wed),
-        "thu" => Ok(Weekday::Thu),
-        "fri" => Ok(Weekday::Fri),
-        "sat" => Ok(Weekday::Sat),
-        "sun" => Ok(Weekday::Sun),
-        _ => bail!("[work_hours] days: {day:?} is not a three-letter weekday name"),
-    }
-}
-
-/// A `HH:MM` configuration value.
-fn clock_time(value: &str) -> Result<NaiveTime> {
-    NaiveTime::parse_from_str(value, "%H:%M")
-        .with_context(|| format!("[work_hours] {value:?} is not a HH:MM time"))
+/// The empty states of spec 12 §2 hang on this: with no account the pages tell
+/// the user to connect Linear instead of claiming there is nothing to show.
+pub async fn has_linear_account(db: &DatabaseConnection) -> Result<bool> {
+    Ok(!repo::accounts::linear(db).await?.is_empty())
 }
 
 /// The data the triage and scheduling commands work on.
@@ -165,12 +81,16 @@ pub struct Dataset {
     pub placed: HashSet<String>,
     /// Root issue ids discarded from triage.
     pub discarded: HashSet<String>,
+    /// How many Linear accounts are connected (spec 13): the pages say
+    /// "connect Linear" instead of "nothing to do" when there are none
+    /// (spec 12 §2).
+    pub linear_accounts: usize,
 }
 
 impl Dataset {
     /// Load the whole dataset from the database and the configuration.
-    pub async fn load(db: &DatabaseConnection, config: &Config) -> Result<Self> {
-        let graph = load_issue_graph(db, config).await?;
+    pub async fn load(db: &DatabaseConnection, settings: &Settings) -> Result<Self> {
+        let graph = load_issue_graph(db, settings).await?;
         Ok(Self {
             graph,
             estimates: estimates(db).await?,
@@ -183,6 +103,7 @@ impl Dataset {
                 .await?
                 .into_iter()
                 .collect(),
+            linear_accounts: repo::accounts::linear(db).await?.len(),
         })
     }
 }
@@ -214,11 +135,13 @@ pub async fn worked(db: &DatabaseConnection) -> Result<HashMap<String, f64>> {
 /// it from the injected [`Clock`](autosched_core::clock::Clock).
 pub async fn load_sched_tree(
     db: &DatabaseConnection,
-    config: &Config,
+    settings: &Settings,
     params: &StrategyParams,
     now: DateTime<Utc>,
 ) -> Result<SchedNode> {
-    BucketData::load(db, config, now).await?.sched_tree(params)
+    BucketData::load(db, settings, now)
+        .await?
+        .sched_tree(params)
 }
 
 // ----- the Scheduling tab -------------------------------------------------
@@ -287,11 +210,11 @@ pub enum Unschedulable {
 /// from the injected [`Clock`](autosched_core::clock::Clock).
 pub async fn scheduling(
     db: &DatabaseConnection,
-    config: &Config,
+    settings: &Settings,
     params: &StrategyParams,
     now: DateTime<Utc>,
 ) -> Result<Scheduling> {
-    let data = BucketData::load(db, config, now).await?;
+    let data = BucketData::load(db, settings, now).await?;
     let focus = ScheduleFocusHours::new(now, &data.schedule);
     let suggestions = schedule(&data.sched_tree(params)?, params, &focus);
 
@@ -659,7 +582,7 @@ impl BucketData {
     /// empty tab: the deadline urgency of the inspector needs it.
     pub async fn load(
         db: &DatabaseConnection,
-        config: &Config,
+        settings: &Settings,
         now: DateTime<Utc>,
     ) -> Result<Self> {
         let intervals = repo::worklog::intervals(db).await?;
@@ -667,12 +590,12 @@ impl BucketData {
         Ok(Self {
             buckets: repo::buckets::list(db).await?,
             placements: repo::placements::list(db).await?,
-            graph: load_issue_graph(db, config).await?,
+            graph: load_issue_graph(db, settings).await?,
             estimates: estimates(db).await?,
             worked: worked_hours(&intervals, Attribution::Full),
             worked_recent: worked_hours_between(&intervals, from, now),
             intervals,
-            schedule: work_schedule(config)?,
+            schedule: settings.work_schedule()?,
             now,
         })
     }
@@ -844,7 +767,6 @@ mod tests {
     use super::*;
     use crate::demo;
     use chrono::Duration;
-    use serde_json::json;
 
     /// A database seeded with the demo dataset.
     async fn demo_db() -> DatabaseConnection {
@@ -853,12 +775,10 @@ mod tests {
         db
     }
 
-    /// The demo configuration with an *empty* user, like a fresh
-    /// `config.toml`: the user then comes from the viewer setting.
-    fn fresh_config() -> Config {
-        let mut config = demo::config();
-        config.user.linear_user_id = String::new();
-        config
+    /// The demo settings: what a first start with the spec defaults looks
+    /// like, plus this machine's name.
+    fn fresh_settings() -> Settings {
+        demo::settings()
     }
 
     /// The identifier of a tree node (buckets by name, sequences by root id).
@@ -926,91 +846,74 @@ mod tests {
 
     /// Everything the Work buckets tab and the scheduling tree read.
     async fn bucket_data(db: &DatabaseConnection) -> BucketData {
-        BucketData::load(db, &fresh_config(), demo::now())
+        BucketData::load(db, &fresh_settings(), demo::now())
             .await
             .expect("the rows")
     }
 
     async fn demo_tree(params: &StrategyParams) -> (DatabaseConnection, IssueGraph, SchedNode) {
         let db = demo_db().await;
-        let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
-        let tree = load_sched_tree(&db, &fresh_config(), params, demo::now())
+        let graph = load_issue_graph(&db, &fresh_settings())
+            .await
+            .expect("graph");
+        let tree = load_sched_tree(&db, &fresh_settings(), params, demo::now())
             .await
             .expect("tree");
         (db, graph, tree)
     }
 
     #[tokio::test]
-    async fn the_user_falls_back_to_the_viewer_setting() {
+    async fn the_graph_config_carries_the_viewers_of_the_accounts() {
         let db = demo_db().await;
-        assert_eq!(user(&db, &fresh_config()).await.expect("user"), demo::USER);
+        let settings = fresh_settings();
 
-        let mut config = fresh_config();
-        config.user.linear_user_id = "user-configured".to_owned();
-        assert_eq!(user(&db, &config).await.expect("user"), "user-configured");
+        assert!(has_linear_account(&db).await.expect("accounts"));
+        let config = graph_config(&db, &settings).await.expect("config");
+        assert_eq!(config.me, vec![demo::USER.to_owned()]);
+        assert_eq!(
+            config.hard_deadline_label,
+            settings.scheduling.hard_deadline_label
+        );
     }
 
     #[tokio::test]
-    async fn a_database_without_a_user_is_an_error() {
+    async fn a_database_without_an_account_has_no_viewer_and_says_so() {
         let db = autosched_db::testing::memory_db().await;
-        let error = user(&db, &fresh_config()).await.expect_err("no user");
-        assert!(
-            error.to_string().contains("linear_user_id"),
-            "error was {error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn the_graph_config_uses_the_resolved_user() {
-        let db = demo_db().await;
-        let config = fresh_config();
+        assert!(!has_linear_account(&db).await.expect("accounts"));
         assert_eq!(
-            graph_config(&db, &config).await.expect("config").me,
-            demo::USER
-        );
-        assert_eq!(
-            graph_config(&db, &config)
+            graph_config(&db, &fresh_settings())
                 .await
                 .expect("config")
-                .hard_deadline_label,
-            config.linear.hard_deadline_label
+                .me,
+            Vec::<String>::new(),
+            "no account is a state, not an error"
         );
     }
 
     #[test]
-    fn the_default_working_week_parses() {
+    fn the_default_working_week_comes_from_the_settings() {
+        let mut settings = Settings::default();
+        settings.work_reports.machine_name = "zbook".to_owned();
         assert_eq!(
-            work_schedule(&Config::default()).expect("the defaults are valid"),
+            settings.work_schedule().expect("the defaults are valid"),
             WorkSchedule::default()
         );
     }
 
-    #[test]
-    fn an_invalid_working_week_is_an_error() {
-        let mut config = Config::default();
-        config.work_hours.days = vec!["monday".to_owned()];
-        let error = work_schedule(&config).expect_err("not a weekday");
-        assert!(error.to_string().contains("monday"), "error was {error}");
+    #[tokio::test]
+    async fn a_working_week_that_cannot_be_built_is_an_error() {
+        let db = demo_db().await;
+        let mut settings = fresh_settings();
+        settings.work_hours.end = "08:00".to_owned();
 
-        let mut config = Config::default();
-        config.work_hours.start = "9h".to_owned();
-        assert!(work_schedule(&config).is_err());
-
-        let mut config = Config::default();
-        config.work_hours.days = Vec::new();
-        assert!(work_schedule(&config).is_err());
-
-        let mut config = Config::default();
-        config.work_hours.end = "08:00".to_owned();
-        assert!(work_schedule(&config).is_err());
-
-        let mut config = Config::default();
-        config.work_hours.meeting_fraction = 1.5;
-        assert!(work_schedule(&config).is_err());
-
-        let mut config = Config::default();
-        config.user.timezone = "Mars/Olympus".to_owned();
-        assert!(work_schedule(&config).is_err());
+        let error = BucketData::load(&db, &settings, demo::now())
+            .await
+            .err()
+            .expect("the working day ends before it starts");
+        assert!(
+            error.to_string().contains("work_hours.end"),
+            "error was {error}"
+        );
     }
 
     #[tokio::test]
@@ -1185,7 +1088,7 @@ mod tests {
         repo::placements::append(&db, "some-issue-that-is-not-cached", None, demo::now())
             .await
             .expect("place");
-        let with_stray = load_sched_tree(&db, &fresh_config(), &params, demo::now())
+        let with_stray = load_sched_tree(&db, &fresh_settings(), &params, demo::now())
             .await
             .expect("tree");
 
@@ -1199,12 +1102,14 @@ mod tests {
     #[tokio::test]
     async fn the_dataset_maps_discards_and_placements() {
         let db = demo_db().await;
-        let dataset = Dataset::load(&db, &fresh_config()).await.expect("dataset");
+        let dataset = Dataset::load(&db, &fresh_settings())
+            .await
+            .expect("dataset");
         assert_eq!(dataset.placed.len(), 8);
         assert_eq!(dataset.discarded.len(), 2);
         assert_eq!(dataset.estimates.len(), 28);
         assert!(dataset.worked["GAZ-100"] > 0.0);
-        assert_eq!(dataset.graph.config().me, demo::USER);
+        assert_eq!(dataset.graph.config().me, vec![demo::USER.to_owned()]);
 
         let triage = sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded);
         assert_eq!(triage.len(), 8);
@@ -1264,7 +1169,7 @@ mod tests {
             Unschedulable::NothingPlaced
         );
         let params = StrategyParams::default();
-        let scheduling = scheduling(&db, &fresh_config(), &params, demo::now())
+        let scheduling = scheduling(&db, &fresh_settings(), &params, demo::now())
             .await
             .expect("the tab");
         assert!(scheduling.suggestions.is_empty());
@@ -1326,7 +1231,7 @@ mod tests {
     async fn the_tree_and_the_tab_agree_about_what_is_placed() {
         let params = StrategyParams::default();
         let (db, _, _) = demo_tree(&params).await;
-        let scheduling = scheduling(&db, &fresh_config(), &params, demo::now())
+        let scheduling = scheduling(&db, &fresh_settings(), &params, demo::now())
             .await
             .expect("the tab");
 
@@ -1352,23 +1257,6 @@ mod tests {
                 .iter()
                 .all(|deadline| deadline.available_focus_hours == 0.0),
             "the overdue soft deadline has no focus hours left"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_viewer_setting_that_is_not_a_viewer_is_an_error() {
-        let db = autosched_db::testing::memory_db().await;
-        autosched_db::repo::settings::set(
-            &db,
-            autosched_linear::VIEWER_KEY,
-            &json!({ "id": 7, "name": "me" }),
-        )
-        .await
-        .expect("set");
-        let error = user(&db, &fresh_config()).await.expect_err("not a viewer");
-        assert!(
-            error.to_string().contains(autosched_linear::VIEWER_KEY),
-            "error was {error:#}"
         );
     }
 
@@ -1399,7 +1287,9 @@ mod tests {
     /// priority of each sequence (spec 04 §Placement order).
     async fn demo_graph() -> IssueGraph {
         let db = demo_db().await;
-        load_issue_graph(&db, &fresh_config()).await.expect("graph")
+        load_issue_graph(&db, &fresh_settings())
+            .await
+            .expect("graph")
     }
 
     /// The position the sequence of `identifier` is placed at among the

@@ -519,6 +519,9 @@ impl ScheduleView {
                         | DataChanged::Buckets
                         | DataChanged::Work
                         | DataChanged::Estimates
+                        // A saved settings section changes the working week
+                        // (spec 12 §2: applied live).
+                        | DataChanged::Settings
                 ) {
                     continue;
                 }
@@ -1043,7 +1046,7 @@ async fn load(
     params: Option<StrategyParams>,
 ) -> Result<(StrategyParams, Scheduling)> {
     let db = services.database().clone();
-    let config = services.config().clone();
+    let settings = services.settings();
     let now = services.now();
 
     services
@@ -1052,7 +1055,7 @@ async fn load(
                 Some(params) => params,
                 None => persisted_params(&db).await?,
             };
-            let scheduling = data::scheduling(&db, &config, &params, now).await?;
+            let scheduling = data::scheduling(&db, &settings, &params, now).await?;
             Ok((params, scheduling))
         })
         .await

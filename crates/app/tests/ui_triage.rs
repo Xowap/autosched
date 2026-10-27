@@ -45,10 +45,10 @@ fn restore(identifier: &str) -> ElementId {
 
 /// The identifiers of the demo triage set, in the order of `docs/spec/03`.
 fn triage_identifiers(services: &Services) -> Vec<String> {
-    let config = services.config().clone();
+    let settings = services.settings();
     let database = services.database().clone();
     let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &config).await?;
+        let dataset = Dataset::load(&database, &settings).await?;
         let sequences = sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded);
         Ok::<Vec<String>, anyhow::Error>(
             sequences
@@ -472,11 +472,11 @@ fn placement_position(services: &Services, identifier: &str) -> Option<f64> {
 
 /// The root issue id of `identifier`.
 fn identifiers_root(services: &Services, identifier: &str) -> String {
-    let config = services.config().clone();
+    let settings = services.settings();
     let database = services.database().clone();
     let identifier = identifier.to_owned();
     let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &config).await?;
+        let dataset = Dataset::load(&database, &settings).await?;
         Ok::<String, anyhow::Error>(
             dataset
                 .graph

@@ -2,16 +2,18 @@
 //!
 //! `Services` is the single seam between the GPUI thread and everything that
 //! must not run on it: the tokio runtime handle, the open database, the clock,
-//! and the change-notification channel. The composition root (`main.rs`) and
-//! the two test composition roots (`shots`, `testing`) build it and inject it —
-//! into `AppView::new` and from there into every child view — so views carry
-//! no global state and no `Global` registry.
+//! the settings, the secret store, the clients the Settings window tests, and
+//! the change-notification channel. The composition root (`main.rs`) and the
+//! three test composition roots (`shots`, `testing`, the unit tests) build it
+//! and inject it — into `AppView::new` and from there into every child view —
+//! so views carry no global state and no `Global` registry.
 //!
 //! The change channel is an *Observer*: background jobs announce a
 //! [`DataChanged`] and every subscribed view reloads.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use futures::channel::oneshot;
@@ -20,7 +22,10 @@ use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 
 use autosched_core::clock::Clock;
-use autosched_db::Config;
+use autosched_db::Settings;
+use autosched_db::secrets::Secrets;
+
+use crate::connections::Connections;
 
 /// What changed in the database, so views know whether to reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,10 +42,62 @@ pub enum DataChanged {
     Replication,
     /// The last Linear sync attempt and its result.
     Sync,
+    /// Linear or Everhour accounts were added, edited or removed.
+    Accounts,
+    /// A settings section was saved (spec 12 §2: applied live).
+    Settings,
 }
 
 /// How many change notifications a slow view may fall behind by.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+
+/// The settings the whole application runs on, shared and replaceable.
+///
+/// The Settings window saves a section, the store holds the new value and
+/// every view reads the current one on its next load: "applied live (jobs
+/// restart with the new values; no restart of the app)",
+/// `docs/spec/12-application.md` §2.
+pub struct SettingsStore {
+    current: RwLock<Arc<Settings>>,
+}
+
+impl SettingsStore {
+    /// A store holding `settings`.
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(settings)),
+        }
+    }
+
+    /// The settings as they are now.
+    ///
+    /// The caller gets a snapshot: a save that lands while it works cannot
+    /// change the value under it half way through a load.
+    pub fn current(&self) -> Arc<Settings> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .expect("the settings lock is not poisoned"),
+        )
+    }
+
+    /// Replace the settings with `settings`.
+    pub fn replace(&self, settings: Settings) {
+        *self
+            .current
+            .write()
+            .expect("the settings lock is not poisoned") = Arc::new(settings);
+    }
+}
+
+impl std::fmt::Debug for SettingsStore {
+    /// The settings are not secrets, but they are long; the store names
+    /// nothing of them.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SettingsStore")
+    }
+}
 
 /// Everything a view needs from the application, injected by its parent.
 #[derive(Clone)]
@@ -48,27 +105,49 @@ pub struct Services {
     runtime: Handle,
     database: DatabaseConnection,
     clock: Arc<dyn Clock>,
-    config: Arc<Config>,
+    settings: Arc<SettingsStore>,
+    secrets: Arc<dyn Secrets>,
+    connections: Arc<dyn Connections>,
+    /// The file the database was opened from; `None` for an in-memory
+    /// database (the tests). About reports it (spec 12 §2).
+    database_path: Option<std::path::PathBuf>,
     events: broadcast::Sender<DataChanged>,
 }
 
 impl Services {
-    /// Build the services from an already running tokio runtime, an open
-    /// database, the process clock and the loaded configuration.
+    /// Build the services from an already running tokio runtime and the
+    /// implementations the composition root chose.
     pub fn new(
         runtime: Handle,
         database: DatabaseConnection,
         clock: Arc<dyn Clock>,
-        config: Arc<Config>,
+        settings: Settings,
+        secrets: Arc<dyn Secrets>,
+        connections: Arc<dyn Connections>,
     ) -> Self {
         let (events, _receiver) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             runtime,
             database,
             clock,
-            config,
+            settings: Arc::new(SettingsStore::new(settings)),
+            secrets,
+            connections,
+            database_path: None,
             events,
         }
+    }
+
+    /// Record where the database was opened from (the composition root knows;
+    /// nothing else does).
+    pub fn with_database_path(mut self, path: Option<&Path>) -> Self {
+        self.database_path = path.map(Path::to_path_buf);
+        self
+    }
+
+    /// The file the database was opened from, when it is a file.
+    pub fn database_path(&self) -> Option<&Path> {
+        self.database_path.as_deref()
     }
 
     /// The open database connection.
@@ -76,10 +155,24 @@ impl Services {
         &self.database
     }
 
-    /// The configuration the process loaded (`docs/spec/00-overview.md`
-    /// §Configuration).
-    pub fn config(&self) -> &Config {
-        &self.config
+    /// The settings as they are now (`docs/spec/12-application.md` §2).
+    pub fn settings(&self) -> Arc<Settings> {
+        self.settings.current()
+    }
+
+    /// The store the Settings window saves into.
+    pub fn settings_store(&self) -> &Arc<SettingsStore> {
+        &self.settings
+    }
+
+    /// The secret store: the OS keyring, or a test store in tests.
+    pub fn secrets(&self) -> &Arc<dyn Secrets> {
+        &self.secrets
+    }
+
+    /// The clients the Settings window's Test buttons run.
+    pub fn connections(&self) -> &Arc<dyn Connections> {
+        &self.connections
     }
 
     /// The clock the whole application reads "now" from.
@@ -125,8 +218,10 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connections::FakeConnections;
     use crate::runtime;
     use autosched_core::clock::FixedClock;
+    use autosched_db::secrets::MemorySecrets;
     use chrono::TimeZone as _;
 
     fn fixed_services() -> Services {
@@ -137,7 +232,14 @@ mod tests {
         ));
         let runtime = runtime::start().expect("a tokio runtime");
         let database = runtime.block_on(autosched_db::testing::memory_db());
-        Services::new(runtime, database, clock, Arc::new(Config::default()))
+        Services::new(
+            runtime,
+            database,
+            clock,
+            Settings::default(),
+            Arc::new(MemorySecrets::new()),
+            Arc::new(FakeConnections::default()),
+        )
     }
 
     #[test]
@@ -181,6 +283,27 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 10, 27, 9, 0, 0)
                 .single()
                 .expect("a valid instant")
+        );
+    }
+
+    #[test]
+    fn the_settings_store_hands_out_snapshots() {
+        let services = fixed_services();
+        let before = services.settings();
+        assert_eq!(before.general.timezone, "Europe/Madrid");
+
+        let mut changed = Settings::default();
+        changed.general.timezone = "Europe/Paris".to_owned();
+        services.settings_store().replace(changed);
+
+        assert_eq!(
+            services.settings().general.timezone,
+            "Europe/Paris",
+            "the new value is what the app runs on"
+        );
+        assert_eq!(
+            before.general.timezone, "Europe/Madrid",
+            "a snapshot already handed out does not change under its holder"
         );
     }
 }

@@ -44,6 +44,10 @@ const DISCARDED_ID: &str = "triage-discarded";
 /// Element id of the empty state (spec 08: "Nothing to triage").
 pub const EMPTY_ID: &str = "triage-empty";
 
+/// Element id of the "Connect Linear" button of the empty state
+/// (`docs/spec/12-application.md` §2).
+pub const CONNECT_LINEAR_ID: &str = "connect-linear";
+
 /// Element id of the triage row of `identifier` (spec 08:
 /// `("triage-row", identifier)`).
 pub fn row_id(identifier: &str) -> ElementId {
@@ -103,7 +107,7 @@ impl TriageView {
                 .flex_1()
                 .min_h_0()
                 .p_3()
-                .child(self.render_empty(cx))
+                .child(self.render_empty(data, cx))
                 .into_any_element()
         } else {
             // The rows are the scrolled element's own children, so the scroll
@@ -373,10 +377,48 @@ impl TriageView {
             .into_any_element()
     }
 
-    /// The empty state of the list (spec 08).
-    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The empty state of the list (spec 08, spec 12 §2).
+    ///
+    /// Two truthful states: with no Linear account connected the tab says how
+    /// to connect one — that is the first-start state — and with accounts it
+    /// reports that every ticket of mine is placed.
+    fn render_empty(&self, data: &TriageData, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         use gpui_kit::component::empty::{
             Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+        };
+
+        let body = match data.has_linear_account {
+            true => Empty::new().header(
+                EmptyHeader::new()
+                    .media(
+                        EmptyMedia::new()
+                            .with_variant(EmptyMediaVariant::Icon)
+                            .child(Icon::new(IconName::Inbox)),
+                    )
+                    .title(
+                        EmptyTitle::new()
+                            .child("Nothing to triage — every ticket of yours is in a bucket."),
+                    )
+                    .description(EmptyDescription::new().child(
+                        "New tickets land here after a Linear sync. Assign each one to \
+                         a bucket so it can be scheduled.",
+                    )),
+            ),
+            false => Empty::new().header(
+                EmptyHeader::new()
+                    .media(
+                        EmptyMedia::new()
+                            .with_variant(EmptyMediaVariant::Icon)
+                            .child(Icon::new(IconName::Plus)),
+                    )
+                    .title(
+                        EmptyTitle::new().child("Connect Linear in Settings to load your tickets."),
+                    )
+                    .description(EmptyDescription::new().child(
+                        "Autosched reads your Linear tickets, your past working time and your \
+                         deadlines. Add an account and its API key in Settings › Linear.",
+                    )),
+            ),
         };
 
         v_flex()
@@ -386,25 +428,16 @@ impl TriageView {
             // pane and center itself.
             .flex_1()
             .child(
-                Empty::new()
-                    .header(
-                        EmptyHeader::new()
-                            .media(
-                                EmptyMedia::new()
-                                    .with_variant(EmptyMediaVariant::Icon)
-                                    .child(Icon::new(IconName::Inbox)),
-                            )
-                            .title(
-                                EmptyTitle::new().child(
-                                    "Nothing to triage — every ticket of yours is in a bucket.",
-                                ),
-                            )
-                            .description(EmptyDescription::new().child(
-                                "New tickets land here after a Linear sync. Assign each one to \
-                                 a bucket so it can be scheduled.",
-                            )),
-                    )
-                    .text_color(cx.theme().foreground),
+                body.text_color(cx.theme().foreground)
+                    .when(!data.has_linear_account, |this| {
+                        this.child(
+                            Button::new(CONNECT_LINEAR_ID)
+                                .label("Open Settings › Linear")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(super::TriageEvent::ConnectLinear);
+                                })),
+                        )
+                    }),
             )
     }
 }

@@ -18,7 +18,7 @@ mod list;
 mod model;
 mod picker;
 
-pub use list::{ASSIGN_BUCKET_ID, DISCARD_ID, EMPTY_ID, restore_id, row_id};
+pub use list::{ASSIGN_BUCKET_ID, CONNECT_LINEAR_ID, DISCARD_ID, EMPTY_ID, restore_id, row_id};
 
 use std::future::Future;
 use std::time::Duration;
@@ -34,7 +34,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, ElementId, Entity, FocusHandle,
+    AnyWindowHandle, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     base::TestSupportExt as _, div,
@@ -85,6 +85,16 @@ pub fn bind_keys(cx: &mut App) {
 /// Marker type of the pending-discard notification, so the view can withdraw
 /// the offer when the write that produced it failed (`Notification::id1`).
 struct DiscardUndo;
+
+/// What the tab asks the shell for (`docs/spec/12-application.md` §2): the
+/// empty state's button opens the Settings window on the Linear section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriageEvent {
+    /// Open Settings › Linear.
+    ConnectLinear,
+}
+
+impl EventEmitter<TriageEvent> for TriageView {}
 
 /// What the tab knows about its rows.
 enum Load {
@@ -188,9 +198,9 @@ impl TriageView {
     /// Load the rows again, keeping what is on screen until they arrive.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let services = self.services.clone();
-        let config = services.config().clone();
+        let settings = services.settings();
         let database = services.database().clone();
-        let receiver = services.spawn(async move { Snapshot::load(&database, &config).await });
+        let receiver = services.spawn(async move { Snapshot::load(&database, &settings).await });
         let window = self.window;
         let fresh = self.data().is_none();
 
@@ -237,7 +247,13 @@ impl TriageView {
         let mut events = self.services.subscribe();
         cx.spawn(async move |this, cx| {
             while let Ok(kind) = events.recv().await {
-                if !matches!(kind, DataChanged::Issues | DataChanged::Buckets) {
+                // A saved settings section changes the working week, the
+                // review states and the deadline label, so the tab reloads
+                // (spec 12 §2: applied live).
+                if !matches!(
+                    kind,
+                    DataChanged::Issues | DataChanged::Buckets | DataChanged::Settings
+                ) {
                     continue;
                 }
                 if this.update(cx, |view, cx| view.reload(cx)).is_err() {

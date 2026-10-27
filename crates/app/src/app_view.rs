@@ -14,23 +14,26 @@
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, TitleBar,
+    ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _,
+    button::{Button, ButtonVariants as _},
     sidebar::{Sidebar, SidebarCollapsible},
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
 };
 
 use autosched_db::repo;
 
 use crate::data::RowId;
 use crate::services::Services;
+use crate::settings::{LAST_SECTION_KEY, SettingsSection, SettingsWindow, section_from_key};
 use crate::shell::{
-    KEY_CONTEXT, LAST_PAGE_KEY, NavItem, Page, ShowBuckets, ShowSchedule, ShowTriage,
+    KEY_CONTEXT, LAST_PAGE_KEY, NavItem, OpenSettings, Page, ShowBuckets, ShowSchedule, ShowTriage,
 };
 use crate::views::schedule::ScheduleEvent;
+use crate::views::triage::TriageEvent;
 use crate::views::{BucketsView, ScheduleView, TriageView};
 
 /// Element id of the shell root.
@@ -39,6 +42,10 @@ pub const APP_VIEW_ID: &str = "app-view";
 /// Element id of the sidebar that navigates between the pages.
 const SIDEBAR_ID: &str = "sidebar";
 
+/// Element id of the title-bar button that opens the Settings window
+/// (`docs/spec/12-application.md` §1).
+pub const OPEN_SETTINGS_ID: &str = "open-settings";
+
 /// Bind the pages' shortcuts. Call once during startup, after `gpui_kit::init`.
 pub fn bind_keys(cx: &mut App) {
     Page::bind_keys(cx);
@@ -46,6 +53,23 @@ pub fn bind_keys(cx: &mut App) {
     // A page binds the shortcuts of the commands it owns; the shell only calls
     // them, so one place still owns the key map.
     crate::views::triage::bind_keys(cx);
+
+    // "Settings…" opens a window, so it takes the desktop shortcut for it
+    // (⌘, / Ctrl+,). The alias resolves against the host platform, which is why
+    // this goes through `KeyBinding::load` like the pages' shortcuts do.
+    let context = Some(std::rc::Rc::new(
+        gpui_kit::KeyBindingContextPredicate::parse(KEY_CONTEXT)
+            .expect("the shell's key context is a valid predicate"),
+    ));
+    cx.bind_keys([KeyBinding::load(
+        "secondary-,",
+        Box::new(OpenSettings),
+        context,
+        false,
+        None,
+        cx,
+    )
+    .expect("secondary-, is a valid keystroke")]);
 }
 
 /// The application root view rendered inside the window's `Root`.
@@ -63,9 +87,14 @@ pub struct AppView {
     triage_view: Entity<TriageView>,
     buckets_view: Entity<BucketsView>,
     schedule_view: Entity<ScheduleView>,
+    /// The Settings window, once it is open. The shell owns it so the title
+    /// bar, the shortcut and a page's "Connect Linear" button all reach the one
+    /// window (`docs/spec/12-application.md` §2: a separate window).
+    settings_window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
     /// Keeps the shell's subscriptions alive for as long as it lives: the
-    /// Triage count is drawn in the sidebar (spec 12 §1), and the Scheduling
-    /// page asks the shell to reveal a sequence in the bucket tree.
+    /// Triage count is drawn in the sidebar (spec 12 §1), the Scheduling page
+    /// asks the shell to reveal a sequence in the bucket tree, and the Triage
+    /// page asks for the Settings window.
     _subscriptions: Vec<Subscription>,
 }
 
@@ -94,6 +123,17 @@ impl AppView {
                     }
                 },
             ),
+            // The Triage empty state's "Open Settings › Linear" button: only
+            // the shell can open a window.
+            cx.subscribe_in(
+                &triage_view,
+                window,
+                |this, _, event: &TriageEvent, window, cx| match event {
+                    TriageEvent::ConnectLinear => {
+                        this.open_settings(SettingsSection::Linear, window, cx);
+                    }
+                },
+            ),
         ];
 
         let focus_handle = cx.focus_handle();
@@ -107,10 +147,87 @@ impl AppView {
             triage_view,
             buckets_view,
             schedule_view,
+            settings_window: None,
             _subscriptions: subscriptions,
         };
         view.restore_page(cx);
+        view.open_first_start_settings(window, cx);
         view
+    }
+
+    /// Open the Settings window on `section`, or bring its window forward when
+    /// it is already open and show `section` there.
+    pub fn open_settings(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((handle, view)) = self.settings_window.clone() {
+            let shown = view.update(cx, |view, cx| {
+                view.select_section(section, cx);
+                true
+            });
+            if shown.is_ok() {
+                let _ = handle.update(cx, |_, window: &mut Window, _| window.activate_window());
+                return;
+            }
+            // The window was closed: open a new one.
+            self.settings_window = None;
+        }
+
+        let services = self.services.clone();
+        let opened = gpui_kit::open_window(crate::settings::options(), cx, |window, cx| {
+            window.set_window_title(crate::settings::window::TITLE);
+            cx.new(|cx| SettingsWindow::new(services, section, window, cx))
+        });
+        match opened {
+            Ok((handle, view)) => {
+                self.settings_window = Some((handle, view.downgrade()));
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot open the Settings window");
+                window.push_notification(
+                    "Could not open the Settings window; see the log for the reason.",
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// First start with an empty database shows the Settings window on Linear
+    /// (`docs/spec/12-application.md` §2).
+    ///
+    /// "Empty" is a fact about the database, not a guess: no Linear account is
+    /// connected and no issue is cached.
+    fn open_first_start_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let db = self.services.database().clone();
+        let receiver = self.services.spawn(async move {
+            let accounts = repo::accounts::linear(&db).await?;
+            let issues = repo::issues::list(&db).await?;
+            Ok::<_, anyhow::Error>(accounts.is_empty() && issues.is_empty())
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let first_start = match receiver.await {
+                Ok(Ok(first_start)) => first_start,
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "cannot tell whether this is a first start");
+                    false
+                }
+                Err(_) => {
+                    tracing::error!("the task that reads the accounts stopped");
+                    false
+                }
+            };
+            if !first_start {
+                return;
+            }
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.open_settings(SettingsSection::Linear, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Show the Work buckets page and select `sequence_root_id` in its tree
@@ -221,21 +338,60 @@ impl AppView {
 
     /// The window's title bar (spec 12 §1).
     ///
-    /// Title bar actions belong to the jobs that back them, so they arrive with
-    /// those tasks: *Sync now* with the JobRunner (T15), *Export to Everhour…*
-    /// with the export (T18) and the settings button with the Settings window
-    /// (T19). The bar lays its children out with `justify_between`, so the
-    /// first of them is one more child on the right.
-    fn render_title_bar(&self) -> impl IntoElement + use<> {
-        TitleBar::new().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_sm()
-                .font_medium()
-                .child(SharedString::from(crate::window::TITLE)),
-        )
+    /// The remaining actions belong to the jobs that back them, so they arrive
+    /// with those tasks: *Sync now* with the JobRunner (T15), *Export to
+    /// Everhour…* with the export (T18). The bar lays its children out with
+    /// `justify_between`, so each one is another child on the right.
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        TitleBar::new()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .font_medium()
+                    .child(SharedString::from(crate::window::TITLE)),
+            )
+            .child(
+                Button::new(OPEN_SETTINGS_ID)
+                    .ghost()
+                    .small()
+                    .label("Settings…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings_from_setting(window, cx);
+                    })),
+            )
+    }
+
+    /// Open the Settings window on the section it was last left on
+    /// (`setting["ui.settings_section"]`), Linear when there is none.
+    fn open_settings_from_setting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let db = self.services.database().clone();
+        let receiver = self
+            .services
+            .spawn(async move { repo::settings::get::<String>(&db, LAST_SECTION_KEY).await });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let section = match receiver.await {
+                Ok(Ok(Some(key))) => section_from_key(&key).unwrap_or(SettingsSection::Linear),
+                // A key that names no section is a corrupted setting, not a
+                // section to guess at: Linear is where the first start begins.
+                Ok(Ok(None)) => SettingsSection::Linear,
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "cannot read {LAST_SECTION_KEY}");
+                    SettingsSection::Linear
+                }
+                Err(_) => {
+                    tracing::error!("the task that reads {LAST_SECTION_KEY} stopped");
+                    SettingsSection::Linear
+                }
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.open_settings(section, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// The sidebar: the navigation block of spec 12 §1.
@@ -277,7 +433,7 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title_bar = self.render_title_bar();
+        let title_bar = self.render_title_bar(cx);
         let sidebar = self.render_sidebar(cx);
         let content = self.render_content();
 
