@@ -17,6 +17,8 @@
 //!   sidebar destinations, the page header and the title bar.
 //! - [`jobs`]: the background jobs of `docs/spec/12-application.md` §5 — the
 //!   runner, its clients, its status and the log layer.
+//! - [`machines`]: the machines the work-report actions run on
+//!   (`docs/spec/05-work-reports.md` §3, §4).
 //! - [`settings`]: the Settings window of `docs/spec/12-application.md` §2.
 //! - [`secrets`]: the OS keyring behind the `Secrets` seam.
 //! - [`text`]: the short text the pages and the job summaries share (a day
@@ -32,6 +34,7 @@ pub mod data;
 pub mod demo;
 pub mod export;
 pub mod jobs;
+pub mod machines;
 pub mod runtime;
 pub mod secrets;
 pub mod services;

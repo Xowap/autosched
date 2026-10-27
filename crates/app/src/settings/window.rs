@@ -21,7 +21,8 @@ use anyhow::Result;
 use autosched_db::repo;
 use autosched_db::row::{EverhourAccountRow, LinearAccountRow};
 use autosched_db::settings::{Settings, secret};
-use autosched_estimate::EvalReport;
+use autosched_estimate::{CallPlan, EvalReport};
+use chrono::{DateTime, Utc};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -161,6 +162,42 @@ pub fn remove_remote_id(index: usize) -> ElementId {
 pub fn test_remote_id(index: usize) -> ElementId {
     (ElementId::from("settings-test-remote"), index.to_string()).into()
 }
+
+/// Element id of the **Install plugin** button of this machine
+/// (`docs/spec/05-work-reports.md` §3).
+pub const INSTALL_PLUGIN_ID: &str = "settings-install-plugin";
+
+/// Element id of the **Install plugin** button of remote machine `index`.
+pub fn install_plugin_id(index: usize) -> ElementId {
+    (
+        ElementId::from("settings-install-plugin"),
+        index.to_string(),
+    )
+        .into()
+}
+
+/// Element id of the **Import history** button of the Work reports section
+/// (spec 05 §4).
+pub const IMPORT_HISTORY_ID: &str = "settings-import-history";
+
+/// Element id of the state line of this machine's plugin (spec 05 §3).
+pub const PLUGIN_STATE_ID: &str = "settings-plugin-state";
+
+/// Element id of the state line of remote machine `index`'s plugin.
+pub fn plugin_state_id(index: usize) -> ElementId {
+    (ElementId::from("settings-plugin-state"), index.to_string()).into()
+}
+
+/// Element id of the **Train on history** button of the Estimation section
+/// (spec 06 §7).
+pub const TRAIN_ON_HISTORY_ID: &str = "settings-train-on-history";
+
+/// Element id of the line showing the paid calls **Train on history** would
+/// make (spec 06 §0).
+pub const CALL_PLAN_ID: &str = "settings-call-plan";
+
+/// Element id of the line reporting the last history import (spec 05 §4).
+pub const LAST_IMPORT_ID: &str = "settings-last-import";
 
 /// Element id of the "Open data folder" button of About.
 pub const OPEN_DATA_FOLDER_ID: &str = "settings-open-data-folder";
@@ -401,6 +438,59 @@ pub struct ModelSummary {
     pub report: Option<EvalReport>,
 }
 
+/// What the Work reports section knows about the plugin of one machine
+/// (`docs/spec/05-work-reports.md` §3, spec 12 §2: "plugin status (installed?
+/// version)").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginState {
+    /// The machine was asked; the answer is not in yet.
+    Checking,
+    /// What that machine reports: the installed version, or nothing installed.
+    Installed(Option<String>),
+    /// The machine could not be asked, in the words of the failure.
+    Unreachable(String),
+}
+
+/// The plugin state of every machine of the Work reports section: this machine
+/// first, then the remotes in their order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plugins {
+    states: Vec<PluginState>,
+}
+
+impl Plugins {
+    /// The index of this machine.
+    pub const LOCAL: usize = 0;
+
+    /// The index of `index` in `work_reports.remote`.
+    pub fn remote(index: usize) -> usize {
+        index + 1
+    }
+
+    /// Start over for `remotes` remote machines: nothing is known yet.
+    pub fn restart(&mut self, remotes: usize) {
+        self.states = vec![PluginState::Checking; remotes + 1];
+    }
+
+    /// What is known about one machine ([`Plugins::LOCAL`],
+    /// [`Plugins::remote`]).
+    pub fn get(&self, machine: usize) -> Option<&PluginState> {
+        self.states.get(machine)
+    }
+
+    /// Record what a machine answered.
+    pub fn set(&mut self, machine: usize, state: PluginState) {
+        if let Some(slot) = self.states.get_mut(machine) {
+            *slot = state;
+        }
+    }
+
+    /// Every state, this machine first.
+    pub fn states(&self) -> &[PluginState] {
+        &self.states
+    }
+}
+
 /// What the About section reports: facts about the open database.
 #[derive(Clone, Debug, PartialEq)]
 pub struct About {
@@ -456,6 +546,15 @@ pub struct SettingsWindow {
     pub(super) about: Option<About>,
     /// What the Estimation section reports about the cache.
     pub(super) cache: Option<EstimationCache>,
+    /// What the Work reports section knows about each machine's plugin
+    /// (spec 05 §3).
+    pub(super) plugins: Plugins,
+    /// When the history was last imported, and what that run reported
+    /// (spec 05 §4).
+    pub(super) last_import: Option<(DateTime<Utc>, String)>,
+    /// The paid calls the next estimation run would make (spec 06 §0, §7), or
+    /// why the pipeline could not be planned.
+    pub(super) call_plan: Option<std::result::Result<CallPlan, String>>,
     /// The default-strategy control (spec 04 §Strategies).
     pub(super) strategy: Option<Entity<SelectState<SearchableVec<&'static str>>>>,
     pub(super) form_scroll: ScrollHandle,
@@ -499,6 +598,9 @@ impl SettingsWindow {
             load_error: None,
             about: None,
             cache: None,
+            plugins: Plugins::default(),
+            last_import: None,
+            call_plan: None,
             strategy: None,
             form_scroll: ScrollHandle::new(),
             panes,
@@ -514,7 +616,7 @@ impl SettingsWindow {
             |view: &mut Self| &mut view.panes,
         );
         state.load(window, cx);
-        state.follow_backup(window, cx);
+        state.follow_jobs(window, cx);
         state
     }
 
@@ -643,6 +745,8 @@ impl SettingsWindow {
         self.strategy = Some(strategy);
 
         self.rebuild_inputs(window, cx);
+        self.reload_machines(cx);
+        self.reload_call_plan(cx);
         cx.notify();
     }
 
@@ -967,6 +1071,14 @@ impl SettingsWindow {
                         view.stored = view.draft.clone();
                         view.services.settings_store().replace(view.draft.clone());
                         view.services.notify(DataChanged::Settings);
+                        // Saving the machines or the models changes what the
+                        // section reports: both are read again (spec 05 §3,
+                        // spec 06 §0).
+                        match section {
+                            SettingsSection::WorkReports => view.reload_machines(cx),
+                            SettingsSection::Estimation => view.reload_call_plan(cx),
+                            _ => {}
+                        }
                         for (name, _) in &secrets_to_write {
                             view.keyring_keys.insert(name.clone());
                         }

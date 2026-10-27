@@ -114,6 +114,9 @@ pub struct Process {
     home: PathBuf,
     /// The XDG data directory; the work reports live under it (spec 05 §1).
     data_dir: PathBuf,
+    /// The XDG config directory (`~/.config`): OpenCode's plugin directory is
+    /// under it (spec 05 §3).
+    config_dir: PathBuf,
     /// The clients the background jobs run against.
     clients: Arc<dyn JobClients>,
     /// Where the runner waits between two wake-ups.
@@ -125,11 +128,17 @@ pub struct Process {
 impl Process {
     /// The process of the running application: the real clients and the real
     /// timer.
-    pub fn live(database_path: Option<PathBuf>, home: PathBuf, data_dir: PathBuf) -> Self {
+    pub fn live(
+        database_path: Option<PathBuf>,
+        home: PathBuf,
+        data_dir: PathBuf,
+        config_dir: PathBuf,
+    ) -> Self {
         Self {
             database_path,
             home,
             data_dir,
+            config_dir,
             clients: Arc::new(crate::jobs::LiveJobClients),
             timer: Arc::new(crate::jobs::SystemTimer),
             reopen: Arc::new(ReopenRequest::new()),
@@ -142,6 +151,7 @@ impl Process {
         database_path: Option<PathBuf>,
         home: PathBuf,
         data_dir: PathBuf,
+        config_dir: PathBuf,
         clients: Arc<dyn JobClients>,
         timer: Arc<dyn Timer>,
     ) -> Self {
@@ -149,6 +159,7 @@ impl Process {
             database_path,
             home,
             data_dir,
+            config_dir,
             clients,
             timer,
             reopen: Arc::new(ReopenRequest::new()),
@@ -193,6 +204,11 @@ pub struct Services {
     /// (the excluded report directories of spec 05 §6 rule 0, the paths
     /// About shows).
     home: PathBuf,
+    /// The XDG data directory: the work reports live under it (spec 05 §1).
+    data_dir: PathBuf,
+    /// The XDG config directory: OpenCode keeps its plugins under it
+    /// (spec 05 §3).
+    config_dir: PathBuf,
     events: broadcast::Sender<DataChanged>,
     /// The configuration generation the background jobs watch (spec 12 §2).
     config: watch::Sender<u64>,
@@ -226,6 +242,7 @@ impl Services {
                 database_path: process.database_path.clone(),
                 home: process.home.clone(),
                 data_dir: process.data_dir.clone(),
+                config_dir: process.config_dir.clone(),
                 settings: Arc::clone(&settings_store),
                 secrets: Arc::clone(&secrets),
                 clock: Arc::clone(&clock),
@@ -249,6 +266,8 @@ impl Services {
             clients,
             database_path: process.database_path,
             home: process.home,
+            data_dir: process.data_dir,
+            config_dir: process.config_dir,
             events,
             config,
         }
@@ -264,6 +283,16 @@ impl Services {
     /// The file the database was opened from, when it is a file.
     pub fn database_path(&self) -> Option<&Path> {
         self.database_path.as_deref()
+    }
+
+    /// The XDG data directory the work reports live under (spec 05 §1).
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// The XDG config directory OpenCode's plugins live under (spec 05 §3).
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
     }
 
     /// The background jobs of spec 12 §5.
@@ -369,6 +398,7 @@ mod tests {
         let database = runtime.block_on(autosched_db::testing::memory_db());
         let process = Process::with_jobs(
             None,
+            std::env::temp_dir(),
             std::env::temp_dir(),
             std::env::temp_dir(),
             Arc::new(crate::jobs::FakeJobClients::new(

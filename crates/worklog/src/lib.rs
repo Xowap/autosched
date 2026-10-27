@@ -1,5 +1,7 @@
 //! `autosched-worklog` — work-report ingestion, interval recomputation and
-//! reporting (docs/spec/05-work-reports.md §5, §6).
+//! reporting (docs/spec/05-work-reports.md §5, §6), plus the two actions that
+//! produce those reports: installing the OpenCode plugin (§3) and rebuilding
+//! the history from OpenCode's database (§4).
 //!
 //! The JSONL contract, the interval rules and the report line live in
 //! [`autosched_core::worklog`] (pure). This crate is the glue around the
@@ -9,15 +11,18 @@
 //!   file's cursor and inserts the events (Repository pattern over
 //!   `work_event`).
 //! * [`ingest_remote`] does the same on another machine through the
-//!   [`RemoteShell`] port — [`SshShell`] in production, a fake in tests.
+//!   [`Shell`] port — [`SshShell`] in production, [`LocalShell`] for this
+//!   machine, a fake in tests.
 //! * [`recompute_intervals`] derives `work_interval` from every stored event.
 //! * [`report`] renders the `autosched worklog report` lines.
-//! * [`backfill_command`] builds the `bun run backfill.ts …` argument vector
-//!   of spec 05 §4.
+//! * [`backfill_command`] builds the `bun run backfill.ts …` argument vector of
+//!   spec 05 §4 and [`run_backfill`] runs it on a machine.
+//! * [`plugin`] carries the OpenCode plugin this build installs (spec 05 §3):
+//!   its files, the directory it goes to, and the installer.
 //!
-//! Everything the crate touches — the database, the filesystem root, the ssh
-//! client and the clock — is passed in by the caller (the composition root);
-//! nothing here reads the environment or the home directory. Publishing
+//! Everything the crate touches — the database, the filesystem root, the shells
+//! and the clock — is passed in by the caller (the composition root); nothing
+//! here reads the environment or the home directory. Publishing
 //! `DataChanged::Work` after a run (spec 05 §5) belongs to the app, which owns
 //! the event bus.
 
@@ -27,15 +32,22 @@ mod error;
 mod intervals;
 mod jsonl;
 mod local;
+mod plugin;
 mod remote;
 mod report;
+mod shell;
 
-pub use backfill::{BackfillCommand, backfill_command, backfill_script};
+pub use backfill::{
+    BackfillCommand, BackfillRun, backfill_command, backfill_command_line, backfill_script,
+    run_backfill,
+};
 pub use error::{Error, Result};
 pub use intervals::{RecomputeSummary, recompute_intervals};
 pub use local::{IngestSummary, LOCAL_SOURCE, ingest_local, work_reports_root};
-pub use remote::{
-    RemoteFailure, RemoteIngestSummary, RemoteShell, ShellFuture, SshShell, ingest_remote,
-    list_reports, listing_command, tail_command,
+pub use plugin::{
+    InstallReport, NO_PLUGIN_MARKER, PLUGIN_DIR_NAME, PluginSource, REMOTE_PLUGIN_BACKUP_ROOT,
+    REMOTE_PLUGIN_DIR, install_plugin, installed_plugin_version, plugin_backup_root, plugin_dir,
 };
+pub use remote::{RemoteIngestSummary, ingest_remote, list_reports, listing_command, tail_command};
 pub use report::report;
+pub use shell::{CommandOutput, LocalShell, RemoteFailure, Shell, ShellFuture, SshShell};

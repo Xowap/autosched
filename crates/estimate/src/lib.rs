@@ -80,5 +80,7 @@ pub use extractor::{
 pub use model::{ActiveModel, FEATURE_VERSION, active, model_version};
 pub use openrouter::{ChatMessage, OpenRouterClient};
 pub use regressor::Method;
-pub use run::{DEFAULT_MAX_CALLS, ExtractionFailure, RunOptions, RunReport, run};
+pub use run::{
+    CallPlan, DEFAULT_MAX_CALLS, ExtractionFailure, RunOptions, RunReport, plan_calls, run,
+};
 pub use show::{Neighbour, ShowReport, show};

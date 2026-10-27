@@ -1,7 +1,7 @@
 //! Remote work-report ingestion over ssh (spec 05 §5).
 //!
-//! The remote side is reached through [`RemoteShell`]: one method that runs a
-//! command on the host and returns its stdout. [`SshShell`] is the real
+//! The remote side is reached through [`crate::Shell`]: one method that runs a
+//! command on the host and returns what it printed. [`SshShell`] is the real
 //! implementation (the system `ssh` binary with `-o BatchMode=yes
 //! -o ConnectTimeout=10` and the `ssh_args` of the `[[worklog.remote]]`
 //! entry); tests use a fake.
@@ -12,9 +12,6 @@
 //! that cannot be read is such a failure too — the whole run is a remote
 //! operation, nothing remote is fatal.
 
-use std::future::Future;
-use std::pin::Pin;
-
 use autosched_core::worklog::WorkEvent;
 use autosched_db::settings::RemoteMachine;
 use chrono::{DateTime, Utc};
@@ -23,96 +20,7 @@ use sea_orm::DatabaseConnection;
 use crate::cursor::{self, FileMeta};
 use crate::error::Result;
 use crate::jsonl;
-
-/// Boxed future returned by [`RemoteShell::run`]; the trait stays object-safe
-/// so ingestion can take a `&dyn RemoteShell`.
-pub type ShellFuture<'a> =
-    Pin<Box<dyn Future<Output = std::result::Result<Vec<u8>, RemoteFailure>> + Send + 'a>>;
-
-/// A remote command that failed; spec 05 §5 asks for these to be logged and
-/// surfaced (status bar), never to be fatal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteFailure {
-    /// The command that failed.
-    pub command: String,
-    /// Exit status or error message.
-    pub message: String,
-}
-
-impl std::fmt::Display for RemoteFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.command, self.message)
-    }
-}
-
-/// A way to run one command on one remote host and read its stdout.
-///
-/// Adapter (GoF): the library depends on this port, the app injects
-/// [`SshShell`] or a fake. A failure is a [`RemoteFailure`] — the type the
-/// summary carries — so the port cannot report anything else.
-pub trait RemoteShell: Send + Sync {
-    /// Run `command` through the remote login shell and return its raw stdout.
-    fn run(&self, command: &str) -> ShellFuture<'_>;
-}
-
-/// The real [`RemoteShell`]: the system `ssh` binary.
-#[derive(Debug, Clone)]
-pub struct SshShell {
-    destination: String,
-    ssh_args: Vec<String>,
-}
-
-impl SshShell {
-    /// A shell that runs commands on `destination` (`user@host`) with the
-    /// extra `ssh_args` of the configuration entry.
-    pub fn new(destination: impl Into<String>, ssh_args: Vec<String>) -> Self {
-        Self {
-            destination: destination.into(),
-            ssh_args,
-        }
-    }
-
-    /// The shell of a `[[worklog.remote]]` entry (its `ssh` destination and
-    /// `ssh_args`).
-    pub fn for_remote(remote: &RemoteMachine) -> Self {
-        Self::new(remote.ssh.clone(), remote.ssh_args.clone())
-    }
-
-    /// The full argument vector of one `ssh` invocation.
-    pub fn args(&self, command: &str) -> Vec<String> {
-        let mut args: Vec<String> = vec!["-o".to_owned(), "BatchMode=yes".to_owned()];
-        args.extend(["-o".to_owned(), "ConnectTimeout=10".to_owned()]);
-        args.extend(self.ssh_args.iter().cloned());
-        args.push(self.destination.clone());
-        args.push(command.to_owned());
-        args
-    }
-}
-
-impl RemoteShell for SshShell {
-    fn run(&self, command: &str) -> ShellFuture<'_> {
-        let args = self.args(command);
-        let command = command.to_owned();
-        Box::pin(async move {
-            let output = tokio::process::Command::new("ssh")
-                .args(&args)
-                .output()
-                .await
-                .map_err(|source| RemoteFailure {
-                    command: command.clone(),
-                    message: format!("could not run ssh: {source}"),
-                })?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(RemoteFailure {
-                    command,
-                    message: format!("ssh exited with {}: {}", output.status, stderr.trim()),
-                });
-            }
-            Ok(output.stdout)
-        })
-    }
-}
+use crate::shell::{RemoteFailure, Shell, shell_path};
 
 /// What one remote ingestion run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -151,7 +59,7 @@ pub struct RemoteIngestSummary {
 /// cursor) return `Err`.
 pub async fn ingest_remote(
     db: &DatabaseConnection,
-    shell: &dyn RemoteShell,
+    shell: &dyn Shell,
     remote: &RemoteMachine,
     now: DateTime<Utc>,
 ) -> Result<RemoteIngestSummary> {
@@ -169,7 +77,8 @@ pub async fn ingest_remote(
     let files = match shell
         .run(&listing)
         .await
-        .and_then(|stdout| parse_listing(&listing, &stdout))
+        .and_then(|output| output.ok(&listing))
+        .and_then(|output| parse_listing(&listing, &output.stdout))
     {
         Ok(files) => files,
         Err(failure) => {
@@ -185,8 +94,12 @@ pub async fn ingest_remote(
             continue;
         }
         let command = tail_command(&remote.path, &meta.rel, start);
-        let stdout = match shell.run(&command).await {
-            Ok(stdout) => stdout,
+        let stdout = match shell
+            .run(&command)
+            .await
+            .and_then(|output| output.ok(&command))
+        {
+            Ok(output) => output.stdout,
             Err(failure) => {
                 record(&mut summary, &remote.name, failure);
                 continue;
@@ -221,7 +134,7 @@ pub async fn ingest_remote(
 pub fn listing_command(root: &str) -> String {
     format!(
         "cd {} && find . -name '*.jsonl' -printf '%P\\t%s\\t%T@\\n'",
-        quote(root)
+        shell_path(root)
     )
 }
 
@@ -231,7 +144,7 @@ pub fn tail_command(root: &str, rel: &str, offset: u64) -> String {
     format!(
         "tail -c +{} {}",
         offset + 1,
-        quote(&format!("{root}/{rel}"))
+        shell_path(&format!("{root}/{rel}"))
     )
 }
 
@@ -239,12 +152,13 @@ pub fn tail_command(root: &str, rel: &str, offset: u64) -> String {
 /// `(relative path, size)` — what the Settings window's Test button checks
 /// (`docs/spec/12-application.md` §2, "Test per remote (ssh listing)").
 pub async fn list_reports(
-    shell: &dyn RemoteShell,
+    shell: &dyn Shell,
     root: &str,
 ) -> std::result::Result<Vec<(String, u64)>, RemoteFailure> {
     let command = listing_command(root);
-    let stdout = shell.run(&command).await?;
-    let files = parse_listing(&command, &stdout)?;
+    let output = shell.run(&command).await?;
+    let output = output.ok(&command)?;
+    let files = parse_listing(&command, &output.stdout)?;
     Ok(files
         .into_iter()
         .map(|file| (file.rel, file.size))
@@ -257,10 +171,7 @@ fn parse_listing(
     command: &str,
     stdout: &[u8],
 ) -> std::result::Result<Vec<FileMeta>, RemoteFailure> {
-    let invalid = |message: String| RemoteFailure {
-        command: command.to_owned(),
-        message,
-    };
+    let invalid = |message: String| RemoteFailure::new(command.to_owned(), message);
     let text = std::str::from_utf8(stdout)
         .map_err(|error| invalid(format!("listing is not UTF-8: {error}")))?;
 
@@ -297,11 +208,6 @@ fn record(summary: &mut RemoteIngestSummary, remote: &str, failure: RemoteFailur
     summary.failures.push(failure);
 }
 
-/// Single-quote `value` for the remote shell.
-fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r"'\''"))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -318,6 +224,15 @@ mod tests {
     }
 
     #[test]
+    fn a_tilde_path_is_expanded_by_the_remote_shell() {
+        assert_eq!(
+            listing_command("~/.local/share/autosched/work-reports/zbook"),
+            "cd \"$HOME\"/'.local/share/autosched/work-reports/zbook' && \
+             find . -name '*.jsonl' -printf '%P\\t%s\\t%T@\\n'"
+        );
+    }
+
+    #[test]
     fn tail_command_is_one_based() {
         assert_eq!(
             tail_command(
@@ -325,17 +240,12 @@ mod tests {
                 "backfill/a.jsonl",
                 0
             ),
-            "tail -c +1 '~/.local/share/autosched/work-reports/backfill/a.jsonl'"
+            "tail -c +1 \"$HOME\"/'.local/share/autosched/work-reports/backfill/a.jsonl'"
         );
         assert_eq!(
             tail_command("/root", "live/a.jsonl", 4095),
             "tail -c +4096 '/root/live/a.jsonl'"
         );
-    }
-
-    #[test]
-    fn paths_are_quoted_for_the_remote_shell() {
-        assert_eq!(quote("/home/remy's data"), r"'/home/remy'\''s data'");
     }
 
     #[test]
@@ -359,41 +269,5 @@ mod tests {
         assert!(error.message.contains("unexpected listing line"));
         let error = parse_listing("find", b"a.jsonl\tnot-a-size\t1.0\n").unwrap_err();
         assert!(error.message.contains("invalid size"));
-    }
-
-    #[test]
-    fn ssh_args_are_injected_before_the_destination() {
-        let shell = SshShell::new("remys@laptop.local", vec!["-p".into(), "2222".into()]);
-        assert_eq!(
-            shell.args("true"),
-            vec![
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-p",
-                "2222",
-                "remys@laptop.local",
-                "true"
-            ]
-        );
-    }
-
-    #[test]
-    fn the_shell_of_a_remote_entry_uses_its_ssh_and_ssh_args() {
-        let remote = RemoteMachine {
-            name: "laptop".to_owned(),
-            ssh: "remys@laptop.local".to_owned(),
-            path: "/wr".to_owned(),
-            ssh_args: vec!["-p".to_owned(), "2222".to_owned()],
-        };
-        assert_eq!(
-            SshShell::for_remote(&remote).args("true"),
-            SshShell::new(
-                "remys@laptop.local",
-                vec!["-p".to_owned(), "2222".to_owned()]
-            )
-            .args("true")
-        );
     }
 }

@@ -72,34 +72,7 @@ fn mine_page() -> serde_json::Value {
         "hasNextPage": false, "hasPreviousPage": false, "startCursor": null, "endCursor": null
     });
     serde_json::json!({
-        "data": { "issues": { "pageInfo": page_info.clone(), "nodes": [{
-            "id": ISSUE,
-            "identifier": "KFF-1",
-            "title": "Ship the sync",
-            "description": "One issue, no neighbours.",
-            "url": "https://linear.app/test/issue/KFF-1",
-            "priority": 3,
-            "estimate": null,
-            "dueDate": null,
-            "sortOrder": 1.0,
-            "subIssueSortOrder": null,
-            "createdAt": "2026-10-01T08:00:00.000Z",
-            "updatedAt": "2026-10-26T10:00:00.000Z",
-            "startedAt": null,
-            "completedAt": null,
-            "canceledAt": null,
-            "archivedAt": null,
-            "team": { "key": "KFF" },
-            "project": null,
-            "state": { "name": "Todo", "type": "unstarted" },
-            "labels": { "nodes": [] },
-            "parent": null,
-            "creator": { "id": ME },
-            "assignee": { "id": ME },
-            "children": { "pageInfo": page_info.clone(), "nodes": [] },
-            "relations": { "pageInfo": page_info.clone(), "nodes": [] },
-            "inverseRelations": { "pageInfo": page_info, "nodes": [] }
-        }]}}
+        "data": { "issues": { "pageInfo": page_info.clone(), "nodes": [issue_node(ISSUE, "KFF-1", "Ship the sync")]}}
     })
 }
 
@@ -243,6 +216,7 @@ impl Harness {
                 database_path,
                 home: std::env::temp_dir(),
                 data_dir: std::env::temp_dir(),
+                config_dir: std::env::temp_dir().join("autosched-tests/config"),
                 settings: Arc::clone(&settings),
                 secrets: secrets.clone(),
                 clock,
@@ -1049,6 +1023,10 @@ impl JobClients for ReplicatorClients {
         self.clients.everhour(base_url, api_key)
     }
 
+    fn machine(&self, machine: &crate::machines::Machine) -> Arc<dyn autosched_worklog::Shell> {
+        crate::machines::live_shell(machine)
+    }
+
     fn backup(&self, request: &BackupSpecRef<'_>) -> anyhow::Result<Arc<dyn Backup>> {
         Ok(Arc::new(LiveBackup::new(
             request.database_path.to_path_buf(),
@@ -1199,4 +1177,391 @@ async fn configured_backup_harness() -> (Harness, Arc<FakeBackup>) {
         })
         .await;
     (harness, backup)
+}
+
+// ----- the work-report actions (spec 05 §3, §4; spec 06 §7) ----------------
+
+/// The `config.work_reports.remote` entry `name`.
+fn remote_machine(name: &str) -> autosched_db::settings::RemoteMachine {
+    autosched_db::settings::RemoteMachine {
+        name: name.to_owned(),
+        ssh: format!("remys@{name}"),
+        path: format!("~/.local/share/autosched/work-reports/{name}"),
+        ssh_args: Vec::new(),
+    }
+}
+
+/// A harness whose work-report actions run on fake machines the test can read,
+/// with no Linear account (nothing here needs one).
+async fn machines_harness(
+    machine: &str,
+    remotes: Vec<autosched_db::settings::RemoteMachine>,
+) -> (Harness, Arc<crate::machines::FakeMachines>) {
+    let server = fake_linear(None).await;
+    let (db, mut settings) = database().await;
+    settings.work_reports.machine_name = machine.to_owned();
+    settings.work_reports.remote = remotes;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let clients = Arc::new(FakeJobClients::new(
+        format!("{}/graphql", server.uri()),
+        no_backup(clock),
+    ));
+    let machines = clients.machines();
+    let harness = Harness::start(db, None, settings, clients, Arc::new(MemorySecrets::new()));
+    (harness, machines)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_plugin_install_reaches_the_machine_it_was_asked_for() {
+    let (mut harness, machines) =
+        machines_harness("testmachine", vec![remote_machine("laptop")]).await;
+    let laptop = crate::machines::Machine::Remote(remote_machine("laptop"));
+    let local = crate::machines::Machine::Local;
+
+    // An action, not a background job: no row in the status panel, but its run
+    // is in Activity (spec 12 §1, §3).
+    assert!(!harness.knows(JobId::PluginInstall));
+    harness.runner.install_plugin(laptop.clone());
+
+    let event = harness
+        .wait_event("the plugin was installed", |event| {
+            event.job() == JobId::PluginInstall
+        })
+        .await;
+    let Outcome::Ok { summary } = event.outcome() else {
+        panic!("the install failed: {event:?}");
+    };
+    let version = autosched_worklog::PluginSource::bundled()
+        .version()
+        .expect("the bundled plugin has a version");
+    assert!(summary.contains(&version), "{summary}");
+    assert!(summary.contains("laptop"), "{summary}");
+
+    // The plugin really landed on that machine — its files are there and its
+    // dependencies were installed (spec 05 §3) — and this machine was never
+    // touched.
+    let dir = format!(
+        "{}/.config/opencode/plugins/autosched-work-report",
+        crate::machines::FAKE_HOME
+    );
+    let shell = machines.shell(&laptop);
+    assert!(shell.read(&format!("{dir}/package.json")).is_some());
+    assert!(shell.read(&format!("{dir}/src/backfill.ts")).is_some());
+    let commands = shell.commands();
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.ends_with("&& bun install")),
+        "{commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.starts_with("printf %s ")),
+        "{commands:?}"
+    );
+    assert!(
+        machines.shell(&local).commands().is_empty(),
+        "only the machine the user asked for is touched"
+    );
+
+    // The run is in Activity under its own job key (spec 12 §3).
+    let run = harness
+        .wait_run("plugin-install", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::OK);
+    assert_eq!(run.trigger, "manual");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn importing_the_history_backfills_every_machine_then_ingests() {
+    let machine = "t16-import";
+    let (mut harness, machines) = machines_harness(machine, vec![remote_machine("laptop")]).await;
+    // The remote cannot be reached: its backfill fails, and the run says so
+    // without dying (spec 05 §5).
+    machines
+        .shell(&crate::machines::Machine::Remote(remote_machine("laptop")))
+        .unreachable("connect refused");
+
+    // This machine's reports are real files on this machine's disk: the script
+    // writes them, the test stages what it would have written.
+    let root = std::env::temp_dir()
+        .join("autosched/work-reports")
+        .join(machine);
+    std::fs::create_dir_all(root.join("backfill")).expect("a report directory");
+    std::fs::write(root.join("backfill/2026-10-26.jsonl"), report_lines()).expect("a report file");
+
+    harness.runner.import_history();
+    let event = harness
+        .wait_event("the history was imported", |event| {
+            event.job() == JobId::HistoryImport
+        })
+        .await;
+    let Outcome::Ok { summary } = event.outcome() else {
+        panic!("the import failed: {event:?}");
+    };
+    assert!(summary.contains("1200 messages"), "{summary}");
+    assert!(summary.contains("96 markers"), "{summary}");
+    assert!(summary.contains("laptop"), "{summary}");
+    assert!(summary.contains("ingested 2 events"), "{summary}");
+
+    // What the backfill wrote is in the database, and the intervals were
+    // recomputed from it.
+    let stored = repo::worklog::events(&harness.database)
+        .await
+        .expect("the events are readable");
+    assert_eq!(stored.len(), 2);
+    let run = harness
+        .wait_run("history-import", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::OK);
+    assert_eq!(run.trigger, "manual");
+
+    std::fs::remove_dir_all(&root).expect("the report directory is removed again");
+}
+
+/// Two JSONL events of spec 05 §1: a marker and the activity that follows it.
+fn report_lines() -> String {
+    use autosched_core::worklog::{EventKind, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent};
+    let event = |id: &str, kind| WorkEvent {
+        v: WORK_EVENT_VERSION,
+        id: id.to_owned(),
+        kind,
+        ts: now() - TimeDelta::days(1),
+        machine: "t16-import".to_owned(),
+        session_id: "ses_t16".to_owned(),
+        parent_session_id: None,
+        directory: Some("/home/remys/dev/kff".to_owned()),
+        role: None,
+        message_id: Some("msg_t16".to_owned()),
+        ticket: None,
+        source: None,
+        confidence: None,
+        evidence: None,
+    };
+    let mut marker = event("m1", EventKind::Marker);
+    marker.ticket = Some("KFF-129".to_owned());
+    marker.source = Some(MarkerSource::UserIntent);
+    marker.confidence = Some(0.9);
+
+    let mut activity = event("a1", EventKind::Activity);
+    activity.role = Some(Role::User);
+
+    format!(
+        "{}\n{}\n",
+        serde_json::to_string(&marker).expect("a marker line"),
+        serde_json::to_string(&activity).expect("an activity line"),
+    )
+}
+
+/// One issue of the fake workspace, as Linear returns it.
+fn issue_node(id: &str, identifier: &str, title: &str) -> serde_json::Value {
+    let page_info = serde_json::json!({
+        "hasNextPage": false, "hasPreviousPage": false, "startCursor": null, "endCursor": null
+    });
+    serde_json::json!({
+        "id": id,
+        "identifier": identifier,
+        "title": title,
+        "description": "One issue.",
+        "url": format!("https://linear.app/test/issue/{identifier}"),
+        "priority": 3,
+        "estimate": null,
+        "dueDate": null,
+        "sortOrder": 1.0,
+        "subIssueSortOrder": null,
+        "createdAt": "2026-10-01T08:00:00.000Z",
+        "updatedAt": "2026-10-26T10:00:00.000Z",
+        "startedAt": null,
+        "completedAt": null,
+        "canceledAt": null,
+        "archivedAt": null,
+        "team": { "key": identifier.split('-').next().unwrap_or("KFF") },
+        "project": null,
+        "state": { "name": "Todo", "type": "unstarted" },
+        "labels": { "nodes": [] },
+        "parent": null,
+        "creator": { "id": ME },
+        "assignee": { "id": ME },
+        "children": { "pageInfo": page_info.clone(), "nodes": [] },
+        "relations": { "pageInfo": page_info.clone(), "nodes": [] },
+        "inverseRelations": { "pageInfo": page_info, "nodes": [] }
+    })
+}
+
+/// The fake Linear server of the history backfill: `viewer`, one page of mine
+/// issues, and the aliased `issue(id:)` lookups of spec 02 §5 — the query the
+/// app sends for the tickets the markers name (spec 06 §7).
+async fn fake_linear_with_identifiers() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().unwrap_or_default();
+            let query = body["query"].as_str().unwrap_or_default();
+            if query.contains("viewer") {
+                return ResponseTemplate::new(200).set_body_json(viewer());
+            }
+            if query.contains("query Issues(") {
+                let mut data = serde_json::Map::new();
+                for (alias, value) in body["variables"].as_object().cloned().unwrap_or_default() {
+                    let identifier = value.as_str().unwrap_or_default();
+                    // Linear knows one ticket per team key: anything else
+                    // comes back as an error, the way spec 02 §5 expects.
+                    if !identifier.starts_with("KFF-") {
+                        continue;
+                    }
+                    data.insert(
+                        alias,
+                        issue_node(
+                            &format!("uuid-{identifier}"),
+                            identifier,
+                            &format!("Ticket {identifier}"),
+                        ),
+                    );
+                }
+                return ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": data }));
+            }
+            ResponseTemplate::new(200).set_body_json(mine_page())
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn training_on_the_history_fetches_what_the_markers_name_first() {
+    let server = fake_linear_with_identifiers().await;
+    let (db, settings) = database().await;
+    let account =
+        repo::accounts::create_linear(&db, "work", &format!("{}/graphql", server.uri()), now())
+            .await
+            .expect("the account is created")
+            .id;
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(&secret::linear(account), "test-key")
+        .await
+        .expect("the key is stored");
+    secrets
+        .set(secret::OPENROUTER, "test-key")
+        .await
+        .expect("the key is stored");
+
+    // A marker naming a ticket that is not cached: exactly what the history
+    // backfill has to fetch before it can train on it (spec 06 §7).
+    let marker = {
+        use autosched_core::worklog::{EventKind, MarkerSource, WORK_EVENT_VERSION, WorkEvent};
+        WorkEvent {
+            v: WORK_EVENT_VERSION,
+            id: "history-marker".to_owned(),
+            kind: EventKind::Marker,
+            ts: now() - TimeDelta::days(30),
+            machine: "testmachine".to_owned(),
+            session_id: "ses_history".to_owned(),
+            parent_session_id: None,
+            directory: Some("/home/remys/dev/kff".to_owned()),
+            role: None,
+            message_id: Some("msg_history".to_owned()),
+            ticket: Some("KFF-129".to_owned()),
+            source: Some(MarkerSource::UserIntent),
+            confidence: Some(0.9),
+            evidence: Some("Implement KFF-129".to_owned()),
+        }
+    };
+    repo::worklog::insert_events(&db, &[marker])
+        .await
+        .expect("the marker is stored");
+
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let clients = Arc::new(FakeJobClients::new(
+        format!("{}/graphql", server.uri()),
+        no_backup(clock),
+    ));
+    let mut harness = Harness::start(db.clone(), None, settings, clients, secrets);
+
+    harness.runner.train_on_history();
+    let event = harness
+        .wait_event("the history was trained on", |event| {
+            event.job() == JobId::TrainOnHistory
+        })
+        .await;
+    let Outcome::Ok { summary } = event.outcome() else {
+        panic!("the training failed: {event:?}");
+    };
+    assert!(summary.contains("1 tickets named by markers"), "{summary}");
+    assert!(summary.contains("1 not cached"), "{summary}");
+    assert!(summary.contains("1 fetched from Linear"), "{summary}");
+    assert!(summary.contains("estimated"), "{summary}");
+
+    // The fetched ticket is cached under the account, and the run is in
+    // Activity (spec 06 §7).
+    let fetched = repo::issues::get_by_identifier(&db, "KFF-129")
+        .await
+        .expect("the issue is readable")
+        .expect("the ticket the marker named was fetched");
+    assert_eq!(fetched.account_id, Some(account));
+    let run = harness
+        .wait_run("train-on-history", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::OK);
+    assert_eq!(run.trigger, "manual");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn training_on_the_history_without_an_account_fails_loudly() {
+    let (db, settings) = database().await;
+    let marker = {
+        use autosched_core::worklog::{EventKind, MarkerSource, WORK_EVENT_VERSION, WorkEvent};
+        WorkEvent {
+            v: WORK_EVENT_VERSION,
+            id: "history-marker".to_owned(),
+            kind: EventKind::Marker,
+            ts: now() - TimeDelta::days(30),
+            machine: "testmachine".to_owned(),
+            session_id: "ses_history".to_owned(),
+            parent_session_id: None,
+            directory: None,
+            role: None,
+            message_id: None,
+            ticket: Some("KFF-129".to_owned()),
+            source: Some(MarkerSource::UserIntent),
+            confidence: Some(0.9),
+            evidence: None,
+        }
+    };
+    repo::worklog::insert_events(&db, &[marker])
+        .await
+        .expect("the marker is stored");
+
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(secret::OPENROUTER, "test-key")
+        .await
+        .expect("the key is stored");
+    let server = fake_linear(None).await;
+    let mut harness = Harness::start(
+        db,
+        None,
+        settings,
+        clients_for(&server, no_backup(clock)),
+        secrets,
+    );
+
+    harness.runner.train_on_history();
+    let event = harness
+        .wait_event("the training failed", |event| {
+            event.job() == JobId::TrainOnHistory
+        })
+        .await;
+    let Outcome::Failed { message, .. } = event.outcome() else {
+        panic!("training without an account cannot work: {event:?}");
+    };
+    assert!(
+        message.contains("no Linear account is enabled"),
+        "{message}"
+    );
+    assert!(message.contains("Settings › Linear"), "{message}");
 }

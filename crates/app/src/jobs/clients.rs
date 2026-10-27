@@ -21,7 +21,10 @@ use async_trait::async_trait;
 use autosched_core::clock::Clock;
 use autosched_estimate::{AspectExtractor, Embedder};
 use autosched_linear::LinearClient;
+use autosched_worklog::Shell;
 use sea_orm::DatabaseConnection;
+
+use crate::machines::Machine;
 
 use autosched_everhour::ExportApi;
 
@@ -78,6 +81,10 @@ pub trait JobClients: Send + Sync + 'static {
     /// The Everhour client of one account (spec 11 §2, spec 13). The Export to
     /// Everhour preview and the export job post through it.
     fn everhour(&self, base_url: &str, api_key: &str) -> Result<Arc<dyn ExportApi>>;
+
+    /// The shell of one machine: the plugin installer and the history backfill
+    /// of spec 05 §3, §4 run through it (this machine included).
+    fn machine(&self, machine: &Machine) -> Arc<dyn Shell>;
 }
 
 /// What building a shipper needs: the configuration, the database it ships and
@@ -119,6 +126,10 @@ impl JobClients for LiveJobClients {
         )?))
     }
 
+    fn machine(&self, machine: &Machine) -> Arc<dyn Shell> {
+        crate::machines::live_shell(machine)
+    }
+
     fn backup(&self, request: &BackupSpecRef<'_>) -> Result<Arc<dyn Backup>> {
         let settings = request.spec.settings();
         let store = Arc::new(clients::s3(
@@ -156,6 +167,7 @@ pub struct FakeJobClients {
     openrouter_base_url: Option<String>,
     backup: Arc<dyn Backup>,
     everhour: Arc<dyn ExportApi>,
+    machines: Arc<crate::machines::FakeMachines>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -171,7 +183,21 @@ impl FakeJobClients {
             openrouter_base_url: None,
             backup,
             everhour: Arc::new(autosched_everhour::FakeEverhour::new()),
+            machines: Arc::new(crate::machines::FakeMachines::new()),
         }
+    }
+
+    /// The same clients on `machines`: the work-report actions of a test then
+    /// see the state it staged.
+    pub fn with_machines(mut self, machines: Arc<crate::machines::FakeMachines>) -> Self {
+        self.machines = machines;
+        self
+    }
+
+    /// The fake machines the work-report actions of this test run on: stage a
+    /// plugin there, or make one unreachable.
+    pub fn machines(&self) -> Arc<crate::machines::FakeMachines> {
+        Arc::clone(&self.machines)
     }
 
     /// Clients that use each account's own `base_url`, with no redirect at all:
@@ -183,6 +209,7 @@ impl FakeJobClients {
             openrouter_base_url: None,
             backup,
             everhour: Arc::new(autosched_everhour::FakeEverhour::new()),
+            machines: Arc::new(crate::machines::FakeMachines::new()),
         }
     }
 
@@ -234,5 +261,9 @@ impl JobClients for FakeJobClients {
 
     fn backup(&self, _request: &BackupSpecRef<'_>) -> Result<Arc<dyn Backup>> {
         Ok(Arc::clone(&self.backup))
+    }
+
+    fn machine(&self, machine: &Machine) -> Arc<dyn Shell> {
+        self.machines.shell(machine)
     }
 }

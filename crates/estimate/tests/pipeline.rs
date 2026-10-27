@@ -7,8 +7,8 @@ mod common;
 
 use autosched_db::repo;
 use autosched_estimate::{
-    ASPECT_KEYS, Embedder, Error, EvalReport, FOLDS, FakeEmbedder, FakeExtractor, Method,
-    RunOptions, SizeHint, TEXT_ASPECTS, eval, run, show, text_hash,
+    ASPECT_KEYS, AspectExtractor, Embedder, Error, EvalReport, FOLDS, FakeEmbedder, FakeExtractor,
+    Method, RunOptions, SizeHint, TEXT_ASPECTS, eval, plan_calls, run, show, text_hash,
 };
 use common::*;
 
@@ -614,6 +614,64 @@ async fn the_dry_run_counts_the_calls_and_the_tokens_without_making_them() {
     assert!(!report.trained);
     assert_eq!(report.predictions_cached, 70);
     assert_eq!(report.predicted, 0);
+}
+
+#[tokio::test]
+async fn the_call_plan_is_what_a_run_would_pay_for() {
+    let db = db().await;
+    let corpus = synthetic(70, 11);
+    seed_synthetic(&db, &corpus).await;
+
+    let chat = FakeExtractor::new().model().to_owned();
+    let embedding = FakeEmbedder::with_dim(DIM).model().to_owned();
+
+    // Nothing is cached yet: the plan is the whole corpus.
+    let plan = plan_calls(&db, &chat, &embedding, 500)
+        .await
+        .expect("a plan reads the caches only");
+    assert_eq!(plan.chat_calls, 70, "one chat per issue to extract");
+    assert_eq!(plan.chat_calls_cached, 0);
+    assert_eq!(
+        plan.embedding_calls,
+        (70 * TEXT_ASPECTS.len()).div_ceil(64),
+        "one request per 64 texts"
+    );
+    assert_eq!(plan.embeddings_cached, 0);
+    assert_eq!(plan.planned_calls, plan.chat_calls + plan.embedding_calls);
+    assert_eq!(plan.max_calls, 500);
+    assert!(!plan.budget_exceeded);
+    assert!(plan.chat_input_tokens > 0 && plan.embedding_input_tokens > 0);
+    assert_eq!(
+        repo::estimates::aspects(&db).await.expect("aspects").len(),
+        0,
+        "a plan writes nothing"
+    );
+
+    // A budget below the plan is reported, not hidden: the caller shows the
+    // number before the run (spec 06 §7).
+    let capped = plan_calls(&db, &chat, &embedding, 10)
+        .await
+        .expect("a plan is not limited by the budget");
+    assert!(capped.budget_exceeded);
+    assert_eq!(capped.planned_calls, plan.planned_calls);
+    assert_eq!(capped.max_calls, 10);
+
+    // After a run the same plan is all cache.
+    run(
+        &db,
+        &CountingExtractor::new(),
+        &CountingEmbedder::new(DIM),
+        RunOptions::new(),
+        now(),
+    )
+    .await
+    .expect("run");
+    let plan = plan_calls(&db, &chat, &embedding, 500).await.expect("plan");
+    assert_eq!(plan.chat_calls, 0);
+    assert_eq!(plan.embedding_calls, 0);
+    assert_eq!(plan.chat_calls_cached, 70);
+    assert_eq!(plan.planned_calls, 0);
+    assert!(!plan.budget_exceeded);
 }
 
 #[tokio::test]
