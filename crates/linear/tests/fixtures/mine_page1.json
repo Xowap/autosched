@@ -1,0 +1,105 @@
+{
+  "data": {
+    "issues": {
+      "pageInfo": {
+        "hasNextPage": true,
+        "hasPreviousPage": false,
+        "startCursor": null,
+        "endCursor": "cursor-page-2"
+      },
+      "nodes": [
+        {
+          "id": "11111111-0000-4000-8000-000000000001",
+          "identifier": "KFF-101",
+          "title": "Ship the Linear sync",
+          "description": "Ship the Linear sync — see the linked design doc.",
+          "url": "https://linear.app/kff/issue/KFF-101/kff-101-title",
+          "priority": 1,
+          "estimate": 3.0,
+          "dueDate": "2027-01-20",
+          "sortOrder": 1.0,
+          "subIssueSortOrder": 1.0,
+          "createdAt": "2026-12-01T08:00:00.000Z",
+          "updatedAt": "2027-01-10T10:00:00.000Z",
+          "startedAt": "2027-01-04T09:00:00.000Z",
+          "completedAt": null,
+          "canceledAt": null,
+          "archivedAt": null,
+          "team": {
+            "key": "KFF"
+          },
+          "project": {
+            "name": "Autosched"
+          },
+          "state": {
+            "name": "In Progress",
+            "type": "started"
+          },
+          "labels": {
+            "nodes": [
+              {
+                "name": "Hard Deadline"
+              }
+            ]
+          },
+          "parent": {
+            "id": "22222222-0000-4000-8000-000000000001"
+          },
+          "creator": {
+            "id": "00000000-0000-4000-8000-000000000002"
+          },
+          "assignee": {
+            "id": "00000000-0000-4000-8000-000000000001"
+          },
+          "children": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "hasPreviousPage": false,
+              "startCursor": null,
+              "endCursor": null
+            },
+            "nodes": [
+              {
+                "id": "44444444-0000-4000-8000-000000000001"
+              }
+            ]
+          },
+          "relations": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "hasPreviousPage": false,
+              "startCursor": null,
+              "endCursor": null
+            },
+            "nodes": [
+              {
+                "id": "rel-3",
+                "type": "related",
+                "relatedIssue": {
+                  "id": "99999999-0000-4000-8000-000000000001"
+                }
+              }
+            ]
+          },
+          "inverseRelations": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "hasPreviousPage": false,
+              "startCursor": null,
+              "endCursor": null
+            },
+            "nodes": [
+              {
+                "id": "rel-1",
+                "type": "blocks",
+                "issue": {
+                  "id": "66666666-0000-4000-8000-000000000001"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
