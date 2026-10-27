@@ -7,9 +7,28 @@ mod common;
 use autosched_db::entity;
 use autosched_db::migration::MigratorTrait;
 use autosched_db::testing::memory_db;
-use common::{at, column_names, now, raw, raw_exec, table_names, work_event};
+use chrono::{DateTime, Utc};
+use common::{at, column_names, now, pragma, raw, raw_exec, table_names};
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, Set, TransactionTrait};
+
+/// An insertable `work_event` row: the schema tests insert raw rows, they
+/// exercise the table and its constraints, not the repository.
+fn event_model(id: &str, ts: DateTime<Utc>) -> entity::work_event::ActiveModel {
+    entity::work_event::ActiveModel {
+        id: Set(id.to_owned()),
+        machine: Set("zbook".to_owned()),
+        kind: Set("marker".to_owned()),
+        ts: Set(ts),
+        session_id: Set("ses_1".to_owned()),
+        parent_session_id: Set(None),
+        ticket: Set(Some("KFF-1".to_owned())),
+        role: Set(None),
+        source: Set(Some("linear_tool".to_owned())),
+        confidence: Set(Some(0.9)),
+        payload_json: Set(r#"{"id":"abc","kind":"marker"}"#.to_owned()),
+    }
+}
 
 const TABLES: &[&str] = &[
     "bucket",
@@ -375,23 +394,19 @@ async fn placement_bucket_foreign_key_is_enforced() {
 #[tokio::test]
 async fn work_event_primary_key_is_machine_and_event_id() {
     let db = memory_db().await;
-    let event = work_event("zbook:abc", "marker", at(10));
-    entity::work_event::Entity::insert::<entity::work_event::ActiveModel>((&event).into())
+    let event = event_model("zbook:abc", at(10));
+    entity::work_event::Entity::insert(event.clone())
         .exec(&db)
         .await
         .expect("first insert");
-    let duplicate =
-        entity::work_event::Entity::insert::<entity::work_event::ActiveModel>((&event).into())
-            .exec(&db)
-            .await;
+    let duplicate = entity::work_event::Entity::insert(event).exec(&db).await;
     assert!(duplicate.is_err(), "id is the primary key");
 }
 
 #[tokio::test]
 async fn timestamps_are_stored_as_rfc3339_text() {
     let db = memory_db().await;
-    let event = work_event("zbook:abc", "marker", at(1_800_000_000));
-    entity::work_event::Entity::insert::<entity::work_event::ActiveModel>((&event).into())
+    entity::work_event::Entity::insert(event_model("zbook:abc", at(1_800_000_000)))
         .exec(&db)
         .await
         .expect("insert");
@@ -423,41 +438,11 @@ async fn connect_creates_the_file_applies_pragmas_and_migrates() {
     assert_eq!(table_names(&db).await, TABLES.to_vec());
 
     // Pragmas of docs/spec/01-data-model.md.
-    assert_eq!(
-        autosched_db::pragma(&db, "journal_mode")
-            .await
-            .expect("pragma")
-            .as_deref(),
-        Some("wal")
-    );
-    assert_eq!(
-        autosched_db::pragma(&db, "synchronous")
-            .await
-            .expect("pragma")
-            .as_deref(),
-        Some("1")
-    );
-    assert_eq!(
-        autosched_db::pragma(&db, "foreign_keys")
-            .await
-            .expect("pragma")
-            .as_deref(),
-        Some("1")
-    );
-    assert_eq!(
-        autosched_db::pragma(&db, "busy_timeout")
-            .await
-            .expect("pragma")
-            .as_deref(),
-        Some("5000")
-    );
-    assert_eq!(
-        autosched_db::pragma(&db, "wal_autocheckpoint")
-            .await
-            .expect("pragma")
-            .as_deref(),
-        Some("0")
-    );
+    assert_eq!(pragma(&db, "journal_mode").await, "wal");
+    assert_eq!(pragma(&db, "synchronous").await, "1");
+    assert_eq!(pragma(&db, "foreign_keys").await, "1");
+    assert_eq!(pragma(&db, "busy_timeout").await, "5000");
+    assert_eq!(pragma(&db, "wal_autocheckpoint").await, "0");
 
     // Re-opening the same file keeps working (migrations already applied).
     drop(db);
@@ -474,8 +459,7 @@ async fn checkpoint_truncate_is_available_to_the_replicator() {
 
     db.transaction::<_, _, sea_orm::DbErr>(|txn| {
         Box::pin(async move {
-            let event = work_event("zbook:checkpoint", "marker", at(10));
-            entity::work_event::Entity::insert::<entity::work_event::ActiveModel>((&event).into())
+            entity::work_event::Entity::insert(event_model("zbook:checkpoint", at(10)))
                 .exec(txn)
                 .await?;
             Ok(())

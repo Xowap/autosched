@@ -3,12 +3,11 @@
 //! `position` is opaque to this crate: the local work-report ingestion stores
 //! a JSON map of file → byte offset, the remote one whatever it needs.
 
+use sea_orm::Set;
 use sea_orm::entity::prelude::*;
-use sea_orm::{QueryOrder, Set};
 
 use crate::entity;
 use crate::error::Result;
-use crate::row::IngestCursorRow;
 
 /// Cursor position of a source, if it has one.
 pub async fn get<C>(db: &C, source: &str) -> Result<Option<String>>
@@ -22,12 +21,7 @@ where
 }
 
 /// Set (upsert) the cursor position of a source.
-pub async fn set<C>(
-    db: &C,
-    source: &str,
-    position: &str,
-    now: DateTimeUtc,
-) -> Result<IngestCursorRow>
+pub async fn set<C>(db: &C, source: &str, position: &str, now: DateTimeUtc) -> Result<()>
 where
     C: ConnectionTrait,
 {
@@ -47,36 +41,5 @@ where
         )
         .exec_without_returning(db)
         .await?;
-
-    Ok(IngestCursorRow {
-        source: source.to_owned(),
-        position: position.to_owned(),
-        updated_at: now,
-    })
-}
-
-/// Every cursor, ordered by source.
-pub async fn all<C>(db: &C) -> Result<Vec<IngestCursorRow>>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::ingest_cursor::Entity::find()
-        .order_by_asc(entity::ingest_cursor::Column::Source)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(IngestCursorRow::from)
-        .collect())
-}
-
-/// Remove a cursor (e.g. when a source is dropped from the config). Returns
-/// whether a row was deleted.
-pub async fn remove<C>(db: &C, source: &str) -> Result<bool>
-where
-    C: ConnectionTrait,
-{
-    let result = entity::ingest_cursor::Entity::delete_by_id(source.to_owned())
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected > 0)
+    Ok(())
 }

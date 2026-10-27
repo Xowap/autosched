@@ -5,8 +5,9 @@ use sea_orm::{EntityTrait, IdenStatic, Iterable, PrimaryKeyToColumn};
 
 /// `ON CONFLICT (<primary key>) DO UPDATE SET <every other column>`.
 ///
-/// Used by the "cache" tables (`issue`, work events, ...) where the incoming
-/// row is authoritative.
+/// Used by the tables that cache data an upstream owns (`issue`,
+/// `issue_relation`, `estimate`, `estimate_aspect`, `embedding`,
+/// `model_artifact`): the incoming row is authoritative.
 pub(crate) fn upsert_on_primary_key<E>() -> OnConflict
 where
     E: EntityTrait,

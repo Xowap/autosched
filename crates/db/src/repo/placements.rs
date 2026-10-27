@@ -11,22 +11,6 @@ use crate::error::Result;
 use crate::position;
 use crate::row::PlacementRow;
 
-/// Every placement, ordered by bucket then position.
-pub async fn list<C>(db: &C) -> Result<Vec<PlacementRow>>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::placement::Entity::find()
-        .order_by_asc(entity::placement::Column::BucketId)
-        .order_by_asc(entity::placement::Column::Position)
-        .order_by_asc(entity::placement::Column::IssueId)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(PlacementRow::from)
-        .collect())
-}
-
 /// Placements inside `bucket_id` (`None` = implicit root), in position order.
 pub async fn in_bucket<C>(db: &C, bucket_id: Option<i32>) -> Result<Vec<PlacementRow>>
 where
@@ -45,17 +29,6 @@ where
         .into_iter()
         .map(PlacementRow::from)
         .collect())
-}
-
-/// The placement of one sequence, if it is placed at all.
-pub async fn get<C>(db: &C, issue_id: &str) -> Result<Option<PlacementRow>>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::placement::Entity::find_by_id(issue_id.to_owned())
-        .one(db)
-        .await?
-        .map(PlacementRow::from))
 }
 
 /// Place — or move — a sequence in `bucket_id` at an explicit `position`
@@ -136,8 +109,10 @@ pub async fn reorder(
         .transaction::<_, _, crate::error::Error>(|txn| {
             Box::pin(async move {
                 let mut moved = 0;
-                for (index, issue_id) in ordered_issue_ids.iter().enumerate() {
-                    let position = (index + 1) as f64 * position::STEP;
+                for (issue_id, position) in ordered_issue_ids
+                    .iter()
+                    .zip(position::spaced(ordered_issue_ids.len()))
+                {
                     let query = entity::placement::Entity::update_many()
                         .set(entity::placement::ActiveModel {
                             position: Set(position),

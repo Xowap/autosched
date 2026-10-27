@@ -1,13 +1,12 @@
 //! Internal macros.
 
-/// Define a plain data-transfer struct mirroring one entity `Model` plus the
-/// two conversions the repositories need.
+/// Define a plain row struct mirroring one entity `Model` plus the two
+/// conversions the repositories need.
 ///
 /// The field list must match the entity's columns one to one (same names,
-/// same Rust types), which the compiler enforces through the generated `From`
-/// impls. Keeping repositories on DTOs instead of sea-orm `Model`s decouples
-/// callers from the ORM: `autosched-core` conversion helpers can be added
-/// later without touching this crate.
+/// same Rust types), which the compiler enforces through the generated
+/// conversions. Keeping repositories on rows instead of sea-orm `Model`s
+/// decouples callers from the ORM.
 macro_rules! row_dto {
     (
         $(#[$meta:meta])*
@@ -16,7 +15,7 @@ macro_rules! row_dto {
         }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, Debug, PartialEq)]
         pub struct $dto {
             $($(#[$field_meta])* pub $field: $ty,)*
         }

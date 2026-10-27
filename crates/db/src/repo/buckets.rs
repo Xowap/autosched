@@ -26,15 +26,6 @@ pub const MIN_WEIGHT: i32 = 0;
 /// Weight of a newly created bucket.
 pub const DEFAULT_WEIGHT: i32 = 10;
 
-/// What [`delete`] did to keep the tree consistent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BucketDeletion {
-    /// Child buckets moved to the deleted bucket's parent.
-    pub children_moved: u64,
-    /// Placements moved to the deleted bucket's parent.
-    pub placements_moved: u64,
-}
-
 /// Every bucket, ordered by position then id.
 pub async fn list<C>(db: &C) -> Result<Vec<BucketRow>>
 where
@@ -186,50 +177,36 @@ pub async fn move_bucket_to(
 
 /// Delete a bucket. Its children buckets and its placements move to its
 /// parent, then the bucket row is removed — all in one transaction.
-pub async fn delete(db: &DatabaseConnection, id: i32, now: DateTimeUtc) -> Result<BucketDeletion> {
-    let deletion = db
-        .transaction::<_, _, Error>(|txn| {
-            Box::pin(async move {
-                let bucket = require(txn, id).await?;
-                let parent_id = bucket.parent_id;
+pub async fn delete(db: &DatabaseConnection, id: i32, now: DateTimeUtc) -> Result<()> {
+    db.transaction::<_, _, Error>(|txn| {
+        Box::pin(async move {
+            let parent_id = require(txn, id).await?.parent_id;
 
-                let children_moved = entity::bucket::Entity::update_many()
-                    .set(entity::bucket::ActiveModel {
-                        parent_id: Set(parent_id),
-                        updated_at: Set(now),
-                        ..Default::default()
-                    })
-                    .filter(entity::bucket::Column::ParentId.eq(id))
-                    .exec(txn)
-                    .await?
-                    .rows_affected;
-
-                let placements_moved = entity::placement::Entity::update_many()
-                    .set(entity::placement::ActiveModel {
-                        bucket_id: Set(parent_id),
-                        ..Default::default()
-                    })
-                    .filter(entity::placement::Column::BucketId.eq(id))
-                    .exec(txn)
-                    .await?
-                    .rows_affected;
-
-                let removed = entity::bucket::Entity::delete_by_id(id)
-                    .exec(txn)
-                    .await?
-                    .rows_affected;
-                if removed == 0 {
-                    return Err(Error::BucketNotFound(id));
-                }
-
-                Ok(BucketDeletion {
-                    children_moved,
-                    placements_moved,
+            entity::bucket::Entity::update_many()
+                .set(entity::bucket::ActiveModel {
+                    parent_id: Set(parent_id),
+                    updated_at: Set(now),
+                    ..Default::default()
                 })
-            })
+                .filter(entity::bucket::Column::ParentId.eq(id))
+                .exec(txn)
+                .await?;
+
+            entity::placement::Entity::update_many()
+                .set(entity::placement::ActiveModel {
+                    bucket_id: Set(parent_id),
+                    ..Default::default()
+                })
+                .filter(entity::placement::Column::BucketId.eq(id))
+                .exec(txn)
+                .await?;
+
+            entity::bucket::Entity::delete_by_id(id).exec(txn).await?;
+            Ok(())
         })
-        .await?;
-    Ok(deletion)
+    })
+    .await?;
+    Ok(())
 }
 
 /// Renumber the children of `parent_id` in the given order, using positions
@@ -248,8 +225,7 @@ pub async fn reorder(
         .transaction::<_, _, Error>(|txn| {
             Box::pin(async move {
                 let mut moved = 0;
-                for (index, id) in ordered_ids.iter().enumerate() {
-                    let position = (index + 1) as f64 * position::STEP;
+                for (id, position) in ordered_ids.iter().zip(position::spaced(ordered_ids.len())) {
                     let query = entity::bucket::Entity::update_many()
                         .set(entity::bucket::ActiveModel {
                             position: Set(position),
@@ -300,27 +276,6 @@ pub fn subtree_ids(all: &[BucketRow], id: i32) -> Vec<i32> {
     result
 }
 
-/// Parents of `id`, nearest first, up to the root (excluding `id`). Cycles in
-/// corrupt data stop the walk.
-pub fn ancestors(all: &[BucketRow], id: i32) -> Vec<i32> {
-    let mut result = Vec::new();
-    let mut current = all
-        .iter()
-        .find(|bucket| bucket.id == id)
-        .and_then(|bucket| bucket.parent_id);
-    while let Some(node) = current {
-        if node == id || result.contains(&node) {
-            break;
-        }
-        result.push(node);
-        current = all
-            .iter()
-            .find(|bucket| bucket.id == node)
-            .and_then(|bucket| bucket.parent_id);
-    }
-    result
-}
-
 /// [`Error::BucketCycle`] when `new_parent` is `id` or a descendant of `id`.
 fn check_cycle(all: &[BucketRow], id: i32, new_parent: Option<i32>) -> Result<()> {
     let Some(target) = new_parent else {
@@ -366,12 +321,6 @@ mod tests {
     fn subtree_lists_descendants_only() {
         assert_eq!(subtree_ids(&tree(), 1), vec![3, 4]);
         assert_eq!(subtree_ids(&tree(), 2), Vec::<i32>::new());
-    }
-
-    #[test]
-    fn ancestors_walk_up_to_the_root() {
-        assert_eq!(ancestors(&tree(), 3), vec![1]);
-        assert_eq!(ancestors(&tree(), 1), Vec::<i32>::new());
     }
 
     #[test]

@@ -4,14 +4,13 @@
 //! `schedule.params`), sync cursors (`linear.last_sync`, `linear.viewer`)
 //! and anything else that must survive a restart.
 
+use sea_orm::Set;
 use sea_orm::entity::prelude::*;
-use sea_orm::{QueryOrder, Set};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::entity;
 use crate::error::Result;
-use crate::row::SettingRow;
 
 /// Raw JSON of a setting, if it exists.
 pub async fn get_raw(db: &impl ConnectionTrait, key: &str) -> Result<Option<String>> {
@@ -58,23 +57,4 @@ pub async fn set_raw(db: &impl ConnectionTrait, key: &str, value_json: &str) -> 
         .exec_without_returning(db)
         .await?;
     Ok(())
-}
-
-/// Remove a setting. Returns whether a row was deleted.
-pub async fn remove(db: &impl ConnectionTrait, key: &str) -> Result<bool> {
-    let result = entity::setting::Entity::delete_by_id(key.to_owned())
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected > 0)
-}
-
-/// Every setting, ordered by key.
-pub async fn all(db: &impl ConnectionTrait) -> Result<Vec<SettingRow>> {
-    Ok(entity::setting::Entity::find()
-        .order_by_asc(entity::setting::Column::Key)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(SettingRow::from)
-        .collect())
 }

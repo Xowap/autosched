@@ -1,10 +1,8 @@
 //! `Config`: defaults, the example TOML of docs/spec/00-overview.md and the
-//! path/secret resolution rules.
+//! `~` expansion / core-`GraphConfig` bridges. Path and secret resolution
+//! from the environment belongs to the composition root, not to this crate.
 
-// `std::env::set_var` is `unsafe` in edition 2024 because the environment is
-// process-wide. Tests are the only place we mutate it, on variables no other
-// test touches.
-#![allow(unsafe_code)]
+use std::path::Path;
 
 use autosched_db::config::{self, Config};
 
@@ -184,93 +182,50 @@ fn unreadable_file_is_an_error() {
 }
 
 #[test]
-fn tilde_is_expanded() {
-    let home = config::home_dir();
+fn tilde_is_expanded_against_the_injected_home() {
+    let home = Path::new("/home/remys");
     assert_eq!(
-        config::expand_path("~/.config/autosched"),
+        config::expand_path("~/.config/autosched", home),
         home.join(".config/autosched")
     );
-    assert_eq!(config::expand_path("~"), home);
+    assert_eq!(config::expand_path("~", home), home);
     assert_eq!(
-        config::expand_path("/etc/autosched.toml"),
+        config::expand_path("/etc/autosched.toml", home),
         std::path::PathBuf::from("/etc/autosched.toml")
     );
     assert_eq!(
-        config::expand_path("relative.toml"),
+        config::expand_path("relative.toml", home),
         std::path::PathBuf::from("relative.toml")
     );
 }
 
 #[test]
-fn autosched_config_overrides_the_config_path() {
-    // Only this test touches `AUTOSCHED_CONFIG`, so it cannot race with the
-    // other tests in this binary.
-    assert!(config::config_path().ends_with(".config/autosched/config.toml"));
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("elsewhere.toml");
-    unsafe { std::env::set_var("AUTOSCHED_CONFIG", path.to_str().expect("utf8 path")) };
-    // Through the env var, the path is not tilde-expanded.
-    assert_eq!(config::config_path(), path);
-    unsafe { std::env::remove_var("AUTOSCHED_CONFIG") };
-
-    // `~` in the variable is expanded.
-    unsafe { std::env::set_var("AUTOSCHED_CONFIG", "~/autosched-test.toml") };
+fn database_path_expands_the_default_and_the_configured_value() {
+    let home = Path::new("/home/remys");
     assert_eq!(
-        config::config_path(),
-        config::home_dir().join("autosched-test.toml")
+        Config::default().database_path(home),
+        home.join(".local/share/autosched/autosched.db")
     );
-    unsafe { std::env::remove_var("AUTOSCHED_CONFIG") };
+    let config =
+        Config::from_toml_str("[paths]\ndatabase = \"/tmp/elsewhere.db\"\n").expect("config");
+    assert_eq!(
+        config.database_path(home),
+        std::path::PathBuf::from("/tmp/elsewhere.db")
+    );
 }
 
 #[test]
-fn database_path_expands_the_default_and_honours_autosched_db() {
-    let default = Config::default();
-    assert_eq!(
-        default.database_path(),
-        config::home_dir().join(".local/share/autosched/autosched.db")
-    );
-
-    // The env override is process-wide; keep it inside this test only.
-    let dir = tempfile::tempdir().expect("temp dir");
-    let db_path = dir.path().join("autosched.db");
-    unsafe { std::env::set_var("AUTOSCHED_DB", db_path.to_str().expect("utf8 path")) };
-    let from_config = Config::from_toml_str("[paths]\ndatabase = \"/tmp/ignored.db\"\n")
-        .expect("config")
-        .database_path();
-    unsafe { std::env::remove_var("AUTOSCHED_DB") };
-    assert_eq!(from_config, db_path);
-}
-
-#[test]
-fn secrets_are_read_from_the_named_env_vars() {
+fn graph_config_takes_the_fields_core_needs() {
     let config = Config::from_toml_str(
-        "[linear]\napi_key_env = \"AUTOSCHED_TEST_LINEAR_KEY\"\n\
-         [openrouter]\napi_key_env = \"AUTOSCHED_TEST_OPENROUTER_KEY\"\n",
+        "[user]\nlinear_user_id = \"user-me\"\n\
+         [linear]\nhard_deadline_label = \"Urgent\"\nreview_state_names = [\"QA\"]\n",
     )
     .expect("config");
 
-    assert_eq!(config.linear_api_key(), None);
-    unsafe { std::env::set_var("AUTOSCHED_TEST_LINEAR_KEY", "lin_secret") };
-    unsafe { std::env::set_var("AUTOSCHED_TEST_OPENROUTER_KEY", "   ") };
-    assert_eq!(config.linear_api_key().as_deref(), Some("lin_secret"));
-    assert_eq!(
-        config.openrouter_api_key(),
-        None,
-        "blank env var means unset"
-    );
-    unsafe { std::env::remove_var("AUTOSCHED_TEST_LINEAR_KEY") };
-    unsafe { std::env::remove_var("AUTOSCHED_TEST_OPENROUTER_KEY") };
-}
-
-#[test]
-fn replication_secrets_use_the_named_env_vars() {
-    let config = Config::default();
-    assert_eq!(config.replication_access_key(), None);
-    unsafe { std::env::set_var("DO_SPACES_KEY", "key") };
-    unsafe { std::env::set_var("DO_SPACES_SECRET", "secret") };
-    assert_eq!(config.replication_access_key().as_deref(), Some("key"));
-    assert_eq!(config.replication_secret_key().as_deref(), Some("secret"));
-    unsafe { std::env::remove_var("DO_SPACES_KEY") };
-    unsafe { std::env::remove_var("DO_SPACES_SECRET") };
+    let graph = config.graph_config();
+    assert_eq!(graph.me, "user-me");
+    assert_eq!(graph.hard_deadline_label, "Urgent");
+    assert_eq!(graph.review_state_names, vec!["QA".to_owned()]);
+    assert!(graph.is_review_state("qa"), "case-insensitive, per spec 03");
+    assert!(graph.is_hard_deadline_label("urgent"));
 }

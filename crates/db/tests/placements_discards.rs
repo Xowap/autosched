@@ -32,7 +32,6 @@ async fn place_append_and_read_back() {
     assert_eq!(third.bucket_id, Some(bucket.id));
     assert_eq!(third.position, 1.0);
 
-    assert_eq!(placements::list(&db).await.expect("list").len(), 3);
     let in_bucket = placements::in_bucket(&db, Some(bucket.id))
         .await
         .expect("in bucket");
@@ -54,15 +53,6 @@ async fn place_append_and_read_back() {
             "issue-3".to_owned()
         ]
     );
-    assert_eq!(
-        placements::get(&db, "issue-1")
-            .await
-            .expect("get")
-            .expect("row")
-            .position,
-        1.0
-    );
-    assert_eq!(placements::get(&db, "issue-99").await.expect("get"), None);
 }
 
 #[tokio::test]
@@ -108,7 +98,10 @@ async fn place_moves_an_existing_placement() {
     assert_eq!(moved[0].position, 2.0);
     assert_eq!(moved[0].placed_at, at(90));
     assert_eq!(
-        placements::list(&db).await.expect("list").len(),
+        placements::placed_issue_ids(&db)
+            .await
+            .expect("placed ids")
+            .len(),
         3,
         "no duplicate rows"
     );
@@ -196,15 +189,10 @@ async fn discard_and_undo() {
     assert_eq!(discarded.issue_id, "issue-1");
     assert_eq!(discarded.reason.as_deref(), Some("later"));
     assert_eq!(discarded.discarded_at, at(10));
-    assert!(
-        discards::is_discarded(&db, "issue-1")
-            .await
-            .expect("is discarded")
-    );
-    assert!(
-        !discards::is_discarded(&db, "issue-2")
-            .await
-            .expect("is discarded")
+    assert_eq!(
+        discards::discarded_issue_ids(&db).await.expect("ids"),
+        vec!["issue-1".to_owned()],
+        "issue-2 is not discarded"
     );
 
     // Discarding again refreshes instead of failing.
@@ -233,13 +221,9 @@ async fn discard_and_undo() {
 
     assert!(discards::undo(&db, "issue-1").await.expect("undo"));
     assert!(!discards::undo(&db, "issue-1").await.expect("undo again"));
-    assert!(
-        !discards::is_discarded(&db, "issue-1")
-            .await
-            .expect("is discarded")
-    );
     assert_eq!(
         discards::discarded_issue_ids(&db).await.expect("ids"),
-        vec!["issue-2".to_owned()]
+        vec!["issue-2".to_owned()],
+        "issue-1 is back in triage"
     );
 }

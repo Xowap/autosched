@@ -32,6 +32,25 @@ pub enum Error {
     #[error("invalid json: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// A cached issue carries a `state_type` outside the six values of
+    /// `docs/spec/01-data-model.md`.
+    #[error("issue {id}: unknown state type {state_type:?}")]
+    UnknownStateType {
+        /// Linear UUID of the offending row.
+        id: String,
+        /// The value found in the `state_type` column.
+        state_type: String,
+    },
+
+    /// A cached issue carries a priority outside Linear's `0..=4`.
+    #[error("issue {id}: priority {priority} is outside 0..=4")]
+    InvalidPriority {
+        /// Linear UUID of the offending row.
+        id: String,
+        /// The value found in the `priority` column.
+        priority: i32,
+    },
+
     /// A bucket cannot be moved into itself or into one of its descendants.
     #[error("bucket {bucket} cannot be moved into itself or into its descendant {target}")]
     BucketCycle { bucket: i32, target: i32 },
@@ -45,9 +64,13 @@ pub enum Error {
     InvalidWeight(i32),
 
     /// Two neighbouring positions leave no room for an insertion; the
-    /// siblings must be renumbered with `reorder` first.
-    #[error("no room between positions {prev} and {next}; reorder the siblings first")]
-    NoSpaceBetween { prev: f64, next: f64 },
+    /// siblings must be renumbered with `reorder` first. `None` means "no
+    /// neighbour on that side".
+    #[error("no room between positions {prev:?} and {next:?}; reorder the siblings first")]
+    NoSpaceBetween {
+        prev: Option<f64>,
+        next: Option<f64>,
+    },
 
     /// A blob of `Vec<f32>` little-endian bytes has a length that is not a
     /// multiple of 4.

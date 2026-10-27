@@ -3,6 +3,7 @@
 
 mod common;
 
+use autosched_core::worklog::EventKind;
 use autosched_db::repo::worklog;
 use autosched_db::testing::memory_db;
 use common::{at, interval, now, work_event};
@@ -11,9 +12,9 @@ use common::{at, interval, now, work_event};
 async fn inserting_events_is_idempotent() {
     let db = memory_db().await;
     let events = vec![
-        work_event("zbook:a", "marker", at(10)),
-        work_event("zbook:b", "activity", at(11)),
-        work_event("laptop:a", "marker", at(12)),
+        work_event("zbook", "a", EventKind::Marker, at(10)),
+        work_event("zbook", "b", EventKind::Activity, at(11)),
+        work_event("laptop", "a", EventKind::Marker, at(12)),
     ];
 
     assert_eq!(
@@ -28,21 +29,43 @@ async fn inserting_events_is_idempotent() {
             .expect("re-insert"),
         0
     );
-    assert_eq!(worklog::event_count(&db).await.expect("count"), 3);
 
     let stored = worklog::events(&db).await.expect("events");
     assert_eq!(
         stored
             .iter()
-            .map(|event| event.id.as_str())
+            .map(|event| (event.machine.as_str(), event.id.as_str()))
             .collect::<Vec<_>>(),
-        vec!["zbook:a", "zbook:b", "laptop:a"]
+        vec![("zbook", "a"), ("zbook", "b"), ("laptop", "a")],
+        "ordered by timestamp"
     );
-    assert_eq!(stored[0].kind, "marker");
-    assert_eq!(stored[0].source.as_deref(), Some("linear_tool"));
-    assert_eq!(stored[1].role.as_deref(), Some("user"));
-    assert_eq!(stored[1].confidence, None);
-    assert!(stored[0].payload_json.contains("\"id\":\"zbook:a\""));
+    assert_eq!(stored, events, "round trip through `payload_json`");
+}
+
+#[tokio::test]
+async fn events_are_keyed_by_machine_and_event_id() {
+    let db = memory_db().await;
+    let event = work_event("zbook", "abc", EventKind::Marker, at(10));
+    worklog::insert_events(&db, std::slice::from_ref(&event))
+        .await
+        .expect("insert");
+
+    let id: String = common::raw(&db, "SELECT id FROM work_event")
+        .await
+        .first()
+        .expect("one row")
+        .try_get("", "id")
+        .expect("id");
+    assert_eq!(id, "zbook:abc");
+
+    // The same event id from another machine is a different row.
+    worklog::insert_events(
+        &db,
+        &[work_event("laptop", "abc", EventKind::Marker, at(10))],
+    )
+    .await
+    .expect("insert");
+    assert_eq!(worklog::events(&db).await.expect("events").len(), 2);
 }
 
 #[tokio::test]
@@ -51,37 +74,13 @@ async fn insert_events_handles_empty_and_large_batches() {
     assert_eq!(worklog::insert_events(&db, &[]).await.expect("empty"), 0);
 
     let events: Vec<_> = (0..120)
-        .map(|i| work_event(&format!("zbook:{i}"), "activity", at(i)))
+        .map(|i| work_event("zbook", &i.to_string(), EventKind::Activity, at(i)))
         .collect();
     assert_eq!(
         worklog::insert_events(&db, &events).await.expect("batch"),
         120
     );
-    assert_eq!(worklog::event_count(&db).await.expect("count"), 120);
-}
-
-#[tokio::test]
-async fn events_since_filters_by_timestamp() {
-    let db = memory_db().await;
-    worklog::insert_events(
-        &db,
-        &[
-            work_event("zbook:a", "marker", at(10)),
-            work_event("zbook:b", "marker", at(20)),
-            work_event("zbook:c", "marker", at(30)),
-        ],
-    )
-    .await
-    .expect("insert");
-
-    let since = worklog::events_since(&db, at(20)).await.expect("since");
-    assert_eq!(
-        since
-            .iter()
-            .map(|event| event.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["zbook:b", "zbook:c"]
-    );
+    assert_eq!(worklog::events(&db).await.expect("events").len(), 120);
 }
 
 #[tokio::test]
@@ -94,15 +93,17 @@ async fn replace_intervals_swaps_the_whole_table_in_one_transaction() {
             interval("KFF-1", at(0), at(600)),
             interval("KFF-2", at(1200), at(1800)),
         ],
+        now(),
     )
     .await
     .expect("first replace");
     assert_eq!((deleted, inserted), (0, 2));
     assert_eq!(worklog::intervals(&db).await.expect("intervals").len(), 2);
 
-    let (deleted, inserted) = worklog::replace_intervals(&db, &[interval("KFF-1", at(0), at(900))])
-        .await
-        .expect("second replace");
+    let (deleted, inserted) =
+        worklog::replace_intervals(&db, &[interval("KFF-1", at(0), at(900))], at(90))
+            .await
+            .expect("second replace");
     assert_eq!((deleted, inserted), (2, 1));
 
     let intervals = worklog::intervals(&db).await.expect("intervals");
@@ -110,17 +111,17 @@ async fn replace_intervals_swaps_the_whole_table_in_one_transaction() {
     assert_eq!(intervals[0].ticket, "KFF-1");
     assert_eq!(intervals[0].end, at(900));
     assert_eq!(intervals[0].machine, "zbook");
-    assert!(intervals[0].id > 0, "ids are assigned by the database");
-    assert_eq!(intervals[0].computed_at, now());
 }
 
 #[tokio::test]
 async fn replace_intervals_can_empty_the_table() {
     let db = memory_db().await;
-    worklog::replace_intervals(&db, &[interval("KFF-1", at(0), at(60))])
+    worklog::replace_intervals(&db, &[interval("KFF-1", at(0), at(60))], now())
         .await
         .expect("insert");
-    let (deleted, inserted) = worklog::replace_intervals(&db, &[]).await.expect("clear");
+    let (deleted, inserted) = worklog::replace_intervals(&db, &[], now())
+        .await
+        .expect("clear");
     assert_eq!((deleted, inserted), (1, 0));
     assert!(worklog::intervals(&db).await.expect("intervals").is_empty());
 }
@@ -135,6 +136,7 @@ async fn interval_queries() {
             interval("KFF-2", at(1200), at(1800)),
             interval("KFF-1", at(9000), at(9600)),
         ],
+        now(),
     )
     .await
     .expect("intervals");
@@ -181,15 +183,15 @@ async fn events_and_intervals_survive_a_reopen() {
     let path = dir.path().join("autosched.db");
 
     let db = autosched_db::connect(&path).await.expect("connect");
-    worklog::insert_events(&db, &[work_event("zbook:a", "marker", at(10))])
+    worklog::insert_events(&db, &[work_event("zbook", "a", EventKind::Marker, at(10))])
         .await
         .expect("insert");
-    worklog::replace_intervals(&db, &[interval("KFF-1", at(0), at(60))])
+    worklog::replace_intervals(&db, &[interval("KFF-1", at(0), at(60))], now())
         .await
         .expect("intervals");
     drop(db);
 
     let db = autosched_db::connect(&path).await.expect("reconnect");
-    assert_eq!(worklog::event_count(&db).await.expect("count"), 1);
+    assert_eq!(worklog::events(&db).await.expect("events").len(), 1);
     assert_eq!(worklog::intervals(&db).await.expect("intervals").len(), 1);
 }

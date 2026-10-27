@@ -9,7 +9,7 @@
 use crate::error::{Error, Result};
 
 /// Distance between two consecutive positions of a freshly renumbered list.
-pub const STEP: f64 = 1.0;
+const STEP: f64 = 1.0;
 
 /// Position to append an element after `last` (the largest position among the
 /// target's children), or the first position when the list is empty.
@@ -28,7 +28,10 @@ pub fn between(prev: Option<f64>, next: Option<f64>) -> Result<f64> {
         (None, Some(next)) => next - STEP,
         (Some(prev), Some(next)) => {
             if !matches!(prev.partial_cmp(&next), Some(std::cmp::Ordering::Less)) {
-                return Err(Error::NoSpaceBetween { prev, next });
+                return Err(Error::NoSpaceBetween {
+                    prev: Some(prev),
+                    next: Some(next),
+                });
             }
             prev + (next - prev) / 2.0
         }
@@ -37,10 +40,7 @@ pub fn between(prev: Option<f64>, next: Option<f64>) -> Result<f64> {
     if position.is_finite() {
         Ok(position)
     } else {
-        Err(Error::NoSpaceBetween {
-            prev: prev.unwrap_or(f64::NAN),
-            next: next.unwrap_or(f64::NAN),
-        })
+        Err(Error::NoSpaceBetween { prev, next })
     }
 }
 

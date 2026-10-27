@@ -312,11 +312,9 @@ async fn delete_reparents_children_buckets_and_placements() {
         .await
         .expect("place 3");
 
-    let deletion = buckets::delete(&db, doomed.id, now())
+    buckets::delete(&db, doomed.id, now())
         .await
         .expect("delete");
-    assert_eq!(deletion.children_moved, 1);
-    assert_eq!(deletion.placements_moved, 2);
 
     assert_eq!(buckets::get(&db, doomed.id).await.expect("get"), None);
     assert_eq!(
@@ -341,10 +339,7 @@ async fn delete_reparents_children_buckets_and_placements() {
     let empty = buckets::create(&db, None, "Empty", now())
         .await
         .expect("create");
-    assert_eq!(
-        buckets::delete(&db, empty.id, now()).await.expect("delete"),
-        buckets::BucketDeletion::default()
-    );
+    buckets::delete(&db, empty.id, now()).await.expect("delete");
     assert!(matches!(
         buckets::delete(&db, empty.id, now()).await,
         Err(Error::BucketNotFound(_))
@@ -364,18 +359,9 @@ async fn delete_of_a_bucket_with_only_children_buckets_is_atomic() {
         .await
         .expect("create");
 
-    let deletion = buckets::delete(&db, middle.id, now())
+    buckets::delete(&db, middle.id, now())
         .await
         .expect("delete");
-    assert_eq!(
-        deletion,
-        buckets::BucketDeletion {
-            children_moved: 1,
-            placements_moved: 0
-        }
-    );
-    assert_eq!(
-        buckets::ancestors(&buckets::list(&db).await.expect("list"), leaf.id),
-        vec![root.id]
-    );
+    let stored = buckets::require(&db, leaf.id).await.expect("leaf");
+    assert_eq!(stored.parent_id, Some(root.id));
 }

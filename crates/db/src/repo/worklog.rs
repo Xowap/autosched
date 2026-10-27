@@ -1,17 +1,21 @@
 //! `work_event` / `work_interval` repository.
 //!
 //! Work events are append-only and idempotent: ingestion may re-read a file,
-//! so [`insert_events`] ignores rows whose `id` (`<machine>:<event_id>`)
-//! already exists. Intervals are derived and fully recomputable, so
+//! so [`insert_events`] ignores rows whose id `<machine>:<event_id>` already
+//! exists. Intervals are derived and fully recomputable, so
 //! [`replace_intervals`] wipes and rewrites them in one transaction
 //! (docs/spec/05-work-reports.md §5).
+//!
+//! Both repos speak the `autosched-core` types of the JSONL contract
+//! ([`WorkEvent`], [`WorkInterval`]); this module only maps them to columns.
 
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, QueryOrder, Set, TransactionTrait, TryInsertResult};
 
+use autosched_core::worklog::{EventKind, MarkerSource, Role, WorkEvent, WorkInterval};
+
 use crate::entity;
 use crate::error::{Error, Result};
-use crate::row::{WorkEventRow, WorkIntervalRow};
 
 /// Work events have 11 columns; keep the statement well under SQLite's
 /// parameter limit.
@@ -21,10 +25,13 @@ const INTERVAL_BATCH: usize = 100;
 
 /// Insert work events, ignoring the ones already stored. Returns the number
 /// of rows actually inserted.
-pub async fn insert_events(db: &DatabaseConnection, events: &[WorkEventRow]) -> Result<usize> {
+pub async fn insert_events(db: &DatabaseConnection, events: &[WorkEvent]) -> Result<usize> {
     let mut inserted = 0;
     for chunk in events.chunks(EVENT_BATCH) {
-        let models: Vec<entity::work_event::ActiveModel> = chunk.iter().map(Into::into).collect();
+        let models: Vec<entity::work_event::ActiveModel> = chunk
+            .iter()
+            .map(event_active_model)
+            .collect::<Result<_>>()?;
         let result = entity::work_event::Entity::insert_many(models)
             .on_conflict_do_nothing_on([entity::work_event::Column::Id])
             .exec_without_returning(db)
@@ -37,49 +44,25 @@ pub async fn insert_events(db: &DatabaseConnection, events: &[WorkEventRow]) -> 
 }
 
 /// Every stored event, oldest first.
-pub async fn events<C>(db: &C) -> Result<Vec<WorkEventRow>>
+pub async fn events<C>(db: &C) -> Result<Vec<WorkEvent>>
 where
     C: ConnectionTrait,
 {
-    Ok(entity::work_event::Entity::find()
+    let models = entity::work_event::Entity::find()
         .order_by_asc(entity::work_event::Column::Ts)
         .order_by_asc(entity::work_event::Column::Id)
         .all(db)
-        .await?
-        .into_iter()
-        .map(WorkEventRow::from)
-        .collect())
-}
-
-/// Events at or after `from`, oldest first.
-pub async fn events_since<C>(db: &C, from: DateTimeUtc) -> Result<Vec<WorkEventRow>>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::work_event::Entity::find()
-        .filter(entity::work_event::Column::Ts.gte(from))
-        .order_by_asc(entity::work_event::Column::Ts)
-        .order_by_asc(entity::work_event::Column::Id)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(WorkEventRow::from)
-        .collect())
-}
-
-/// Number of stored events.
-pub async fn event_count<C>(db: &C) -> Result<u64>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::work_event::Entity::find().count(db).await?)
+        .await?;
+    models.into_iter().map(event_from_model).collect()
 }
 
 /// Replace every interval with `intervals` (the whole table is recomputed
-/// from [`events`]). Returns `(deleted, inserted)`.
+/// from [`events`]), stamped with `computed_at`. Returns
+/// `(deleted, inserted)`.
 pub async fn replace_intervals(
     db: &DatabaseConnection,
-    intervals: &[WorkIntervalRow],
+    intervals: &[WorkInterval],
+    computed_at: DateTimeUtc,
 ) -> Result<(u64, u64)> {
     let intervals = intervals.to_vec();
     let result = db
@@ -92,8 +75,10 @@ pub async fn replace_intervals(
 
                 let mut inserted = 0;
                 for chunk in intervals.chunks(INTERVAL_BATCH) {
-                    let models: Vec<entity::work_interval::ActiveModel> =
-                        chunk.iter().map(interval_active_model).collect();
+                    let models: Vec<entity::work_interval::ActiveModel> = chunk
+                        .iter()
+                        .map(|interval| interval_active_model(interval, computed_at))
+                        .collect();
                     inserted += entity::work_interval::Entity::insert_many(models)
                         .exec_without_returning(txn)
                         .await?;
@@ -106,22 +91,8 @@ pub async fn replace_intervals(
     Ok(result)
 }
 
-/// Build the `ActiveModel` of an interval, leaving the auto-incremented `id`
-/// to the database.
-fn interval_active_model(row: &WorkIntervalRow) -> entity::work_interval::ActiveModel {
-    entity::work_interval::ActiveModel {
-        id: sea_orm::NotSet,
-        ticket: Set(row.ticket.clone()),
-        start: Set(row.start),
-        end: Set(row.end),
-        machine: Set(row.machine.clone()),
-        session_id: Set(row.session_id.clone()),
-        computed_at: Set(row.computed_at),
-    }
-}
-
 /// Every interval, ordered by start.
-pub async fn intervals<C>(db: &C) -> Result<Vec<WorkIntervalRow>>
+pub async fn intervals<C>(db: &C) -> Result<Vec<WorkInterval>>
 where
     C: ConnectionTrait,
 {
@@ -129,7 +100,7 @@ where
 }
 
 /// Intervals of one ticket, ordered by start.
-pub async fn intervals_for_ticket<C>(db: &C, ticket: &str) -> Result<Vec<WorkIntervalRow>>
+pub async fn intervals_for_ticket<C>(db: &C, ticket: &str) -> Result<Vec<WorkInterval>>
 where
     C: ConnectionTrait,
 {
@@ -143,7 +114,7 @@ pub async fn intervals_between<C>(
     db: &C,
     from: DateTimeUtc,
     to: DateTimeUtc,
-) -> Result<Vec<WorkIntervalRow>>
+) -> Result<Vec<WorkInterval>>
 where
     C: ConnectionTrait,
 {
@@ -156,15 +127,95 @@ where
 async fn ordered_intervals<C>(
     query: Select<entity::work_interval::Entity>,
     db: &C,
-) -> Result<Vec<WorkIntervalRow>>
+) -> Result<Vec<WorkInterval>>
 where
     C: ConnectionTrait,
 {
-    query
+    Ok(query
         .order_by_asc(entity::work_interval::Column::Start)
         .order_by_asc(entity::work_interval::Column::Id)
         .all(db)
-        .await
-        .map(|rows| rows.into_iter().map(WorkIntervalRow::from).collect())
-        .map_err(crate::error::Error::from)
+        .await?
+        .into_iter()
+        .map(|model| WorkInterval {
+            ticket: model.ticket,
+            start: model.start,
+            end: model.end,
+            session_id: model.session_id,
+            machine: model.machine,
+        })
+        .collect())
+}
+
+/// Map an event to its row. `id` becomes `<machine>:<event_id>` (spec 01) and
+/// `payload_json` keeps the whole JSONL line, which is what
+/// [`event_from_model`] reads back; the other columns are denormalized copies
+/// for indexing.
+fn event_active_model(event: &WorkEvent) -> Result<entity::work_event::ActiveModel> {
+    Ok(entity::work_event::ActiveModel {
+        id: Set(format!("{}:{}", event.machine, event.id)),
+        machine: Set(event.machine.clone()),
+        kind: Set(kind_text(event.kind).to_owned()),
+        ts: Set(event.ts),
+        session_id: Set(event.session_id.clone()),
+        parent_session_id: Set(event.parent_session_id.clone()),
+        ticket: Set(event.ticket.clone()),
+        role: Set(event.role.map(role_text).map(str::to_owned)),
+        source: Set(event.source.map(source_text).map(str::to_owned)),
+        confidence: Set(event.confidence),
+        payload_json: Set(serde_json::to_string(event)?),
+    })
+}
+
+/// Read an event back from its stored JSONL line.
+fn event_from_model(model: entity::work_event::Model) -> Result<WorkEvent> {
+    WorkEvent::from_jsonl_line(&model.payload_json).map_err(Error::from)
+}
+
+/// Build the `ActiveModel` of an interval, leaving the auto-incremented `id`
+/// to the database.
+fn interval_active_model(
+    interval: &WorkInterval,
+    computed_at: DateTimeUtc,
+) -> entity::work_interval::ActiveModel {
+    entity::work_interval::ActiveModel {
+        id: sea_orm::NotSet,
+        ticket: Set(interval.ticket.clone()),
+        start: Set(interval.start),
+        end: Set(interval.end),
+        machine: Set(interval.machine.clone()),
+        session_id: Set(interval.session_id.clone()),
+        computed_at: Set(computed_at),
+    }
+}
+
+/// `kind` column text (the JSONL contract of spec 05 §1).
+fn kind_text(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::Activity => "activity",
+        EventKind::Marker => "marker",
+        EventKind::End => "end",
+    }
+}
+
+/// `role` column text.
+fn role_text(role: Role) -> &'static str {
+    match role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
+}
+
+/// `source` column text.
+fn source_text(source: MarkerSource) -> &'static str {
+    match source {
+        MarkerSource::LinearTool => "linear_tool",
+        MarkerSource::UserIntent => "user_intent",
+        MarkerSource::LinearUrl => "linear_url",
+        MarkerSource::Skill => "skill",
+        MarkerSource::GitBranch => "git_branch",
+        MarkerSource::Commit => "commit",
+        MarkerSource::UserMention => "user_mention",
+        MarkerSource::Unknown => "unknown",
+    }
 }

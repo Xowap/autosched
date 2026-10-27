@@ -68,17 +68,6 @@ where
         .collect())
 }
 
-/// Is this sequence discarded?
-pub async fn is_discarded<C>(db: &C, issue_id: &str) -> Result<bool>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::discard::Entity::find_by_id(issue_id.to_owned())
-        .one(db)
-        .await?
-        .is_some())
-}
-
 /// Ids of every discarded sequence — the triage set excludes them.
 pub async fn discarded_issue_ids<C>(db: &C) -> Result<Vec<String>>
 where

@@ -1,15 +1,17 @@
 //! Plain row types returned (and accepted) by the repositories.
 //!
 //! They mirror the entity columns one to one but depend only on `chrono`
-//! types, so callers that do not need sea-orm can stay away from it. The
-//! conversions to [`autosched_core`] domain types (`IssueNode`, ...) are
-//! added on top of these rows later.
+//! types, so callers that do not need sea-orm can stay away from it. Types
+//! that exist in `autosched-core` ([`autosched_core::issue::IssueNode`],
+//! `WorkEvent`, `WorkInterval`) are *not* mirrored: the repositories take and
+//! return the core types and convert here.
 
+use autosched_core::issue::{IssueNode, StateType};
 use chrono::NaiveDate;
 use sea_orm::entity::prelude::*;
 
 use crate::entity;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 row_dto! {
     /// A cached Linear issue (`issue` table).
@@ -48,6 +50,52 @@ row_dto! {
         /// Full GraphQL node, for future use.
         raw_json: String,
         synced_at: DateTimeUtc,
+    }
+}
+
+impl IssueRow {
+    /// The issue-graph node of `autosched-core` (spec 03).
+    ///
+    /// Fails on a row the sync should never have written: an unknown
+    /// `state_type` ([`Error::UnknownStateType`]), a priority outside Linear's
+    /// `0..=4` ([`Error::InvalidPriority`]) or a `labels_json` that is not a
+    /// JSON array of strings ([`Error::Json`]).
+    pub fn to_issue_node(&self) -> Result<IssueNode> {
+        Ok(IssueNode {
+            id: self.id.clone(),
+            identifier: self.identifier.clone(),
+            title: self.title.clone(),
+            state_type: self.state_type()?,
+            state_name: self.state_name.clone(),
+            priority: u8::try_from(self.priority)
+                .ok()
+                .filter(|priority| *priority <= 4)
+                .ok_or_else(|| Error::InvalidPriority {
+                    id: self.id.clone(),
+                    priority: self.priority,
+                })?,
+            due_date: self.due_date,
+            labels: serde_json::from_str(&self.labels_json)?,
+            parent_id: self.parent_id.clone(),
+            sub_issue_sort_order: self.sub_issue_sort_order,
+            sort_order: self.sort_order,
+            assignee_id: self.assignee_id.clone(),
+            creator_id: self.creator_id.clone(),
+            is_mine: self.is_mine,
+            archived: self.archived_at.is_some(),
+            created_at: self.created_at,
+        })
+    }
+
+    /// `state_type` column as the core enum, parsed through its serde
+    /// representation (`docs/spec/01-data-model.md` `issue.state_type`).
+    fn state_type(&self) -> Result<StateType> {
+        serde_json::from_value(serde_json::Value::String(self.state_type.clone())).map_err(|_| {
+            Error::UnknownStateType {
+                id: self.id.clone(),
+                state_type: self.state_type.clone(),
+            }
+        })
     }
 }
 
@@ -100,53 +148,6 @@ row_dto! {
         issue_id: String,
         discarded_at: DateTimeUtc,
         reason: Option<String>,
-    }
-}
-
-row_dto! {
-    /// A raw work report event (`work_event` table, append-only).
-    entity::work_event::Entity => WorkEventRow {
-        /// `<machine>:<event_id>`.
-        id: String,
-        machine: String,
-        /// `marker` / `activity` / `end`.
-        kind: String,
-        ts: DateTimeUtc,
-        session_id: String,
-        parent_session_id: Option<String>,
-        /// Issue identifier, for `marker` events.
-        ticket: Option<String>,
-        /// `user` / `assistant`, for `activity` events.
-        role: Option<String>,
-        /// Marker source.
-        source: Option<String>,
-        confidence: Option<f64>,
-        /// The whole JSON line.
-        payload_json: String,
-    }
-}
-
-row_dto! {
-    /// A derived work interval (`work_interval` table).
-    entity::work_interval::Entity => WorkIntervalRow {
-        id: i32,
-        ticket: String,
-        start: DateTimeUtc,
-        end: DateTimeUtc,
-        machine: String,
-        session_id: String,
-        computed_at: DateTimeUtc,
-    }
-}
-
-row_dto! {
-    /// An ingestion cursor for one source (`ingest_cursor` table).
-    entity::ingest_cursor::Entity => IngestCursorRow {
-        /// e.g. `local`, `remote:laptop`, `file:<path>`.
-        source: String,
-        /// Opaque: per-file byte offsets as JSON.
-        position: String,
-        updated_at: DateTimeUtc,
     }
 }
 
@@ -228,24 +229,4 @@ row_dto! {
         n_samples: i32,
         is_active: bool,
     }
-}
-
-row_dto! {
-    /// A key/value setting (`setting` table).
-    entity::setting::Entity => SettingRow {
-        key: String,
-        value_json: String,
-    }
-}
-
-/// Every cached issue plus every relation, as loaded from the database.
-///
-/// This is the raw input for `autosched_core`'s graph builder; the conversion
-/// into `IssueGraph` lives with the core types.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct IssueGraphData {
-    /// All cached issues.
-    pub issues: Vec<IssueRow>,
-    /// All cached relations.
-    pub relations: Vec<IssueRelationRow>,
 }

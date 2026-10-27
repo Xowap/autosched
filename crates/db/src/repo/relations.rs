@@ -1,7 +1,7 @@
 //! `issue_relation` repository.
 
 use sea_orm::entity::prelude::*;
-use sea_orm::{Condition, DatabaseConnection, QueryOrder, TransactionTrait};
+use sea_orm::{DatabaseConnection, QueryOrder, TransactionTrait};
 
 use crate::entity;
 use crate::error::Result;
@@ -61,80 +61,4 @@ where
         .into_iter()
         .map(IssueRelationRow::from)
         .collect())
-}
-
-/// Relations originating at `issue_id`.
-pub async fn outgoing<C>(db: &C, issue_id: &str) -> Result<Vec<IssueRelationRow>>
-where
-    C: ConnectionTrait,
-{
-    by_issue_column(db, entity::issue_relation::Column::IssueId, issue_id).await
-}
-
-/// Relations pointing at `issue_id`.
-pub async fn incoming<C>(db: &C, issue_id: &str) -> Result<Vec<IssueRelationRow>>
-where
-    C: ConnectionTrait,
-{
-    by_issue_column(db, entity::issue_relation::Column::RelatedIssueId, issue_id).await
-}
-
-/// Issues blocking `issue_id` (`blocks` relations pointing at it). Whether a
-/// blocker is *active* is decided by `autosched-core`.
-pub async fn blockers_of<C>(db: &C, issue_id: &str) -> Result<Vec<IssueRelationRow>>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::issue_relation::Entity::find()
-        .filter(entity::issue_relation::Column::RelatedIssueId.eq(issue_id))
-        .filter(entity::issue_relation::Column::RelationType.eq(BLOCKS))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(IssueRelationRow::from)
-        .collect())
-}
-
-async fn by_issue_column<C>(
-    db: &C,
-    column: entity::issue_relation::Column,
-    issue_id: &str,
-) -> Result<Vec<IssueRelationRow>>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::issue_relation::Entity::find()
-        .filter(column.eq(issue_id))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(IssueRelationRow::from)
-        .collect())
-}
-
-/// Delete one relation. Returns whether a row was removed.
-pub async fn delete<C>(db: &C, id: &str) -> Result<bool>
-where
-    C: ConnectionTrait,
-{
-    let result = entity::issue_relation::Entity::delete_by_id(id.to_owned())
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected > 0)
-}
-
-/// Delete every relation referencing `issue_id` in either direction.
-pub async fn delete_for_issue<C>(db: &C, issue_id: &str) -> Result<u64>
-where
-    C: ConnectionTrait,
-{
-    let result = entity::issue_relation::Entity::delete_many()
-        .filter(
-            Condition::any()
-                .add(entity::issue_relation::Column::IssueId.eq(issue_id))
-                .add(entity::issue_relation::Column::RelatedIssueId.eq(issue_id)),
-        )
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected)
 }

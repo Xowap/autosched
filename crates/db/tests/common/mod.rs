@@ -1,9 +1,9 @@
 //! Shared helpers for the `autosched-db` integration tests.
 #![allow(dead_code)]
 
+use autosched_core::worklog::{EventKind, MarkerSource, Role, WorkEvent, WorkInterval};
 use autosched_db::row::{
     EmbeddingRow, EstimateAspectRow, EstimateRow, IssueRelationRow, IssueRow, ModelArtifactRow,
-    WorkEventRow, WorkIntervalRow,
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, DbBackend, QueryResult, Statement};
@@ -66,33 +66,35 @@ pub fn blocks(id: &str, issue_id: &str, blocked_id: &str) -> IssueRelationRow {
     }
 }
 
-/// A `work_event` row.
-pub fn work_event(id: &str, kind: &str, ts: DateTime<Utc>) -> WorkEventRow {
-    WorkEventRow {
+/// A work event of the JSONL contract (docs/spec/05-work-reports.md §1); the
+/// kind-specific fields are filled in where they are meaningful.
+pub fn work_event(machine: &str, id: &str, kind: EventKind, ts: DateTime<Utc>) -> WorkEvent {
+    WorkEvent {
+        v: autosched_core::worklog::WORK_EVENT_VERSION,
         id: id.to_owned(),
-        machine: "zbook".to_owned(),
-        kind: kind.to_owned(),
+        kind,
         ts,
+        machine: machine.to_owned(),
         session_id: "ses_1".to_owned(),
         parent_session_id: None,
+        directory: Some("/home/remys/dev/x".to_owned()),
+        role: (kind == EventKind::Activity).then_some(Role::User),
+        message_id: Some(format!("msg-{id}")),
         ticket: Some("KFF-1".to_owned()),
-        role: (kind == "activity").then(|| "user".to_owned()),
-        source: (kind == "marker").then(|| "linear_tool".to_owned()),
-        confidence: (kind == "marker").then_some(0.9),
-        payload_json: format!(r#"{{"id":"{id}","kind":"{kind}"}}"#),
+        source: (kind == EventKind::Marker).then_some(MarkerSource::LinearTool),
+        confidence: (kind == EventKind::Marker).then_some(0.9),
+        evidence: None,
     }
 }
 
-/// A `work_interval` row (the `id` is assigned by the database).
-pub fn interval(ticket: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> WorkIntervalRow {
-    WorkIntervalRow {
-        id: 0,
+/// A derived work interval (the row id and `computed_at` are the database's).
+pub fn interval(ticket: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> WorkInterval {
+    WorkInterval {
         ticket: ticket.to_owned(),
         start,
         end,
-        machine: "zbook".to_owned(),
         session_id: "ses_1".to_owned(),
-        computed_at: now(),
+        machine: "zbook".to_owned(),
     }
 }
 
@@ -151,6 +153,23 @@ pub async fn raw_exec(db: &impl ConnectionTrait, sql: &str) -> Result<u64, sea_o
     db.execute_unprepared(sql)
         .await
         .map(|result| result.rows_affected())
+}
+
+/// Value of a `PRAGMA`, as text. Pragmas return a single column whose name
+/// varies (`journal_mode`, `timeout`, ...), sometimes as text, sometimes as
+/// an integer.
+pub async fn pragma(db: &impl ConnectionTrait, name: &str) -> String {
+    let row = raw(db, &format!("PRAGMA {name}"))
+        .await
+        .into_iter()
+        .next()
+        .expect("a pragma returns one row");
+    if let Ok(text) = row.try_get_by_index::<String>(0) {
+        return text;
+    }
+    row.try_get_by_index::<i64>(0)
+        .expect("pragma value is text or an integer")
+        .to_string()
 }
 
 /// Names of the user tables in the database, sorted.

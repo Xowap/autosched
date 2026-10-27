@@ -60,23 +60,18 @@ async fn typed_settings_round_trip() {
     settings::set(&db, "ui.last_tab", &"triage".to_owned())
         .await
         .expect("overwrite");
-    assert_eq!(settings::all(&db).await.expect("all").len(), 2);
     assert_eq!(
         settings::get::<String>(&db, "ui.last_tab")
             .await
             .expect("get"),
         Some("triage".to_owned())
     );
-
-    assert_eq!(
-        settings::all(&db)
+    assert!(
+        settings::get_raw(&db, "schedule.params")
             .await
-            .expect("all")
-            .iter()
-            .map(|row| row.key.as_str())
-            .collect::<Vec<_>>(),
-        vec!["schedule.params", "ui.last_tab"],
-        "ordered by key"
+            .expect("get raw")
+            .is_some_and(|json| json.contains("deadline-first")),
+        "the other keys are untouched"
     );
 }
 
@@ -111,35 +106,14 @@ async fn malformed_json_is_reported() {
 }
 
 #[tokio::test]
-async fn remove_setting() {
-    let db = memory_db().await;
-    settings::set(&db, "ui.last_tab", &"triage".to_owned())
-        .await
-        .expect("set");
-
-    assert!(settings::remove(&db, "ui.last_tab").await.expect("remove"));
-    assert!(
-        !settings::remove(&db, "ui.last_tab")
-            .await
-            .expect("remove again")
-    );
-    assert_eq!(
-        settings::get_raw(&db, "ui.last_tab").await.expect("get"),
-        None
-    );
-}
-
-#[tokio::test]
 async fn cursor_lifecycle() {
     let db = memory_db().await;
 
     assert_eq!(cursors::get(&db, "local").await.expect("get"), None);
 
-    let written = cursors::set(&db, "local", r#"{"2026-10-27.jsonl":128}"#, at(10))
+    cursors::set(&db, "local", r#"{"2026-10-27.jsonl":128}"#, at(10))
         .await
         .expect("set");
-    assert_eq!(written.source, "local");
-    assert_eq!(written.updated_at, at(10));
     assert_eq!(
         cursors::get(&db, "local").await.expect("get"),
         Some(r#"{"2026-10-27.jsonl":128}"#.to_owned())
@@ -149,25 +123,35 @@ async fn cursor_lifecycle() {
     cursors::set(&db, "local", r#"{"2026-10-27.jsonl":256}"#, at(20))
         .await
         .expect("advance");
+    assert_eq!(
+        cursors::get(&db, "local").await.expect("get"),
+        Some(r#"{"2026-10-27.jsonl":256}"#.to_owned())
+    );
+    assert_eq!(
+        common::raw(&db, "SELECT updated_at FROM ingest_cursor")
+            .await
+            .first()
+            .expect("one row")
+            .try_get::<String>("", "updated_at")
+            .expect("updated_at"),
+        "1970-01-01T00:00:20+00:00"
+    );
+    assert_eq!(
+        common::raw(&db, "SELECT COUNT(*) AS n FROM ingest_cursor")
+            .await
+            .first()
+            .expect("one row")
+            .try_get::<i64>("", "n")
+            .expect("count"),
+        1,
+        "the cursor is keyed by source"
+    );
+
     cursors::set(&db, "remote:laptop", "42", now())
         .await
         .expect("set remote");
-    let all = cursors::all(&db).await.expect("all");
-    assert_eq!(all.len(), 2);
     assert_eq!(
-        all.iter()
-            .map(|row| row.source.as_str())
-            .collect::<Vec<_>>(),
-        vec!["local", "remote:laptop"]
+        cursors::get(&db, "remote:laptop").await.expect("get"),
+        Some("42".to_owned())
     );
-    assert_eq!(all[0].position, r#"{"2026-10-27.jsonl":256}"#);
-    assert_eq!(all[0].updated_at, at(20));
-
-    assert!(cursors::remove(&db, "remote:laptop").await.expect("remove"));
-    assert!(
-        !cursors::remove(&db, "remote:laptop")
-            .await
-            .expect("remove again")
-    );
-    assert_eq!(cursors::all(&db).await.expect("all").len(), 1);
 }

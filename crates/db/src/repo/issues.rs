@@ -1,12 +1,14 @@
 //! `issue` repository: upsert the Linear cache and load it back.
 
+use autosched_core::issue::{GraphConfig, IssueGraph};
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, QueryOrder, TransactionTrait};
 
 use crate::entity;
 use crate::error::{Error, Result};
+use crate::repo::relations;
 use crate::repo::util::upsert_on_primary_key;
-use crate::row::{IssueGraphData, IssueRow};
+use crate::row::IssueRow;
 
 /// Insert or replace one cached issue (keyed by its Linear id).
 pub async fn upsert<C>(db: &C, row: &IssueRow) -> Result<()>
@@ -84,43 +86,29 @@ where
         .collect())
 }
 
-/// Every cached issue together with every relation — the input of
-/// `autosched-core`'s graph builder (docs/spec/03-work-sequences.md).
-pub async fn load_graph_data<C>(db: &C) -> Result<IssueGraphData>
+/// Every cached issue plus its `blocks` relations, as the pure
+/// [`IssueGraph`] of `autosched-core` (docs/spec/03-work-sequences.md).
+///
+/// `config` carries the review state names and hard-deadline label of the
+/// user configuration; the graph uses them in its derived predicates.
+pub async fn load_issue_graph<C>(db: &C, config: &GraphConfig) -> Result<IssueGraph>
 where
     C: ConnectionTrait,
 {
-    Ok(IssueGraphData {
-        issues: entity::issue::Entity::find()
-            .all(db)
-            .await?
-            .into_iter()
-            .map(IssueRow::from)
-            .collect(),
-        relations: entity::issue_relation::Entity::find()
-            .all(db)
-            .await?
-            .into_iter()
-            .map(crate::row::IssueRelationRow::from)
-            .collect(),
-    })
-}
+    let nodes = list(db)
+        .await?
+        .into_iter()
+        .map(|row| row.to_issue_node())
+        .collect::<Result<Vec<_>>>()?;
 
-/// Number of cached issues.
-pub async fn count<C>(db: &C) -> Result<u64>
-where
-    C: ConnectionTrait,
-{
-    Ok(entity::issue::Entity::find().count(db).await?)
-}
-
-/// Delete one cached issue. Returns whether a row was removed.
-pub async fn delete<C>(db: &C, id: &str) -> Result<bool>
-where
-    C: ConnectionTrait,
-{
-    let result = entity::issue::Entity::delete_by_id(id.to_owned())
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected > 0)
+    let mut graph = IssueGraph::new(nodes);
+    for relation in relations::list(db)
+        .await?
+        .into_iter()
+        .filter(|relation| relation.relation_type == relations::BLOCKS)
+    {
+        graph.add_blocker(&relation.issue_id, &relation.related_issue_id);
+    }
+    graph.set_config(config.clone());
+    Ok(graph)
 }

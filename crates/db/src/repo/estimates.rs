@@ -9,8 +9,6 @@ use crate::entity;
 use crate::error::{Error, Result};
 use crate::row::{EmbeddingRow, EstimateAspectRow, EstimateRow, ModelArtifactRow};
 
-const BATCH: usize = 50;
-
 // ---------------------------------------------------------------- estimates
 
 /// Insert or replace the estimate of one issue.
@@ -162,11 +160,9 @@ pub async fn upsert_embeddings(db: &DatabaseConnection, rows: &[EmbeddingRow]) -
         .transaction::<_, _, Error>(|txn| {
             Box::pin(async move {
                 let mut written = 0;
-                for chunk in rows.chunks(BATCH) {
-                    for row in chunk {
-                        upsert_embedding(txn, row).await?;
-                        written += 1;
-                    }
+                for row in &rows {
+                    upsert_embedding(txn, row).await?;
+                    written += 1;
                 }
                 Ok(written)
             })

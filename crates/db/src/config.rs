@@ -1,21 +1,20 @@
 //! Configuration (docs/spec/00-overview.md §Configuration).
 //!
-//! Loaded from `AUTOSCHED_CONFIG` or `~/.config/autosched/config.toml`; a
-//! missing file means "all defaults". Every key is optional. Secrets are
-//! never stored in the file: the config only names the environment variables
-//! that hold them, and they are resolved at use time.
+//! Every key is optional; a missing file means "all defaults". Secrets are
+//! never stored in the file: the config only *names* the environment
+//! variables that hold them.
+//!
+//! This module never reads the environment: the composition root
+//! (`autosched-app`) reads `AUTOSCHED_CONFIG` (default
+//! `~/.config/autosched/config.toml`), `AUTOSCHED_DB` and the secret
+//! variables, and passes the resulting path/values in.
 
 use std::path::{Path, PathBuf};
 
+use autosched_core::issue::GraphConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-
-/// Environment variable overriding the config file path.
-pub const CONFIG_ENV: &str = "AUTOSCHED_CONFIG";
-
-/// Environment variable overriding `[paths] database`.
-pub const DB_ENV: &str = "AUTOSCHED_DB";
 
 /// The whole configuration file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -51,7 +50,8 @@ pub struct UserConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PathsConfig {
-    /// SQLite database file; `AUTOSCHED_DB` overrides it.
+    /// SQLite database file; `AUTOSCHED_DB` overrides it at the composition
+    /// root.
     pub database: String,
 }
 
@@ -221,13 +221,6 @@ impl Config {
         Ok(toml::from_str(toml)?)
     }
 
-    /// Load the configuration from [`CONFIG_ENV`] or the default path.
-    ///
-    /// A missing file is not an error: the defaults are used instead.
-    pub fn load() -> Result<Self> {
-        Self::load_from(&config_path())
-    }
-
     /// Load the configuration from `path`, falling back to the defaults when
     /// the file does not exist.
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -241,66 +234,31 @@ impl Config {
         }
     }
 
-    /// The SQLite database file: [`DB_ENV`] overrides `[paths] database`,
-    /// `~` is expanded.
-    pub fn database_path(&self) -> PathBuf {
-        match std::env::var(DB_ENV) {
-            Ok(path) if !path.is_empty() => expand_path(&path),
-            _ => expand_path(&self.paths.database),
+    /// The SQLite database file of `[paths] database`, with `~` expanded
+    /// against `home` (`AUTOSCHED_DB` is applied by the composition root).
+    pub fn database_path(&self, home: &Path) -> PathBuf {
+        expand_path(&self.paths.database, home)
+    }
+
+    /// The issue-graph configuration of `autosched-core` (spec 03) built from
+    /// this file. `me` is empty until the `viewer` query has filled
+    /// `[user] linear_user_id`.
+    pub fn graph_config(&self) -> GraphConfig {
+        GraphConfig {
+            me: self.user.linear_user_id.clone(),
+            review_state_names: self.linear.review_state_names.clone(),
+            hard_deadline_label: self.linear.hard_deadline_label.clone(),
         }
     }
-
-    /// Linear API key, read from the environment variable named in
-    /// `[linear] api_key_env`. `None` when unset or empty.
-    pub fn linear_api_key(&self) -> Option<String> {
-        env_secret(&self.linear.api_key_env)
-    }
-
-    /// OpenRouter API key, read from the environment variable named in
-    /// `[openrouter] api_key_env`.
-    pub fn openrouter_api_key(&self) -> Option<String> {
-        env_secret(&self.openrouter.api_key_env)
-    }
-
-    /// DO Spaces access key id, from `[replication] access_key_env`.
-    pub fn replication_access_key(&self) -> Option<String> {
-        env_secret(&self.replication.access_key_env)
-    }
-
-    /// DO Spaces secret, from `[replication] secret_key_env`.
-    pub fn replication_secret_key(&self) -> Option<String> {
-        env_secret(&self.replication.secret_key_env)
-    }
 }
 
-/// Default configuration file: `~/.config/autosched/config.toml`.
-pub fn config_path() -> PathBuf {
-    match std::env::var(CONFIG_ENV) {
-        Ok(path) if !path.is_empty() => expand_path(&path),
-        _ => home_dir().join(".config/autosched/config.toml"),
-    }
-}
-
-/// Expand a leading `~` to the user's home directory.
-pub fn expand_path(path: &str) -> PathBuf {
+/// Expand a leading `~` against `home`.
+pub fn expand_path(path: &str, home: &Path) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
-        home_dir().join(rest)
+        home.join(rest)
     } else if path == "~" {
-        home_dir()
+        home.to_path_buf()
     } else {
         PathBuf::from(path)
     }
-}
-
-/// The user's home directory, from `$HOME` (falling back to `/`).
-pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
-}
-
-fn env_secret(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
 }

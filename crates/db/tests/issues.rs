@@ -2,9 +2,19 @@
 
 mod common;
 
+use autosched_core::issue::{GraphConfig, StateType};
 use autosched_db::repo::{issues, relations};
 use autosched_db::testing::memory_db;
+use autosched_db::{Error, row::IssueRelationRow};
 use common::{at, blocks, issue};
+
+fn config() -> GraphConfig {
+    GraphConfig {
+        me: "user-me".to_owned(),
+        review_state_names: vec!["In Review".to_owned()],
+        hard_deadline_label: "Hard Deadline".to_owned(),
+    }
+}
 
 #[tokio::test]
 async fn upsert_inserts_then_updates() {
@@ -12,7 +22,7 @@ async fn upsert_inserts_then_updates() {
 
     let row = issue("id-1", "KFF-1");
     issues::upsert(&db, &row).await.expect("insert");
-    assert_eq!(issues::count(&db).await.expect("count"), 1);
+    assert_eq!(issues::list(&db).await.expect("list").len(), 1);
     assert_eq!(
         issues::get(&db, "id-1").await.expect("get"),
         Some(row.clone())
@@ -24,15 +34,15 @@ async fn upsert_inserts_then_updates() {
     updated.synced_at = at(60);
     issues::upsert(&db, &updated).await.expect("update");
 
-    assert_eq!(
-        issues::count(&db).await.expect("count"),
-        1,
-        "upsert must not duplicate"
-    );
     let stored = issues::get(&db, "id-1").await.expect("get").expect("row");
     assert_eq!(stored.title, "Renamed");
     assert_eq!(stored.state_type, "started");
     assert_eq!(stored.synced_at, at(60));
+    assert_eq!(
+        issues::list(&db).await.expect("list").len(),
+        1,
+        "upsert must not duplicate"
+    );
 }
 
 #[tokio::test]
@@ -40,14 +50,13 @@ async fn upsert_many_and_lookups() {
     let db = memory_db().await;
     let rows = vec![issue("id-1", "KFF-1"), issue("id-2", "KFF-2")];
     assert_eq!(issues::upsert_many(&db, &rows).await.expect("batch"), 2);
-    assert_eq!(issues::count(&db).await.expect("count"), 2);
 
     // Re-running the batch updates in place.
     assert_eq!(
         issues::upsert_many(&db, &rows).await.expect("batch again"),
         2
     );
-    assert_eq!(issues::count(&db).await.expect("count"), 2);
+    assert_eq!(issues::list(&db).await.expect("list").len(), 2);
 
     assert_eq!(
         issues::get_by_identifier(&db, "KFF-2")
@@ -80,57 +89,12 @@ async fn upsert_many_is_atomic() {
     // nothing at all.
     let rows = vec![issue("id-1", "KFF-1"), issue("id-2", "KFF-1")];
     assert!(issues::upsert_many(&db, &rows).await.is_err());
-    assert_eq!(issues::count(&db).await.expect("count"), 0);
+    assert!(issues::list(&db).await.expect("list").is_empty());
 }
 
 #[tokio::test]
-async fn delete_removes_one_issue() {
+async fn relations_upsert_and_list() {
     let db = memory_db().await;
-    issues::upsert(&db, &issue("id-1", "KFF-1"))
-        .await
-        .expect("insert");
-
-    assert!(issues::delete(&db, "id-1").await.expect("delete"));
-    assert!(!issues::delete(&db, "id-1").await.expect("delete again"));
-    assert_eq!(issues::count(&db).await.expect("count"), 0);
-}
-
-#[tokio::test]
-async fn load_graph_data_returns_issues_and_relations() {
-    let db = memory_db().await;
-
-    let mut parent = issue("id-1", "KFF-1");
-    parent.parent_id = None;
-    let mut child = issue("id-2", "KFF-2");
-    child.parent_id = Some("id-1".to_owned());
-    let mut blocker = issue("id-3", "KFF-3");
-    blocker.state_type = "started".to_owned();
-    issues::upsert_many(&db, &[parent, child, blocker])
-        .await
-        .expect("issues");
-
-    relations::upsert(&db, &blocks("rel-1", "id-3", "id-2"))
-        .await
-        .expect("relation");
-
-    let data = issues::load_graph_data(&db).await.expect("graph data");
-    assert_eq!(data.issues.len(), 3);
-    assert_eq!(data.relations.len(), 1);
-    assert_eq!(data.relations[0].relation_type, "blocks");
-    assert!(
-        data.issues
-            .iter()
-            .any(|row| row.id == "id-2" && row.parent_id.as_deref() == Some("id-1"))
-    );
-}
-
-#[tokio::test]
-async fn relations_upsert_query_and_delete() {
-    let db = memory_db().await;
-    issues::upsert_many(&db, &[issue("id-1", "KFF-1"), issue("id-2", "KFF-2")])
-        .await
-        .expect("issues");
-
     let relation = blocks("rel-1", "id-1", "id-2");
     relations::upsert(&db, &relation).await.expect("insert");
     relations::upsert(&db, &relation)
@@ -138,89 +102,120 @@ async fn relations_upsert_query_and_delete() {
         .expect("upsert again");
     assert_eq!(relations::list(&db).await.expect("list").len(), 1);
 
-    assert_eq!(
-        relations::outgoing(&db, "id-1")
-            .await
-            .expect("outgoing")
-            .len(),
-        1
-    );
-    assert_eq!(
-        relations::outgoing(&db, "id-2")
-            .await
-            .expect("outgoing")
-            .len(),
-        0
-    );
-    assert_eq!(
-        relations::incoming(&db, "id-2")
-            .await
-            .expect("incoming")
-            .len(),
-        1
-    );
-    assert_eq!(
-        relations::blockers_of(&db, "id-2")
-            .await
-            .expect("blockers")
-            .len(),
-        1
-    );
-    assert_eq!(
-        relations::blockers_of(&db, "id-1")
-            .await
-            .expect("blockers")
-            .len(),
-        0
-    );
-
-    // A `related` relation is not a blocker.
-    relations::upsert(
+    relations::upsert_many(
         &db,
-        &autosched_db::row::IssueRelationRow {
-            id: "rel-2".to_owned(),
-            issue_id: "id-1".to_owned(),
-            related_issue_id: "id-2".to_owned(),
-            relation_type: "related".to_owned(),
-        },
+        &[
+            blocks("rel-2", "id-1", "id-3"),
+            blocks("rel-3", "id-3", "id-1"),
+        ],
     )
     .await
-    .expect("insert related");
-    assert_eq!(
-        relations::blockers_of(&db, "id-2")
-            .await
-            .expect("blockers")
-            .len(),
-        1
-    );
-
-    assert_eq!(
-        relations::delete_for_issue(&db, "id-2")
-            .await
-            .expect("delete for issue"),
-        2
-    );
-    assert!(relations::list(&db).await.expect("list").is_empty());
-    assert!(
-        !relations::delete(&db, "rel-1")
-            .await
-            .expect("delete missing")
-    );
+    .expect("batch");
+    assert_eq!(relations::list(&db).await.expect("list").len(), 3);
 }
 
 #[tokio::test]
 async fn more_relations_than_one_insert_batch() {
     let db = memory_db().await;
     let rows: Vec<_> = (0..150)
-        .map(|i| {
-            let mut row = blocks(&format!("rel-{i}"), "id-1", &format!("id-{i}"));
-            row.related_issue_id = format!("id-{i}");
-            row
-        })
+        .map(|i| blocks(&format!("rel-{i}"), "id-1", &format!("id-{i}")))
         .collect();
     assert_eq!(
         relations::upsert_many(&db, &rows).await.expect("batch"),
         150
     );
     assert_eq!(relations::list(&db).await.expect("list").len(), 150);
+}
+
+#[tokio::test]
+async fn load_issue_graph_converts_the_cache_to_core_types() {
+    let db = memory_db().await;
+
+    let mut parent = issue("id-1", "KFF-1");
+    parent.state_type = "started".to_owned();
+    parent.labels_json = r#"["Hard Deadline","backend"]"#.to_owned();
+    parent.priority = 1;
+    parent.archived_at = Some(at(5));
+    let mut child = issue("id-2", "KFF-2");
+    child.parent_id = Some("id-1".to_owned());
+    let mut blocker = issue("id-3", "KFF-3");
+    blocker.state_type = "completed".to_owned();
+    issues::upsert_many(&db, &[parent, child, blocker])
+        .await
+        .expect("issues");
+
+    // `blocks`: id-3 blocks id-2; a `related` relation is not a blocker.
+    relations::upsert(&db, &blocks("rel-1", "id-3", "id-2"))
+        .await
+        .expect("relation");
+    relations::upsert(
+        &db,
+        &IssueRelationRow {
+            relation_type: "related".to_owned(),
+            ..blocks("rel-2", "id-1", "id-2")
+        },
+    )
+    .await
+    .expect("relation");
+
+    let graph = issues::load_issue_graph(&db, &config())
+        .await
+        .expect("graph");
+
+    assert_eq!(graph.len(), 3);
+    assert_eq!(graph.config(), &config());
+    assert_eq!(
+        graph.children_of("id-1"),
+        vec!["id-2".to_owned()],
+        "the cached parent/child link survives"
+    );
+
+    let node = graph.node("id-1").expect("node");
+    assert_eq!(node.state_type, StateType::Started);
+    assert_eq!(node.priority, 1);
+    assert_eq!(node.labels, vec!["Hard Deadline", "backend"]);
+    assert_eq!(node.sub_issue_sort_order, None);
+    assert_eq!(node.sort_order, 1.0);
+    assert!(node.is_mine);
+    assert!(
+        node.archived,
+        "archived_at becomes the core `archived` flag"
+    );
+    assert_eq!(node.created_at, at(0));
+
+    assert_eq!(graph.blockers_of("id-2"), vec!["id-3".to_owned()]);
+    assert!(
+        !graph.has_active_blocker("id-2"),
+        "the blocker is completed"
+    );
+    assert!(graph.blockers_of("id-1").is_empty());
+}
+
+#[tokio::test]
+async fn load_issue_graph_fails_on_rows_the_sync_should_never_write() {
+    let db = memory_db().await;
+
+    let mut broken = issue("id-1", "KFF-1");
+    broken.state_type = "done".to_owned();
+    issues::upsert(&db, &broken).await.expect("insert");
+    assert!(matches!(
+        issues::load_issue_graph(&db, &config()).await,
+        Err(Error::UnknownStateType { id, state_type }) if id == "id-1" && state_type == "done"
+    ));
+
+    broken.state_type = "started".to_owned();
+    broken.priority = -1;
+    issues::upsert(&db, &broken).await.expect("update");
+    assert!(matches!(
+        issues::load_issue_graph(&db, &config()).await,
+        Err(Error::InvalidPriority { id, priority }) if id == "id-1" && priority == -1
+    ));
+
+    broken.priority = 3;
+    broken.labels_json = "{not an array".to_owned();
+    issues::upsert(&db, &broken).await.expect("update");
+    assert!(matches!(
+        issues::load_issue_graph(&db, &config()).await,
+        Err(Error::Json(_))
+    ));
 }
