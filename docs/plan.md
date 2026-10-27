@@ -81,7 +81,7 @@ Spec 08 §Scheduling "Top pick per strategy" (`top-picks`): rank-1 per preset, a
 Spec 08 §Layout & balance. User feedback: "the panels/columns don't feel very balanced visually (the different options are super tight); it would be nice to have them resizable". Audit every page + Settings against the design guides (screenshots at 1280×800 / 1600×1000, light/dark), define one spacing scale in one place (shell module), apply it; resizable panes with persisted sizes everywhere; collapsible top-picks pane; "Working now" banner copy shortened so the title survives. UI tests: drag a handle → size persisted and restored; minimums respected.
 
 ### T27 — UI polish backlog — status: todo — deps T21
-After a restore, the reopened DB records the restore run and does not show the snapshot's in-flight backup row as "stopped while running"; Status panel + Activity on the `shell::space` scale; Activity run status as word + dot (not colour only); status rows keyboard-focusable; Tune option columns flexible; Settings Save/Test disabled while running; "Open data folder" hidden for in-memory DBs; ui_backup test scrolls instead of a tall window; scheduling usable at 960 px (raise MIN_SIZE or collapsible explanation pane).
+After a restore, the reopened DB records the restore run and does not show the snapshot's in-flight backup row as "stopped while running"; Status panel + Activity on the `shell::space` scale; Activity run status as word + dot (not colour only); Work log ticket-detail session rows ellipsized, "No signal was ignored for this ticket"; `scripts/e2e.sh` fails when a filter matches no test; estimate crate: delete the now-unused dry-run path (`RunOptions::dry_run`, `ModelState`, superseded by `plan_calls`); `--demo` gets a machine shell that never runs bun/backfill; status rows keyboard-focusable; Tune option columns flexible; Settings Save/Test disabled while running; "Open data folder" hidden for in-memory DBs; ui_backup test scrolls instead of a tall window; scheduling usable at 960 px (raise MIN_SIZE or collapsible explanation pane).
 
 ### T28 — Triage & buckets feedback (user, 2026-10-28) — status: todo — deps T12, T13
 User feedback on the real app:
@@ -117,7 +117,7 @@ Spec 11 + 13 (per Everhour account). New crate `crates/everhour` (Adapter) + `au
 
 ### E0 — E2E harness (fixtures, UiDriver via AT-SPI spike, scripts/e2e.sh) — status: done — deps T19, T15
 Spec 10 (harness + "E0's smoke scenario"). AC: `tests/smoke.rs` opens every page and quits cleanly on the real binary over `FakeLinear`; `tests/fixtures.rs` drives every fake with the real client; `scripts/check.sh` excludes `autosched-e2e` and `scripts/e2e.sh` runs it; the user's display, session/accessibility buses, `/run/user/<uid>` and keyring are never touched, and no Xvfb, D-Bus daemon or container is left behind.
-### E1 — E2E-1 conversations → Work log → Everhour — status: todo — deps E0, T18, T21
+### E1 — E2E-1 conversations → Work log → Everhour — status: done — deps E0, T18, T21
 ### E2 — E2E-2 plan the work — status: todo — deps E0, T20, T22
 ### E3 — E2E-3 disaster recovery — status: todo — deps E0, T15
 
