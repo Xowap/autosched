@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# The end-to-end gate (`docs/spec/10-e2e.md`): build the real binary, then run
+# the scenarios of `crates/e2e` against it.
+#
+# The whole run goes through `scripts/limited.sh`, so every process it starts —
+# Xvfb, the private D-Bus daemon, the private AT-SPI bus, the app, and the
+# in-process fixtures — stays inside the resource-capped systemd scope. Each
+# scenario brings up its own private display session through
+# `scripts/lib/private-session.sh`; the user's display, session bus,
+# accessibility bus, runtime directory and keyring are never touched.
+#
+#   scripts/e2e.sh                    # every scenario
+#   scripts/e2e.sh smoke              # one test (cargo test filter)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+E2E_TIMEOUT="${E2E_TIMEOUT:-900}"
+
+timeout "$E2E_TIMEOUT" scripts/limited.sh cargo build -p autosched-app
+timeout "$E2E_TIMEOUT" scripts/limited.sh cargo test -p autosched-e2e -- --test-threads=1 "$@"

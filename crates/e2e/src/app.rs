@@ -1,0 +1,303 @@
+//! The real application on the private display (`docs/spec/10-e2e.md`).
+//!
+//! [`App`] launches the `autosched` binary with the environment of a scenario
+//! — the private display and D-Bus session, the temporary home, the test
+//! keyring, the temp database, the fake endpoints in the settings — and waits
+//! for its window. It is killed by PID ([`App::kill`]) or closed like a window
+//! manager closes it ([`App::close_window`]), never by a name pattern.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::{
+    ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask,
+};
+
+use crate::session::Session;
+
+/// How long the window may take to appear after the process started.
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A running application.
+pub struct App {
+    child: Child,
+    window: u32,
+    session: Rc<Session>,
+    log: PathBuf,
+    exited: Option<ExitStatus>,
+}
+
+impl App {
+    /// Launch `binary` with `env` and `args` on `session`, and wait for the
+    /// window titled `title`.
+    pub fn launch(
+        session: Rc<Session>,
+        dir: &Path,
+        binary: &Path,
+        args: &[String],
+        env: &[(String, String)],
+        title: &str,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let log = dir.join("app.log");
+        let out =
+            std::fs::File::create(&log).with_context(|| format!("creating {}", log.display()))?;
+        let err = out.try_clone().context("cloning the log file")?;
+
+        let mut command = Command::new(binary);
+        command
+            .args(args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err));
+        for (name, value) in env {
+            command.env(name, value);
+        }
+
+        let child = command
+            .spawn()
+            .with_context(|| format!("launching {}", binary.display()))?;
+        let pid = child.id();
+        let mut app = Self {
+            child,
+            window: 0,
+            session,
+            log,
+            exited: None,
+        };
+        app.window = app
+            .window_titled(title, WINDOW_TIMEOUT)
+            .with_context(|| format!("the window {title:?} of pid {pid} never appeared"))?;
+        Ok(app)
+    }
+
+    /// The process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The window the application opened first.
+    pub fn window(&self) -> u32 {
+        self.window
+    }
+
+    /// Wait for a window of this process whose title is exactly `title`, and
+    /// return its X window id.
+    ///
+    /// The id comes from `xdotool search --pid` (only this process's windows)
+    /// and the title is compared here rather than by `xdotool --name`: the
+    /// window titles carry an em dash (`Autosched — Settings`), which the
+    /// `--name` pattern of this xdotool does not match.
+    pub fn window_titled(&self, title: &str, timeout: Duration) -> Result<u32> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let windows = self.windows()?;
+            if let Some((id, _)) = windows.iter().find(|(_, name)| name == title) {
+                return Ok(*id);
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "no window titled {title:?} after {timeout:?}; the process has {windows:?} \
+                     and its log is {}",
+                    self.log.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// The windows of this process: `(X window id, title)`.
+    pub fn windows(&self) -> Result<Vec<(u32, String)>> {
+        let out = self.xdotool(&["search", "--pid", &self.pid().to_string()])?;
+        let mut windows = Vec::new();
+        for id in out
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+        {
+            let title = match self.xdotool(&["getwindowname", &id.to_string()]) {
+                Ok(title) => title.trim().to_owned(),
+                // A window that disappeared between the two calls.
+                Err(_) => continue,
+            };
+            windows.push((id, title));
+        }
+        Ok(windows)
+    }
+
+    /// Close `window` the way a window manager does: a `WM_DELETE_WINDOW`
+    /// client message, which the platform turns into an ordinary window close,
+    /// and then the application's own quit path (it exits once its last window
+    /// is closed).
+    ///
+    /// The message is verified and re-sent until the window is **really gone**
+    /// (bounded by `timeout`). Nothing acknowledges a client message — the
+    /// harness is not a window manager — and GPUI's X11 client processes the
+    /// connection from a file-descriptor event source: after a burst of X
+    /// traffic (the screenshots of a scenario) it can sleep through a message
+    /// that is already queued. Each retry therefore nudges the pointer inside
+    /// the window first, which is an X event like any other keystroke or click
+    /// a user would produce. A window that never closes is an error naming what
+    /// is left.
+    pub fn close_window(&self, window: u32, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            self.xdotool(&[
+                "mousemove",
+                "--window",
+                &window.to_string(),
+                &(attempt % 2).to_string(),
+                "0",
+            ])?;
+            self.send_delete_window(window)?;
+
+            let next_try = Instant::now() + Duration::from_millis(700);
+            while Instant::now() < next_try {
+                if !self.windows()?.iter().any(|(id, _)| *id == window) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "window {window} did not close within {timeout:?} ({attempt} attempts); \
+                     the application still has {:?}",
+                    self.windows()?
+                );
+            }
+        }
+    }
+
+    /// Send one `WM_DELETE_WINDOW` client message to `window`.
+    fn send_delete_window(&self, window: u32) -> Result<()> {
+        let (connection, _) = x11rb::connect(Some(self.session.display()))
+            .with_context(|| format!("connecting to {}", self.session.display()))?;
+        let delete = connection
+            .intern_atom(false, b"WM_DELETE_WINDOW")
+            .context("interning WM_DELETE_WINDOW")?
+            .reply()
+            .context("interning WM_DELETE_WINDOW")?
+            .atom;
+        let event = ClientMessageEvent::new(
+            32,
+            window,
+            delete,
+            ClientMessageData::from([delete, 1, 0, 0, 0]),
+        );
+        connection
+            .send_event(false, window, EventMask::NO_EVENT, event)
+            .context("sending WM_DELETE_WINDOW")?;
+        connection.flush().context("flushing the X connection")?;
+        Ok(())
+    }
+
+    /// Wait for the process to end on its own, and return how it ended.
+    pub fn wait_exit(&mut self, timeout: Duration) -> Result<ExitStatus> {
+        if let Some(status) = self.exited {
+            return Ok(status);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .child
+                .try_wait()
+                .context("waiting for the application")?
+            {
+                Some(status) => {
+                    self.exited = Some(status);
+                    return Ok(status);
+                }
+                None if Instant::now() >= deadline => {
+                    bail!(
+                        "the application did not exit within {timeout:?}; the app log is {}",
+                        self.log.display()
+                    );
+                }
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    /// Kill the process (only ever the PID this fixture started) and reap it,
+    /// so a failed scenario leaves neither a window nor a zombie behind.
+    pub fn kill(&mut self) {
+        if self.exited.is_some() {
+            return;
+        }
+        let _ = self.child.kill();
+        self.exited = self.child.wait().ok();
+    }
+
+    /// Everything the process wrote to stdout and stderr so far.
+    pub fn log(&self) -> Result<String> {
+        std::fs::read_to_string(&self.log)
+            .with_context(|| format!("reading {}", self.log.display()))
+    }
+
+    /// The `tracing` lines of `level` (e.g. `ERROR`) the app logged.
+    pub fn log_lines(&self, level: &str) -> Result<Vec<String>> {
+        let log = self.log()?;
+        Ok(log
+            .lines()
+            .filter(|line| line.contains(&format!(" {level} ")))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Save a screenshot of `window` as PNG.
+    pub fn screenshot(&self, window: u32, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let out = Command::new("import")
+            .env("DISPLAY", self.session.display())
+            .args(["-window", &window.to_string()])
+            .arg(path)
+            .output()
+            .with_context(|| format!("screenshotting window {window}"))?;
+        if !out.status.success() {
+            bail!(
+                "import -window {window} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    /// Run an `xdotool` command against the private display.
+    ///
+    /// A search that finds nothing is an empty answer, not a failure: the
+    /// caller is usually waiting for a window to appear.
+    fn xdotool(&self, args: &[&str]) -> Result<String> {
+        let out = Command::new("xdotool")
+            .env("DISPLAY", self.session.display())
+            .args(args)
+            .output()
+            .with_context(|| format!("running xdotool {}", args.join(" ")))?;
+        if !out.status.success() && !args.first().is_some_and(|command| *command == "search") {
+            bail!(
+                "xdotool {} failed ({}): {}",
+                args.join(" "),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // A test that failed must not leave the user's machine with a stray
+        // window, a GPU context and a background job runner.
+        self.kill();
+    }
+}

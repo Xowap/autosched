@@ -1,0 +1,221 @@
+//! Driving the real window through its accessibility tree
+//! (`docs/spec/10-e2e.md`).
+//!
+//! **Decision (spike of E0): AT-SPI works.** GPUI exposes its widgets through
+//! AccessKit, which registers the window on the AT-SPI bus of the session
+//! ([`crate::session::Session`]) with roles, names, supported actions and
+//! desktop-coordinate bounds — `docs/spec/10-e2e.md` asks for the spike and the
+//! fallback to `xdotool` only if AT-SPI cannot reach the widgets. It can, so
+//! this driver speaks AT-SPI only: [`UiDriver::click`] performs the node's own
+//! `click` action, which is the same action a screen reader would invoke. The
+//! fallback was therefore not needed and is not implemented; `xdotool` is used
+//! only for what AT-SPI does not cover here (finding the window id and
+//! screenshots, see [`crate::app::App`]).
+//!
+//! The lookups are deliberately strict: a name that matches no node, or more
+//! than one, is an error naming what was found. A scenario must never click
+//! "something close enough".
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::rc::Rc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use serde::Deserialize;
+
+use crate::session::Session;
+
+/// How long one accessibility call may take before it is a failure.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One node of the accessibility tree.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Node {
+    /// Position in the tree, for messages.
+    pub path: String,
+    /// AT-SPI role, as its name (`push button`, `tree item`, `heading` …).
+    pub role: String,
+    /// The accessible name: what a screen reader announces.
+    pub name: String,
+    /// The accessible description, when the widget has one.
+    #[serde(default)]
+    pub description: String,
+    /// The AT-SPI states (`showing`, `enabled`, …).
+    #[serde(default)]
+    pub states: Vec<String>,
+    /// Desktop coordinates as `[x, y, width, height]`, when known.
+    #[serde(rename = "box", default)]
+    pub bounds: Option<Vec<i64>>,
+    /// The actions the node supports (`click` for a button).
+    #[serde(default)]
+    pub actions: Vec<String>,
+}
+
+impl Node {
+    /// Whether the node is on screen.
+    pub fn is_showing(&self) -> bool {
+        self.states.iter().any(|state| state == "showing")
+    }
+}
+
+/// The AT-SPI driver of one scenario.
+pub struct UiDriver {
+    session: Rc<Session>,
+    app: String,
+    script: PathBuf,
+}
+
+impl UiDriver {
+    /// Drive the application `application` (its AT-SPI name, e.g. `autosched`)
+    /// on the private session.
+    pub fn new(session: Rc<Session>, application: &str) -> Self {
+        Self {
+            session,
+            app: application.to_owned(),
+            script: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ui/atspi.py"),
+        }
+    }
+
+    /// Every node of the tree, depth first.
+    pub fn nodes(&self) -> Result<Vec<Node>> {
+        let answer = self.call("dump", &[&self.app, "2000"])?;
+        let nodes: Nodes = serde_json::from_value(answer).context("reading the tree dump")?;
+        Ok(nodes.nodes)
+    }
+
+    /// The names of every node of `role`, for assertions and messages.
+    pub fn names(&self, role: &str) -> Result<Vec<String>> {
+        Ok(self
+            .nodes()?
+            .into_iter()
+            .filter(|node| node.role == role)
+            .map(|node| node.name)
+            .collect())
+    }
+
+    /// Whether a node of `role` named `name` exists.
+    pub fn has(&self, role: &str, name: &str) -> Result<bool> {
+        Ok(self
+            .nodes()?
+            .iter()
+            .any(|node| node.role == role && node.name == name))
+    }
+
+    /// The one node of `role` named `name`.
+    pub fn find(&self, role: &str, name: &str) -> Result<Node> {
+        let mut found: Vec<Node> = self
+            .nodes()?
+            .into_iter()
+            .filter(|node| node.role == role && node.name == name)
+            .collect();
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => bail!(
+                "no {role} named {name:?} in the window; {} are: {:?}",
+                role,
+                self.names(role)?
+            ),
+            count => bail!("{count} {role} nodes are named {name:?}: the lookup must be unique"),
+        }
+    }
+
+    /// Whether a node of `role` has a name containing `needle`.
+    pub fn has_containing(&self, role: &str, needle: &str) -> Result<bool> {
+        Ok(self
+            .nodes()?
+            .iter()
+            .any(|node| node.role == role && node.name.contains(needle)))
+    }
+
+    /// Wait until a node of `role` has a name `accept` accepts, and return it.
+    ///
+    /// The names of the shell carry live values (`Linear · Demo workspace:
+    /// just now`), so a scenario waits on the part that does not change.
+    pub fn wait_for_name(
+        &self,
+        role: &str,
+        what: &str,
+        timeout: Duration,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Node> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let found: Vec<Node> = self
+                .nodes()?
+                .into_iter()
+                .filter(|node| node.role == role && accept(&node.name))
+                .collect();
+            match found.len() {
+                1 => return Ok(found.into_iter().next().expect("one node")),
+                count if count > 1 => bail!(
+                    "{count} {role} nodes match {what}; the lookup must be unique: {:?}",
+                    found.iter().map(|node| &node.name).collect::<Vec<_>>()
+                ),
+                _ => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "no {role} matched {what} within {timeout:?}; the {role} nodes are {:?}",
+                    self.names(role)?
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Wait until exactly one node of `role` named `name` exists.
+    pub fn wait_for(&self, role: &str, name: &str, timeout: Duration) -> Result<Node> {
+        let answer = self.call(
+            "wait",
+            &[
+                &self.app,
+                role,
+                name,
+                &(timeout.as_millis() as u64).to_string(),
+            ],
+        )?;
+        serde_json::from_value(answer)
+            .with_context(|| format!("waiting for the {role} named {name:?}"))
+    }
+
+    /// Perform the `click` action of the node of `role` named `name`, the way
+    /// assistive technology does.
+    pub fn click(&self, role: &str, name: &str) -> Result<Node> {
+        let answer = self.call("click", &[&self.app, role, name])?;
+        serde_json::from_value(answer)
+            .with_context(|| format!("clicking the {role} named {name:?}"))
+    }
+
+    /// Run one driver command and return its JSON answer.
+    fn call(&self, command: &str, args: &[&str]) -> Result<serde_json::Value> {
+        let out = Command::new("timeout")
+            .arg(CALL_TIMEOUT.as_secs().to_string())
+            .arg("python3")
+            .arg(&self.script)
+            .arg(command)
+            .args(args)
+            .env("DISPLAY", self.session.display())
+            .env("DBUS_SESSION_BUS_ADDRESS", self.session.session_bus())
+            .env("AT_SPI_BUS_ADDRESS", self.session.at_spi_bus())
+            .env("XDG_RUNTIME_DIR", self.session.runtime_dir())
+            .output()
+            .with_context(|| format!("running the accessibility driver ({command})"))?;
+
+        if !out.status.success() {
+            bail!(
+                "the accessibility driver {command} {} failed ({}): {}",
+                args.join(" "),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        serde_json::from_slice(&out.stdout)
+            .with_context(|| format!("the driver {command} did not answer JSON"))
+    }
+}
+
+#[derive(Deserialize)]
+struct Nodes {
+    nodes: Vec<Node>,
+}
