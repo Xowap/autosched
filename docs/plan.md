@@ -33,7 +33,7 @@ Specs: 05 §1 (event shape, as Rust types with serde), §6. AC: all §6 tests; r
 ### T05 — DB: migrations, entities, repositories, config — `crates/migration`, `crates/db` — status: done
 Specs: 01, 00 §Configuration, skill autosched-rust-patterns. AC: initial migration creates every table of 01 with indexes/constraints; `connect(path)` applies pragmas + migrations; `testing::memory_db()`; repos: issues upsert/load graph, buckets CRUD + move (with cycle prevention) + reorder, placements, discards (+undo), work events insert-ignore + intervals replace, settings get/set JSON, ingest cursors, estimates/aspects/embeddings/model artifacts basic CRUD; `Config` loader with defaults; tests for each repo.
 
-### T06 — OpenCode work-report plugin + history backfill — `plugins/work-report` — status: todo
+### T06 — OpenCode work-report plugin + history backfill — `plugins/work-report` — status: done
 Specs: 05 §1–§4. TypeScript + bun. AC: JSON schema; `detector.ts` with ≥ 25 table tests; V2 plugin capturing prompts/assistant messages/tools/skills into JSONL; `backfill.ts` working **read-only** on a copy of `~/.local/share/opencode/opencode.db` (run it with `--out /tmp/opencode/wr-test` and paste its summary); `bun test` green; README with install instructions.
 
 ### C1 — Contract `autosched-core` (T02+T03+T04 merged without a contract phase) — status: done
