@@ -1494,8 +1494,7 @@ async fn training_on_the_history_fetches_what_the_markers_name_first() {
     // The startup ingestion may have fetched it first (it fetches what the
     // markers name too); either way it is cached before the estimation.
     assert!(
-        summary.contains("1 not cached (1 fetched from Linear")
-            || summary.contains("0 not cached"),
+        summary.contains("1 not cached (1 fetched from Linear") || summary.contains("0 not cached"),
         "{summary}"
     );
     assert!(summary.contains("estimated"), "{summary}");
