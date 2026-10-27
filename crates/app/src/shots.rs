@@ -35,7 +35,7 @@ use crate::settings::window::AccountKind;
 use crate::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
 use crate::shell::{Page, nav_id};
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
-use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
+use crate::views::schedule::{HIDE_PICKS_ID, LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
 
@@ -178,6 +178,21 @@ pub fn scenarios() -> &'static [Scenario] {
             setup: Some(heavy_queue_head),
             ready: Some(|window, _, _| window.try_find(pick_id("GAZ-103")).is_some()),
             drive: nothing,
+        },
+        // The top picks collapsed to their rail, with the button that opens
+        // them (spec 08 §Layout & balance: "a collapsed pane keeps a slim rail
+        // to reopen it").
+        Scenario {
+            name: "schedule-picks-collapsed",
+            page: Page::Schedule,
+            setup: None,
+            ready: Some(|window, _, _| window.try_find(pick_id("GAZ-103")).is_some()),
+            drive: |window, cx, _| {
+                window.click(HIDE_PICKS_ID, cx);
+                // The pane is a rail once its width is below the cards': the
+                // next frame is the one that shows it.
+                window.render_frame(cx);
+            },
         },
         Scenario {
             name: "schedule-explain",
@@ -641,10 +656,25 @@ pub struct Options {
     pub scenarios: Vec<String>,
     /// Themes to render, in output order.
     pub themes: Vec<ThemeMode>,
+    /// The window sizes to render, in logical pixels, in output order
+    /// (spec 08 §Layout & balance: 1280×800 and 1600×1000).
+    pub sizes: Vec<(f32, f32)>,
 }
 
-/// Render every selected scenario in every selected theme, printing one line
-/// per file.
+impl Options {
+    /// The name of one file: the size is part of it only when the run renders
+    /// more than one, so the production window keeps the plain name.
+    fn file_name(&self, scenario: &str, theme: ThemeMode, size: (f32, f32)) -> String {
+        let (width, height) = size;
+        match self.sizes.len() {
+            1 => format!("{scenario}-{}.png", theme_name(theme)),
+            _ => format!("{scenario}-{width}x{height}-{}.png", theme_name(theme)),
+        }
+    }
+}
+
+/// Render every selected scenario at every selected size in every selected
+/// theme, printing one line per file.
 ///
 /// The services come from the caller (the `autosched-shots` binary, which is
 /// its own composition root and seeds the demo dataset), exactly as the live
@@ -664,91 +694,112 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
 
     let mut cx = headless_context();
 
-    for scenario in &settings {
-        run_settings(&mut cx, &services, scenario, options)?;
-    }
-
-    for scenario in &selected {
-        let undo = scenario.setup.map(|setup| setup(&services));
-
-        let (handle, app_view) = cx
-            .update(|cx| {
-                gpui_kit::open_window(window::options(), cx, |window, cx| {
-                    window.set_window_title(window::TITLE);
-                    cx.new(|cx| AppView::new(services.clone(), window, cx))
-                })
-            })
-            .with_context(|| format!("cannot open the window of {}", scenario.name()))?;
-
-        // The shell renders only the active page, so the run shows the
-        // scenario's page before waiting for what it drives.
-        cx.update_window(handle, |_, window, cx| {
-            show_page(scenario.page, window, cx, &app_view);
-        })
-        .with_context(|| format!("cannot show the page of {}", scenario.name()))?;
-
-        // The views load from the database on their own task and this context
-        // runs a task only when it is pumped, so the scenario waits for its
-        // page to show what it drives before driving it.
-        if let Some(ready) = scenario.ready {
-            pump_until(
-                &mut cx,
-                handle,
-                |window, cx| ready(window, cx, &app_view),
-                scenario.name(),
-            )?;
+    for size in &options.sizes {
+        for scenario in &settings {
+            run_settings(&mut cx, &services, scenario, *size, options)?;
         }
 
-        cx.update_window(handle, |_, window, cx| {
-            (scenario.drive)(window, cx, &app_view);
-        })
-        .with_context(|| format!("cannot drive scenario {}", scenario.name()))?;
-
-        // Past the enter motion of the surface a scenario opened.
-        std::thread::sleep(SETTLE_MOTION);
-        cx.run_until_parked();
-
-        for theme in &options.themes {
-            cx.update(|cx| Theme::change(*theme, None, cx));
-            // The window repaints with the theme of the capture, so the image
-            // shows the theme it is named after.
-            cx.update_window(handle, |_, window, cx| {
-                window.render_frame(cx);
-                window.render_frame(cx);
-            })
-            .context("cannot repaint the scenario's window")?;
-
-            capture(&mut cx, handle, scenario.name(), *theme, &options.out)?;
-        }
-
-        // A scenario may hold a drag for its capture (the drop highlight of the
-        // Work buckets): releasing it here keeps the next scenario's clicks
-        // real clicks instead of the end of a drag — and any drop it performs
-        // is undone by the scenario's own setup below.
-        cx.update_window(handle, |_, window, cx| {
-            let position = window.mouse_position();
-            window.pointer_up(position, MouseButton::Left, cx);
-        })
-        .context("cannot release the scenario's pointer")?;
-
-        if let Some(undo) = undo {
-            undo(&services);
+        for scenario in &selected {
+            run_scenario(&mut cx, &services, scenario, *size, options)?;
         }
     }
 
     Ok(())
 }
 
-/// Render one Settings-window scenario in every selected theme.
+/// Render one page scenario at one window size, in every selected theme.
+fn run_scenario(
+    cx: &mut HeadlessAppContext,
+    services: &Services,
+    scenario: &Scenario,
+    size: (f32, f32),
+    options: &Options,
+) -> Result<()> {
+    let undo = scenario.setup.map(|setup| setup(services));
+
+    let (handle, app_view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(window::options_at(size), cx, |window, cx| {
+                window.set_window_title(window::TITLE);
+                cx.new(|cx| AppView::new(services.clone(), window, cx))
+            })
+        })
+        .with_context(|| format!("cannot open the window of {}", scenario.name()))?;
+
+    // The shell renders only the active page, so the run shows the
+    // scenario's page before waiting for what it drives.
+    cx.update_window(handle, |_, window, cx| {
+        show_page(scenario.page, window, cx, &app_view);
+    })
+    .with_context(|| format!("cannot show the page of {}", scenario.name()))?;
+
+    // The views load from the database on their own task and this context
+    // runs a task only when it is pumped, so the scenario waits for its
+    // page to show what it drives before driving it.
+    if let Some(ready) = scenario.ready {
+        pump_until(
+            cx,
+            handle,
+            |window, cx| ready(window, cx, &app_view),
+            scenario.name(),
+        )?;
+    }
+
+    cx.update_window(handle, |_, window, cx| {
+        (scenario.drive)(window, cx, &app_view);
+    })
+    .with_context(|| format!("cannot drive scenario {}", scenario.name()))?;
+
+    // Past the enter motion of the surface a scenario opened.
+    std::thread::sleep(SETTLE_MOTION);
+    cx.run_until_parked();
+
+    for theme in &options.themes {
+        cx.update(|cx| Theme::change(*theme, None, cx));
+        // The window repaints with the theme of the capture, so the image
+        // shows the theme it is named after.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .context("cannot repaint the scenario's window")?;
+
+        capture(
+            cx,
+            handle,
+            &options.file_name(scenario.name(), *theme, size),
+            &options.out,
+        )?;
+    }
+
+    // A scenario may hold a drag for its capture (the drop highlight of the
+    // Work buckets): releasing it here keeps the next scenario's clicks
+    // real clicks instead of the end of a drag — and any drop it performs
+    // is undone by the scenario's own setup below.
+    cx.update_window(handle, |_, window, cx| {
+        let position = window.mouse_position();
+        window.pointer_up(position, MouseButton::Left, cx);
+    })
+    .context("cannot release the scenario's pointer")?;
+
+    if let Some(undo) = undo {
+        undo(services);
+    }
+    Ok(())
+}
+
+/// Render one Settings-window scenario at one window size in every selected
+/// theme.
 fn run_settings(
     cx: &mut HeadlessAppContext,
     services: &Services,
     scenario: &SettingsScenario,
+    size: (f32, f32),
     options: &Options,
 ) -> Result<()> {
     let (handle, view) = cx
         .update(|cx| {
-            gpui_kit::open_window(crate::settings::options(), cx, |window, cx| {
+            gpui_kit::open_window(crate::settings::options_at(size), cx, |window, cx| {
                 window.set_window_title(crate::settings::window::TITLE);
                 cx.new(|cx| SettingsWindow::new(services.clone(), scenario.section, window, cx))
             })
@@ -779,25 +830,29 @@ fn run_settings(
             window.render_frame(cx);
         })
         .context("cannot repaint the scenario's window")?;
-        capture(cx, handle, scenario.name(), *theme, &options.out)?;
+        capture(
+            cx,
+            handle,
+            &options.file_name(scenario.name(), *theme, size),
+            &options.out,
+        )?;
     }
 
     Ok(())
 }
 
-/// Capture `scenario` in `theme` and write it to `out`.
+/// Capture the window of `handle` and write it to `file_name` in `out`.
 fn capture(
     cx: &mut HeadlessAppContext,
     handle: AnyWindowHandle,
-    scenario: &str,
-    theme: ThemeMode,
+    file_name: &str,
     out: &Path,
 ) -> Result<()> {
     let image = cx
         .capture_screenshot(handle)
         .context("the headless renderer produced no image")?;
     let (width, height) = image.dimensions();
-    let path = out.join(format!("{scenario}-{}.png", theme_name(theme)));
+    let path = out.join(file_name);
     image
         .save(&path)
         .with_context(|| format!("cannot write {}", path.display()))?;

@@ -18,8 +18,9 @@ use autosched_app::shell::Page;
 use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::BUCKETS_VIEW_ID;
 use autosched_app::views::schedule::{
-    EXPLAIN_ID, LOADING_ID, PARAMS_SETTING, Param, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID,
-    SHOW_IN_BUCKETS_ID, STRATEGY_ID, TOP_PICKS_ID, TUNE_ID, TUNE_PANEL_ID, WORKING_NOW_ID, pick_id,
+    EXPLAIN_ID, LOADING_ID, PARAMS_SETTING, Param, RAIL_ID, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID,
+    SHOW_IN_BUCKETS_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID, TUNE_ID, TUNE_PANEL_ID,
+    WORKING_NOW_ID, pick_id,
 };
 use autosched_core::schedule::{StrategyParams, StrategyPreset};
 use autosched_db::repo;
@@ -291,7 +292,7 @@ fn the_highlight_follows_the_strategy_control(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_picks_keep_out_of_a_narrow_window(cx: &mut TestAppContext) {
+fn the_picks_collapse_to_a_rail_in_a_narrow_window(cx: &mut TestAppContext) {
     let (handle, _app_view) = open_schedule(cx);
 
     cx.update_window(handle, |_, window, cx| {
@@ -300,20 +301,34 @@ fn the_picks_keep_out_of_a_narrow_window(cx: &mut TestAppContext) {
             window.try_find(TOP_PICKS_ID).is_some(),
             "the default window shows the column"
         );
+        assert!(
+            window.try_find(RAIL_ID).is_none(),
+            "the column is not a rail"
+        );
     })
     .expect("window update");
 
-    // A column in a narrow window would cut the numbers off the suggestion
-    // rows (spec 08 allows a strip instead): the rows keep their own width.
+    // Spec 08: the top picks are collapsed below ~1240 px instead of
+    // disappearing — a narrow window would otherwise cut the numbers off the
+    // suggestion rows.
     cx.simulate_window_resize(
         handle,
         gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(800.)),
     );
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        window.render_frame(cx);
         assert!(
             window.try_find(TOP_PICKS_ID).is_none(),
             "a narrow window holds no picks column"
+        );
+        assert!(
+            window.try_find(RAIL_ID).is_some(),
+            "the collapsed pane keeps its rail"
+        );
+        assert!(
+            window.try_find(SHOW_PICKS_ID).is_some(),
+            "the rail keeps the button that opens the pane"
         );
         assert!(
             window.try_find(row(1)).is_some(),
@@ -631,7 +646,7 @@ fn a_recent_interval_shows_the_working_now_banner(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, _| {
         assert_eq!(
             label_of(window, WORKING_NOW_ID),
-            "Working now: GAZ-103, interval ended 3 min ago"
+            "Working now: GAZ-103, interval ended 3 min ago, 27 min logged"
         );
     })
     .expect("window update");

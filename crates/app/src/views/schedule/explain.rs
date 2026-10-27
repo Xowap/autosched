@@ -12,12 +12,13 @@ use gpui_kit::component::{
 use gpui_kit::{
     ClickEvent, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, base::TestSupportExt as _, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, rems,
 };
 
 use super::SHOW_IN_BUCKETS_ID;
 use super::ScheduleEvent;
 use super::ScheduleView;
+use crate::shell::space;
 
 /// The tag vocabulary of spec 08: `Hard deadline`, `Deadline`, `Overlooked`,
 /// the Linear priorities and `Quick win`.
@@ -106,8 +107,8 @@ impl ScheduleView {
             return v_flex()
                 .id("schedule-explain-empty")
                 .test_support()
-                .gap_2()
-                .p_4()
+                .gap(rems(space::GROUP_GAP))
+                .p(rems(space::PANE_PAD))
                 .child(
                     div()
                         .text_sm()
@@ -135,8 +136,8 @@ impl ScheduleView {
             .test_support()
             .w_full()
             .min_w_0()
-            .gap_4()
-            .p_4()
+            .gap(rems(space::SECTION_GAP))
+            .p(rems(space::PANE_PAD))
             .child(
                 v_flex()
                     .gap_1()
@@ -251,8 +252,12 @@ impl ScheduleView {
             )
             .child(
                 h_flex()
+                    // The two actions wrap onto a second line in a pane dragged
+                    // narrow, instead of painting outside it (spec 08 §Layout &
+                    // balance: "content never clipped ... at the minimum").
+                    .flex_wrap()
                     .items_center()
-                    .gap_4()
+                    .gap(rems(space::BLOCK_GAP))
                     .children(self.urls.get(&suggestion.issue_id).map(|url| {
                         // The Link itself is not observable; the lane around it
                         // is, so a test can click the control of spec 08.
@@ -306,7 +311,7 @@ fn surplus_note(surplus: f64) -> &'static str {
 
 /// A titled block of the explanation panel.
 fn section(title: &'static str, cx: &Context<ScheduleView>) -> Div {
-    v_flex().w_full().gap_1().child(
+    v_flex().w_full().gap(rems(space::LABEL_GAP)).child(
         div()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
@@ -328,7 +333,7 @@ fn term(
         .w_full()
         .min_w_0()
         .items_start()
-        .gap_3()
+        .gap(rems(space::BLOCK_GAP))
         .text_xs()
         .child(
             div()

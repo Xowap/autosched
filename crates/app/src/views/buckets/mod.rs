@@ -31,12 +31,12 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::h_resizable;
 use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, rems,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use tokio::sync::broadcast;
 
@@ -45,6 +45,7 @@ use autosched_db::repo::buckets::{MAX_WEIGHT, MIN_WEIGHT};
 
 use crate::data::{self, Placement, RowId};
 use crate::services::{DataChanged, Services};
+use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::{Page, PageHeader};
 use crate::views::buckets::model::RowsSnapshot;
 
@@ -90,17 +91,21 @@ pub const INSPECTOR_SCROLL_ID: &str = "buckets-inspector-scroll";
 /// Element id of the resizable tree/inspector split.
 pub const SPLIT_ID: &str = "buckets-split";
 
+/// The two panes of the tab (spec 08 §Layout & balance).
+///
+/// The tree is the tab's primary pane: it is the page's content, so it takes
+/// what is left of the window. The inspector opens at a comfortable reading
+/// width — it carries label/value rows and one line per sequence member — and
+/// keeps it when the window grows.
+pub fn buckets_panes() -> Vec<Pane> {
+    vec![
+        Pane::new("tree", Opening::Rest).min(17.).max(50.),
+        Pane::new("inspector", 30.).min(20.).max(34.).keep(),
+    ]
+}
+
 /// Setting that holds the expanded buckets (spec 08 §Work buckets).
 const EXPANDED_KEY: &str = "ui.expanded_buckets";
-
-/// Height of one tree row, in rem steps: a dense list row (Design Guides
-/// §Density tiers).
-const ROW_HEIGHT: f32 = 2.;
-
-/// Width the tree keeps when the window is resized, in rem steps: the scannable
-/// side of a master–detail split (Design Guides §Proportion and layer
-/// hierarchy).
-const TREE_WIDTH: f32 = 25.;
 
 /// The name a bucket created by the toolbar gets (spec 08 §Work buckets).
 const NEW_BUCKET_NAME: &str = "New bucket";
@@ -150,6 +155,9 @@ pub struct BucketsView {
     /// Set when a freshly created bucket's name should be selected as soon as
     /// its row exists (spec 08 §Work buckets).
     edit_new_bucket_name: bool,
+    /// The tree and inspector panes, with the widths the user left behind
+    /// (spec 08 §Layout & balance).
+    panes: Panes,
     /// The editors' events.
     _subscriptions: Vec<Subscription>,
 }
@@ -207,9 +215,19 @@ impl BucketsView {
             weight_input,
             load_generation: 0,
             edit_new_bucket_name: false,
+            panes: Panes::new(Screen::Buckets, buckets_panes(), cx),
             _subscriptions: subscriptions,
         };
         Self::watch_changes(&watch, window, cx);
+        // The panes' widths are a preference, not data: the tab draws its
+        // declared layout until they arrive.
+        panes::load(
+            &view.services,
+            Screen::Buckets,
+            window.window_handle(),
+            cx,
+            |view: &mut Self| &mut view.panes,
+        );
         view.reload(window, cx);
         view
     }
@@ -1012,7 +1030,8 @@ impl BucketsView {
         )
     }
 
-    /// The tree and its inspector, side by side.
+    /// The tree and its inspector, side by side (spec 08 §Work buckets,
+    /// §Layout & balance).
     pub(super) fn render_rows(
         &self,
         model: &BucketModel,
@@ -1022,12 +1041,10 @@ impl BucketsView {
         let tree = tree::render_tree(self, model, window, cx);
         let inspector = inspector::render_inspector(self, model, cx);
         h_resizable(SPLIT_ID)
-            .child(
-                resizable_panel()
-                    .size(rems(TREE_WIDTH) * window.rem_size())
-                    .child(tree),
-            )
-            .child(resizable_panel().child(inspector))
+            .with_state(self.panes.state())
+            .on_resize(self.panes.on_resize(&self.services))
+            .child(self.panes.panel(0, window).child(tree))
+            .child(self.panes.panel(1, window).child(inspector))
             .into_any_element()
     }
 }
@@ -1127,6 +1144,9 @@ pub fn row_element_id(row: &RowId, model: &BucketModel) -> ElementId {
 
 impl Render for BucketsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A window that shrank below what the panes hold gives them back the
+        // room (spec 08 §Layout & balance).
+        self.panes.refit(window, cx);
         let content = match &self.state {
             LoadState::Loading => div().size_full().into_any_element(),
             LoadState::Failed(message) => inspector::render_failed(message, cx),

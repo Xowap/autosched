@@ -18,7 +18,9 @@ mod list;
 mod model;
 mod picker;
 
-pub use list::{ASSIGN_BUCKET_ID, CONNECT_LINEAR_ID, DISCARD_ID, EMPTY_ID, restore_id, row_id};
+pub use list::{
+    ASSIGN_BUCKET_ID, CONNECT_LINEAR_ID, DISCARD_ID, EMPTY_ID, LIST_ID, restore_id, row_id,
+};
 
 use std::future::Future;
 use std::time::Duration;
@@ -42,7 +44,10 @@ use gpui_kit::{
 
 use crate::data::{self, RowId};
 use crate::services::{DataChanged, Services};
+use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::{Page, PageHeader};
+
+pub use details::DETAILS_ID;
 
 use model::{BucketPath, Snapshot, TriageData};
 
@@ -55,11 +60,22 @@ pub const KEY_CONTEXT: &str = "Triage";
 /// Element id of the pane group holding the list and the details.
 const PANES_ID: &str = "triage-panes";
 
-/// Width of the list pane at the default font size, in rem.
-const LIST_WIDTH_REMS: f32 = 24.;
-
 /// How long a discarded sequence can be put back (spec 08: "Undo for 8 s").
 const UNDO_WINDOW: Duration = Duration::from_secs(8);
+
+/// The two panes of the tab (spec 08 §Layout & balance).
+///
+/// The list is the tab's primary pane — the tickets are what the page is for —
+/// so it takes what is left of the window; the details pane opens at a
+/// comfortable reading width and keeps it when the window grows. Both minima
+/// are the widths at which their rows still read, and both fit beside the shell
+/// at the window's minimum size.
+pub fn triage_panes() -> Vec<Pane> {
+    vec![
+        Pane::new("list", Opening::Rest).min(16.).max(60.),
+        Pane::new("details", 26.).min(20.).max(34.).keep(),
+    ]
+}
 
 gpui_kit::actions!(
     autosched_triage,
@@ -158,12 +174,16 @@ pub struct TriageView {
     picker: Entity<CommandState>,
     /// Whether the discarded sequences are listed (spec 08 `show-discarded`).
     show_discarded: bool,
+    /// The list and details panes, with the widths the user left behind
+    /// (spec 08 §Layout & balance).
+    panes: Panes,
 }
 
 impl TriageView {
     /// Build the tab and start loading its rows.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let picker = cx.new(|cx| CommandState::new(window, cx));
+        let panes = Panes::new(Screen::Triage, triage_panes(), cx);
 
         let mut view = Self {
             services,
@@ -175,9 +195,19 @@ impl TriageView {
             picker_open: false,
             picker,
             show_discarded: false,
+            panes,
         };
         view.reload(cx);
         view.watch_changes(cx);
+        // The panes' widths are a preference, not data: the tab draws its
+        // declared layout until they arrive.
+        panes::load(
+            &view.services,
+            Screen::Triage,
+            view.window,
+            cx,
+            |view: &mut Self| &mut view.panes,
+        );
         view
     }
 
@@ -611,6 +641,9 @@ fn undo_key(root_id: &str) -> ElementId {
 
 impl Render for TriageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A window that shrank below what the panes hold gives them back the
+        // room (spec 08 §Layout & balance).
+        self.panes.refit(window, cx);
         let content = match &self.state {
             Load::Loading => self.render_loading(cx).into_any_element(),
             Load::Failed(error) => self.render_error(error, cx).into_any_element(),

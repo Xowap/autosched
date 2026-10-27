@@ -19,25 +19,28 @@ use autosched_core::schedule::{StrategyParams, StrategyPreset, Suggestion};
 use autosched_db::Settings;
 use autosched_db::repo;
 use chrono::{DateTime, Utc};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, IndexPath, StyledExt as _, WindowExt as _, alert::Alert,
+    ActiveTheme as _, Icon, IndexPath, Sizable as _, StyledExt as _, WindowExt as _, alert::Alert,
     button::Button, button::ButtonVariants as _, input::InputEvent, notification::Notification,
-    scroll::ScrollableElement as _, searchable_list::SearchableVec, select::Select,
-    select::SelectEvent, select::SelectState, slider::SliderEvent,
+    resizable::h_resizable, scroll::ScrollableElement as _, searchable_list::SearchableVec,
+    select::Select, select::SelectEvent, select::SelectState, slider::SliderEvent,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    base::TestSupportExt as _, div, prelude::FluentBuilder as _, px,
+    base::TestSupportExt as _, div, prelude::FluentBuilder as _, rems,
 };
 use sea_orm::DatabaseConnection;
 
 use crate::data::{self, Scheduling, Unschedulable, WorkingNow};
 use crate::services::{DataChanged, Services};
+use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
+use crate::shell::space;
 use crate::shell::{Page, PageHeader};
 
-pub use picks::{TOP_PICKS_ID, pick_id};
+pub use picks::{RAIL_ID, TOP_PICKS_ID, pick_id};
 pub use tune::Param;
 
 use explain::{ReasonTag, hours, start};
@@ -46,6 +49,16 @@ use tune::TuneRow;
 
 /// Element id of the view root.
 pub const SCHEDULE_VIEW_ID: &str = "schedule-view";
+
+/// Element id of the pane group holding the top picks, the list and the
+/// explanation (spec 08 §Layout & balance).
+const PANES_ID: &str = "schedule-panes";
+
+/// Element id of the button that collapses the top picks to their rail.
+pub const HIDE_PICKS_ID: &str = "hide-picks";
+
+/// Element id of the button that opens the top picks from their rail.
+pub const SHOW_PICKS_ID: &str = "show-picks";
 
 /// Element id of the strategy select (spec 08).
 pub const STRATEGY_ID: &str = "strategy";
@@ -191,6 +204,9 @@ pub struct ScheduleView {
     error: Option<String>,
     /// The debounced recompute; replacing it cancels the pending one.
     recompute: Option<Task<()>>,
+    /// The top picks, the list and the explanation panes, with the widths the
+    /// user left behind (spec 08 §Layout & balance).
+    panes: Panes,
     /// Keeps the control subscriptions alive for as long as the view lives.
     _subscriptions: Vec<Subscription>,
 }
@@ -276,11 +292,38 @@ impl ScheduleView {
             loading: true,
             error: None,
             recompute: None,
+            panes: Panes::new(Screen::Schedule, schedule_panes(), cx),
             _subscriptions: subscriptions,
         };
         view.observe_changes(window, cx);
+        // The panes' widths are a preference, not data: the page draws its
+        // declared layout until they arrive.
+        panes::load(
+            &view.services,
+            Screen::Schedule,
+            window.window_handle(),
+            cx,
+            |view: &mut Self| &mut view.panes,
+        );
         view.load_now(None, window, cx);
         view
+    }
+
+    /// Show or hide the top picks (spec 08: they are collapsible).
+    ///
+    /// A pane narrower than [`PICKS_CARDS_FROM`] *is* the rail, so the one
+    /// button means both things: a rail opens the pane at its own width, and a
+    /// pane showing its cards collapses back to the rail.
+    fn toggle_picks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = self.panes.current(0, window, cx);
+        let rail = self.panes.is_collapsed(0, width).unwrap_or(false);
+        let width = match rail {
+            true => self.panes.opened(0),
+            false => self.panes.collapsed(0),
+        };
+        if let Some(width) = width {
+            self.panes.set(0, width, window, cx);
+        }
     }
 
     // ----- selection -----------------------------------------------------
@@ -658,6 +701,10 @@ impl ScheduleView {
 
     /// The "Working now" banner: a real work interval of a ticket ended less
     /// than ten minutes ago (spec 08).
+    ///
+    /// One line, one fact: the ticket and when the interval ended. What was
+    /// logged is in the accessible name, where it costs the title no room
+    /// (Design Guides §Interface language: "let context carry context").
     fn render_working_now(
         &self,
         working: &WorkingNow,
@@ -670,22 +717,29 @@ impl ScheduleView {
             .id(WORKING_NOW_ID)
             .role(Role::Status)
             .aria_label(format!(
-                "Working now: {}, interval ended {} ago",
+                "Working now: {}, interval ended {} ago, {} logged",
                 working.ticket,
                 minutes_ago(minutes),
+                logged(worked),
             ))
             .test_support()
             .h_flex()
             .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
+            .gap(rems(space::GROUP_GAP))
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)
             .child(
+                Icon::new(IconName::Timer)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
                 div()
+                    .flex_shrink_0()
                     .text_sm()
                     .text_color(cx.theme().foreground)
                     .child("Working now"),
@@ -699,6 +753,7 @@ impl ScheduleView {
             .when_some(working.title.clone(), |this, title| {
                 this.child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_sm()
@@ -706,16 +761,12 @@ impl ScheduleView {
                         .child(title),
                 )
             })
-            .child(div().flex_1())
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "interval ended {} ago, {} logged",
-                        minutes_ago(minutes),
-                        logged(worked),
-                    )),
+                    .child(ended_ago(minutes)),
             )
             .into_any_element()
     }
@@ -744,8 +795,8 @@ impl ScheduleView {
             .aria_label(label)
             .aria_selected(selected)
             .cursor_pointer()
-            .px_4()
-            .py_2()
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
             .rounded(cx.theme().radius)
             .when(selected, |this| this.bg(cx.theme().list_active))
             .when(!selected, |this| {
@@ -757,7 +808,7 @@ impl ScheduleView {
             }))
             .h_flex()
             .items_start()
-            .gap_3()
+            .gap(rems(space::BLOCK_GAP))
             .child(
                 div()
                     .w_6()
@@ -777,10 +828,10 @@ impl ScheduleView {
                             .w_full()
                             .h_flex()
                             .items_center()
-                            .gap_2()
+                            .gap(rems(space::GROUP_GAP))
                             .child(
                                 div()
-                                    .w_20()
+                                    .w_16()
                                     .flex_none()
                                     .text_sm()
                                     .font_family(cx.theme().mono_font_family.clone())
@@ -801,7 +852,7 @@ impl ScheduleView {
                             .w_full()
                             .h_flex()
                             .items_center()
-                            .gap_2()
+                            .gap(rems(space::GROUP_GAP))
                             .child(
                                 div()
                                     .flex_none()
@@ -818,20 +869,23 @@ impl ScheduleView {
             // right edges line up down the whole list (spec 08's lanes).
             .child(
                 div()
-                    .w_48()
+                    // The numbers of both lines share one trailing column, so
+                    // their right edges line up down the whole list: 2.75 rem
+                    // for `(cont.)`, 2.5 for the slice, 3.5 for the start.
+                    .w(rems(10.5))
                     .flex_none()
                     .v_flex()
-                    .gap_1()
+                    .gap(rems(space::LABEL_GAP))
                     .child(
                         div()
                             .w_full()
                             .h_flex()
                             .items_center()
                             .justify_end()
-                            .gap_2()
+                            .gap(rems(space::GROUP_GAP))
                             .child(
                                 div()
-                                    .w_12()
+                                    .w(rems(2.75))
                                     .flex_none()
                                     .text_right()
                                     .text_xs()
@@ -843,7 +897,7 @@ impl ScheduleView {
                             )
                             .child(
                                 div()
-                                    .w_12()
+                                    .w(rems(2.5))
                                     .flex_none()
                                     .text_right()
                                     .text_sm()
@@ -853,7 +907,7 @@ impl ScheduleView {
                             )
                             .child(
                                 div()
-                                    .w_16()
+                                    .w(rems(3.5))
                                     .flex_none()
                                     .text_right()
                                     .text_sm()
@@ -955,8 +1009,8 @@ impl ScheduleView {
             .min_w_0()
             .min_h_0()
             .v_flex()
-            .gap_2()
-            .p_2()
+            .gap(rems(space::BLOCK_GAP))
+            .p(rems(space::BLOCK_GAP))
             // The banner describes "now": it stays while the list scrolls.
             .when_some(self.working_now.clone(), |this, working| {
                 this.child(self.render_working_now(&working, now, cx))
@@ -980,13 +1034,14 @@ impl ScheduleView {
 
 impl Render for ScheduleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A window that shrank below what the panes hold gives them back the
+        // room (spec 08: the top picks are collapsed in a narrow window).
+        self.panes.refit(window, cx);
         let header = self.render_header(cx);
         let tune = self.render_tune(cx);
         let list = self.render_list(cx);
         let explanation = self.render_explanation(cx);
-        // Spec 08 allows the picks as a column or a strip; they take the column
-        // only while the window affords a third pane (see [`PICKS_COLUMN_FROM`]).
-        let column = window.bounds().size.width >= px(PICKS_COLUMN_FROM) && !self.picks.is_empty();
+        let picks = self.render_picks_pane(window, cx);
 
         div()
             .id(SCHEDULE_VIEW_ID)
@@ -1007,29 +1062,16 @@ impl Render for ScheduleView {
             .v_flex()
             .child(div().flex_none().v_flex().child(header).child(tune))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .h_flex()
-                    .items_stretch()
-                    // The top picks summarize every strategy: they are the
-                    // page's answer, so they stand beside the list they
-                    // explain (spec 08: "left of or above the list"). They are
-                    // dropped rather than squeezed in a narrow window, where a
-                    // column would cut the numbers off the suggestion rows.
-                    .when(column, |this| this.child(self.render_picks(cx)))
-                    .child(list)
-                    .child(
-                        div()
-                            .w_80()
-                            .flex_none()
-                            .min_h_0()
-                            .h_full()
-                            .border_l_1()
-                            .border_color(cx.theme().border)
-                            .overflow_y_scrollbar()
-                            .child(explanation),
-                    ),
+                // The page's three panes: the top picks, the suggestion list
+                // and the explanation of the selected one (spec 08 §Layout &
+                // balance). The list is the primary pane, so it takes what is
+                // left of the window.
+                h_resizable(PANES_ID)
+                    .with_state(self.panes.state())
+                    .on_resize(self.panes.on_resize(&self.services))
+                    .child(self.panes.panel(0, window).child(picks))
+                    .child(self.panes.panel(1, window).child(list))
+                    .child(self.panes.panel(2, window).child(explanation)),
             )
     }
 }
@@ -1037,15 +1079,56 @@ impl Render for ScheduleView {
 /// Key context of the Scheduling tab.
 const KEY_CONTEXT: &str = "Schedule";
 
-/// The window width from which the top picks get their own column beside the
-/// suggestion list.
+/// The three panes of the page (spec 08 §Layout & balance).
 ///
-/// The column takes a tenth of the window from rows that already spend ~360px
-/// on their rank, identifier and numbers; the sidebar (255px) and the
-/// explanation panel (320px) leave nothing to give back. Below this the rows
-/// would lose more of their titles than the picks are worth, and at the
-/// window's minimum size they would be cut off outright.
+/// The suggestion list is the primary pane: it is what the page is read for, so
+/// it takes what is left of the window. The top picks open at 14 rem and the
+/// explanation at 22 rem — a comfortable reading width for the weight
+/// breakdown — and both keep it when the window grows.
+///
+/// The top picks are collapsible (spec 08): below [`PICKS_COLUMN_FROM`] they
+/// open as their rail, and a rail keeps the button that opens them where the
+/// window can hold the three panes.
+pub fn schedule_panes() -> Vec<Pane> {
+    vec![
+        Pane::new(
+            "picks",
+            Opening::Collapsible {
+                from: PICKS_COLUMN_FROM,
+                collapsed: PICKS_RAIL,
+                cards: PICKS_CARDS_FROM,
+                open: PICKS_WIDTH,
+            },
+        )
+        .min(PICKS_RAIL)
+        .max(20.)
+        .keep(),
+        Pane::new("list", Opening::Rest).min(21.).max(70.),
+        Pane::new("explain", 22.).min(18.).max(34.).keep(),
+    ]
+}
+
+/// The window width from which the top picks open as a column instead of their
+/// rail (spec 08: "collapsed by default below ~1240 px instead of
+/// disappearing").
+///
+/// The column takes its width from rows that already spend ~350px on their
+/// rank, identifier and numbers; below this the rows would lose more of their
+/// titles than the picks are worth, and at the window's minimum size they would
+/// be cut off outright.
 const PICKS_COLUMN_FROM: f32 = 1240.;
+
+/// The width of the top picks as a rail, in rem: the collapsed pane
+/// (spec 08: "a collapsed pane keeps a slim rail to reopen it").
+const PICKS_RAIL: f32 = 2.5;
+
+/// The width the top picks open with, in rem.
+const PICKS_WIDTH: f32 = 12.5;
+
+/// The width from which the top picks show their cards instead of the rail, in
+/// rem: below it a card has no room for a strategy name and a ticket title, so
+/// the pane stays the rail a drag can pull open.
+const PICKS_CARDS_FROM: f32 = 10.;
 
 /// The items of the strategy control: the presets of `docs/spec/04` §Strategies.
 fn strategy_items() -> Vec<&'static str> {
@@ -1105,6 +1188,15 @@ fn bucket_path(suggestion: &Suggestion) -> String {
 }
 
 /// `3 min ago`, `1 min ago`, `just now`.
+fn ended_ago(minutes: i64) -> String {
+    match minutes {
+        0 => "just now".to_owned(),
+        1 => "1 min ago".to_owned(),
+        minutes => format!("{minutes} min ago"),
+    }
+}
+
+/// `3 min`, `1 min`, `just now`: the same span inside a sentence.
 fn minutes_ago(minutes: i64) -> String {
     match minutes {
         0 => "just now".to_owned(),
