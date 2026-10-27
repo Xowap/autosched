@@ -30,7 +30,7 @@ Specs: 04 (all). Uses its own input types (`SchedNode`, `SeqInfo`, …); work-ho
 ### T04 — Core: work-interval derivation — `crates/core/src/worklog.rs` — status: done
 Specs: 05 §1 (event shape, as Rust types with serde), §6. AC: all §6 tests; report-line formatter; serde round-trip of the JSONL contract.
 
-### T05 — DB: migrations, entities, repositories, config — `crates/migration`, `crates/db` — status: todo
+### T05 — DB: migrations, entities, repositories, config — `crates/migration`, `crates/db` — status: done
 Specs: 01, 00 §Configuration, skill autosched-rust-patterns. AC: initial migration creates every table of 01 with indexes/constraints; `connect(path)` applies pragmas + migrations; `testing::memory_db()`; repos: issues upsert/load graph, buckets CRUD + move (with cycle prevention) + reorder, placements, discards (+undo), work events insert-ignore + intervals replace, settings get/set JSON, ingest cursors, estimates/aspects/embeddings/model artifacts basic CRUD; `Config` loader with defaults; tests for each repo.
 
 ### T06 — OpenCode work-report plugin + history backfill — `plugins/work-report` — status: todo
