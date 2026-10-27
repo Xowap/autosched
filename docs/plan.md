@@ -21,13 +21,13 @@ Specs: 00 (runtime model), 08 §Shell, 09 §Screenshots. Skills: gpui-kit, gpui-
 - `[profile.dev.package]` opt-levels per GPUI Kit installation docs in root Cargo.toml.
 - AC: `cargo run -p autosched-app` opens a window; shots produced and non-blank; UI test green; clippy clean.
 
-### T02 — Core: issue graph, sequences, heads, triage, work hours, clock — `crates/core` — status: todo
+### T02 — Core: issue graph, sequences, heads, triage, work hours, clock — `crates/core` — status: done
 Specs: 03 (all), 04 §Work hours. AC: all tests listed in 03 + work-hours tests in 04 exist and pass; `IssueGraph`, `WorkSequence`, `head`, `heads_in_order`, `triage`, `remaining_hours`, `sequence_deadlines`, `available_focus_hours`, `Clock`/`FixedClock`/`SystemClock` public and documented.
 
-### T03 — Core: hierarchical surplus round robin scheduler — `crates/core/src/schedule/` — status: todo
+### T03 — Core: hierarchical surplus round robin scheduler — `crates/core/src/schedule/` — status: done
 Specs: 04 (all). Uses its own input types (`SchedNode`, `SeqInfo`, …); work-hours function from T02 may not exist yet — define `trait FocusHours { fn available(&self, deadline: NaiveDate) -> f64 }` input so tests can inject values; T02's function will implement it later. AC: every test in 04 §Required tests incl. proptest; presets; `Suggestion.reasons` human readable.
 
-### T04 — Core: work-interval derivation — `crates/core/src/worklog.rs` — status: todo
+### T04 — Core: work-interval derivation — `crates/core/src/worklog.rs` — status: done
 Specs: 05 §1 (event shape, as Rust types with serde), §6. AC: all §6 tests; report-line formatter; serde round-trip of the JSONL contract.
 
 ### T05 — DB: migrations, entities, repositories, config — `crates/migration`, `crates/db` — status: todo
@@ -62,7 +62,7 @@ Specs: 08 §Triage, 03 §Triage. AC: features of the spec; UI tests: assign from
 Specs: 08 §Work buckets. AC: tree, DnD (into, before/after, root, cycle refused), inspector with name/weight editing, context menu; UI tests for DnD + weight; shots `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`.
 
 ### T14 — Scheduling tab — status: todo — deps T10, T03
-Specs: 08 §Scheduling, 04. Also implements `db → SchedNode` assembly (`crates/app/src/schedule_input.rs` or in `db`). AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
+Specs: 08 §Scheduling, 04. Also implements `db → SchedNode` assembly (`crates/app/src/schedule_input.rs` or in `db`). **Unify duplicated core types first**: `schedule::Deadline` → reuse `sequence::Deadline`; delete `schedule::WorkSchedule` in favour of `workhours::WorkSchedule`; add `struct ScheduleFocusHours { now, schedule }` implementing `schedule::FocusHours` via `workhours::available_focus_hours`. AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
 
 ### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
 Specs: 00 runtime model, 08 §Shell. AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
