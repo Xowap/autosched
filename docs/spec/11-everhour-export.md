@@ -61,12 +61,15 @@ default `EVERHOUR_API_KEY`, read in the composition root), JSON. Rate limit
    tickets: other tickets still shape the segments but are not exported).
 2. Fetch the user's Everhour records for the range; keep only **empty** dates
    (and dates strictly before today in `tz`: the current day is never exported).
-3. Resolve every ticket of the kept dates to an Everhour task. A date with
-   any unresolved ticket is **not** exported (posting a partial day would mark
-   it non-empty forever); it is listed with the unresolved identifiers.
+3. Resolve every ticket of the kept dates to an Everhour task. Tickets that
+   do not exist in Everhour are **not reported**: their entries are dropped
+   (their time is not redistributed to other tickets) and listed as
+   `not in Everhour: FAH-84 (0h30m)` in the output. A date left with no
+   entries is not exported.
 4. Without `--apply`: print the plan, one line per date
    (`2026-10-20  KFF-129 1h45m, GAZ-207 0h45m  (wall 2h30m)`), then the skipped
-   dates with their reason (`not empty in Everhour`, `unresolved: FAH-84`).
+   dates with their reason (`not empty in Everhour`, `nothing in Everhour`) and
+   the dropped tickets per date.
    With `--apply`: post the entries date by date and print what was posted.
    Re-running is safe: a posted date is no longer empty.
 
