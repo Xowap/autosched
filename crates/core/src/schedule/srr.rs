@@ -7,17 +7,21 @@
 //! round*. A *visit step* of a bucket:
 //!
 //! 1. picks the next child `c` of the round's visit order (starting a new round
-//!    when the previous one is done: the active children ordered by descending
-//!    current weight, ties by input position and then id);
+//!    when the previous one is done: the active children **in queue order**,
+//!    i.e. the input order of the tree — `position`, spec 04 §Inputs);
 //! 2. charges it a quantum `Q_c = quantum_hours · w_c / Σ w_active_siblings`,
 //!    where the weights are recomputed from the current simulation state;
 //! 3. while `SC_c < 0` and `c` is still active, emits one packet from `c` and
 //!    credits the packet size back: `SC_c += packet_hours`.
 //!
-//! The ordering rule is what makes the first suggestion the most deserving
-//! child rather than merely the first one in position: a bucket whose child
-//! carries a nearly infeasible hard deadline is visited — and emits — before
-//! its easier siblings. Within a round every child is visited exactly once.
+//! The order is what makes the suggestion list the *user's queue*: the queue
+//! is the order the user dragged the tickets into (08 §Work buckets), and
+//! Linear priority only decided where a newly placed sequence was inserted.
+//! Weights never reorder a round; they set the quantum each child is charged
+//! and, through the initial surplus, whether an over-served child is skipped.
+//! Because a visit credits the whole packet back, a child whose quantum is
+//! smaller than one packet is not served again until that credit drains, which
+//! is how the weights give a heavier child the larger share of the horizon.
 //!
 //! Emitting a packet from a child is recursive: a bucket child runs one visit
 //! step of *its own* SRR (which typically — but not always — returns a single
@@ -36,7 +40,7 @@
 //! with weight `0` and their whole subtree are dropped before the simulation.
 //!
 //! Everything is pure and deterministic: floating point operations only, no
-//! hashing, and the input order of the tree breaks every weight tie.
+//! hashing, and the input order of the tree is the visit order.
 
 use crate::schedule::explain::{self, ReasonContext};
 use crate::schedule::params::StrategyParams;
@@ -60,8 +64,8 @@ struct RtBucket {
     children: Vec<usize>,
     /// Surplus counter per child slot (same indices as `children`).
     sc: Vec<f64>,
-    /// Visit order of the current round (indices into `children`), by
-    /// descending weight at the start of the round.
+    /// Visit order of the current round (indices into `children`): the active
+    /// children in queue order.
     order: Vec<usize>,
     /// How far into `order` this round has been visited.
     round: usize,
@@ -341,29 +345,17 @@ impl<'a> Sim<'a> {
             || self.cumulative >= self.params.horizon_hours
     }
 
-    /// Start a new round of bucket `b`: order its active children by
-    /// descending current weight, ties by input position (spec 04, "Visit
-    /// order"). Returns whether any child is left to visit.
+    /// Start a new round of bucket `b`: its active children in queue order
+    /// (the input order of the tree, `position`, spec 04 §Inputs). Returns
+    /// whether any child is left to visit.
     ///
-    /// Positions are unique within a bucket, so the position is a total order:
-    /// the ids of spec 04's tie rule can never decide anything.
+    /// Weights do not reorder the round: they set the quantum each child is
+    /// charged, and the initial surplus decides who is skipped.
     fn start_round(&mut self, b: usize) -> bool {
-        let mut keyed: Vec<(f64, usize)> = Vec::new();
-        for position in 0..self.child_count(b) {
-            let c = self.child(b, position);
-            if !self.node_active(c) {
-                continue;
-            }
-            keyed.push((self.node_weight(c), position));
-        }
-        keyed.sort_by(|left, right| {
-            right
-                .0
-                .total_cmp(&left.0)
-                .then_with(|| left.1.cmp(&right.1))
-        });
+        let order: Vec<usize> = (0..self.child_count(b))
+            .filter(|&position| self.node_active(self.child(b, position)))
+            .collect();
 
-        let order: Vec<usize> = keyed.into_iter().map(|(_, position)| position).collect();
         let active = !order.is_empty();
         if let RtNode::Bucket(bucket) = &mut self.nodes[b] {
             bucket.order = order;

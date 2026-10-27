@@ -159,7 +159,7 @@ pub(super) fn render_tree(
         .on_drop(cx.listener(|this, drag: &RowDrag, window, cx| {
             let target = DropTarget::Into(None);
             if this.drop_target.as_ref() == Some(&target) {
-                this.drop_row(drag, &target, window, cx);
+                this.drop_row(drag.source(), &target, window, cx);
             }
         }))
         .on_mouse_up(
@@ -235,7 +235,7 @@ fn render_row(
         })
         .on_drop(cx.listener(|this, drag: &RowDrag, window, cx| {
             if let Some(target) = this.drop_target.clone() {
-                this.drop_row(drag, &target, window, cx);
+                this.drop_row(drag.source(), &target, window, cx);
             }
         }));
 

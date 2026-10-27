@@ -527,7 +527,12 @@ impl BucketsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // `Alt+↑`/`Alt+↓` move the selected row among its siblings, the rest of
+        // the arrows walk the tree (spec 08 §Work buckets).
+        let alt = event.keystroke.modifiers.alt;
         match event.keystroke.key.as_str() {
+            "up" if alt => self.move_selected(-1, window, cx),
+            "down" if alt => self.move_selected(1, window, cx),
             "up" => self.walk_selection(-1, window, cx),
             "down" => self.walk_selection(1, window, cx),
             "left" => self.collapse_or_parent(window, cx),
@@ -539,6 +544,25 @@ impl BucketsView {
             }
             _ => {}
         }
+    }
+
+    /// Move the selected row one place up or down in its bucket's queue
+    /// (spec 08 §Work buckets: `Alt+↑` / `Alt+↓`).
+    ///
+    /// The move is the drop a drag between two rows performs, so it writes the
+    /// same position, renumbers when the neighbours leave no room, and moves
+    /// the selection with the row.
+    fn move_selected(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selection.clone() else {
+            return;
+        };
+        let Some(target) = self
+            .model()
+            .and_then(|model| model.move_target(&row, delta))
+        else {
+            return;
+        };
+        self.drop_row(&row, &target, window, cx);
     }
 
     /// Forget where a drag would land: the next one says again.
@@ -805,13 +829,14 @@ impl BucketsView {
     }
 
     /// Drop the row a drag carries on `target` — the one command behind every
-    /// drag & drop of spec 08 §Work buckets.
+    /// move of spec 08 §Work buckets: a drag & drop and the `Alt+↑`/`Alt+↓`
+    /// keyboard move.
     ///
     /// A refused drop (a bucket into itself or one of its descendants) is a
     /// silent no-op: the interface already showed no target for it.
     pub(super) fn drop_row(
         &mut self,
-        drag: &RowDrag,
+        source: &RowId,
         target: &DropTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -821,7 +846,7 @@ impl BucketsView {
         // nothing are both no-ops here: the interface already showed no target.
         let Some(drop) = self
             .model()
-            .and_then(|model| model.drop_placement(drag.source(), target))
+            .and_then(|model| model.drop_placement(source, target))
         else {
             cx.notify();
             return;
@@ -831,7 +856,7 @@ impl BucketsView {
         };
 
         let before = self.model().map(BucketModel::snapshot);
-        let source = drag.source().clone();
+        let source = source.clone();
         if let Some(model) = self.model_mut() {
             match &drop {
                 Drop::Between { position, .. } => model.move_row(&source, parent, *position),
@@ -845,13 +870,20 @@ impl BucketsView {
 
         let db = self.services.database().clone();
         let now = self.services.now();
+        // Scheduling visits the children in queue order, so it has to recompute
+        // as soon as the new order is written (spec 08 §Work buckets).
+        let services = self.services.clone();
         let receiver = self.services.spawn(async move {
-            match drop {
+            let written = match drop {
                 Drop::Between { position, .. } => {
                     move_row(&db, &source, parent, position, now).await
                 }
                 Drop::Renumber { order, .. } => renumber(&db, parent, &order, now).await,
+            };
+            if written.is_ok() {
+                services.notify(DataChanged::Buckets);
             }
+            written
         });
         self.persist(before, "Couldn't move it", receiver, window, cx);
     }

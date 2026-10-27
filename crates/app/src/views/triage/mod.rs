@@ -360,25 +360,52 @@ impl TriageView {
     }
 
     /// Place the selected sequence in `target` (spec 08 "Assign to bucket…").
+    ///
+    /// The placement is inserted by priority in the bucket's queue
+    /// (spec 04 §Placement order): an Urgent ticket lands near the top, a
+    /// no-priority one at the bottom.
     fn assign(&mut self, target: &BucketPath, window: &mut Window, cx: &mut Context<Self>) {
         let Some((root_id, identifier)) = self.selected_row() else {
             return;
         };
         self.picker_open = false;
+        let bucket_id = target.id;
+        let label = target.label.clone();
+
+        // The rows are loaded: `selected_row` reads them (spec 08 §Async &
+        // state rules).
+        let Load::Ready(loaded) = &self.state else {
+            return;
+        };
+        let position = match loaded.snapshot.insertion_position(&root_id, bucket_id) {
+            Ok(position) => position,
+            Err(error) => {
+                tracing::error!(%error, identifier, "cannot tell where the sequence goes");
+                window.push_notification(
+                    Notification::error(format!("Couldn't place {identifier} in {label}. {error}")),
+                    cx,
+                );
+                return;
+            }
+        };
         self.change(|snapshot| snapshot.place(&root_id), cx);
         self.focus_handle.focus(window, cx);
 
         let database = self.services.database().clone();
-        let bucket_id = target.id;
-        let label = target.label.clone();
         let placed = root_id.clone();
         let reverted = root_id.clone();
         let now = self.services.now();
+        let services = self.services.clone();
         self.persist(
             async move {
-                repo::placements::append(&database, &placed, bucket_id, now)
-                    .await
-                    .map(|_| ())
+                let written =
+                    repo::placements::place(&database, &placed, bucket_id, position, now).await;
+                // A placement is a row of the bucket tree, so the tabs that show
+                // the tree reload (spec 08 §Shell).
+                if written.is_ok() {
+                    services.notify(DataChanged::Buckets);
+                }
+                written.map(|_| ())
             },
             move |snapshot| snapshot.unplace(&reverted),
             OnFailure::report(format!("Couldn't place {identifier} in {label}.")),

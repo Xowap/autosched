@@ -36,18 +36,22 @@
 //! - `params`: [`StrategyParams`] and the [`StrategyPreset`]s.
 //! - `weights`: priority factor, urgency, size factor and node weights.
 //! - `history`: the decayed served hours (`served_hours_decayed`).
+//! - `placement`: [`insertion_position`] — where a newly placed sequence lands
+//!   in a bucket's queue (spec 04 §Placement order).
 //! - `srr`: the simulation itself.
 //! - `explain`: human-readable reasons.
 
 mod explain;
 mod history;
 mod params;
+mod placement;
 mod srr;
 mod types;
 mod weights;
 
 pub use history::served_hours_decayed;
 pub use params::{StrategyParams, StrategyPreset};
+pub use placement::insertion_position;
 pub use types::{
     FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, Suggestion,
 };
@@ -57,7 +61,9 @@ pub use weights::sequence_urgency;
 ///
 /// `root` is the tree of buckets and sequences (a [`SchedNode::Sequence`] root
 /// is wrapped in an implicit bucket). The implicit root bucket always has
-/// weight `1`; its children are the top-level nodes ordered by position.
+/// weight `1`; its children are the top-level nodes ordered by position, and
+/// every round visits a bucket's children in that same queue order
+/// (spec 04 §Hierarchical surplus round robin).
 ///
 /// `focus` supplies the available focus hours before any deadline date; see
 /// [`FocusHours`].

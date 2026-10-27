@@ -23,6 +23,7 @@ use autosched_app::views::buckets::{
     BUCKET_DELETE_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, NEW_BUCKET_ID, RETRY_ID, SEQ_TO_TRIAGE_ID,
     TREE_ID, bucket_row_id, quarter_point, sequence_row_id,
 };
+use autosched_core::schedule::{ScheduleFocusHours, StrategyParams, schedule};
 use autosched_db::repo;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext, point, px};
@@ -171,6 +172,82 @@ fn bucket_id(cx: &TestAppContext, app_view: &Entity<AppView>, name: &str) -> i32
 /// The selected bucket, as the view knows it.
 fn selected_bucket(cx: &TestAppContext, app_view: &Entity<AppView>) -> Option<i32> {
     cx.update(|cx| app_view.read(cx).buckets_view().read(cx).selected_bucket())
+}
+
+/// Show `tab` and settle its layout.
+fn show_tab(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    app_view: &Entity<AppView>,
+    tab: MainTab,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        app_view.update(cx, |view, cx| view.select_tab(tab, cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+}
+
+/// The identifiers the Scheduling tab shows, in order.
+fn scheduled_list(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let mut rows = Vec::new();
+        for rank in 1usize.. {
+            let Some(label) = window
+                .try_find(("suggestion", rank))
+                .and_then(|row| row.label().map(str::to_owned))
+            else {
+                break;
+            };
+            rows.push(
+                label
+                    .split_whitespace()
+                    .next()
+                    .expect("a suggestion row starts with its identifier")
+                    .to_owned(),
+            );
+        }
+        rows
+    })
+    .expect("window update")
+}
+
+/// The identifiers the schedule of the queue in the database must show: the
+/// same pure call the tab makes (`BucketData::sched_tree` + `schedule`), with
+/// the default strategy and the demo clock.
+fn expected_schedule(cx: &TestAppContext, app_view: &Entity<AppView>) -> Vec<String> {
+    let services = services(cx, app_view);
+    let db = services.database().clone();
+    let config = services.config().clone();
+    let now = services.now();
+    let receiver = services.spawn(async move {
+        let data = autosched_app::data::BucketData::load(&db, &config, now).await?;
+        let params = StrategyParams::default();
+        let tree = data.sched_tree(&params)?;
+        let focus = ScheduleFocusHours::new(now, &data.schedule);
+        Ok::<_, anyhow::Error>(
+            schedule(&tree, &params, &focus)
+                .into_iter()
+                .map(|suggestion| suggestion.identifier)
+                .collect::<Vec<_>>(),
+        )
+    });
+    await_result(receiver)
+}
+
+/// Show the Scheduling tab and wait until it shows the schedule of the queue
+/// the database holds now.
+fn show_schedule_until_current(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    app_view: &Entity<AppView>,
+) -> Vec<String> {
+    show_tab(cx, handle, app_view, MainTab::Schedule);
+    let expected = expected_schedule(cx, app_view);
+    wait_until(cx, |cx| scheduled_list(cx, handle) == expected);
+    expected
 }
 
 #[gpui_kit::test]
@@ -928,6 +1005,190 @@ async fn a_load_that_fails_says_so_and_can_be_retried(cx: &mut TestAppContext) {
         assert!(
             window.try_find(bucket_row_id(0)).is_some(),
             "the tree is there, with its root row"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn a_sequence_dropped_on_a_bucket_row_takes_its_priority_slot(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let someday = bucket_id(cx, &app_view, "Someday");
+    let medium = stored_placement_position(cx, &app_view, "FAH-61").expect("FAH-61 is placed");
+
+    // KFF-300 is High (2), Someday's sequence is Medium (3): the placement is
+    // inserted *before* it, not appended (spec 04 §Placement order).
+    assert!(placed_bucket(cx, &app_view, "KFF-300").is_some());
+    cx.update_window(handle, |_, window, cx| {
+        window.drag_to(sequence_row_id("KFF-300"), bucket_row_id(someday), cx);
+    })
+    .expect("window update");
+
+    wait_until(cx, |cx| {
+        placed_bucket(cx, &app_view, "KFF-300") == Some(Some(someday))
+    });
+    let kerfufoo = stored_placement_position(cx, &app_view, "KFF-300")
+        .expect("KFF-300 is placed after the drop");
+    assert!(
+        kerfufoo < medium,
+        "High {kerfufoo} must land above Medium {medium}"
+    );
+
+    // The tree shows the queue, in the same order.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded");
+        assert_eq!(
+            model
+                .children_of(Some(someday))
+                .iter()
+                .map(|child| child.row.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                RowId::Sequence(demo::issue_id("KFF-300")),
+                RowId::Sequence(demo::issue_id("FAH-61")),
+            ]
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+async fn an_alt_move_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let primagaz = bucket_id(cx, &app_view, "Primagaz");
+    let food_at_home = bucket_id(cx, &app_view, "Food@Home");
+    let before = show_schedule_until_current(cx, handle, &app_view);
+
+    // `Alt+↓` moves the selected row one place down, inside its own bucket
+    // (spec 08 §Work buckets).
+    show_tab(cx, handle, &app_view, MainTab::Buckets);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(primagaz), cx);
+        window.press("alt-down", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| {
+        stored_position(cx, &app_view, primagaz) > stored_position(cx, &app_view, food_at_home)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded");
+        assert_eq!(
+            model
+                .children_of(Some(clients))
+                .iter()
+                .map(|child| child.row.clone())
+                .collect::<Vec<_>>(),
+            vec![RowId::Bucket(food_at_home), RowId::Bucket(primagaz)],
+            "the two buckets swapped"
+        );
+    })
+    .expect("window update");
+
+    // Scheduling recomputed on the `DataChanged` of the write (spec 08
+    // §Work buckets): the list is the schedule of the new queue, and the queue
+    // order is what changed the list.
+    let after = show_schedule_until_current(cx, handle, &app_view);
+    assert_ne!(before, after, "the queue changed, so the order must");
+}
+
+#[gpui_kit::test]
+async fn a_dragged_row_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let primagaz = bucket_id(cx, &app_view, "Primagaz");
+    let food_at_home = bucket_id(cx, &app_view, "Food@Home");
+    let before = show_schedule_until_current(cx, handle, &app_view);
+
+    // Drag Food@Home on the *upper* quarter of Primagaz: it lands before it
+    // (spec 08 §Work buckets).
+    show_tab(cx, handle, &app_view, MainTab::Buckets);
+    cx.update_window(handle, |_, window, cx| {
+        let from = window.find(bucket_row_id(food_at_home)).bounds().center();
+        let to = quarter_point(window.find(bucket_row_id(primagaz)).bounds(), false);
+        window.pointer_down(from, MouseButton::Left, cx);
+        for step in 1..=8 {
+            let fraction = step as f32 / 8.;
+            window.pointer_move(
+                point(
+                    from.x + (to.x - from.x) * fraction,
+                    from.y + (to.y - from.y) * fraction,
+                ),
+                Some(MouseButton::Left),
+                cx,
+            );
+        }
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| {
+        stored_position(cx, &app_view, food_at_home) < stored_position(cx, &app_view, primagaz)
+    });
+
+    let after = show_schedule_until_current(cx, handle, &app_view);
+    assert_ne!(before, after, "the queue changed, so the order must");
+}
+
+#[gpui_kit::test]
+async fn a_sequence_dropped_on_the_root_row_takes_its_priority_slot(cx: &mut TestAppContext) {
+    // The root mixes buckets and sequences that share positions (the two
+    // tables number their children apart): the High ticket still has to land
+    // above the Medium one (spec 04 §Placement order).
+    let (handle, app_view) = open_buckets(cx).await;
+    let logistics = stored_placement_position(cx, &app_view, "LOG-20").expect("LOG-20 is placed");
+    let logistics_below =
+        stored_placement_position(cx, &app_view, "LOG-32").expect("LOG-32 is placed");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.drag_to(sequence_row_id("KFF-300"), bucket_row_id(0), cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| {
+        placed_bucket(cx, &app_view, "KFF-300") == Some(None)
+    });
+
+    let kerfufoo = stored_placement_position(cx, &app_view, "KFF-300").expect("it is placed");
+    assert!(
+        logistics < kerfufoo && kerfufoo < logistics_below,
+        "High {kerfufoo} must land between LOG-20 {logistics} and the Medium LOG-32 {logistics_below}"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .model()
+            .expect("the rows are loaded");
+        let children: Vec<RowId> = model
+            .children_of(None)
+            .iter()
+            .map(|child| child.row.clone())
+            .collect();
+        let placed = children
+            .iter()
+            .position(|row| *row == RowId::Sequence(demo::issue_id("KFF-300")))
+            .expect("its row is a child of the root");
+        let medium = children
+            .iter()
+            .position(|row| *row == RowId::Sequence(demo::issue_id("LOG-32")))
+            .expect("LOG-32 is a child of the root");
+        assert!(
+            placed < medium,
+            "the High ticket is above the Medium one: {children:?}"
         );
     })
     .expect("window update");

@@ -22,6 +22,7 @@ use autosched_core::schedule::{
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
 use autosched_core::worklog::{Attribution, WorkInterval, worked_hours, worked_hours_between};
+use autosched_db::position;
 use autosched_db::row::{BucketRow, PlacementRow};
 use autosched_db::{Config, repo};
 use chrono::{DateTime, Duration, NaiveTime, Utc, Weekday};
@@ -469,6 +470,69 @@ fn row_key(row: &RowId) -> RowKey<'_> {
         // The implicit root is never a child of a bucket.
         RowId::Root => RowKey::Bucket(ROOT_BUCKET_ID as i32),
     }
+}
+
+/// The position at which the work sequence rooted at `root_id` is inserted
+/// into `bucket` (`None` = the implicit root) when it is placed there — assigned
+/// from triage or dropped on the bucket's row (`docs/spec/04` §Placement order).
+///
+/// The queue of a bucket is its children in `position` order (`docs/spec/04`
+/// §Inputs): [`autosched_core::schedule::insertion_position`] compares the
+/// priority of each placed sequence (`None` for a child bucket, which the
+/// comparison ignores) and picks the slot, and the position written is
+/// [`autosched_db::position::between`] of the children the sequence lands
+/// between. `exclude` is the row a move is about: a sequence dropped inside its
+/// own bucket is not one of its own neighbours.
+pub fn insertion_position(
+    graph: &IssueGraph,
+    buckets: &[BucketRow],
+    placements: &[PlacementRow],
+    bucket: Option<i32>,
+    exclude: Option<&RowId>,
+    root_id: &str,
+) -> Result<f64> {
+    let placing = priority(graph, root_id)
+        .with_context(|| format!("the placed sequence {root_id} is not in the issue graph"))?;
+    let by_parent = children_by_parent(buckets, placements);
+    let children: Vec<&BucketChild> = by_parent
+        .get(&bucket)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|child| exclude != Some(&child.row))
+        .collect();
+    // One entry per child, so an index into this list names the child too (the
+    // two lists are parallel).
+    let siblings: Vec<(f64, Option<u8>)> = children
+        .iter()
+        .map(|child| match &child.row {
+            RowId::Sequence(root_id) => (child.position, priority(graph, root_id)),
+            // A child bucket carries no priority: the comparison ignores it.
+            RowId::Bucket(_) | RowId::Root => (child.position, None),
+        })
+        .collect();
+
+    // The slot the core picked, as the child it goes before: the first child
+    // whose position is not before it. Two children of different kinds can
+    // share a position — a bucket and a placement live in two tables — and such
+    // a group is entered from its top, the only place an `f64` orders the new
+    // sequence above the whole group.
+    let slot = autosched_core::schedule::insertion_position(&siblings, placing);
+    let index = siblings
+        .iter()
+        .position(|(position, _)| *position >= slot)
+        .unwrap_or(children.len());
+    Ok(position::between(
+        index.checked_sub(1).map(|prev| children[prev].position),
+        children.get(index).map(|child| child.position),
+    )?)
+}
+
+/// The priority of the work sequence rooted at `root_id` (spec 04 `SeqInfo`), or
+/// `None` when the root is not cached (spec 03).
+fn priority(graph: &IssueGraph, root_id: &str) -> Option<u8> {
+    sequence::sequence_for_root(graph, root_id)
+        .map(|sequence| sequence::sequence_priority(graph, &sequence))
 }
 
 /// The rows of the bucket tree plus the issue graph and the work history every
@@ -1219,6 +1283,128 @@ mod tests {
         assert!(
             error.to_string().contains(autosched_linear::VIEWER_KEY),
             "error was {error:#}"
+        );
+    }
+
+    /// A bucket row of the tests.
+    fn test_bucket(id: i32, parent: Option<i32>, position: f64) -> BucketRow {
+        BucketRow {
+            id,
+            parent_id: parent,
+            name: format!("B{id}"),
+            weight: 10,
+            position,
+            created_at: DateTime::from_timestamp(0, 0).expect("epoch"),
+            updated_at: DateTime::from_timestamp(0, 0).expect("epoch"),
+        }
+    }
+
+    /// A placement row of the tests.
+    fn test_placement(root_id: &str, bucket: Option<i32>, position: f64) -> PlacementRow {
+        PlacementRow {
+            issue_id: root_id.to_owned(),
+            bucket_id: bucket,
+            position,
+            placed_at: DateTime::from_timestamp(0, 0).expect("epoch"),
+        }
+    }
+
+    /// The issue graph of the demo dataset: the placement order reads the
+    /// priority of each sequence (spec 04 §Placement order).
+    async fn demo_graph() -> IssueGraph {
+        let db = demo_db().await;
+        load_issue_graph(&db, &fresh_config()).await.expect("graph")
+    }
+
+    /// The position the sequence of `identifier` is inserted at among the
+    /// children of the root, `buckets` + `placements` (spec 04 §Placement
+    /// order).
+    fn insertion_position(
+        graph: &IssueGraph,
+        buckets: &[BucketRow],
+        placements: &[PlacementRow],
+        exclude: Option<&RowId>,
+        identifier: &str,
+    ) -> f64 {
+        super::insertion_position(
+            graph,
+            buckets,
+            placements,
+            None,
+            exclude,
+            &demo::issue_id(identifier),
+        )
+        .expect("the demo rows")
+    }
+
+    #[tokio::test]
+    async fn the_insertion_puts_a_sequence_in_its_priority_slot() {
+        // KFF-300 is High (2), LOG-32 Medium (3), FAH-60 Urgent (1), GAZ-100
+        // High (2), KFF-321 has no priority.
+        let graph = demo_graph().await;
+        let buckets = vec![test_bucket(1, None, 1.0)];
+        let placements = vec![
+            test_placement(&demo::issue_id("KFF-300"), None, 1.0),
+            test_placement(&demo::issue_id("LOG-32"), None, 2.0),
+        ];
+
+        // Urgent goes above everything, the child bucket included: the
+        // comparison ignores a bucket.
+        assert_eq!(
+            insertion_position(&graph, &buckets, &placements, None, "FAH-60"),
+            0.0
+        );
+        // An equal priority keeps arrival order: after the High, before the
+        // Medium.
+        assert_eq!(
+            insertion_position(&graph, &buckets, &placements, None, "GAZ-100"),
+            1.5
+        );
+        // No priority goes after the last child, the bucket included.
+        assert_eq!(
+            insertion_position(&graph, &buckets, &placements, None, "KFF-321"),
+            3.0
+        );
+    }
+
+    #[tokio::test]
+    async fn the_insertion_enters_a_shared_position_from_the_top() {
+        // The child bucket and the Medium sequence share position 2.0: a High
+        // ticket lands *before* both, the only place an f64 orders it above the
+        // whole group.
+        let graph = demo_graph().await;
+        let buckets = vec![test_bucket(1, None, 2.0)];
+        let placements = vec![test_placement(&demo::issue_id("LOG-32"), None, 2.0)];
+        assert_eq!(
+            insertion_position(&graph, &buckets, &placements, None, "LOG-20"),
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn the_insertion_appends_to_an_empty_bucket() {
+        let graph = demo_graph().await;
+        assert_eq!(insertion_position(&graph, &[], &[], None, "KFF-300"), 1.0);
+    }
+
+    #[tokio::test]
+    async fn the_insertion_ignores_the_row_it_moves() {
+        // A sequence dropped inside its own bucket is not one of its own
+        // neighbours: the High lands in the slot its own row left.
+        let graph = demo_graph().await;
+        let placements = vec![
+            test_placement(&demo::issue_id("KFF-300"), None, 1.0),
+            test_placement(&demo::issue_id("LOG-32"), None, 2.0),
+        ];
+        assert_eq!(
+            insertion_position(
+                &graph,
+                &[],
+                &placements,
+                Some(&RowId::Sequence(demo::issue_id("KFF-300"))),
+                "KFF-300"
+            ),
+            1.0
         );
     }
 }
