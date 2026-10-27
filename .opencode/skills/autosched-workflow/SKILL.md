@@ -54,6 +54,7 @@ defaults), reuse existing types (grep before you write).
 - [ ] `cargo fmt --all` applied; `cargo clippy -p <crates> --all-targets -- -D warnings` clean.
 - [ ] `cargo test -p <crates>` green (paste the summary line).
 - [ ] No `todo!()`/`unimplemented!()` left in the task's scope.
+- [ ] If the task is covered by an e2e scenario (docs/spec/10-e2e.md), `scripts/e2e.sh` (or the relevant test) passes.
 - [ ] UI tasks: screenshots regenerated and you looked at them yourself (read the PNGs).
 - [ ] Work committed: `git add -A && git commit -m "<TASK-ID>: <summary>"`
       (plain git; never push; never rewrite history).

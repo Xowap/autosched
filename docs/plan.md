@@ -70,6 +70,16 @@ Specs: 08 §Scheduling, 04. Also implements `db → SchedNode` assembly (`crates
 ### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
 Specs: 00 runtime model, 08 §Shell. AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
 
+## E2E track (spec 10) — happy paths, multi-feature scenarios, real pieces
+
+### E0 — E2E harness + E2E-1 — status: todo — deps T06, T09
+`crates/e2e` fixtures (TempHome, FakeLlm, OpenCode, Sshd, Autosched; UiDriver spike: prove AT-SPI can see and click the GPUI Kit window, document the decision), `scripts/e2e.sh`, scenario E2E-1.
+### E1 — E2E-4 disaster recovery — status: todo — deps E0, T07 (+ `daemon` CLI)
+### E2 — E2E-2 Linear → schedule — status: todo — deps E0, T08, T11, T14 (+ `triage`/`place`/`schedule` CLI)
+### E3 — E2E-3 UI on the real binary — status: todo — deps E0, T12, T13, T14
+
+Every later task that adds a user-visible feature must keep `scripts/e2e.sh` green; reviewers run the scenarios touching their task.
+
 ## Phase 4 — real data
 
 ### T16 — Full backfill, plugin installer, end-to-end on real data — status: todo — deps all
