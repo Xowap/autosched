@@ -56,7 +56,7 @@ Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests wi
 ### T10 — Demo seed + app data wiring — status: T10a done (its CLI subcommands are removed by T19)
 T10b was cancelled (it was CLI wiring). Its library items moved: `exclude_directories` + highest-confidence upsert → **T10c**.
 
-### T10c — Worklog rules: excluded directories + confidence upsert — status: todo
+### T10c — Worklog rules: excluded directories + confidence upsert — status: done
 Spec 05 §5 (upsert keeps highest confidence) and §6 rule 0 (excluded directories, from Settings). Library + tests only.
 
 ### T11 — Estimation pipeline — `crates/estimate` — status: wip (built; resuming for spec 06 §0 caching, no CLI)
