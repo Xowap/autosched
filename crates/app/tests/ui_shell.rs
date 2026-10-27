@@ -28,10 +28,13 @@ fn fixed_now() -> DateTime<Utc> {
 /// Open the production shell exactly the way the binary does: this test is the
 /// composition root and injects its own services.
 fn open_shell(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    let runtime = runtime::start().expect("a tokio runtime");
+    let database = runtime.block_on(autosched_db::testing::memory_db());
     let services = Services::new(
-        runtime::start().expect("a tokio runtime"),
-        None,
+        runtime,
+        database,
         Arc::new(FixedClock::new(fixed_now())),
+        Arc::new(autosched_db::Config::default()),
     );
 
     cx.update(gpui_kit::init);

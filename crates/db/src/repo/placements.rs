@@ -11,6 +11,22 @@ use crate::error::Result;
 use crate::position;
 use crate::row::PlacementRow;
 
+/// Every placement, ordered by bucket (the implicit root first) then position.
+pub async fn list<C>(db: &C) -> Result<Vec<PlacementRow>>
+where
+    C: ConnectionTrait,
+{
+    Ok(entity::placement::Entity::find()
+        .order_by_asc(entity::placement::Column::BucketId)
+        .order_by_asc(entity::placement::Column::Position)
+        .order_by_asc(entity::placement::Column::IssueId)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(PlacementRow::from)
+        .collect())
+}
+
 /// Placements inside `bucket_id` (`None` = implicit root), in position order.
 pub async fn in_bucket<C>(db: &C, bucket_id: Option<i32>) -> Result<Vec<PlacementRow>>
 where
