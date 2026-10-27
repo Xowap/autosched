@@ -60,6 +60,14 @@ pub async fn ingest_local(
     root: &Path,
     now: DateTime<Utc>,
 ) -> Result<IngestSummary> {
+    // A machine that has not written a report yet has no directory: that is an
+    // empty ingestion, not a failure (spec 05 §5 walks `work-reports/**.jsonl`,
+    // and a tree with no file in it is a valid tree). A root that exists but
+    // cannot be read is still an error.
+    if !root.is_dir() {
+        return Ok(IngestSummary::default());
+    }
+
     let (mut position, updated_at) = cursor::load(db, LOCAL_SOURCE).await?;
     let cursor_at = updated_at.unwrap_or(now);
 

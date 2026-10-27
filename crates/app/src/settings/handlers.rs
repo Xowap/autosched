@@ -54,9 +54,10 @@ impl SettingsWindow {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
                 // The account changes the issue graph the pages load (its
-                // viewer is "me", spec 13), so they must not keep showing the
-                // state a database without accounts is in.
-                view.services.notify(DataChanged::Issues);
+                // viewer is "me", spec 13) *and* the set of background jobs
+                // (spec 12 §5): both must not keep showing the state a
+                // database without accounts is in.
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -122,6 +123,10 @@ impl SettingsWindow {
             let result = outcome(receiver).await.map(|_| "Account saved.".to_owned());
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
+                // A renamed, re-pointed or disabled account is a changed
+                // configuration: the pages reload and the job set follows
+                // (spec 12 §2).
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -190,6 +195,10 @@ impl SettingsWindow {
             let result = outcome(receiver).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
+                // A renamed, re-pointed or disabled account is a changed
+                // configuration: the pages reload and the job set follows
+                // (spec 12 §2).
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -270,7 +279,8 @@ impl SettingsWindow {
                 .map(|_| "Account deleted.".to_owned());
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(StatusKey::Section(account.kind.section()), result, cx);
-                view.services.notify(DataChanged::Issues);
+                // The account is gone: so is its sync job (spec 12 §5).
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })
@@ -298,6 +308,10 @@ impl SettingsWindow {
                 .map(|_| "API key removed.".to_owned());
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
+                // A renamed, re-pointed or disabled account is a changed
+                // configuration: the pages reload and the job set follows
+                // (spec 12 §2).
+                view.services.notify(DataChanged::Settings);
                 view.reload_accounts(window, cx);
             });
         })

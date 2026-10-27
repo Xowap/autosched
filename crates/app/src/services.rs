@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use futures::channel::oneshot;
 use sea_orm::DatabaseConnection;
 use tokio::runtime::Handle;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use autosched_core::clock::Clock;
 use autosched_db::Settings;
@@ -181,6 +181,8 @@ pub struct Services {
     /// database (the tests). About reports it (spec 12 §2).
     database_path: Option<PathBuf>,
     events: broadcast::Sender<DataChanged>,
+    /// The configuration generation the background jobs watch (spec 12 §2).
+    config: watch::Sender<u64>,
 }
 
 impl Services {
@@ -199,6 +201,7 @@ impl Services {
         process: Process,
     ) -> Self {
         let (events, _receiver) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (config, config_receiver) = watch::channel(0_u64);
         let settings_store = Arc::new(SettingsStore::new(settings));
 
         let jobs = crate::jobs::runner::start(
@@ -211,6 +214,7 @@ impl Services {
                 secrets: Arc::clone(&secrets),
                 clock: Arc::clone(&clock),
                 changes: events.clone(),
+                config: config_receiver,
                 clients: process.clients,
                 timer: process.timer,
                 reopen: Arc::clone(&process.reopen),
@@ -228,6 +232,7 @@ impl Services {
             jobs,
             database_path: process.database_path,
             events,
+            config,
         }
     }
 
@@ -302,6 +307,14 @@ impl Services {
     /// Sending is best effort: with no subscribers yet (startup, tests) the
     /// notification is simply dropped.
     pub fn notify(&self, kind: DataChanged) {
+        // A settings save is also the signal the background jobs rebuild their
+        // job set on (spec 12 §2: "jobs restart with the new values; no restart
+        // of the app"), so it moves a counter of its own rather than making the
+        // runner watch the change channel it announces on.
+        if kind == DataChanged::Settings {
+            self.config
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         let _ = self.events.send(kind);
     }
 }

@@ -96,7 +96,16 @@ pub struct JobDeps {
     pub(crate) settings: Arc<SettingsStore>,
     pub(crate) secrets: Arc<dyn Secrets>,
     pub(crate) clock: Arc<dyn Clock>,
+    /// What the runner announces: what a run changed (spec 12 §5).
     pub(crate) changes: broadcast::Sender<DataChanged>,
+    /// The configuration generation: it moves whenever a settings section or
+    /// an account is saved, which is when the job set has to be rebuilt
+    /// (spec 12 §2: "jobs restart with the new values").
+    ///
+    /// A separate channel from `changes` on purpose: the runner announces on
+    /// `changes`, so watching it would make every run rebuild the job set it
+    /// is running.
+    pub(crate) config: watch::Receiver<u64>,
     pub(crate) clients: Arc<dyn JobClients>,
     pub(crate) timer: Arc<dyn Timer>,
     pub(crate) reopen: Arc<ReopenRequest>,
@@ -114,7 +123,7 @@ pub fn start(deps: JobDeps, handle: &tokio::runtime::Handle) -> Arc<JobRunner> {
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let (status, status_rx) = watch::channel(StatusSnapshot::default());
     let (events, _) = broadcast::channel(EVENT_CAPACITY);
-    let changes = deps.changes.subscribe();
+    let config = deps.config.clone();
 
     let runner = Runner {
         deps: Arc::new(deps),
@@ -122,7 +131,7 @@ pub fn start(deps: JobDeps, handle: &tokio::runtime::Handle) -> Arc<JobRunner> {
         status,
         events: events.clone(),
         commands,
-        changes,
+        config,
         backup: None,
     };
     handle.spawn(runner.run());
@@ -555,7 +564,8 @@ struct Runner {
     status: watch::Sender<StatusSnapshot>,
     events: broadcast::Sender<JobEvent>,
     commands: mpsc::UnboundedReceiver<Command>,
-    changes: broadcast::Receiver<DataChanged>,
+    /// The configuration generation, watched for changes.
+    config: watch::Receiver<u64>,
     /// The running shipper, with the spec it was built from and its status.
     backup: Option<RunningBackup>,
 }
@@ -571,8 +581,8 @@ struct RunningBackup {
 enum Woken {
     /// A command from the shell (or a closed command channel).
     Command(Option<Command>),
-    /// A `DataChanged` (settings and accounts rebuild the job set).
-    Change(std::result::Result<DataChanged, broadcast::error::RecvError>),
+    /// The configuration moved (or the sender is gone).
+    Config(bool),
     /// The shipper's status moved (`None`: it stopped).
     Backup(Option<autosched_replicate::Status>),
     /// The timer: a job may be due.
@@ -601,12 +611,12 @@ impl Runner {
                 // The three sources are distinct fields, so the `select!` can
                 // borrow them at once.
                 let commands = &mut self.commands;
-                let changes = &mut self.changes;
+                let config = &mut self.config;
                 let backup = &mut self.backup;
                 tokio::select! {
                     biased;
                     command = commands.recv() => Woken::Command(command),
-                    change = changes.recv() => Woken::Change(change),
+                    moved = config.changed() => Woken::Config(moved.is_ok()),
                     status = next_backup_status(backup) => Woken::Backup(status),
                     () = timer.wait(delay) => Woken::Timer,
                 }
@@ -628,15 +638,10 @@ impl Runner {
                 // The channel's sender lives in the `JobRunner` handle, which
                 // the process keeps: its end means the process is ending.
                 Woken::Command(None) => break,
-                Woken::Change(Ok(change)) => {
-                    // An account or a settings section changed the job set
-                    // (spec 12 §2: applied live).
-                    if matches!(change, DataChanged::Settings | DataChanged::Issues) {
-                        self.reconcile(Trigger::Settings).await;
-                    }
-                }
-                Woken::Change(Err(broadcast::error::RecvError::Lagged(_))) => {}
-                Woken::Change(Err(broadcast::error::RecvError::Closed)) => break,
+                // An account or a settings section changed the job set
+                // (spec 12 §2: applied live).
+                Woken::Config(true) => self.reconcile(Trigger::Settings).await,
+                Woken::Config(false) => break,
                 Woken::Backup(status) => self.apply_backup_status(status),
                 Woken::Timer => {}
             }
@@ -762,7 +767,9 @@ impl Runner {
             }
             Err(error) => {
                 let chain = error_chain(&error);
-                let message = one_line(&chain);
+                // One line for the notification: the operation that failed and
+                // the cause, never the multi-line chain (spec 12 §1, §4).
+                let message = one_line(&format!("{error:#}"));
                 let hint = diagnose(&error).map(|hint| hint.message().to_owned());
                 tracing::error!(job = %key, error = %chain, "the run failed");
                 if let Err(failure) = runs::finish_error(&database, run_id, finished, &chain).await
@@ -1055,10 +1062,15 @@ impl Runner {
                         Some(section) => JobState::NotConfigured { section },
                         None => {
                             // A job the runner has not seen before (a fresh
-                            // process): it keeps its interval from *now*, so
-                            // the app does not sync on every start…
-                            job.next_due = Some(now);
-                            job.requested = Some(trigger);
+                            // process) starts on its own schedule now. The
+                            // jobs nothing schedules periodically — the
+                            // estimation (after a sync that changed issues,
+                            // spec 06 §6) and the backup shipper (continuous,
+                            // spec 07) — are not given a run here.
+                            if job.interval.is_some() {
+                                job.next_due = Some(now);
+                                job.requested = Some(trigger);
+                            }
                             deps.history_state(job.id).await
                         }
                     };

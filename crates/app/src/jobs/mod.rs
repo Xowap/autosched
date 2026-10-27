@@ -49,3 +49,6 @@ pub use clients::FakeJobClients;
 pub use timer::ManualTimer;
 
 pub(crate) use runner::error_chain;
+
+#[cfg(test)]
+mod tests;

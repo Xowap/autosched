@@ -140,12 +140,14 @@ mod tests {
     }
 
     #[test]
-    fn the_root_cause_is_what_matches() {
-        // The context is the outermost message and says nothing useful; the
-        // cause carries the status.
-        let error =
-            anyhow::anyhow!("403 Forbidden from the bucket").context("the WAL shipper failed");
-        assert!(diagnose(&error).is_some());
+    fn a_cause_deep_in_the_chain_still_matches() {
+        // The contexts are the operation names; the cause at the bottom of the
+        // chain carries the status.
+        let error = anyhow::anyhow!("HTTP 429 Too Many Requests")
+            .context("fetch page 2 of mine issues")
+            .context("Linear sync of work");
+        let hint = diagnose(&error).expect("a hint");
+        assert!(hint.message().contains("Rate limited"));
     }
 
     #[test]
