@@ -694,6 +694,9 @@ impl BucketsView {
                         }
                         view.selection = Some(RowId::Bucket(bucket.id));
                         view.edit_new_bucket_name = true;
+                        // Scheduling builds its tree from the buckets: it has
+                        // one more to schedule now (spec 08 §Shell).
+                        view.services.notify(DataChanged::Buckets);
                         view.reload(window, cx);
                     }
                     Ok(Err(error)) => {
@@ -725,6 +728,9 @@ impl BucketsView {
                 let _ = this.update(cx, |view, cx| match deleted {
                     Ok(Ok(())) => {
                         view.selection = None;
+                        // The children it held moved up: Scheduling schedules
+                        // what is in the parent now (spec 08 §Shell).
+                        view.services.notify(DataChanged::Buckets);
                         view.reload(window, cx);
                     }
                     Ok(Err(error)) => {
@@ -870,20 +876,16 @@ impl BucketsView {
 
         let db = self.services.database().clone();
         let now = self.services.now();
-        // Scheduling visits the children in queue order, so it has to recompute
-        // as soon as the new order is written (spec 08 §Work buckets).
-        let services = self.services.clone();
+        // Scheduling visits the children in queue order, so it recomputes as
+        // soon as the new order is written: [`Self::persist`] announces the
+        // change (spec 08 §Work buckets).
         let receiver = self.services.spawn(async move {
-            let written = match drop {
+            match drop {
                 Drop::Between { position, .. } => {
                     move_row(&db, &source, parent, position, now).await
                 }
                 Drop::Renumber { order, .. } => renumber(&db, parent, &order, now).await,
-            };
-            if written.is_ok() {
-                services.notify(DataChanged::Buckets);
             }
-            written
         });
         self.persist(before, "Couldn't move it", receiver, window, cx);
     }
@@ -901,6 +903,11 @@ impl BucketsView {
 
     /// Persist one optimistic change: put the previous rows back and say what
     /// failed when the write does not land (spec 08 §Async & state rules).
+    ///
+    /// The write landed on a bucket or a placement, so Scheduling (which reads
+    /// the queue order and the weights) has to recompute: every mutation of the
+    /// tab announces [`DataChanged::Buckets`] from here, after the write, the
+    /// one place all of them go through.
     fn persist<T: 'static, E: std::fmt::Display + 'static>(
         &mut self,
         before: Option<RowsSnapshot>,
@@ -913,7 +920,7 @@ impl BucketsView {
             let written = receiver.await;
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |view, cx| match written {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => view.services.notify(DataChanged::Buckets),
                     Ok(Err(error)) => {
                         if let Some(before) = before.as_ref()
                             && let Some(model) = view.model_mut()

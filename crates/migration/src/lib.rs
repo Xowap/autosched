@@ -7,6 +7,7 @@ pub use sea_orm_migration::prelude::*;
 
 mod m20261027_000001_initial_schema;
 mod m20261027_000002_estimation_cache_keys;
+mod m20261027_000003_one_position_space;
 
 /// All migrations of the Autosched database, in application order.
 pub struct Migrator;
@@ -17,6 +18,7 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20261027_000001_initial_schema::Migration),
             Box::new(m20261027_000002_estimation_cache_keys::Migration),
+            Box::new(m20261027_000003_one_position_space::Migration),
         ]
     }
 }
@@ -34,6 +36,7 @@ mod tests {
             vec![
                 "m20261027_000001_initial_schema",
                 "m20261027_000002_estimation_cache_keys",
+                "m20261027_000003_one_position_space",
             ]
         );
     }

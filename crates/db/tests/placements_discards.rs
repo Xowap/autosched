@@ -14,18 +14,20 @@ async fn place_append_and_read_back() {
         .await
         .expect("create");
 
-    // Placements in the implicit root bucket.
+    // Placements in the implicit root bucket. The bucket "Clients" is a child
+    // of the root too and comes first: both tables share one position space
+    // (spec 04 §Inputs).
     let first = placements::append(&db, "issue-1", None, now())
         .await
         .expect("append");
     assert_eq!(first.bucket_id, None);
-    assert_eq!(first.position, 1.0);
+    assert_eq!(first.position, 2.0);
     let second = placements::append(&db, "issue-2", None, now())
         .await
         .expect("append");
-    assert_eq!(second.position, 2.0);
+    assert_eq!(second.position, 3.0);
 
-    // Placements in a named bucket have their own position space.
+    // A named bucket has a queue of its own: it holds no child yet.
     let third = placements::append(&db, "issue-3", Some(bucket.id), now())
         .await
         .expect("append");
@@ -141,7 +143,6 @@ async fn remove_moves_a_sequence_back_to_triage() {
             .expect("ids")
             .is_empty()
     );
-    assert_eq!(placements::append_position(&[], None), 1.0);
 }
 
 #[tokio::test]

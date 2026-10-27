@@ -762,13 +762,13 @@ mod tests {
                 "GAZ-100",
                 "Food@Home",
                 "FAH-50",
-                "LOG-20",
                 "Internal",
                 "Kerfufoo",
                 "KFF-300",
-                "LOG-32",
                 "Someday",
                 "FAH-61",
+                "LOG-20",
+                "LOG-32",
                 "REMY-5",
                 "REMY-20",
             ]
@@ -780,7 +780,7 @@ mod tests {
         let depths: Vec<usize> = rows.iter().map(|row| row.depth).collect();
         assert_eq!(
             depths,
-            [0, 1, 2, 3, 2, 3, 1, 1, 2, 3, 1, 1, 2, 1, 1],
+            [0, 1, 2, 3, 2, 3, 1, 2, 3, 1, 2, 1, 1, 1, 1],
             "a child is one level below its bucket"
         );
 
@@ -810,8 +810,8 @@ mod tests {
         assert_eq!(
             row_names(&model, &expanded),
             [
-                "Root", "Clients", "LOG-20", "Internal", "Kerfufoo", "KFF-300", "LOG-32",
-                "Someday", "FAH-61", "REMY-5", "REMY-20"
+                "Root", "Clients", "Internal", "Kerfufoo", "KFF-300", "Someday", "FAH-61",
+                "LOG-20", "LOG-32", "REMY-5", "REMY-20"
             ]
         );
 

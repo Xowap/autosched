@@ -28,11 +28,11 @@ const STEP: f64 = 1.0;
 /// midpoint between the two neighbours the slot lies between, a step before
 /// the first child and a step after the last.
 ///
-/// `autosched_db::position::between` is the fallible form of the same
-/// arithmetic, because two children of a bucket can share a position — a
-/// bucket and a placement are numbered by two tables — and no `f64` fits
-/// between two equal values. This function still reports where the slot is;
-/// the caller writes the position its neighbours actually leave room for.
+/// It only *reports* where the slot is. The children of a bucket share one
+/// position space and the caller writes the position its neighbours leave room
+/// for through `autosched_db::position::between` — the fallible form of the same
+/// arithmetic, because the gap between two positions can be too small for an
+/// `f64` to land in (the caller then renumbers the siblings).
 pub fn insertion_position(siblings: &[(f64, Option<u8>)], priority: u8) -> f64 {
     let rank = priority_rank(priority);
     let index = siblings
