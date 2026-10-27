@@ -1,1 +1,31 @@
-//! See docs/spec/. Implemented by the task board in docs/plan.md.
+//! `autosched-db` — SQLite persistence for Autosched.
+//!
+//! * [`connect`] opens a database, applies the pragmas of
+//!   `docs/spec/01-data-model.md` and runs the migrations.
+//! * [`entity`] holds the sea-orm entities (one module per table).
+//! * [`row`] holds the plain row types the repositories return.
+//! * [`repo`] holds the repositories themselves.
+//! * [`config`] loads `~/.config/autosched/config.toml`.
+//! * [`testing::memory_db`] is the migrated in-memory database used by tests.
+
+#[macro_use]
+mod macros;
+
+pub mod config;
+pub mod connect;
+pub mod entity;
+pub mod error;
+pub mod position;
+pub mod repo;
+pub mod row;
+pub mod testing;
+pub mod vector;
+
+/// The migration crate, re-exported so callers can reach [`migration::Migrator`].
+pub use autosched_migration as migration;
+
+pub use config::Config;
+pub use connect::{checkpoint_truncate, connect, connect_url, database_url, pragma};
+pub use error::{Error, Result};
+pub use position::{append, between, spaced};
+pub use row::*;
