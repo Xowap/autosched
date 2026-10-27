@@ -291,15 +291,32 @@ describe("WorkReportService (live capture)", () => {
     });
 
     // The title rule is re-evaluated with the message's own `ts` and therefore
-    // the message's id (spec 05 §1): exactly the id the mention already owns, so
-    // the writer's dedupe keeps the first event. The backfill, which knows the
-    // title up front, stores the R6 confidence for that same id.
+    // the message's id (spec 05 §1): the same id as the mention, now at the R6
+    // confidence. Both lines are written — the id does not include the source or
+    // the confidence, and ingestion keeps the highest-confidence version of an id
+    // (spec 05 §5). The backfill stores only the upgraded one.
+    const markers = events(dir).filter((event) => event.kind === "marker");
+    expect(markers).toHaveLength(2);
+    const id = eventId("marker", { sessionId: "ses_1", messageId: "msg_user", ticket: "LOG-170" });
+    expect(markers[0]).toMatchObject({ id, ts: "2026-10-20T09:12:03.120Z", source: "user_mention", confidence: 0.4 });
+    expect(markers[1]).toMatchObject({ id, ts: "2026-10-20T09:12:03.120Z", source: "user_intent", confidence: 0.65 });
+  });
+
+  test("a title that does not improve a marker does not rewrite it", async () => {
+    const { service, dir } = makeService();
+    await service.onEvent(created("ses_1"));
+    // The prompt already carries the R2 confidence, so the late title has
+    // nothing better to say about it.
+    await service.onPrompt({ sessionID: "ses_1", messageID: "msg_user", text: "yes go ahead and finish LOG-170" });
+    await service.onEvent({
+      type: "session.renamed",
+      created: T2,
+      data: { sessionID: "ses_1", title: "Fix the LOG-170 return error" },
+    });
+
     const markers = events(dir).filter((event) => event.kind === "marker");
     expect(markers).toHaveLength(1);
-    expect(markers[0]).toMatchObject({
-      id: eventId("marker", { sessionId: "ses_1", messageId: "msg_user", ticket: "LOG-170" }),
-      ts: "2026-10-20T09:12:03.120Z",
-    });
+    expect(markers[0]).toMatchObject({ source: "user_intent", confidence: 0.85 });
   });
 
   test("the session title is applied to later prompts of the same session", async () => {

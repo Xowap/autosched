@@ -33,6 +33,26 @@ export const SOURCE_PRIORITY: readonly MarkerSource[] = [
   "user_mention",
 ];
 
+/**
+ * Confidence per signal source (spec 05 §2 table). A rule with its own value
+ * (R5/R6/R7 of `user-text.ts`) passes it explicitly.
+ */
+export const MARKER_CONFIDENCE: Readonly<Record<MarkerSource, number>> = {
+  linear_tool: 0.9,
+  skill: 0.9,
+  git_branch: 0.85,
+  linear_url: 0.85,
+  user_intent: 0.85,
+  commit: 0.7,
+  user_mention: 0.4,
+};
+
+/** One assistant tool call: the tool name and its decoded input. */
+export interface ToolCall {
+  name: string;
+  input: unknown;
+}
+
 /** A detected (ticket, signal) pair for one message. */
 export interface Marker {
   ticket: string;
@@ -47,7 +67,7 @@ export interface MessageInput {
   role: "user" | "assistant";
   text: string;
   /** Assistant tool calls: the tool name and its decoded input. */
-  tools: { name: string; input: unknown }[];
+  tools: ToolCall[];
   /** Skills activated in this turn. */
   skills: string[];
   /**

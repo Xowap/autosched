@@ -328,6 +328,75 @@ describe("runBackfill (OpenCode V2)", () => {
     expect(summary.markersBySource).toEqual({ user_mention: 1 });
   });
 
+  test("session titles, first messages and subagent sessions feed the rules (R3/R6/R7)", () => {
+    const root = scratch();
+    const dbPath = join(root, "opencode.db");
+    makeV2Db(dbPath, {
+      sessions: [
+        // R6: the id is in the title, the message only mentions it.
+        { id: "ses_titled", directory: "/repo", title: "Fix the LOG-170 return error", time_created: DAY1 },
+        // R3: a pasted ticket body as the first message of the session.
+        { id: "ses_body", directory: "/repo", time_created: DAY1 },
+        // R7: a subagent session whose prompt carries the `Ticket identifier:` field.
+        { id: "ses_sub", parent_id: "ses_titled", directory: "/repo", time_created: DAY1 },
+      ],
+      messages: [
+        {
+          id: "m_titled_1",
+          session_id: "ses_titled",
+          type: "user",
+          seq: 1,
+          time_created: DAY1,
+          data: { text: "LOG-170" },
+        },
+        {
+          id: "m_body_1",
+          session_id: "ses_body",
+          type: "user",
+          seq: 1,
+          time_created: DAY1,
+          data: {
+            text: "# Adjust Global-e ID retrieval\n## Current Behavior: reads `code`\nMetadata: https://linear.app/with-madrid/issue/LOG-160/adjust",
+          },
+        },
+        {
+          id: "m_body_2",
+          session_id: "ses_body",
+          type: "user",
+          seq: 2,
+          time_created: DAY1 + 1_000,
+          data: { text: "# same body again\nMetadata: https://linear.app/with-madrid/issue/LOG-160/adjust" },
+        },
+        {
+          id: "m_sub_1",
+          session_id: "ses_sub",
+          type: "user",
+          seq: 1,
+          time_created: DAY1,
+          data: { text: "Fetch and filter the following ticket. **Ticket identifier**: GAZ-202 **Project context**: …" },
+        },
+      ],
+    });
+    const out = join(root, "wr");
+    const summary = runBackfill({ dbPath, outDir: out, machine: "zbook", detector: {}, tempRoot: root });
+
+    const markers = readJsonlFiles(out)
+      .flatMap((entry) => entry.events)
+      .filter((event): event is MarkerEvent => event.kind === "marker")
+      .map((marker) => `${marker.message_id}:${marker.ticket}:${marker.source}:${marker.confidence}`);
+    expect(markers.sort()).toEqual([
+      // The title is known up front, so the R6 marker replaces the mention.
+      "m_body_1:LOG-160:linear_url:0.85",
+      // The pasted body is only the first message: the second one falls back to
+      // the url rule.
+      "m_body_2:LOG-160:linear_url:0.85",
+      // `ses_sub` is a subagent session: the canned field is the strongest signal.
+      "m_sub_1:GAZ-202:skill:0.95",
+      "m_titled_1:LOG-170:user_intent:0.65",
+    ]);
+    expect(summary.markersBySource).toEqual({ linear_url: 2, skill: 1, user_intent: 1 });
+  });
+
   test("the source database is never modified and the copy is cleaned up", () => {
     const root = scratch();
     const dbPath = writeV2(root);
@@ -407,75 +476,6 @@ describe("runBackfill (legacy schema)", () => {
     for (const event of events) assertValidEvent(event);
     const skill = events.find((event) => event.kind === "marker" && event.source === "skill");
     expect(skill).toMatchObject({ ticket: "FAH-84", message_id: "m2", confidence: 0.9 });
-  });
-
-  test("session titles, first messages and subagent sessions feed the rules (R3/R6/R7)", () => {
-    const root = scratch();
-    const dbPath = join(root, "opencode.db");
-    makeV2Db(dbPath, {
-      sessions: [
-        // R6: the id is in the title, the message only mentions it.
-        { id: "ses_titled", directory: "/repo", title: "Fix the LOG-170 return error", time_created: DAY1 },
-        // R3: a pasted ticket body as the first message of the session.
-        { id: "ses_body", directory: "/repo", time_created: DAY1 },
-        // R7: a subagent session whose prompt carries the `Ticket identifier:` field.
-        { id: "ses_sub", parent_id: "ses_titled", directory: "/repo", time_created: DAY1 },
-      ],
-      messages: [
-        {
-          id: "m_titled_1",
-          session_id: "ses_titled",
-          type: "user",
-          seq: 1,
-          time_created: DAY1,
-          data: { text: "LOG-170" },
-        },
-        {
-          id: "m_body_1",
-          session_id: "ses_body",
-          type: "user",
-          seq: 1,
-          time_created: DAY1,
-          data: {
-            text: "# Adjust Global-e ID retrieval\n## Current Behavior: reads `code`\nMetadata: https://linear.app/with-madrid/issue/LOG-160/adjust",
-          },
-        },
-        {
-          id: "m_body_2",
-          session_id: "ses_body",
-          type: "user",
-          seq: 2,
-          time_created: DAY1 + 1_000,
-          data: { text: "# same body again\nMetadata: https://linear.app/with-madrid/issue/LOG-160/adjust" },
-        },
-        {
-          id: "m_sub_1",
-          session_id: "ses_sub",
-          type: "user",
-          seq: 1,
-          time_created: DAY1,
-          data: { text: "Fetch and filter the following ticket. **Ticket identifier**: GAZ-202 **Project context**: …" },
-        },
-      ],
-    });
-    const out = join(root, "wr");
-    const summary = runBackfill({ dbPath, outDir: out, machine: "zbook", detector: {}, tempRoot: root });
-
-    const markers = readJsonlFiles(out)
-      .flatMap((entry) => entry.events)
-      .filter((event): event is MarkerEvent => event.kind === "marker")
-      .map((marker) => `${marker.message_id}:${marker.ticket}:${marker.source}:${marker.confidence}`);
-    expect(markers.sort()).toEqual([
-      // The title is known up front, so the R6 marker replaces the mention.
-      "m_body_1:LOG-160:linear_url:0.85",
-      // The pasted body is only the first message: the second one falls back to
-      // the url rule.
-      "m_body_2:LOG-160:linear_url:0.85",
-      // `ses_sub` is a subagent session: the canned field is the strongest signal.
-      "m_sub_1:GAZ-202:skill:0.95",
-      "m_titled_1:LOG-170:user_intent:0.65",
-    ]);
-    expect(summary.markersBySource).toEqual({ linear_url: 2, skill: 1, user_intent: 1 });
   });
 
   test("a damaged session is skipped, never fatal", () => {

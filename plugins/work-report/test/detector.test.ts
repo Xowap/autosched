@@ -11,7 +11,8 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { detect, findTickets } from "../src/detector.ts";
+import { detect } from "../src/detector.ts";
+import { findTickets } from "../src/tickets.ts";
 import type { DetectorOptions, Marker, MessageInput } from "../src/types.ts";
 import { TEAM_KEYS } from "./helpers.ts";
 
@@ -27,8 +28,8 @@ function firstMessage(text: string, context: { title?: string; subagent?: boolea
     tools: [],
     skills: [],
     firstInSession: true,
-    ...(context.title === undefined ? {} : { sessionTitle: context.title }),
-    ...(context.subagent === undefined ? {} : { subagent: context.subagent }),
+    sessionTitle: context.title,
+    subagent: context.subagent,
   };
 }
 

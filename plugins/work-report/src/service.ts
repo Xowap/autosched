@@ -14,7 +14,8 @@
  *  - session titles arrive late (`session.created` / `session.renamed`, spec 05
  *    §2 R5/R6): every user prompt is remembered, and when a title shows up the
  *    prompts of that session are re-evaluated — the extra markers are written
- *    with the **original message `ts`** and therefore the same deterministic id;
+ *    with the **original message `ts`** and therefore the same deterministic id,
+ *    which ingestion resolves in favour of the highest confidence (spec 05 §5);
  *  - nothing ever throws out of a hook.
  */
 
@@ -22,6 +23,7 @@ import { detect } from "./detector.ts";
 import { makeActivity, makeEnd, makeMarker } from "./events.ts";
 import type { EventContext } from "./events.ts";
 import type { DetectorOptions, MessageInput, WorkEvent } from "./types.ts";
+import { KIND_MARKER } from "./types.ts";
 import { JsonlWriter, type EventSink } from "./writer.ts";
 
 /** Structural view of the events we consume (keeps `@opencode/client` out of our imports). */
@@ -132,8 +134,9 @@ export class WorkReportService {
   private readonly pendingSkills = new Map<string, string[]>();
   private readonly lastUserText = new Map<string, string>();
   private readonly prompts = new Map<string, PromptRecord[]>();
-  private readonly promptCounts = new Map<string, number>();
-  private readonly emitted = new Set<string>();
+  private readonly firstPromptSeen = new Set<string>();
+  /** Best confidence already written per event id (see `emit`). */
+  private readonly emitted = new Map<string, number>();
 
   constructor(options: ServiceOptions) {
     this.machine = options.machine;
@@ -159,9 +162,8 @@ export class WorkReportService {
       // assistant turn, exactly like the backfill does).
       for (const skill of input.skills ?? []) this.rememberSkill(input.sessionID, skill);
 
-      const promptsSeen = this.promptCounts.get(input.sessionID) ?? 0;
-      this.promptCounts.set(input.sessionID, promptsSeen + 1);
-      const firstInSession = session.fromCreation === true && promptsSeen === 0;
+      const firstInSession = session.fromCreation === true && !this.firstPromptSeen.has(input.sessionID);
+      this.firstPromptSeen.add(input.sessionID);
       // Only a message evaluated while the title is unknown can still gain an
       // R5/R6 marker: once the title is known there is nothing to remember.
       if (session.title === undefined) {
@@ -201,11 +203,10 @@ export class WorkReportService {
       switch (event.type) {
         case EVENTS.created: {
           const location = (data.location ?? {}) as Record<string, unknown>;
-          const title = str(data.title);
           this.sessions.set(sessionID, {
             parentID: str(data.parentID) ?? null,
             directory: str(location.directory) ?? this.fallbackDirectory,
-            ...(title === undefined ? {} : { title }),
+            title: str(data.title),
             fromCreation: true,
           });
           return;
@@ -226,7 +227,7 @@ export class WorkReportService {
           const ctx = this.context(sessionID, await this.sessionInfo(sessionID));
           this.emit(makeEnd(ctx, ts));
           this.prompts.delete(sessionID);
-          this.promptCounts.delete(sessionID);
+          this.firstPromptSeen.delete(sessionID);
           return;
         }
         case EVENTS.stepStarted: {
@@ -428,9 +429,20 @@ export class WorkReportService {
     }
   }
 
+  /**
+   * Write an event once. The only exception is a marker re-evaluated with a
+   * *better* source or confidence: the event id does not include either, so a
+   * message first captured as a low-confidence `user_mention` and later
+   * re-evaluated with a session title gets the same id — that upgrade is written
+   * so ingestion can keep the highest-confidence version of the id
+   * (spec 05 §5). Equal or weaker versions are dropped. Non-marker events have
+   * no confidence and are never rewritten.
+   */
   private emit(event: WorkEvent): void {
-    if (this.emitted.has(event.id)) return;
-    this.emitted.add(event.id);
+    const isMarker = event.kind === KIND_MARKER;
+    const written = this.emitted.get(event.id);
+    if (written !== undefined && (!isMarker || event.confidence <= written)) return;
+    this.emitted.set(event.id, isMarker ? event.confidence : 0);
     this.writer.append(event);
   }
 }
