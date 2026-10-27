@@ -81,26 +81,9 @@ pub struct WorklogData {
     ambiguous: HashMap<String, Vec<String>>,
 }
 
-/// An inclusive range of local days.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DateRange {
-    /// First day.
-    pub from: NaiveDate,
-    /// Last day, included.
-    pub to: NaiveDate,
-}
-
-impl DateRange {
-    /// The range of `from …= to`.
-    pub fn new(from: NaiveDate, to: NaiveDate) -> Self {
-        Self { from, to }
-    }
-
-    /// The days of the range, oldest first.
-    pub fn days(self) -> Vec<NaiveDate> {
-        day::days_between(self.from, self.to)
-    }
-}
+/// An inclusive range of local days, as the page's range control hands it over
+/// ([`crate::views::range`]).
+pub use crate::views::range::DateRange;
 
 /// One day of the range that carries work or an ignored signal.
 #[derive(Clone, Debug, PartialEq)]

@@ -60,16 +60,36 @@ pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle
 /// The services of a seeded demo database, as `main.rs` builds them for
 /// `--demo`, with the test doubles.
 ///
-/// The seeded account has a demo API key in the in-memory store, so the
-/// screenshots can show a connection that works: the key never leaves this
+/// The seeded accounts have a demo API key in the in-memory store, so the
+/// screenshots can show a connection that works: the keys never leave this
 /// process, and the live `--demo` app starts without one (its store is its own).
 /// The fake connections report the demo account's own viewer and workspace, so
 /// a Test connection leaves the seeded database alone.
 ///
 /// The background jobs are attached to fakes too — a local Linear endpoint, the
-/// offline estimator, an in-memory bucket — and to a timer only a test
-/// releases, so nothing here reaches a network or runs behind a test's back.
+/// offline estimator, an in-memory bucket, and the demo's
+/// [`FakeEverhour`](autosched_everhour::FakeEverhour) — and to a timer only a
+/// test releases, so nothing here reaches a network or runs behind a test's
+/// back.
 pub fn demo_services() -> Services {
+    demo_services_with(Arc::new(
+        crate::jobs::FakeJobClients::new(
+            "http://127.0.0.1:9/graphql",
+            Arc::new(crate::jobs::FakeBackup::new(
+                std::path::PathBuf::from("/nonexistent/autosched.db"),
+                Arc::new(FixedClock::new(demo::now())),
+            )),
+        )
+        .with_everhour(Arc::new(demo::everhour())),
+    ))
+}
+
+/// The services of a seeded demo database whose jobs reach `clients`.
+///
+/// The demo keys of both services are in the in-memory store (spec 12 §2): the
+/// Everhour export preview of spec 11 §3b only exists while an account is
+/// configured, so the screenshots and the UI tests need one.
+pub fn demo_services_with(clients: Arc<dyn crate::jobs::JobClients>) -> Services {
     let runtime = runtime::start().expect("start the tokio runtime");
     let database = runtime.block_on(async {
         let db = autosched_db::testing::memory_db().await;
@@ -79,18 +99,21 @@ pub fn demo_services() -> Services {
         db
     });
     let secrets = Arc::new(MemorySecrets::new());
-    futures::executor::block_on(secrets.set(
-        &autosched_db::settings::secret::linear(demo::ACCOUNT_ID),
-        "demo-key",
-    ))
-    .expect("the in-memory store accepts a secret");
-    services(
+    for name in [
+        autosched_db::settings::secret::linear(demo::ACCOUNT_ID),
+        autosched_db::settings::secret::everhour(demo::EVERHOUR_ACCOUNT_ID),
+    ] {
+        futures::executor::block_on(secrets.set(&name, "demo-key"))
+            .expect("the in-memory store accepts a secret");
+    }
+    file_less_services(
         runtime,
         database,
         Arc::new(FixedClock::new(demo::now())),
         demo::settings(),
         secrets as Arc<dyn autosched_db::secrets::Secrets>,
         Arc::new(FakeConnections::demo()),
+        clients,
     )
 }
 
@@ -105,20 +128,42 @@ pub fn services(
     secrets: Arc<dyn autosched_db::secrets::Secrets>,
     connections: Arc<dyn crate::connections::Connections>,
 ) -> Services {
+    let clients = Arc::new(crate::jobs::FakeJobClients::new(
+        // A Linear account whose endpoint answers nothing: no test may
+        // reach a real service, and a job never runs unless a test
+        // releases the timer.
+        "http://127.0.0.1:9/graphql",
+        Arc::new(crate::jobs::FakeBackup::new(
+            std::path::PathBuf::from("/nonexistent/autosched.db"),
+            Arc::clone(&clock) as Arc<dyn autosched_core::clock::Clock>,
+        )),
+    ));
+    file_less_services(
+        runtime,
+        database,
+        clock,
+        settings,
+        secrets,
+        connections,
+        clients,
+    )
+}
+
+/// The services of an in-memory database whose jobs reach `clients`.
+fn file_less_services(
+    runtime: tokio::runtime::Handle,
+    database: sea_orm::DatabaseConnection,
+    clock: Arc<FixedClock>,
+    settings: Settings,
+    secrets: Arc<dyn autosched_db::secrets::Secrets>,
+    connections: Arc<dyn crate::connections::Connections>,
+    clients: Arc<dyn crate::jobs::JobClients>,
+) -> Services {
     let process = crate::services::Process::with_jobs(
         None,
         home(),
         data_dir(),
-        Arc::new(crate::jobs::FakeJobClients::new(
-            // A Linear account whose endpoint answers nothing: no test may
-            // reach a real service, and a job never runs unless a test
-            // releases the timer.
-            "http://127.0.0.1:9/graphql",
-            Arc::new(crate::jobs::FakeBackup::new(
-                std::path::PathBuf::from("/nonexistent/autosched.db"),
-                Arc::clone(&clock) as Arc<dyn autosched_core::clock::Clock>,
-            )),
-        )),
+        clients,
         Arc::new(crate::jobs::ManualTimer::new()),
     );
     Services::new(

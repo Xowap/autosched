@@ -34,4 +34,8 @@ pub enum Error {
     /// The cache or the settings could not be read.
     #[error(transparent)]
     Db(#[from] autosched_db::Error),
+
+    /// The export was asked to post through an account it has no client for.
+    #[error("the Everhour account is not configured: {0}")]
+    NotConfigured(String),
 }

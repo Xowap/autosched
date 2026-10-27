@@ -9,7 +9,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+autosched-core.workspace = true
 autosched-db.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["time"] }
 sea-orm.workspace = true

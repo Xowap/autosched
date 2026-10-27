@@ -51,6 +51,8 @@ pub enum Screen {
     Worklog,
     /// The Settings window: sections | form.
     Settings,
+    /// The Export to Everhour window: day list | selected day.
+    Export,
 }
 
 impl Screen {
@@ -62,6 +64,7 @@ impl Screen {
             Screen::Schedule => "schedule",
             Screen::Worklog => "worklog",
             Screen::Settings => "settings",
+            Screen::Export => "export",
         }
     }
 }

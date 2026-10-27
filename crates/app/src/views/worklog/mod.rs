@@ -15,18 +15,16 @@
 mod model;
 
 use autosched_core::worklog::{MarkerSource, format_minutes, format_report_line};
-use chrono::{DateTime, Datelike as _, Duration, NaiveDate, Utc};
+use chrono::NaiveDate;
 use chrono_tz::Tz;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, ThemeStyled as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, ThemeStyled as _,
     button::{Button, Toggle},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     resizable::h_resizable,
-    searchable_list::SearchableVec,
-    select::{Select, SelectEvent, SelectState},
     spinner::Spinner,
     v_flex,
 };
@@ -41,10 +39,12 @@ use gpui_kit::{
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::{Page, PageHeader, space};
+use crate::text::{clock, day_label, days_text, muted};
+use crate::views::range::{DateRange, RangeControl, RangeEvent, RangePreset};
 use crate::views::timeline::{DayTimeline, lane_of, ticket_color};
 use crate::views::timezone;
 
-use model::{DateRange, TicketDetail, WorklogData, WorklogRequest};
+use model::{TicketDetail, WorklogData, WorklogRequest};
 
 /// Element id of the page root (spec 14).
 pub const WORKLOG_VIEW_ID: &str = "worklog-view";
@@ -136,79 +136,6 @@ pub fn worklog_panes() -> Vec<Pane> {
     ]
 }
 
-/// The ranges the header offers; the first one is the default of spec 14
-/// §Header ("default: this week").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RangePreset {
-    /// Monday to Sunday of the week `now` falls in.
-    ThisWeek,
-    /// The week before it.
-    LastWeek,
-    /// The calendar month `now` falls in.
-    ThisMonth,
-    /// The calendar month before it.
-    LastMonth,
-}
-
-impl RangePreset {
-    /// Every preset, in the order the picker offers them.
-    pub const ALL: [RangePreset; 4] = [
-        RangePreset::ThisWeek,
-        RangePreset::LastWeek,
-        RangePreset::ThisMonth,
-        RangePreset::LastMonth,
-    ];
-
-    /// The label the picker shows.
-    pub fn label(self) -> &'static str {
-        match self {
-            RangePreset::ThisWeek => "This week",
-            RangePreset::LastWeek => "Last week",
-            RangePreset::ThisMonth => "This month",
-            RangePreset::LastMonth => "Last month",
-        }
-    }
-
-    /// The preset a label names.
-    pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|preset| preset.label() == label)
-    }
-
-    /// The days of the preset, relative to `now` read in `tz`.
-    ///
-    /// The preset is resolved against the clock every time it is used, so a
-    /// page left open overnight does not keep showing yesterday's week.
-    pub fn dates(self, now: DateTime<Utc>, tz: Tz) -> DateRange {
-        let today = now.with_timezone(&tz).date_naive();
-        let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
-        match self {
-            RangePreset::ThisWeek => DateRange::new(monday, monday + Duration::days(6)),
-            RangePreset::LastWeek => {
-                DateRange::new(monday - Duration::days(7), monday - Duration::days(1))
-            }
-            RangePreset::ThisMonth => month_of(today),
-            RangePreset::LastMonth => {
-                let previous = month_of(today).from - Duration::days(1);
-                month_of(previous)
-            }
-        }
-    }
-}
-
-/// The calendar month `date` falls in.
-fn month_of(date: NaiveDate) -> DateRange {
-    let first = date.with_day(1).expect("the first of a month exists");
-    let next = match first.month() {
-        12 => NaiveDate::from_ymd_opt(first.year() + 1, 1, 1),
-        month => NaiveDate::from_ymd_opt(first.year(), month + 1, 1),
-    }
-    .expect("the first of the next month exists");
-    DateRange::new(
-        first,
-        next.pred_opt().expect("a day before the first of a month"),
-    )
-}
-
 /// What the page knows about its data.
 enum Load {
     /// The first load is still running: nothing may claim there is nothing.
@@ -226,8 +153,6 @@ pub struct WorklogView {
     days_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
     state: Load,
-    /// The range preset the header shows.
-    preset: RangePreset,
     /// The range the loaded data covers, and what the load was asked for.
     request: WorklogRequest,
     /// The machine the page is filtered on.
@@ -242,7 +167,9 @@ pub struct WorklogView {
     /// The day list and the detail pane, with the widths the user gave them
     /// (spec 08 §Layout & balance).
     panes: Panes,
-    range_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    /// The range control of the header (spec 14 §Header): the one the Work log
+    /// and the Everhour preview share.
+    range_control: Entity<RangeControl>,
     search_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -250,24 +177,19 @@ pub struct WorklogView {
 impl WorklogView {
     /// Build the page and start loading it.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let preset = RangePreset::ThisWeek;
         // The range the first frames claim to show, before the load lands and
         // `reload` resolves the preset again against the clock.
-        let range = preset.dates(services.now(), timezone(&services.settings()));
+        let tz = timezone(&services.settings());
+        let range_control = cx.new(|cx| {
+            RangeControl::new(RANGE_ID, &RangePreset::ALL, services.now(), tz, window, cx)
+        });
+        let range = range_control.read(cx).range();
         let request = WorklogRequest {
             from: range.from,
             to: range.to,
             machine: None,
             search: String::new(),
         };
-        let range_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(preset_labels()),
-                Some(IndexPath::new(range_index(preset))),
-                window,
-                cx,
-            )
-        });
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search a ticket…")
@@ -275,16 +197,11 @@ impl WorklogView {
         });
         let subscriptions = vec![
             cx.subscribe_in(
-                &range_select,
+                &range_control,
                 window,
-                |this: &mut Self, _, event: &SelectEvent<SearchableVec<&'static str>>, _, cx| {
-                    let SelectEvent::Confirm(Some(label)) = event else {
-                        return;
-                    };
-                    let Some(preset) = RangePreset::from_label(label) else {
-                        return;
-                    };
-                    this.set_range(preset, cx);
+                |this: &mut Self, _, event: &RangeEvent, _, cx| {
+                    let RangeEvent::Changed = event;
+                    this.set_range(cx);
                 },
             ),
             cx.subscribe_in(
@@ -306,14 +223,13 @@ impl WorklogView {
             days_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             state: Load::Loading,
-            preset,
             request,
             machine: None,
             search: String::new(),
             selected: None,
             load: 0,
             panes,
-            range_select,
+            range_control,
             search_input,
             _subscriptions: subscriptions,
         };
@@ -331,12 +247,26 @@ impl WorklogView {
         view
     }
 
-    /// Show another range and load it (spec 14 §Header).
-    fn set_range(&mut self, preset: RangePreset, cx: &mut Context<Self>) {
-        self.preset = preset;
-        // A ticket of a range that is no longer on screen is not selected.
+    /// Look at another range and load it (spec 14 §Header).
+    ///
+    /// A ticket of a range that is no longer on screen is not selected.
+    fn set_range(&mut self, cx: &mut Context<Self>) {
         self.selected = None;
         self.reload(cx);
+    }
+
+    /// The days the page covers.
+    ///
+    /// A preset is resolved against the clock of the moment — a page left open
+    /// overnight shows the week it is on — while a range the user picked in the
+    /// calendar is exactly the days they picked
+    /// ([`RangeControl::preset`]).
+    fn range(&self, cx: &App) -> DateRange {
+        let control = self.range_control.read(cx);
+        match control.preset() {
+            Some(preset) => preset.dates(self.services.now(), self.tz()),
+            None => control.range(),
+        }
     }
 
     /// The loaded data, once it is there.
@@ -365,7 +295,7 @@ impl WorklogView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.load = self.load.wrapping_add(1);
         let load = self.load;
-        let range = self.preset.dates(self.services.now(), self.tz());
+        let range = self.range(cx);
         self.request = WorklogRequest {
             from: range.from,
             to: range.to,
@@ -439,22 +369,6 @@ impl WorklogView {
         self.selected = Some((date, ticket.to_owned()));
         cx.notify();
     }
-}
-
-/// The labels of the range picker, in `RangePreset::ALL` order.
-fn preset_labels() -> Vec<&'static str> {
-    RangePreset::ALL
-        .into_iter()
-        .map(RangePreset::label)
-        .collect()
-}
-
-/// The index of `preset` in the picker.
-fn range_index(preset: RangePreset) -> usize {
-    RangePreset::ALL
-        .iter()
-        .position(|candidate| *candidate == preset)
-        .expect("every preset is offered")
 }
 
 impl Render for WorklogView {
@@ -575,18 +489,14 @@ impl WorklogView {
                 h_flex()
                     .items_center()
                     .gap(rems(space::GROUP_GAP))
-                    .child(field_label("Range", cx))
-                    .child(
-                        div()
-                            .w(px(150.))
-                            .child(Select::new(&self.range_select).id(RANGE_ID).small()),
-                    ),
+                    .child(muted("Range", cx))
+                    .child(div().w(px(150.)).child(self.range_control.clone())),
             )
             .child(
                 h_flex()
                     .items_center()
                     .gap(rems(space::GROUP_GAP))
-                    .child(field_label("Machine", cx))
+                    .child(muted("Machine", cx))
                     .child(
                         h_flex()
                             .flex_wrap()
@@ -598,7 +508,7 @@ impl WorklogView {
                 h_flex()
                     .items_center()
                     .gap(rems(space::GROUP_GAP))
-                    .child(field_label("Ticket", cx))
+                    .child(muted("Ticket", cx))
                     .child(
                         div()
                             .w(px(220.))
@@ -981,7 +891,7 @@ impl WorklogView {
             return div()
                 .flex_none()
                 .p(rems(space::PANE_PAD))
-                .child(note(
+                .child(muted(
                     "Select a ticket of a day to see where its time came from.",
                     cx,
                 ))
@@ -991,7 +901,7 @@ impl WorklogView {
             return div()
                 .flex_none()
                 .p(rems(space::PANE_PAD))
-                .child(note(
+                .child(muted(
                     "Select a ticket of a day to see where its time came from.",
                     cx,
                 ))
@@ -1087,7 +997,7 @@ impl WorklogView {
                                 ))
                                 .children(if interval.sessions.is_empty() {
                                     vec![
-                                        note("no session is stored for this interval", cx)
+                                        muted("no session is stored for this interval", cx)
                                             .into_any_element(),
                                     ]
                                 } else {
@@ -1099,7 +1009,7 @@ impl WorklogView {
             )
             .child(
                 section("Markers", cx).children(if detail.markers.is_empty() {
-                    vec![note("No marker of this day started this ticket.", cx).into_any_element()]
+                    vec![muted("No marker of this day started this ticket.", cx).into_any_element()]
                 } else {
                     detail
                         .markers
@@ -1125,7 +1035,7 @@ impl WorklogView {
             )
             .child(
                 section("Ignored signals", cx).children(if detail.ignored.is_empty() {
-                    vec![note("No signal of this ticket was ignored.", cx).into_any_element()]
+                    vec![muted("No signal of this ticket was ignored.", cx).into_any_element()]
                 } else {
                     detail
                         .ignored
@@ -1163,27 +1073,9 @@ fn report_line(detail: &TicketDetail, tz: Tz) -> String {
     format_report_line(&detail.ticket, &detail.range_intervals, tz)
 }
 
-/// `09:12` in `tz`.
-fn clock(at: DateTime<Utc>, tz: Tz) -> String {
-    at.with_timezone(&tz).format("%H:%M").to_string()
-}
-
-/// `Tue 27 Oct`.
-fn day_label(date: NaiveDate) -> String {
-    date.format("%a %d %b").to_string()
-}
-
 /// The day's window as its header shows it: `04:00 → 04:00`.
 fn window_label(day: &model::WorklogDay, tz: Tz) -> String {
     format!("{} → {}", clock(day.start, tz), clock(day.end, tz))
-}
-
-/// `1 day`, `3 days`: how many days carry work.
-fn days_text(days: usize) -> String {
-    match days {
-        1 => "1 day".to_owned(),
-        days => format!("{days} days"),
-    }
 }
 
 /// `1h45m`, `45m`, `0m`: the time the report lines use (spec 05 §6).
@@ -1258,22 +1150,6 @@ fn section(title: &str, cx: &App) -> gpui_kit::Div {
             .text_color(cx.theme().muted_foreground)
             .child(SharedString::from(title.to_owned())),
     )
-}
-
-/// What a section says when it has nothing to show.
-fn note(text: &str, cx: &App) -> impl IntoElement {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(SharedString::from(text.to_owned()))
-}
-
-/// A small muted label in front of a filter control.
-fn field_label(text: &str, cx: &App) -> impl IntoElement {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(SharedString::from(text.to_owned()))
 }
 
 /// A machine filter chip; `None` is the "All machines" chip.

@@ -182,6 +182,10 @@ pub struct Services {
     secrets: Arc<dyn Secrets>,
     connections: Arc<dyn Connections>,
     jobs: Arc<JobRunner>,
+    /// The clients the background jobs reach the outside world through
+    /// (`docs/spec/11-everhour-export.md` §3b: the export preview reads what
+    /// the export job will post to).
+    clients: Arc<dyn JobClients>,
     /// The file the database was opened from; `None` for an in-memory
     /// database (the tests). About reports it (spec 12 §2).
     database_path: Option<PathBuf>,
@@ -213,6 +217,9 @@ impl Services {
         let (config, config_receiver) = watch::channel(0_u64);
         let settings_store = Arc::new(SettingsStore::new(settings));
 
+        // The same clients the jobs use: the export preview plans against what
+        // the export job will post to (spec 11 §3b).
+        let clients = Arc::clone(&process.clients);
         let jobs = crate::jobs::runner::start(
             JobDeps {
                 database: database.clone(),
@@ -239,6 +246,7 @@ impl Services {
             secrets,
             connections,
             jobs,
+            clients,
             database_path: process.database_path,
             home: process.home,
             events,
@@ -261,6 +269,12 @@ impl Services {
     /// The background jobs of spec 12 §5.
     pub fn jobs(&self) -> &Arc<JobRunner> {
         &self.jobs
+    }
+
+    /// The clients the jobs reach the outside world through
+    /// (`docs/spec/11-everhour-export.md` §3b).
+    pub fn clients(&self) -> Arc<dyn JobClients> {
+        Arc::clone(&self.clients)
     }
 
     /// The open database connection.

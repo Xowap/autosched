@@ -22,6 +22,11 @@ pub enum JobId {
     Estimates,
     /// WAL shipping and the manual backups (`docs/spec/07-replication.md`).
     Backup,
+    /// The Everhour export (`docs/spec/11-everhour-export.md` §3). Manual
+    /// only — the preview's **Export N days to Everhour** asks for it — but it
+    /// keeps the status row of `docs/spec/12-application.md` §1, where the job
+    /// is listed as "Everhour".
+    EverhourExport,
     /// A restore from the bucket (spec 12 §2, spec 07 §Restore). Manual only:
     /// it has no status row, but its runs are in Activity.
     Restore,
@@ -35,6 +40,7 @@ impl JobId {
             JobId::WorkReports => "work-reports".to_owned(),
             JobId::Estimates => "estimates".to_owned(),
             JobId::Backup => "backup".to_owned(),
+            JobId::EverhourExport => "everhour-export".to_owned(),
             JobId::Restore => "restore".to_owned(),
         }
     }
@@ -59,6 +65,7 @@ impl JobId {
             JobId::WorkReports => "Work reports".to_owned(),
             JobId::Estimates => "Estimates".to_owned(),
             JobId::Backup => "Backup".to_owned(),
+            JobId::EverhourExport => "Everhour".to_owned(),
             JobId::Restore => "Restore".to_owned(),
         }
     }
@@ -77,6 +84,7 @@ impl JobId {
             JobId::WorkReports => SettingsSection::WorkReports,
             JobId::Estimates => SettingsSection::Estimation,
             JobId::Backup | JobId::Restore => SettingsSection::Backup,
+            JobId::EverhourExport => SettingsSection::Everhour,
         }
     }
 }
@@ -116,6 +124,7 @@ mod tests {
         assert_eq!(JobId::WorkReports.key(), "work-reports");
         assert_eq!(JobId::Estimates.key(), "estimates");
         assert_eq!(JobId::Backup.key(), "backup");
+        assert_eq!(JobId::EverhourExport.key(), "everhour-export");
         assert_eq!(JobId::Restore.key(), "restore");
     }
 
@@ -127,6 +136,7 @@ mod tests {
             JobId::WorkReports,
             JobId::Estimates,
             JobId::Backup,
+            JobId::EverhourExport,
             JobId::Restore,
         ] {
             assert!(!id.label(None).is_empty());

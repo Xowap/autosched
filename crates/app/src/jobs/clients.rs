@@ -23,6 +23,8 @@ use autosched_estimate::{AspectExtractor, Embedder};
 use autosched_linear::LinearClient;
 use sea_orm::DatabaseConnection;
 
+use autosched_everhour::ExportApi;
+
 use crate::clients;
 use crate::jobs::backup::{Backup, LiveBackup};
 
@@ -72,6 +74,10 @@ pub trait JobClients: Send + Sync + 'static {
 
     /// The WAL shipper of one backup configuration (spec 07).
     fn backup(&self, spec: &BackupSpecRef<'_>) -> Result<Arc<dyn Backup>>;
+
+    /// The Everhour client of one account (spec 11 §2, spec 13). The Export to
+    /// Everhour preview and the export job post through it.
+    fn everhour(&self, base_url: &str, api_key: &str) -> Result<Arc<dyn ExportApi>>;
 }
 
 /// What building a shipper needs: the configuration, the database it ships and
@@ -105,6 +111,12 @@ impl JobClients for LiveJobClients {
         embedding_model: &str,
     ) -> Result<Estimation> {
         openrouter_pair(base_url, api_key, chat_model, embedding_model)
+    }
+
+    fn everhour(&self, base_url: &str, api_key: &str) -> Result<Arc<dyn ExportApi>> {
+        Ok(Arc::new(autosched_everhour::EverhourClient::new(
+            base_url, api_key,
+        )?))
     }
 
     fn backup(&self, request: &BackupSpecRef<'_>) -> Result<Arc<dyn Backup>> {
@@ -143,17 +155,22 @@ pub struct FakeJobClients {
     linear_base_url: Option<String>,
     openrouter_base_url: Option<String>,
     backup: Arc<dyn Backup>,
+    everhour: Arc<dyn ExportApi>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl FakeJobClients {
     /// Clients whose Linear accounts answer from `linear_base_url` and whose
     /// backup is `backup`.
+    ///
+    /// Everhour answers from an empty [`FakeEverhour`](autosched_everhour::FakeEverhour)
+    /// — no task, no time — until a test stages one ([`Self::with_everhour`]).
     pub fn new(linear_base_url: impl Into<String>, backup: Arc<dyn Backup>) -> Self {
         Self {
             linear_base_url: Some(linear_base_url.into()),
             openrouter_base_url: None,
             backup,
+            everhour: Arc::new(autosched_everhour::FakeEverhour::new()),
         }
     }
 
@@ -165,7 +182,15 @@ impl FakeJobClients {
             linear_base_url: None,
             openrouter_base_url: None,
             backup,
+            everhour: Arc::new(autosched_everhour::FakeEverhour::new()),
         }
+    }
+
+    /// Answer Everhour from `everhour`: the tasks it holds, the dates that are
+    /// already filled, and the records the export posts (spec 11 §4).
+    pub fn with_everhour(mut self, everhour: Arc<dyn ExportApi>) -> Self {
+        self.everhour = everhour;
+        self
     }
 
     /// Point the estimation pipeline at a local endpoint (a `wiremock`
@@ -201,6 +226,10 @@ impl JobClients for FakeJobClients {
                 embedder: Arc::new(FakeEmbedder::new()),
             }),
         }
+    }
+
+    fn everhour(&self, _base_url: &str, _api_key: &str) -> Result<Arc<dyn ExportApi>> {
+        Ok(Arc::clone(&self.everhour))
     }
 
     fn backup(&self, _request: &BackupSpecRef<'_>) -> Result<Arc<dyn Backup>> {

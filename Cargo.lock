@@ -850,6 +850,8 @@ dependencies = [
 name = "autosched-everhour"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "autosched-core",
  "autosched-db",
  "chrono",
  "reqwest",
