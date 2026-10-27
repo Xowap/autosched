@@ -83,7 +83,7 @@ Spec 08 §Layout & balance. User feedback: "the panels/columns don't feel very b
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
 Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.
 
-### T15 — JobRunner, status panel, notifications, Activity page — status: todo — deps T19, T07, T08, T09, T11
+### T15 — JobRunner, status panel, notifications, Activity page — status: wip — deps T19, T07, T08, T09, T11
 Spec 12 §1 (status panel, title bar actions), §3, §4, §5: `job_run` and `log_entry` tables, tracing layer into SQLite, JobRunner with periodic + manual jobs (Linear sync per account, ingestion local+remotes, estimation, replication), status watch channels, DataChanged, Notifications with Details, diagnose() hints, Activity page with job runs, error chains, log viewer, health cards. Restore from Settings › Backup (reopen on the restored DB) and on first start.
 
 ### T20 — Application shell v2 (sidebar) — status: done — deps T12, T13, T14
