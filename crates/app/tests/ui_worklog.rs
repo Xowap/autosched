@@ -361,9 +361,8 @@ fn the_range_and_the_search_filter_the_page(cx: &mut TestAppContext) {
     // The picker offers the presets of spec 14 §Header; "Last week" is the
     // second one, and it is reached through the control itself.
     cx.update_window(handle, |_, window, cx| {
-        window.within(RANGE_ID).click("input", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+        window.click(RANGE_ID, cx);
+        window.click(("preset", 1usize), cx);
     })
     .expect("window update");
 
@@ -413,11 +412,8 @@ fn the_empty_state_is_truthful_and_reachable(cx: &mut TestAppContext) {
     // A range no report covers: "Last month" is a preset of the control, and
     // the demo history stops three weeks before the demo instant.
     cx.update_window(handle, |_, window, cx| {
-        window.within(RANGE_ID).click("input", cx);
-        window.press("down", cx);
-        window.press("down", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+        window.click(RANGE_ID, cx);
+        window.click(("preset", 3usize), cx);
     })
     .expect("window update");
 

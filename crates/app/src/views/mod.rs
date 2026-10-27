@@ -7,11 +7,13 @@
 //! position and component state survive navigating to another page and back.
 //!
 //! The shell's own pages (Activity, spec 12 §3, and the Work log, spec 14)
-//! live here too, and so does the day timeline the Work log and the Everhour
-//! preview share (spec 11 §3b).
+//! live here too, and so do the two pieces the Work log and the Everhour
+//! preview share (spec 11 §3b): the day [`timeline`] and the [`range`] control
+//! that says which days both of them look at.
 
 pub mod activity;
 pub mod buckets;
+pub mod range;
 pub mod schedule;
 pub mod timeline;
 pub mod triage;
@@ -23,6 +25,7 @@ use chrono_tz::Tz;
 pub use activity::{ACTIVITY_VIEW_ID, ActivityView};
 pub use buckets::{BUCKETS_VIEW_ID, BucketsView};
 pub use schedule::{SCHEDULE_VIEW_ID, ScheduleView};
+pub use range::{DateRange, RangeControl, RangeEvent, RangePreset};
 pub use triage::{TRIAGE_VIEW_ID, TriageView};
 pub use worklog::{WORKLOG_VIEW_ID, WorklogView};
 
