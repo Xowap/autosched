@@ -92,6 +92,8 @@ Commit: <hash or none>
      merge duplicates (e.g. two `Deadline` types) into one place.
    - **Fail fast**: remove defensive fallbacks, silent skips and plausible
      defaults that the spec does not require; errors propagate with context.
+   - **No fake UI**: delete placeholder/disabled-dead controls, hard-coded
+     status texts, mock data in views — UI exists only when it works.
    - **Trim**: speculative options, unreachable branches, dead params, tests
      of scaffolding.
    Re-run the gates; commit `<TASK-ID> contract: <summary>`.
