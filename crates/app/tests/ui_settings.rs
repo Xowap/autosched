@@ -18,7 +18,6 @@ use autosched_app::jobs::{FakeBackup, FakeJobClients};
 use autosched_app::machines::{FAKE_HOME, FakeMachines, FakeShell, Machine};
 use autosched_app::runtime;
 use autosched_app::services::Services;
-use autosched_app::settings::window::FORM_ID;
 use autosched_app::settings::window::{
     AccountKind, AccountRef, CALL_PLAN_ID, IMPORT_HISTORY_ID, LAST_IMPORT_ID, PLUGIN_STATE_ID,
     Status, StatusKey, TRAIN_ON_HISTORY_ID, install_plugin_id, plugin_state_id,
@@ -966,17 +965,26 @@ async fn importing_the_history_runs_the_backfill_of_every_machine(cx: &mut TestA
         "the events are stamped with this machine: {command}"
     );
 
+    // The run is reported, the section says when the history was imported and
+    // what it did, and it has re-read the machines (spec 05 §3, §4): the remote
+    // that cannot be reached says so in its own words, while the machine that
+    // answered keeps its answer.
     let key = StatusKey::Section(SettingsSection::WorkReports);
+    let last = |cx: &mut TestAppContext| label_of(cx, handle, LAST_IMPORT_ID);
+    let remote = |cx: &mut TestAppContext| label_of(cx, handle, plugin_state_id(0));
     wait_until(cx, |cx| {
         matches!(
             view.read_with(cx, |view, _| view.status(key).cloned()),
             Some(Status::Done(message)) if message.contains("laptop")
-        )
+        ) && last(cx).contains("1200 messages")
+            && remote(cx).contains("cannot be read")
     });
-    // The section now says when the history was imported, and what it did.
-    let last = label_of(cx, handle, LAST_IMPORT_ID);
-    assert!(last.starts_with("Last import "), "{last}");
-    assert!(last.contains("1200 messages"), "{last}");
+    assert!(last(cx).starts_with("Last import "), "{}", last(cx));
+    assert!(remote(cx).contains("connect refused"), "{}", remote(cx));
+    assert!(
+        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not installed"),
+        "the machine that answered keeps its answer"
+    );
 }
 
 #[gpui_kit::test]

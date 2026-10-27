@@ -23,7 +23,7 @@ use crate::machines::Machine;
 use crate::services::DataChanged;
 use crate::settings::SettingsSection;
 use crate::settings::window::{
-    AccountKind, AccountRef, PluginState, SettingsWindow, Status, StatusKey, one_line,
+    AccountKind, AccountRef, PluginState, Plugins, SettingsWindow, Status, StatusKey, one_line,
     restore_generation_id,
 };
 
@@ -69,15 +69,24 @@ impl SettingsWindow {
                 let key = StatusKey::Section(job.section());
                 if this
                     .update_in(cx, |view, _, cx| {
-                        view.set_status(key, status, cx);
+                        view.set_status(key, status.clone(), cx);
                         // An install changed a machine, an import changed the
                         // history, a training warmed the caches: the section
                         // reads its facts again instead of showing what was
                         // true before the run (spec 05 §3, §4; spec 06 §7).
                         match job {
-                            JobId::PluginInstall | JobId::HistoryImport => {
+                            JobId::HistoryImport => {
+                                // A machine that cannot be reached takes its
+                                // ten-second timeout to answer, so the line
+                                // reports the run that just finished *now*, and
+                                // the read below replaces it with what the
+                                // database recorded (spec 05 §4).
+                                if let Status::Done(summary) = &status {
+                                    view.last_import = Some((view.services.now(), summary.clone()));
+                                }
                                 view.reload_machines(cx);
                             }
+                            JobId::PluginInstall => view.reload_machines(cx),
                             JobId::TrainOnHistory => view.reload_call_plan(cx),
                             _ => {}
                         }
@@ -465,15 +474,7 @@ impl SettingsWindow {
             let _ = this.update(cx, |view, cx| {
                 match outcome {
                     Ok((states, last)) => {
-                        view.plugins.restart(
-                            states
-                                .len()
-                                .saturating_sub(1)
-                                .max(view.draft.work_reports.remote.len()),
-                        );
-                        for (machine, state) in states.into_iter().enumerate() {
-                            view.plugins.set(machine, state);
-                        }
+                        view.plugins = Plugins::new(states);
                         view.last_import = last.map(|run| {
                             (
                                 run.finished_at.unwrap_or(run.started_at),

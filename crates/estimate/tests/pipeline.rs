@@ -640,7 +640,6 @@ async fn the_call_plan_is_what_a_run_would_pay_for() {
     assert_eq!(plan.planned_calls, plan.chat_calls + plan.embedding_calls);
     assert_eq!(plan.max_calls, 500);
     assert!(!plan.budget_exceeded);
-    assert!(plan.chat_input_tokens > 0 && plan.embedding_input_tokens > 0);
     assert_eq!(
         repo::estimates::aspects(&db).await.expect("aspects").len(),
         0,

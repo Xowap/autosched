@@ -491,17 +491,14 @@ impl SettingsWindow {
                     ),
             )
             .child(
-                Label::new(match remotes {
-                    0 => {
-                        "Rebuilds the work reports from OpenCode's database on this machine."
-                            .to_owned()
+                Label::new(format!(
+                    "Rebuilds the work reports from OpenCode's database on {}.",
+                    match remotes {
+                        0 => "this machine".to_owned(),
+                        1 => "this machine and the remote machine".to_owned(),
+                        remotes => format!("this machine and {remotes} remote machines"),
                     }
-                    1 => "Rebuilds the work reports from OpenCode's database on this machine and on                           the remote machine."
-                        .to_owned(),
-                    remotes => format!(
-                        "Rebuilds the work reports from OpenCode's database on this machine and on                          {remotes} remote machines."
-                    ),
-                })
+                ))
                 .text_sm()
                 .text_color(cx.theme().muted_foreground),
             )
@@ -1129,10 +1126,12 @@ impl SettingsWindow {
 }
 
 /// What one machine's plugin state reads as (`docs/spec/05-work-reports.md`
-/// §3): the version it holds, nothing, or why it could not be asked.
+/// §3): the version it holds, nothing, or why it could not be asked. `None` is
+/// a machine nothing is known about yet — one whose read has not come back, or
+/// a remote the form grew after the last read.
 fn plugin_state_text(state: Option<&PluginState>) -> String {
     match state {
-        None | Some(PluginState::Checking) => "checking…".to_owned(),
+        None => "not checked yet".to_owned(),
         Some(PluginState::Installed(Some(version))) => format!("{version} installed"),
         Some(PluginState::Installed(None)) => "not installed".to_owned(),
         Some(PluginState::Unreachable(error)) => format!("cannot be read: {error}"),

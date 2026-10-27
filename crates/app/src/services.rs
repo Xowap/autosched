@@ -204,8 +204,6 @@ pub struct Services {
     /// (the excluded report directories of spec 05 §6 rule 0, the paths
     /// About shows).
     home: PathBuf,
-    /// The XDG data directory: the work reports live under it (spec 05 §1).
-    data_dir: PathBuf,
     /// The XDG config directory: OpenCode keeps its plugins under it
     /// (spec 05 §3).
     config_dir: PathBuf,
@@ -266,7 +264,6 @@ impl Services {
             clients,
             database_path: process.database_path,
             home: process.home,
-            data_dir: process.data_dir,
             config_dir: process.config_dir,
             events,
             config,
@@ -283,11 +280,6 @@ impl Services {
     /// The file the database was opened from, when it is a file.
     pub fn database_path(&self) -> Option<&Path> {
         self.database_path.as_deref()
-    }
-
-    /// The XDG data directory the work reports live under (spec 05 §1).
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
     }
 
     /// The XDG config directory OpenCode's plugins live under (spec 05 §3).

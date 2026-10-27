@@ -124,16 +124,16 @@ mod fake {
     /// A machine that runs the work-report commands against a tree it holds in
     /// memory: no `sh`, no `ssh`, no `bun`.
     ///
-    /// It knows the commands `autosched_worklog` builds — that is what makes
-    /// it worth having: a test asserts the exact sequence *and* sees the
-    /// machine's state change (an install really writes its `package.json`
-    /// here, so the version read back is the installed one).
+    /// It answers the two commands the library reads an *answer* from — the
+    /// version probe and the file write of the installer — and the rest by
+    /// their first words. That is what makes it worth having: a test asserts
+    /// the exact command sequence *and* sees the machine's state change (an
+    /// install really writes its `package.json` here, so the version read back
+    /// is the installed one).
     pub struct FakeShell {
         files: Mutex<BTreeMap<String, Vec<u8>>>,
         /// Every command, in order.
         commands: Mutex<Vec<String>>,
-        /// The summary `bun run backfill.ts` prints.
-        summary: Mutex<String>,
         /// When set, every command fails with this (an unreachable machine).
         unreachable: Mutex<Option<String>>,
     }
@@ -150,7 +150,6 @@ mod fake {
             Self {
                 files: Mutex::new(BTreeMap::new()),
                 commands: Mutex::new(Vec::new()),
-                summary: Mutex::new(SUMMARY.to_owned()),
                 unreachable: Mutex::new(None),
             }
         }
@@ -203,6 +202,10 @@ mod fake {
         }
 
         /// The machine's answer to one command.
+        ///
+        /// A command it does not know is an error the caller sees as a failed
+        /// command: a machine that answered something unexpected silently would
+        /// let a test pass on a command nobody runs any more.
         fn interpret(&self, command: &str) -> Result<CommandOutput, String> {
             if let Some(rest) = command.strip_prefix("cat ") {
                 let (path, _) = word(rest).ok_or("the cat argument is empty")?;
@@ -224,50 +227,16 @@ mod fake {
                 self.write(&path, text.as_bytes());
                 return Ok(CommandOutput::ok_text(Vec::new()));
             }
-            if let Some((dir, backup)) = backup_command(command) {
-                if !self.has_prefix(&backup) {
-                    self.copy_tree(&format!("{dir}/"), &format!("{backup}/"));
-                }
-                return Ok(CommandOutput::ok_text(Vec::new()));
-            }
             if command.starts_with("mkdir -p ") {
                 return Ok(CommandOutput::ok_text(Vec::new()));
             }
             if command.starts_with("bun run ") {
-                let summary = self.summary.lock().expect("fake machine summary").clone();
-                return Ok(CommandOutput::ok_text(summary));
+                return Ok(CommandOutput::ok_text(SUMMARY));
             }
             if command.starts_with("cd ") && command.ends_with(" && bun install") {
                 return Ok(CommandOutput::ok_text(Vec::new()));
             }
             Err(format!("unexpected command: {command}"))
-        }
-
-        /// Whether anything in the machine starts with `prefix`.
-        fn has_prefix(&self, prefix: &str) -> bool {
-            self.files
-                .lock()
-                .expect("fake machine files")
-                .keys()
-                .any(|path| path.starts_with(prefix))
-        }
-
-        /// Copy every file under `from` to `to`.
-        fn copy_tree(&self, from: &str, to: &str) {
-            let copied: Vec<(String, Vec<u8>)> = self
-                .files
-                .lock()
-                .expect("fake machine files")
-                .iter()
-                .filter_map(|(path, contents)| {
-                    path.strip_prefix(from)
-                        .map(|rest| (format!("{to}{rest}"), contents.clone()))
-                })
-                .collect();
-            let mut files = self.files.lock().expect("fake machine files");
-            for (path, contents) in copied {
-                files.insert(path, contents);
-            }
         }
     }
 
@@ -276,15 +245,6 @@ mod fake {
             let output = self.respond(command);
             Box::pin(async move { Ok(output) })
         }
-    }
-
-    /// The `mkdir -p … && { [ -e … ] || cp -r … …; }` of the installer:
-    /// `(the directory copied from, its backup)`.
-    fn backup_command(command: &str) -> Option<(String, String)> {
-        let rest = command.split_once("|| cp -r ")?.1;
-        let (from, rest) = word(rest)?;
-        let (to, _) = word(&rest)?;
-        Some((from, to))
     }
 
     /// A shell word: single-quoted (with `'\''` escapes), `"$HOME"/'…'`, or

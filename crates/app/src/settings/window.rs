@@ -443,8 +443,6 @@ pub struct ModelSummary {
 /// version)").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginState {
-    /// The machine was asked; the answer is not in yet.
-    Checking,
     /// What that machine reports: the installed version, or nothing installed.
     Installed(Option<String>),
     /// The machine could not be asked, in the words of the failure.
@@ -467,27 +465,15 @@ impl Plugins {
         index + 1
     }
 
-    /// Start over for `remotes` remote machines: nothing is known yet.
-    pub fn restart(&mut self, remotes: usize) {
-        self.states = vec![PluginState::Checking; remotes + 1];
+    /// What the machines just answered, this machine first.
+    pub fn new(states: Vec<PluginState>) -> Self {
+        Self { states }
     }
 
     /// What is known about one machine ([`Plugins::LOCAL`],
     /// [`Plugins::remote`]).
     pub fn get(&self, machine: usize) -> Option<&PluginState> {
         self.states.get(machine)
-    }
-
-    /// Record what a machine answered.
-    pub fn set(&mut self, machine: usize, state: PluginState) {
-        if let Some(slot) = self.states.get_mut(machine) {
-            *slot = state;
-        }
-    }
-
-    /// Every state, this machine first.
-    pub fn states(&self) -> &[PluginState] {
-        &self.states
     }
 }
 

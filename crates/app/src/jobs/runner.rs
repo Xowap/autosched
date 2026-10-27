@@ -471,13 +471,7 @@ impl JobDeps {
             &machine.plugin_backup_root(&self.data_dir),
         )
         .await
-        .with_context(|| {
-            format!(
-                "installing the work-report plugin {} on {}",
-                source.version().unwrap_or_else(|_| "?".to_owned()),
-                machine.label()
-            )
-        })?;
+        .with_context(|| format!("installing the work-report plugin on {}", machine.label()))?;
 
         let mut text = format!(
             "installed work-report plugin {} on {}",

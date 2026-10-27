@@ -86,14 +86,10 @@ pub struct CallPlan {
     pub chat_calls: usize,
     /// Issues whose aspects the cache already holds.
     pub chat_calls_cached: usize,
-    /// Input tokens of the extraction prompts, estimated as chars/4.
-    pub chat_input_tokens: usize,
     /// Embedding requests a run would make (≤ 64 inputs each).
     pub embedding_calls: usize,
     /// Aspect vectors the cache already holds.
     pub embeddings_cached: usize,
-    /// Input tokens of the texts to embed, estimated as chars/4.
-    pub embedding_input_tokens: usize,
     /// Paid calls the plan needs: `chat_calls + embedding_calls`.
     pub planned_calls: usize,
     /// The budget the caller asked about (`max_calls_per_run`).
@@ -129,10 +125,8 @@ pub async fn plan_calls(
     Ok(CallPlan {
         chat_calls: plan.extract.len(),
         chat_calls_cached: plan.cached_extractions,
-        chat_input_tokens: plan.chat_tokens,
         embedding_calls: plan.embedding_calls(),
         embeddings_cached: plan.embeddings_current,
-        embedding_input_tokens: plan.embedding_tokens(),
         planned_calls,
         max_calls,
         budget_exceeded: planned_calls > max_calls,
