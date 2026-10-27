@@ -54,7 +54,7 @@ pub struct AccountData {
 }
 
 /// What one account does with one date (spec 11 §3b, spec 13).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DayStatus {
     /// The date is empty in this account and there is something to post.
     WillExport,
@@ -109,13 +109,23 @@ pub struct Dropped {
     pub accounts: Vec<(i32, String)>,
 }
 
-/// What one account does with one date, and what it posts.
+/// One Everhour account of the plan: what the preview groups its days by and
+/// what posting needs (spec 11 §2, `docs/spec/13-multi-account.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountDay {
+pub struct PlanAccount {
     /// `everhour_account.id`.
     pub account_id: i32,
     /// The account's name.
     pub account: String,
+    /// The user the account's time is posted for (`POST /time` sends it).
+    pub user_id: String,
+}
+
+/// What one account does with one date, and what it posts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountDay {
+    /// The account this day belongs to, as [`ExportPlan::accounts`] names it.
+    pub account_id: i32,
     /// What this account does with the date.
     pub status: DayStatus,
     /// What will be posted, heaviest first.
@@ -158,12 +168,17 @@ pub struct WeekTotals {
 /// The whole plan of a range (spec 11 §3b: "one planning function (one
 /// `ExportPlan` type …): per-day status, entries, dropped tickets, weekly
 /// totals").
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// [`Default`] is the empty plan: the state a run has before the preview hands
+/// it one (there is nothing to post, and posting nothing is not an error).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportPlan {
     /// First date of the plan.
     pub from: NaiveDate,
     /// Last date of the plan, included.
     pub to: NaiveDate,
+    /// The accounts of the plan, in account order.
+    pub accounts: Vec<PlanAccount>,
     /// The dates of the range that have started, oldest first.
     pub days: Vec<PlanDay>,
     /// The weeks the dates belong to, oldest first.
@@ -257,7 +272,6 @@ pub fn plan(
             .iter()
             .map(|account| AccountDay {
                 account_id: account.account_id,
-                account: account.account.clone(),
                 status: DayStatus::NothingHere,
                 entries: Vec::new(),
             })
@@ -363,6 +377,14 @@ pub fn plan(
     ExportPlan {
         from,
         to: last,
+        accounts: accounts
+            .iter()
+            .map(|account| PlanAccount {
+                account_id: account.account_id,
+                account: account.account.clone(),
+                user_id: account.user_id.clone(),
+            })
+            .collect(),
         days,
         weeks: weekly.into_values().collect(),
     }
@@ -457,13 +479,14 @@ async fn resolve(api: &dyn ExportApi, identifier: &str, issue_id: &str) -> Resul
     }
 }
 
-/// One account the export posts through: its client and the user the time
-/// belongs to (spec 11 §2).
+/// One account the export posts through: its client (spec 11 §2).
+///
+/// Who the time is posted for comes from the plan
+/// ([`PlanAccount::user_id`]): the plan was made against the account, the
+/// poster only says how to reach it.
 pub struct Poster {
     /// `everhour_account.id`.
     pub account_id: i32,
-    /// Everhour user id to post for.
-    pub user_id: String,
     /// The account's client.
     pub api: std::sync::Arc<dyn ExportApi>,
 }
@@ -503,13 +526,23 @@ pub async fn apply(plan: &ExportPlan, posters: &[Poster]) -> Result<Applied> {
             if account.status != DayStatus::WillExport {
                 continue;
             }
+            let plan_account = plan
+                .accounts
+                .iter()
+                .find(|plan_account| plan_account.account_id == account.account_id)
+                .ok_or_else(|| {
+                    Error::NotConfigured(format!(
+                        "the plan holds a day of an account it does not describe: {}",
+                        account.account_id
+                    ))
+                })?;
             let poster = posters
                 .iter()
                 .find(|poster| poster.account_id == account.account_id)
                 .ok_or_else(|| {
                     Error::NotConfigured(format!(
                         "no client for the Everhour account {}",
-                        account.account
+                        plan_account.account
                     ))
                 })?;
             for entry in &account.entries {
@@ -517,7 +550,7 @@ pub async fn apply(plan: &ExportPlan, posters: &[Poster]) -> Result<Applied> {
                 poster
                     .api
                     .add_time(
-                        &poster.user_id,
+                        &plan_account.user_id,
                         &entry.task_id,
                         date.date,
                         seconds,

@@ -233,7 +233,6 @@ async fn applying_a_plan_posts_it_and_the_next_plan_skips_those_dates() {
 
     let posters = vec![Poster {
         account_id: account.id,
-        user_id: "9001".to_owned(),
         api: fake.clone(),
     }];
     let applied = apply(&first, &posters).await.expect("the posts");

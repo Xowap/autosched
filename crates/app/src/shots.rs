@@ -31,6 +31,7 @@ use gpui_kit::{
 use crate::app_view::AppView;
 use crate::data::{Dataset, RowId};
 use crate::demo;
+use crate::export::{EXPORT_WINDOW_ID, ExportWindow};
 use crate::services::Services;
 use crate::settings::window::AccountKind;
 use crate::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
@@ -424,6 +425,51 @@ pub fn settings_scenarios() -> &'static [SettingsScenario] {
             name: "settings-about",
             section: SettingsSection::About,
             drive: settings_nothing,
+        },
+    ];
+    SCENARIOS
+}
+
+/// One screenshot of the Export to Everhour preview
+/// (`docs/spec/11-everhour-export.md` §3b): what the scenario does to the
+/// window before the capture.
+#[derive(Clone, Copy)]
+pub struct ExportScenario {
+    name: &'static str,
+    /// What the scenario does to the plan, once it is loaded.
+    drive: fn(&mut Window, &mut App, &Entity<ExportWindow>),
+}
+
+impl ExportScenario {
+    /// The scenario's name, as used by `--scenario` and in file names.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+/// A preview scenario whose shot is the plan exactly as it opens needs no
+/// interaction.
+fn export_nothing(_: &mut Window, _: &mut App, _: &Entity<ExportWindow>) {}
+
+/// The screenshots of the preview window: the plan of the range (spec 11 §3b)
+/// and one day of it with its timeline.
+pub fn export_scenarios() -> &'static [ExportScenario] {
+    static SCENARIOS: &[ExportScenario] = &[
+        ExportScenario {
+            name: "everhour-preview",
+            drive: export_nothing,
+        },
+        // The day of the plan that will be exported, with the timeline of its
+        // continuous segments (spec 11 §3b).
+        ExportScenario {
+            name: "everhour-preview-day",
+            drive: |window, cx, view| {
+                let Some(date) = view.read(cx).first_exported_day() else {
+                    panic!("the demo work history has a day to export");
+                };
+                window.click(crate::export::day_id(date), cx);
+                window.render_frame(cx);
+            },
         },
     ];
     SCENARIOS
@@ -913,6 +959,7 @@ fn declared_panes(services: &Services) -> Result<()> {
             Screen::Schedule,
             Screen::Worklog,
             Screen::Settings,
+            Screen::Export,
         ] {
             repo::settings::set(
                 &database,
@@ -973,6 +1020,7 @@ impl Options {
 pub fn run(services: Services, options: &Options) -> Result<()> {
     let selected = select_scenarios(&options.scenarios)?;
     let settings = select_settings_scenarios(&options.scenarios)?;
+    let export = select_export_scenarios(&options.scenarios)?;
 
     std::fs::create_dir_all(&options.out)
         .with_context(|| format!("cannot create {}", options.out.display()))?;
@@ -982,6 +1030,10 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
     for size in &options.sizes {
         for scenario in &settings {
             run_settings(&mut cx, &services, scenario, *size, options)?;
+        }
+
+        for scenario in &export {
+            run_export(&mut cx, &services, scenario, *size, options)?;
         }
 
         for scenario in &selected {
@@ -1128,6 +1180,60 @@ fn run_settings(
     Ok(())
 }
 
+/// Render one Export to Everhour scenario at one window size in every selected
+/// theme.
+fn run_export(
+    cx: &mut HeadlessAppContext,
+    services: &Services,
+    scenario: &ExportScenario,
+    size: (f32, f32),
+    options: &Options,
+) -> Result<()> {
+    declared_panes(services)?;
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(crate::export::options_at(size), cx, |window, cx| {
+                window.set_window_title(crate::export::TITLE);
+                cx.new(|cx| ExportWindow::new(services.clone(), window, cx))
+            })
+        })
+        .with_context(|| format!("cannot open the window of {}", scenario.name()))?;
+
+    // The preview plans the range on its own task, so the scenario waits until
+    // the plan is on screen.
+    pump_until(
+        cx,
+        handle,
+        |window, cx| view.read(cx).is_loaded() && window.try_find(EXPORT_WINDOW_ID).is_some(),
+        scenario.name(),
+    )?;
+
+    cx.update_window(handle, |_, window, cx| {
+        (scenario.drive)(window, cx, &view);
+    })
+    .with_context(|| format!("cannot drive scenario {}", scenario.name()))?;
+
+    std::thread::sleep(SETTLE_MOTION);
+    cx.run_until_parked();
+
+    for theme in &options.themes {
+        cx.update(|cx| Theme::change(*theme, None, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .context("cannot repaint the scenario's window")?;
+        capture(
+            cx,
+            handle,
+            &options.file_name(scenario.name(), *theme, size),
+            &options.out,
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Capture the window of `handle` and write it to `file_name` in `out`.
 fn capture(
     cx: &mut HeadlessAppContext,
@@ -1186,18 +1292,22 @@ fn select_scenarios(requested: &[String]) -> Result<Vec<&'static Scenario>> {
         return Ok(all.iter().collect());
     }
 
+    let export = export_scenarios();
     let mut selected = Vec::with_capacity(requested.len());
     for name in requested {
         match all.iter().find(|scenario| scenario.name == name) {
             Some(scenario) => selected.push(scenario),
-            // The Settings window has its own list of scenarios; a name from
-            // there only needs the page scenarios to stay unselected.
+            // The Settings window and the preview have their own lists of
+            // scenarios; a name from those only needs the page scenarios to
+            // stay unselected.
             None if settings.iter().any(|scenario| scenario.name == name) => {}
+            None if export.iter().any(|scenario| scenario.name == name) => {}
             None => bail!(
                 "unknown scenario {name:?}; available: {}",
                 all.iter()
                     .map(Scenario::name)
                     .chain(settings.iter().map(SettingsScenario::name))
+                    .chain(export.iter().map(ExportScenario::name))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -1217,8 +1327,35 @@ fn select_settings_scenarios(requested: &[String]) -> Result<Vec<&'static Settin
     for name in requested {
         match all.iter().find(|scenario| scenario.name == name) {
             Some(scenario) => selected.push(scenario),
-            // A page scenario's name: it is rendered by the other list.
+            // A page or preview scenario's name: it is rendered by its own
+            // list.
             None if scenarios().iter().any(|scenario| scenario.name == name) => {}
+            None if export_scenarios()
+                .iter()
+                .any(|scenario| scenario.name == name) => {}
+            None => bail!("unknown scenario {name:?}"),
+        }
+    }
+    Ok(selected)
+}
+
+/// The requested preview scenarios.
+fn select_export_scenarios(requested: &[String]) -> Result<Vec<&'static ExportScenario>> {
+    let all = export_scenarios();
+    if requested.is_empty() {
+        return Ok(all.iter().collect());
+    }
+
+    let mut selected = Vec::with_capacity(requested.len());
+    for name in requested {
+        match all.iter().find(|scenario| scenario.name == name) {
+            Some(scenario) => selected.push(scenario),
+            // A page or Settings scenario's name: it is rendered by its own
+            // list.
+            None if scenarios().iter().any(|scenario| scenario.name == name) => {}
+            None if settings_scenarios()
+                .iter()
+                .any(|scenario| scenario.name == name) => {}
             None => bail!("unknown scenario {name:?}"),
         }
     }
@@ -1290,6 +1427,22 @@ mod tests {
         assert_eq!(
             select_settings_scenarios(&[]).expect("all scenarios").len(),
             settings_scenarios().len()
+        );
+    }
+
+    #[test]
+    fn the_preview_scenarios_are_selected_by_their_names() {
+        let selected = select_export_scenarios(&["everhour-preview-day".to_owned()])
+            .expect("a known scenario");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name(), "everhour-preview-day");
+        assert!(
+            select_export_scenarios(&["everhour-nope".to_owned()]).is_err(),
+            "a typo is an error"
+        );
+        assert_eq!(
+            select_export_scenarios(&[]).expect("every scenario").len(),
+            export_scenarios().len()
         );
     }
 

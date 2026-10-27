@@ -31,6 +31,7 @@ use autosched_core::clock::Clock;
 use autosched_db::repo::{accounts, jobs as runs};
 use autosched_db::secrets::Secrets;
 use autosched_db::settings::{Settings, secret};
+use autosched_everhour::ExportPlan;
 use autosched_linear::SyncMode;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::channel::oneshot;
@@ -163,6 +164,15 @@ impl JobRunner {
         });
     }
 
+    /// **Export N days to Everhour** (spec 11 §3b): post `plan` now.
+    ///
+    /// The preview window asks for the run through the same path as every
+    /// other manual job, so the export appears in Activity with its summary
+    /// (spec 12 §1, §5).
+    pub fn export(&self, plan: ExportPlan) {
+        self.send(Command::Export { plan });
+    }
+
     /// Run one job now — **Back up now** (spec 12 §2).
     pub fn run_now(&self, job: JobId) {
         self.send(Command::RunNow {
@@ -207,6 +217,8 @@ enum Command {
         jobs: Option<Vec<JobId>>,
         trigger: Trigger,
     },
+    /// Post the days of `plan` to Everhour (spec 11 §3).
+    Export { plan: ExportPlan },
     /// Restore a generation.
     Restore { generation: Option<String> },
     /// The generations of the bucket.
@@ -252,6 +264,8 @@ enum Kind {
     Backup,
     /// Restore a generation (manual only).
     Restore { generation: Option<String> },
+    /// Post the days of `plan` to Everhour (manual only, spec 11 §3).
+    EverhourExport { plan: ExportPlan },
 }
 
 /// What one job body reports: the line Activity shows, plus the facts the
@@ -309,6 +323,7 @@ impl JobDeps {
             Kind::WorkReports => self.ingest_work_reports(now).await,
             Kind::Estimates => self.estimate(now).await,
             Kind::Backup => self.back_up_now(backup).await,
+            Kind::EverhourExport { plan } => self.export_to_everhour(&plan).await,
             Kind::Restore { generation } => self.restore(generation, backup).await,
         }
     }
@@ -469,6 +484,48 @@ impl JobDeps {
             status.generation.as_deref().unwrap_or("(starting)")
         ))
         .fact("generation", serde_json::json!(status.generation)))
+    }
+
+    /// Post the days of `plan` to Everhour (spec 11 §3 step 4).
+    ///
+    /// Every enabled account the plan names gets a client, built from its
+    /// endpoint and the API key of its keyring entry; the user each record
+    /// belongs to is the one the account detected (spec 13).
+    async fn export_to_everhour(&self, plan: &ExportPlan) -> Result<Report> {
+        let accounts = accounts::everhour(&self.database)
+            .await
+            .context("the Everhour accounts of the export")?;
+
+        let mut posters = Vec::new();
+        for account in accounts.iter().filter(|account| account.enabled) {
+            if !plan
+                .accounts
+                .iter()
+                .any(|plan_account| plan_account.account_id == account.id)
+            {
+                continue;
+            }
+            let api_key = self.secret(&secret::everhour(account.id)).await?;
+            posters.push(autosched_everhour::Poster {
+                account_id: account.id,
+                api: self.clients.everhour(&account.base_url, &api_key)?,
+            });
+        }
+
+        let applied = autosched_everhour::apply(plan, &posters)
+            .await
+            .context("posting the export to Everhour")?;
+
+        Ok(Report::new(format!(
+            "exported {} to {}, {} entries",
+            days_text(applied.days),
+            accounts_text(applied.accounts),
+            applied.entries
+        ))
+        .fact("days", serde_json::json!(applied.days))
+        .fact("entries", serde_json::json!(applied.entries))
+        .fact("accounts", serde_json::json!(applied.accounts))
+        .fact("minutes", serde_json::json!(applied.seconds / 60)))
     }
 
     /// Restore one generation over the current database and ask the process to
@@ -636,6 +693,9 @@ impl Runner {
             match woken {
                 Woken::Command(Some(Command::RunNow { jobs, trigger })) => {
                     self.request(jobs, trigger);
+                }
+                Woken::Command(Some(Command::Export { plan })) => {
+                    self.request_export(plan);
                 }
                 Woken::Command(Some(Command::Restore { generation })) => {
                     self.request_restore(generation);
@@ -843,6 +903,10 @@ impl Runner {
             JobId::Backup | JobId::Restore => {
                 self.deps.changes.send(DataChanged::Replication).ok();
             }
+            // What an export changed lives in Everhour, not in this database:
+            // the preview reloads on the run's own event (spec 11 §3b), and
+            // Activity records the run like any other.
+            JobId::EverhourExport => {}
         }
     }
 
@@ -874,6 +938,25 @@ impl Runner {
             .map(|job| job.id)
             .filter(|id| id.covered_by_sync_now())
             .collect()
+    }
+
+    /// Ask for an export of `plan` (spec 11 §3b).
+    fn request_export(&mut self, plan: ExportPlan) {
+        let Some(index) = self
+            .jobs
+            .iter()
+            .position(|job| job.id == JobId::EverhourExport)
+        else {
+            tracing::error!("no Everhour account is configured: the export cannot run");
+            return;
+        };
+        if self.jobs[index].unconfigured.is_some() {
+            tracing::error!("the Everhour account has no API key: the export cannot run");
+            return;
+        }
+        self.jobs[index].kind = Kind::EverhourExport { plan };
+        self.jobs[index].next_due = Some(self.deps.clock.now());
+        self.jobs[index].requested = Some(Trigger::Manual);
     }
 
     /// Ask for a restore.
@@ -1019,6 +1102,49 @@ impl Runner {
             state: JobState::Idle { last_ok_at: None },
             requested: None,
         });
+
+        // The Everhour export is a manual job, but spec 12 §1 gives it a status
+        // row while an Everhour account is configured: without one there is
+        // nothing to export and no row to explain it.
+        let everhour = accounts::everhour(&database).await;
+        let everhour = match everhour {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                tracing::error!(%error, "cannot read the Everhour accounts; the job set is unchanged");
+                return;
+            }
+        };
+        let enabled: Vec<_> = everhour.iter().filter(|account| account.enabled).collect();
+        if !enabled.is_empty() {
+            let mut configured = None;
+            for account in &enabled {
+                match deps.secrets.get(&secret::everhour(account.id)).await {
+                    Ok(Some(_)) => {}
+                    // A keyring that cannot be read is not "not configured":
+                    // the run reports the failure when it happens.
+                    Err(error) => {
+                        tracing::warn!(%error, account = account.id, "cannot read the account's API key");
+                    }
+                    Ok(None) => {
+                        configured = Some(SettingsSection::Everhour);
+                    }
+                }
+            }
+            desired.push(Job {
+                id: JobId::EverhourExport,
+                label: JobId::EverhourExport.label(None),
+                unconfigured: configured,
+                // Nothing schedules it: the preview posts a plan when the user
+                // asks for it (spec 11 §3b).
+                interval: None,
+                next_due: None,
+                kind: Kind::EverhourExport {
+                    plan: ExportPlan::default(),
+                },
+                state: JobState::Idle { last_ok_at: None },
+                requested: None,
+            });
+        }
 
         let (backup_spec, backup_unconfigured) = deps.backup_spec(&settings).await;
         desired.push(Job {
@@ -1174,6 +1300,22 @@ pub(crate) fn error_chain(error: &anyhow::Error) -> String {
         out.push_str(&cause.to_string());
     }
     out
+}
+
+/// `1 day`, `3 days`.
+fn days_text(days: usize) -> String {
+    match days {
+        1 => "1 day".to_owned(),
+        days => format!("{days} days"),
+    }
+}
+
+/// `1 Everhour account`, `2 Everhour accounts`.
+fn accounts_text(accounts: usize) -> String {
+    match accounts {
+        1 => "1 Everhour account".to_owned(),
+        accounts => format!("{accounts} Everhour accounts"),
+    }
 }
 
 /// The first line of a chain: the operation that failed, which is what a

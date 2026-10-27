@@ -24,8 +24,8 @@ use chrono_tz::Tz;
 
 pub use activity::{ACTIVITY_VIEW_ID, ActivityView};
 pub use buckets::{BUCKETS_VIEW_ID, BucketsView};
-pub use schedule::{SCHEDULE_VIEW_ID, ScheduleView};
 pub use range::{DateRange, RangeControl, RangeEvent, RangePreset};
+pub use schedule::{SCHEDULE_VIEW_ID, ScheduleView};
 pub use triage::{TRIAGE_VIEW_ID, TriageView};
 pub use worklog::{WORKLOG_VIEW_ID, WorklogView};
 

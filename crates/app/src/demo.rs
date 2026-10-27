@@ -100,6 +100,53 @@ pub fn settings() -> Settings {
 /// The name of the demo's Linear account.
 pub const ACCOUNT_NAME: &str = "Demo workspace";
 
+/// The name of the demo's Everhour account
+/// (`docs/spec/13-multi-account.md`).
+pub const EVERHOUR_ACCOUNT_NAME: &str = "Demo Everhour";
+
+/// The row id of the demo's Everhour account (a fresh database, so it is the
+/// first one).
+pub const EVERHOUR_ACCOUNT_ID: i32 = 1;
+
+/// The Everhour user the demo account's key belongs to, as `users/me` reports
+/// it (spec 12 §2: the account's detected user).
+pub const EVERHOUR_USER_ID: &str = "9001";
+
+/// Display name of that user.
+const EVERHOUR_USER_NAME: &str = "Rémy";
+
+/// The demo tickets the Everhour account does **not** hold as tasks: their time
+/// is reported as "not in Everhour" and posted nowhere (spec 11 §3 step 3).
+///
+/// They are tickets with real work behind them (a ticket with none would never
+/// reach the export), so a screenshot of the preview shows the rule.
+const NOT_IN_EVERHOUR: [&str; 3] = ["GAZ-120", "KFF-300", "FAH-70"];
+
+/// The days of the demo's "last week" that already carry time in the Everhour
+/// account, so the preview has days it will not touch
+/// (`docs/spec/11-everhour-export.md` §3 step 2).
+pub fn everhour_filled() -> [NaiveDate; 2] {
+    let today = date();
+    [today - Duration::days(6), today - Duration::days(4)]
+}
+
+/// The demo's Everhour account, as the tests, the screenshots and the e2e
+/// harness see it: a `FakeEverhour` (spec 11 §4) that holds every demo ticket
+/// as a Linear-imported task except [`NOT_IN_EVERHOUR`], with
+/// [`everhour_filled`] already filled.
+pub fn everhour() -> autosched_everhour::FakeEverhour {
+    let tickets = workspace()
+        .iter()
+        .filter(|fixture| !NOT_IN_EVERHOUR.contains(&fixture.identifier))
+        .map(|fixture| (fixture.identifier.to_owned(), issue_id(fixture.identifier)))
+        .collect::<Vec<_>>();
+    let fake = autosched_everhour::FakeEverhour::with_linear_tasks(tickets);
+    for day in everhour_filled() {
+        fake.add_time_already_there(EVERHOUR_USER_ID, "li:recorded-by-hand", day, 3600);
+    }
+    fake
+}
+
 /// The row id of the demo's Linear account: the database is fresh, so the
 /// first account is `1`.
 pub const ACCOUNT_ID: i32 = 1;
@@ -909,6 +956,17 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
     let account = accounts::create_linear(db, ACCOUNT_NAME, DEFAULT_LINEAR_BASE_URL, now).await?;
     accounts::set_linear_viewer(db, account.id, USER, USER_NAME).await?;
     accounts::set_linear_workspace(db, account.id, WORKSPACE_ID, WORKSPACE_URL_KEY).await?;
+
+    // The Everhour account the export posts to (spec 13): its key belongs to
+    // the composition root, which is where a secret lives (spec 12 §2).
+    let everhour = accounts::create_everhour(
+        db,
+        EVERHOUR_ACCOUNT_NAME,
+        autosched_db::settings::DEFAULT_EVERHOUR_BASE_URL,
+        now,
+    )
+    .await?;
+    accounts::set_everhour_user(db, everhour.id, EVERHOUR_USER_ID, EVERHOUR_USER_NAME).await?;
 
     let rows: Vec<IssueRow> = workspace()
         .iter()

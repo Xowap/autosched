@@ -1,0 +1,553 @@
+//! UI integration tests for the Export to Everhour preview
+//! (`docs/spec/11-everhour-export.md` §3b, `docs/spec/13-multi-account.md`,
+//! `docs/spec/09-testing.md` §UI integration tests).
+//!
+//! ```text
+//! cargo test -p autosched-app --features test-support --test ui_export
+//! ```
+//!
+//! The tests drive the production shell and the real preview window over the
+//! demo dataset, with the demo's `FakeEverhour` as the account: opening the
+//! window from the title bar, checking that every day's status follows the work
+//! reports and what Everhour already holds, changing the range, scrolling to a
+//! day and selecting it, and applying — after which the days it posted read
+//! `Already in Everhour`, because a posted date is no longer empty.
+
+#![cfg(feature = "test-support")]
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+
+use autosched_app::app_view::{AppView, EXPORT_ID};
+use autosched_app::demo;
+use autosched_app::export::{
+    APPLY_ID, DAYS_ID, DETAIL_ID, EXPORT_WINDOW_ID, ExportWindow, RANGE_ID, day_id, lane_id,
+    timeline_id,
+};
+use autosched_app::jobs::{FakeBackup, FakeJobClients, JobId};
+use autosched_app::services::Services;
+use autosched_app::shell::status_row_id;
+use autosched_app::testing::{demo_services_with, wait_for_ui};
+use autosched_app::views::range::{DateRange, RangePreset};
+use autosched_core::clock::FixedClock;
+use autosched_core::day::{self, DayBoundary};
+use autosched_core::export::allocate;
+use autosched_core::worklog::{format_minutes, merge_by_ticket};
+use autosched_db::repo;
+use autosched_everhour::{DayStatus, DropReason, ExportApi, ExportPlan};
+use chrono::{DateTime, NaiveDate};
+use chrono_tz::Tz;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
+
+/// The demo dataset's time zone (`demo::settings`).
+fn tz() -> Tz {
+    chrono_tz::Europe::Madrid
+}
+
+/// The services of the demo dataset whose Everhour account is `everhour`, so a
+/// test can read what the export posted.
+fn demo_with(everhour: Arc<dyn ExportApi>) -> Services {
+    let clients = Arc::new(
+        FakeJobClients::new(
+            // Nothing answers Linear: no test reaches a network.
+            "http://127.0.0.1:9/graphql",
+            Arc::new(FakeBackup::new(
+                std::path::PathBuf::from("/nonexistent/autosched.db"),
+                Arc::new(FixedClock::new(demo::now())),
+            )),
+        )
+        .with_everhour(everhour),
+    );
+    demo_services_with(clients)
+}
+
+/// The accessible name of an element, after a frame.
+fn label_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) -> String {
+    let id = id.into();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).label().unwrap_or_default().to_owned()
+    })
+    .expect("window update")
+}
+
+/// Whether `id` is drawn, after a frame.
+fn shows(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .expect("window update")
+}
+
+/// Open the demo shell and the preview window through the title-bar action
+/// (spec 12 §1, spec 11 §3b).
+fn open_preview(
+    cx: &mut TestAppContext,
+    everhour: Arc<dyn ExportApi>,
+) -> (
+    AnyWindowHandle,
+    AnyWindowHandle,
+    Entity<AppView>,
+    Entity<ExportWindow>,
+) {
+    let (handle, app_view) = autosched_app::testing::open_app(demo_with(everhour), cx);
+
+    // The action exists only while an Everhour account is configured
+    // (spec 12 §1): the runner publishes the job set on its own task, so the
+    // first frames do not carry it.
+    wait_for_ui(cx, handle, "the Export to Everhour action", |window, _| {
+        window.try_find(EXPORT_ID).is_some()
+    });
+    cx.update_window(handle, |_, window, cx| window.click(EXPORT_ID, cx))
+        .expect("window update");
+
+    let (export, weak) = cx
+        .read_entity(&app_view, |view, _| view.export_window())
+        .expect("the title-bar action opened the preview window");
+    let preview = weak.upgrade().expect("the preview window is alive");
+    (handle, export, app_view, preview)
+}
+
+/// Wait for the preview to hold its plan.
+fn plan_of(
+    cx: &mut TestAppContext,
+    export: AnyWindowHandle,
+    preview: &Entity<ExportWindow>,
+) -> ExportPlan {
+    wait_for_ui(cx, export, "the plan of the range", |window, cx| {
+        window.render_frame(cx);
+        preview.read(cx).is_loaded()
+    });
+    cx.read_entity(preview, |view, _| {
+        view.export_plan().cloned().expect("the plan is loaded")
+    })
+}
+
+/// The days of the demo's last week that carry work, with their tickets, read
+/// from the work intervals the pipeline stored (spec 11 §1).
+fn worked_days(services: &Services) -> BTreeMap<NaiveDate, Vec<String>> {
+    let range = RangePreset::LastWeek.dates(demo::now(), tz());
+    allocate_range(services, range)
+}
+
+/// The days of `range` that carry work, with their tickets.
+fn allocate_range(services: &Services, range: DateRange) -> BTreeMap<NaiveDate, Vec<String>> {
+    let boundary = DayBoundary::default();
+    let tz = tz();
+    let (start, end) = day::range_window(range.from, range.to, boundary, tz)
+        .expect("the range has a window at 04:00");
+    let intervals = on_db(services, {
+        let db = services.database().clone();
+        async move { repo::worklog::intervals_between(&db, start, end).await }
+    })
+    .expect("the intervals load");
+
+    allocate(
+        &merge_by_ticket(&intervals),
+        range.from,
+        range.to,
+        boundary,
+        tz,
+    )
+    .expect("the range has a window at 04:00")
+    .into_iter()
+    .map(|allocation| {
+        (
+            allocation.date,
+            allocation
+                .entries
+                .into_iter()
+                .map(|(ticket, _)| ticket)
+                .collect(),
+        )
+    })
+    .collect()
+}
+
+/// Run one task on the app's own runtime and wait for its result.
+fn on_db<T: Send + 'static>(
+    services: &Services,
+    work: impl Future<Output = T> + Send + 'static,
+) -> T {
+    futures::executor::block_on(services.spawn(work)).expect("the task runs to the end")
+}
+
+#[gpui_kit::test]
+fn the_title_bar_opens_the_preview_and_plans_the_last_week(cx: &mut TestAppContext) {
+    let everhour = Arc::new(demo::everhour());
+    let (handle, export, _app_view, preview) = open_preview(cx, everhour);
+    let plan = plan_of(cx, export, &preview);
+
+    // The window is the preview of spec 11 §3b, with its range control.
+    assert!(shows(cx, export, EXPORT_WINDOW_ID));
+    assert!(shows(cx, export, RANGE_ID));
+
+    // Its default range is the one the export's presets start with: last week.
+    let last_week = RangePreset::LastWeek.dates(demo::now(), tz());
+    assert_eq!(plan.from, last_week.from);
+    assert_eq!(
+        plan.to, last_week.to,
+        "today is Sunday: last week ends yesterday"
+    );
+    for date in last_week.days() {
+        assert!(
+            shows(cx, export, day_id(date)),
+            "the plan lists every started day of the range: {date} is missing"
+        );
+    }
+    assert!(
+        !shows(cx, export, day_id(demo::date())),
+        "a day that has not started is not in the plan"
+    );
+
+    // The export has its status row while an Everhour account is configured
+    // (spec 12 §1), and the main window keeps its own page.
+    wait_for_ui(cx, handle, "the Export to Everhour row", |window, _| {
+        window
+            .try_find(status_row_id(JobId::EverhourExport))
+            .is_some()
+    });
+    assert!(shows(cx, handle, EXPORT_ID));
+    assert!(
+        !shows(cx, export, EXPORT_ID),
+        "the preview is not the shell"
+    );
+}
+
+/// Every day's status is a fact about Everhour and about the clock, never a
+/// guess: the test derives what each day must say from the work intervals in
+/// the database and from the dates the fake account already holds.
+#[gpui_kit::test]
+fn every_day_says_what_will_happen_to_it(cx: &mut TestAppContext) {
+    let everhour = Arc::new(demo::everhour());
+    let (_handle, export, app_view, preview) = open_preview(cx, everhour);
+    let plan = plan_of(cx, export, &preview);
+
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+    let worked = worked_days(&services);
+    assert!(!worked.is_empty(), "the demo work history covers last week");
+
+    for day in &plan.days {
+        let label = label_of(cx, export, day_id(day.date));
+        let expected = if day.date >= demo::date() {
+            DayStatus::Today
+        } else if demo::everhour_filled().contains(&day.date) {
+            DayStatus::AlreadyFilled
+        } else if day
+            .accounts
+            .iter()
+            .any(|account| account.status == DayStatus::WillExport)
+        {
+            DayStatus::WillExport
+        } else {
+            DayStatus::NothingHere
+        };
+        assert_eq!(
+            day.accounts
+                .iter()
+                .map(|account| account.status)
+                .collect::<Vec<_>>(),
+            vec![expected],
+            "the plan of {} is {expected:?}",
+            day.date
+        );
+        assert!(
+            label.contains(status_words(expected)),
+            "the row of {} says {:?}: {label:?}",
+            day.date,
+            status_words(expected)
+        );
+        assert!(
+            label.contains(&format_minutes(i64::from(day.wall_minutes))),
+            "the row of {} shows its wall clock: {label:?}",
+            day.date
+        );
+        let worked_here = worked.contains_key(&day.date);
+        assert_eq!(
+            day.wall_minutes > 0,
+            worked_here,
+            "the wall clock is the work the reports hold for {}",
+            day.date
+        );
+    }
+
+    // A day the work reports cover and Everhour does not hold: it will be
+    // exported, and its entries add up to its wall clock (spec 11 §1 step 5).
+    let exported = plan
+        .days
+        .iter()
+        .find(|day| day.will_export())
+        .expect("a day of last week is empty in Everhour and carries work");
+    let minutes: u32 = exported
+        .accounts
+        .iter()
+        .flat_map(|account| account.entries.iter())
+        .map(|entry| entry.minutes)
+        .sum();
+    assert_eq!(minutes, exported.wall_minutes);
+    assert!(
+        !exported.accounts[0].entries.is_empty(),
+        "a day that will be exported has entries"
+    );
+
+    // The demo dataset holds tickets the Everhour account does not have
+    // (`demo::NOT_IN_EVERHOUR`), and last week's work covers one of them: the
+    // preview says so instead of posting or hiding the time (spec 11 §3).
+    assert!(
+        plan.days.iter().any(|day| !day.dropped.is_empty()),
+        "the demo work history reports a ticket that is not in Everhour"
+    );
+
+    // The tickets the demo's Everhour account does not hold are reported, never
+    // posted, and their time is not given to another ticket (spec 11 §3).
+    for day in &plan.days {
+        for dropped in &day.dropped {
+            assert_eq!(dropped.reason, DropReason::NotInEverhour);
+            assert!(dropped.minutes > 0, "only time that exists is dropped");
+            assert!(
+                worked
+                    .get(&day.date)
+                    .is_some_and(|tickets| tickets.contains(&dropped.ticket)),
+                "{} was dropped on {} but carries no work there",
+                dropped.ticket,
+                day.date
+            );
+            assert!(
+                day.accounts
+                    .iter()
+                    .flat_map(|account| account.entries.iter())
+                    .all(|entry| entry.ticket != dropped.ticket),
+                "{} is posted nowhere",
+                dropped.ticket
+            );
+        }
+    }
+}
+
+/// What a status says in the interface (spec 11 §3b).
+fn status_words(status: DayStatus) -> &'static str {
+    match status {
+        DayStatus::WillExport => "Will export",
+        DayStatus::AlreadyFilled => "Already in Everhour",
+        DayStatus::Today => "Today — not exported",
+        DayStatus::NothingHere => "Nothing in Everhour",
+    }
+}
+
+/// The range control replans: another preset shows the days of that range.
+#[gpui_kit::test]
+fn changing_the_range_replans(cx: &mut TestAppContext) {
+    let everhour = Arc::new(demo::everhour());
+    let (_handle, export, _app_view, preview) = open_preview(cx, everhour);
+    let first = plan_of(cx, export, &preview);
+
+    // "This month" is the second preset of the export's control (spec 11 §3b).
+    let this_month = RangePreset::ThisMonth.dates(demo::now(), tz());
+    cx.update_window(export, |_, window, cx| {
+        window.click(RANGE_ID, cx);
+        window.click(("preset", 1usize), cx);
+    })
+    .expect("window update");
+
+    wait_for_ui(cx, export, "the month", |window, cx| {
+        window.render_frame(cx);
+        preview.read(cx).is_loaded() && window.try_find(day_id(this_month.from)).is_some()
+    });
+    let plan = cx.read_entity(&preview, |view, _| {
+        view.export_plan().cloned().expect("the plan is loaded")
+    });
+    assert_eq!(plan.from, this_month.from);
+    assert_eq!(
+        plan.to,
+        demo::date(),
+        "the plan stops at the current day, which is never exported"
+    );
+    assert_ne!(
+        (first.from, first.to),
+        (plan.from, plan.to),
+        "the range really changed"
+    );
+    assert_eq!(
+        plan.accounts.len(),
+        1,
+        "the demo has one Everhour account: the days are not grouped by name"
+    );
+    assert!(
+        shows(cx, export, day_id(this_month.from)),
+        "the first day of the month is listed"
+    );
+}
+
+/// Scrolling to a day and selecting it shows its timeline: the continuous
+/// segments as bars over the day window (spec 11 §3b).
+#[gpui_kit::test]
+fn selecting_a_day_shows_its_timeline(cx: &mut TestAppContext) {
+    let everhour = Arc::new(demo::everhour());
+    let (_handle, export, _app_view, preview) = open_preview(cx, everhour);
+    let plan = plan_of(cx, export, &preview);
+
+    // The list scrolls: the last day of the range is reached by scrolling
+    // (spec 11 §3b).
+    let last = plan.days.last().expect("the plan has days").date;
+    cx.update_window(export, |_, window, cx| {
+        window.scroll(
+            DAYS_ID,
+            gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., 8.)),
+            cx,
+        );
+    })
+    .expect("window update");
+    assert!(shows(cx, export, day_id(last)));
+
+    let day = cx.read_entity(&preview, |view, _| {
+        view.first_exported_day().expect("a day will be exported")
+    });
+    cx.update_window(export, |_, window, cx| {
+        window.click(day_id(day), cx);
+    })
+    .expect("window update");
+
+    wait_for_ui(cx, export, "the timeline of the day", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(timeline_id(day)).is_some()
+    });
+    assert_eq!(
+        cx.read_entity(&preview, |view, _| view.selected_day()),
+        Some(day)
+    );
+    assert!(
+        shows(cx, export, lane_id(day, 0)),
+        "the timeline draws the first continuous segment of the day"
+    );
+    assert!(shows(cx, export, DETAIL_ID));
+
+    // A day with no work has no segment to draw, and says so.
+    let empty = plan
+        .days
+        .iter()
+        .find(|day| day.wall_minutes == 0)
+        .expect("the demo did not work every day of last week");
+    cx.update_window(export, |_, window, cx| {
+        window.click(day_id(empty.date), cx);
+    })
+    .expect("window update");
+    assert!(
+        shows(cx, export, DETAIL_ID) && !shows(cx, export, lane_id(empty.date, 0)),
+        "a day without work has no segment"
+    );
+}
+
+/// Applying posts the days and they then read `Already in Everhour`
+/// (spec 11 §3 step 4): the export goes through the job runner, so it is in
+/// Activity too (spec 12 §1).
+#[gpui_kit::test]
+fn applying_posts_the_days_and_the_plan_refreshes(cx: &mut TestAppContext) {
+    let everhour = Arc::new(demo::everhour());
+    let (_handle, export, app_view, preview) = open_preview(cx, everhour.clone());
+    let plan = plan_of(cx, export, &preview);
+
+    let to_export: Vec<NaiveDate> = plan
+        .days
+        .iter()
+        .filter(|day| day.will_export())
+        .map(|day| day.date)
+        .collect();
+    assert!(
+        !to_export.is_empty(),
+        "the demo's last week has days Everhour does not hold"
+    );
+    let expected: Vec<(NaiveDate, u32)> = plan
+        .entries()
+        .iter()
+        .map(|(date, _account, entry)| (*date, entry.minutes))
+        .collect();
+
+    cx.update_window(export, |_, window, cx| {
+        window.click(APPLY_ID, cx);
+    })
+    .expect("window update");
+
+    // The run posts through the port the composition root injected, and the
+    // window reloads the plan on the run's own event (spec 11 §3b).
+    wait_for_ui(cx, export, "the plan of the posted days", |window, cx| {
+        window.render_frame(cx);
+        let plan = preview.read(cx).export_plan();
+        preview.read(cx).is_loaded()
+            && to_export.iter().all(|date| {
+                !plan
+                    .and_then(|plan| plan.days.iter().find(|day| day.date == *date))
+                    .is_some_and(|day| day.will_export())
+            })
+    });
+
+    let posted: Vec<(NaiveDate, u32)> = everhour
+        .records()
+        .iter()
+        .map(|record| (record.date, record.seconds / 60))
+        .collect();
+    for (date, minutes) in &expected {
+        assert!(
+            posted.contains(&(*date, *minutes)),
+            "the export posted {minutes}m on {date}: {posted:?}"
+        );
+    }
+    assert!(
+        demo::everhour_filled().iter().all(|date| posted
+            .iter()
+            .any(|(posted, minutes)| posted == date && *minutes == 60)),
+        "a day that already had time is never touched"
+    );
+
+    // The run is in Activity like every other manual job (spec 12 §1).
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+    let runs = on_db(&services, {
+        let db = services.database().clone();
+        async move { repo::jobs::list(&db, &repo::jobs::RunFilter::new()).await }
+    })
+    .expect("the runs load");
+    assert!(
+        runs.iter().any(|run| run.job == JobId::EverhourExport.key()
+            && run.trigger == "manual"
+            && run.status == repo::jobs::OK
+            && run
+                .summary_json
+                .as_deref()
+                .is_some_and(|json| json.contains("exported"))),
+        "the export is an Activity run with its summary: {runs:?}"
+    );
+
+    // And the days it posted read `Already in Everhour` now, with no entry of
+    // theirs left to post.
+    for date in &to_export {
+        assert!(
+            label_of(cx, export, day_id(*date)).contains("Already in Everhour"),
+            "the posted day {date} is no longer empty"
+        );
+    }
+}
+
+/// The clock the preview plans with is the injected one: the plan says which
+/// day is "today" from [`Services::now`], never from the wall clock.
+#[gpui_kit::test]
+fn the_current_day_follows_the_injected_clock(cx: &mut TestAppContext) {
+    let everhour = Arc::new(demo::everhour());
+    let (_handle, export, _app_view, preview) = open_preview(cx, everhour);
+    let plan = plan_of(cx, export, &preview);
+
+    let now: DateTime<chrono::Utc> = demo::now();
+    let today = now.with_timezone(&tz()).date_naive();
+    assert_eq!(today, demo::date());
+    assert_eq!(
+        plan.days
+            .iter()
+            .filter(|day| day.date >= today)
+            .map(|day| day.date)
+            .collect::<Vec<_>>(),
+        Vec::<NaiveDate>::new(),
+        "last week ends before the demo instant"
+    );
+}

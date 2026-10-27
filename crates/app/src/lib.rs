@@ -11,6 +11,8 @@
 //!   tree from the database for the views.
 //! - [`demo`]: the deterministic dataset of `docs/spec/09-testing.md`
 //!   (`--demo`).
+//! - [`export`]: the Export to Everhour preview window of
+//!   `docs/spec/11-everhour-export.md` §3b.
 //! - [`shell`]: the window chrome of `docs/spec/12-application.md` §1 — the
 //!   sidebar destinations, the page header and the title bar.
 //! - [`jobs`]: the background jobs of `docs/spec/12-application.md` §5 — the
@@ -26,6 +28,7 @@ pub mod clients;
 pub mod connections;
 pub mod data;
 pub mod demo;
+pub mod export;
 pub mod jobs;
 pub mod runtime;
 pub mod secrets;

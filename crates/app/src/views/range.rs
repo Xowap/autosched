@@ -14,14 +14,14 @@
 
 use chrono::{DateTime, Datelike as _, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::date_picker::{
     DatePicker, DatePickerEvent, DatePickerState, DateRangePreset,
 };
-use gpui_kit::component::Sizable as _;
-use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     AppContext as _, Context, ElementId, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Subscription, Window, div,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div,
 };
 
 use autosched_core::day;
@@ -161,7 +161,10 @@ impl RangeControl {
         let default = offers.first().copied().unwrap_or(RangePreset::ThisWeek);
         let range = default.dates(now, tz);
         let picker = cx.new(|cx| {
-            let mut picker = DatePickerState::range(window, cx).date_format("%d %b %Y");
+            // The range as `19 Oct - 25 Oct`: the pages that carry this control
+            // show the full range with its year beside it, so the picker keeps
+            // the short form its own width holds.
+            let mut picker = DatePickerState::range(window, cx).date_format("%d %b");
             picker.set_date((range.from, range.to), window, cx);
             picker
         });
@@ -237,6 +240,11 @@ impl Render for RangeControl {
         div()
             .id(self.id.clone())
             .test_support()
+            .flex_none()
+            .min_w_0()
+            // The width is the picker's own: it is exactly as wide as what it
+            // shows, so the field after it is placed after it (a declared
+            // width on the wrapper would be painted, not laid out).
             .child(
                 DatePicker::new(&self.picker)
                     .small()
@@ -305,12 +313,22 @@ mod tests {
             range.days(),
             [date(2026, 10, 26), date(2026, 10, 27), date(2026, 10, 28)]
         );
-        assert!(DateRange::new(date(2026, 10, 28), date(2026, 10, 26)).days().is_empty());
+        assert!(
+            DateRange::new(date(2026, 10, 28), date(2026, 10, 26))
+                .days()
+                .is_empty()
+        );
     }
 
     #[test]
     fn every_preset_has_a_label_of_its_own() {
-        let labels: Vec<&str> = RangePreset::ALL.iter().map(|preset| preset.label()).collect();
-        assert_eq!(labels, ["This week", "Last week", "This month", "Last month"]);
+        let labels: Vec<&str> = RangePreset::ALL
+            .iter()
+            .map(|preset| preset.label())
+            .collect();
+        assert_eq!(
+            labels,
+            ["This week", "Last week", "This month", "Last month"]
+        );
     }
 }

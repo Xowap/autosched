@@ -489,11 +489,7 @@ impl WorklogView {
                     .items_center()
                     .gap(rems(space::GROUP_GAP))
                     .child(field_label("Range", cx))
-                    .child(
-                        div()
-                            .w(px(150.))
-                            .child(div().w(px(190.)).child(self.range_control.clone())),
-                    ),
+                    .child(div().w(px(150.)).child(self.range_control.clone())),
             )
             .child(
                 h_flex()

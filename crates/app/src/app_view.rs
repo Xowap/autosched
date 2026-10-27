@@ -9,8 +9,10 @@
 //!
 //! It also draws what the background jobs report: the status panel of
 //! spec 12 §1 in the sidebar footer, **Sync now** in the title bar (disabled
-//! while the jobs it starts are running), and a notification for every failed
-//! run — whose **Details** opens that run in the Activity page.
+//! while the jobs it starts are running), **Export to Everhour…** (the preview
+//! window of spec 11 §3b, there only while an Everhour account is configured),
+//! and a notification for every failed run — whose **Details** opens that run
+//! in the Activity page.
 
 use gpui_kit::base::{Disableable as _, TestSupportExt as _};
 use gpui_kit::component::StyledExt as _;
@@ -20,6 +22,7 @@ use gpui_kit::component::{
     notification::Notification,
     sidebar::{Sidebar, SidebarCollapsible},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Render, Role, SharedString,
@@ -35,7 +38,8 @@ use crate::views::{BucketsView, ScheduleView, TriageView};
 use autosched_db::repo;
 
 use crate::data::RowId;
-use crate::jobs::{JobId, Outcome, StatusSnapshot};
+use crate::export::{ExportWindow, TITLE as EXPORT_TITLE};
+use crate::jobs::{JobId, JobState, Outcome, StatusSnapshot};
 use crate::services::Services;
 use crate::settings::{LAST_SECTION_KEY, SettingsSection, SettingsWindow, section_from_key};
 use crate::shell::{
@@ -56,6 +60,11 @@ pub const OPEN_SETTINGS_ID: &str = "open-settings";
 /// Element id of the title-bar action that runs Linear sync and the
 /// work-report ingestion now (`docs/spec/12-application.md` §1).
 pub const SYNC_NOW_ID: &str = "sync-now";
+
+/// Element id of the title-bar action that opens the Export to Everhour
+/// preview (`docs/spec/12-application.md` §1, `docs/spec/11-everhour-export.md`
+/// §3b).
+pub const EXPORT_ID: &str = "everhour-export";
 
 /// Marker type of the notifications a failed background job raises, so the
 /// **Details** action can withdraw the one it belongs to.
@@ -113,6 +122,10 @@ pub struct AppView {
     /// bar, the shortcut and a page's "Connect Linear" button all reach the one
     /// window (`docs/spec/12-application.md` §2: a separate window).
     settings_window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
+    /// The Export to Everhour preview, once it is open (spec 11 §3b). The shell
+    /// owns it for the same reason as the Settings window: the title-bar action
+    /// brings the one window forward instead of opening a second one.
+    export_window: Option<(AnyWindowHandle, WeakEntity<ExportWindow>)>,
     /// Keeps the shell's subscriptions alive for as long as it lives: the
     /// Triage count is drawn in the sidebar (spec 12 §1), the Scheduling page
     /// asks the shell to reveal a sequence in the bucket tree, and the Triage
@@ -177,6 +190,7 @@ impl AppView {
             status,
             unacknowledged: 0,
             settings_window: None,
+            export_window: None,
             _subscriptions: subscriptions,
         };
         view.watch_jobs(window, cx);
@@ -291,6 +305,50 @@ impl AppView {
                 );
             }
         }
+    }
+
+    /// Open the Export to Everhour preview (`docs/spec/11-everhour-export.md`
+    /// §3b), or bring its window forward when it is already open.
+    ///
+    /// The window only exists while an Everhour account is configured: the
+    /// title-bar action that reaches it is drawn from the same fact.
+    pub fn open_export(&mut self, cx: &mut Context<Self>) {
+        if let Some((handle, view)) = self.export_window.clone()
+            && view.read_with(cx, |_, _| ()).is_ok()
+        {
+            let _ = handle.update(cx, |_, window: &mut Window, _| window.activate_window());
+            return;
+        }
+
+        let services = self.services.clone();
+        let opened = gpui_kit::open_window(crate::export::options(), cx, |window, cx| {
+            window.set_window_title(EXPORT_TITLE);
+            cx.new(|cx| ExportWindow::new(services, window, cx))
+        });
+        match opened {
+            Ok((handle, view)) => {
+                self.export_window = Some((handle, view.downgrade()));
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot open the Export to Everhour window");
+            }
+        }
+    }
+
+    /// The Export to Everhour preview, once it is open. The UI tests and the
+    /// screenshot driver reach into it; the shell itself does not.
+    pub fn export_window(&self) -> Option<(AnyWindowHandle, WeakEntity<ExportWindow>)> {
+        self.export_window.clone()
+    }
+
+    /// Whether an Everhour account is configured: the status row of the export
+    /// job exists and is not the "not configured" one
+    /// (`docs/spec/12-application.md` §1, "Everhour only if configured").
+    fn export_configured(&self) -> bool {
+        self.status
+            .borrow()
+            .get(JobId::EverhourExport)
+            .is_some_and(|row| !matches!(row.state(), JobState::NotConfigured { .. }))
     }
 
     /// First start with an empty database shows the Settings window on Linear
@@ -498,6 +556,17 @@ impl AppView {
                                 this.services.jobs().sync_now();
                             })),
                     )
+                    .when(self.export_configured(), |bar| {
+                        bar.child(
+                            Button::new(EXPORT_ID)
+                                .ghost()
+                                .small()
+                                .label("Export to Everhour…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_export(cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(OPEN_SETTINGS_ID)
                             .ghost()

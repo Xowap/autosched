@@ -31,6 +31,6 @@ pub use error::{Error, Result};
 pub use fake::{FakeEverhour, Posted};
 pub use plan::{
     AccountData, AccountDay, Applied, Choices, DayStatus, DropReason, Dropped, Entry, ExportPlan,
-    PlanDay, Poster, WeekTotals, account_data, apply, plan, tickets_of,
+    PlanAccount, PlanDay, Poster, WeekTotals, account_data, apply, plan, tickets_of,
 };
 pub use task_map::{TicketTarget, attribution, remember, task_id_of, task_map, task_map_key};

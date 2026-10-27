@@ -1041,6 +1041,14 @@ impl JobClients for ReplicatorClients {
             .estimation(base_url, api_key, chat_model, embedding_model)
     }
 
+    fn everhour(
+        &self,
+        base_url: &str,
+        api_key: &str,
+    ) -> anyhow::Result<Arc<dyn autosched_everhour::ExportApi>> {
+        self.clients.everhour(base_url, api_key)
+    }
+
     fn backup(&self, request: &BackupSpecRef<'_>) -> anyhow::Result<Arc<dyn Backup>> {
         Ok(Arc::new(LiveBackup::new(
             request.database_path.to_path_buf(),
