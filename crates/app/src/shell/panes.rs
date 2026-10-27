@@ -864,6 +864,12 @@ mod tests {
     fn the_setting_names_the_screen() {
         assert_eq!(setting_key(Screen::Buckets), "ui.panes.buckets");
         assert_eq!(setting_key(Screen::Triage), "ui.panes.triage");
+        assert_eq!(setting_key(Screen::Schedule), "ui.panes.schedule");
+        assert_eq!(
+            setting_key(Screen::Worklog),
+            "ui.panes.worklog",
+            "spec 08 §Layout & balance: the Work log remembers its own widths"
+        );
         assert_eq!(setting_key(Screen::Settings), "ui.panes.settings");
     }
 }
