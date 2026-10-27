@@ -47,7 +47,7 @@ pub(crate) fn deadline_urgency(
 
 /// Urgency of a sequence: the maximum urgency over its deadlines (`1` when it
 /// has none).
-pub(crate) fn sequence_urgency(
+pub fn sequence_urgency(
     deadlines: &[Deadline],
     remaining: f64,
     focus: &dyn FocusHours,

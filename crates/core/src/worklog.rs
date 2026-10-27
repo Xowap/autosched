@@ -569,6 +569,34 @@ pub fn worked_hours(intervals: &[WorkInterval], mode: Attribution) -> HashMap<St
     out
 }
 
+/// Hours per ticket worked inside `[from, to)` (spec 08 §Work buckets counts
+/// the last 14 days of work).
+///
+/// Intervals are clipped to the window before they are unioned per ticket, so
+/// an interval straddling `from` counts only the part inside it. Attribution
+/// is [`Attribution::Full`], like every worked-hours figure the UI shows.
+pub fn worked_hours_between(
+    intervals: &[WorkInterval],
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> HashMap<String, f64> {
+    let clipped: Vec<WorkInterval> = intervals
+        .iter()
+        .filter_map(|interval| {
+            let start = interval.start.max(from);
+            let end = interval.end.min(to);
+            (start < end).then(|| WorkInterval {
+                ticket: interval.ticket.clone(),
+                start,
+                end,
+                session_id: interval.session_id.clone(),
+                machine: interval.machine.clone(),
+            })
+        })
+        .collect();
+    worked_hours(&clipped, Attribution::Full)
+}
+
 /// Render one report line (spec 05 header / §6 output).
 ///
 /// ```text
@@ -1179,6 +1207,44 @@ mod tests {
         ];
         let split = worked_hours(&intervals, Attribution::Split);
         assert!((split["KFF-129"] - 40.0 / 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn worked_hours_between_clips_to_the_window() {
+        let intervals = vec![
+            // Straddles the window start: only the part inside counts.
+            iv("KFF-129", "2026-10-19T22:00:00Z", "2026-10-20T01:00:00Z"),
+            // Fully inside and touching the previous one: merged to 4 h.
+            iv("KFF-129", "2026-10-20T01:00:00Z", "2026-10-20T02:00:00Z"),
+            // Ends exactly at the window start: outside.
+            iv("FAH-84", "2026-10-19T10:00:00Z", "2026-10-20T00:00:00Z"),
+            // Starts after the window ends: outside.
+            iv("LOG-12", "2026-11-01T09:00:00Z", "2026-11-01T10:00:00Z"),
+        ];
+        let window = worked_hours_between(
+            &intervals,
+            t("2026-10-20T00:00:00Z"),
+            t("2026-10-27T00:00:00Z"),
+        );
+        assert_eq!(window.len(), 1);
+        assert!((window["KFF-129"] - 2.0).abs() < 1e-9, "{window:?}");
+    }
+
+    #[test]
+    fn worked_hours_between_splits_a_union_per_ticket() {
+        let intervals = vec![
+            iv("KFF-129", "2026-10-20T09:00:00Z", "2026-10-20T11:00:00Z"),
+            iv("KFF-129", "2026-10-20T10:00:00Z", "2026-10-20T12:00:00Z"),
+            iv("LOG-12", "2026-10-21T09:00:00Z", "2026-10-21T09:30:00Z"),
+        ];
+        let window = worked_hours_between(
+            &intervals,
+            t("2026-10-20T10:30:00Z"),
+            t("2026-10-21T10:00:00Z"),
+        );
+        // KFF-129: [10:30, 12:00] = 1.5 h; LOG-12: 0.5 h.
+        assert!((window["KFF-129"] - 1.5).abs() < 1e-9, "{window:?}");
+        assert!((window["LOG-12"] - 0.5).abs() < 1e-9, "{window:?}");
     }
 
     #[test]

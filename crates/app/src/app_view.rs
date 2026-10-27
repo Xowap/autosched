@@ -122,7 +122,7 @@ impl AppView {
     /// move focus inside themselves when they need it.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let triage_view = cx.new(|cx| TriageView::new(services.clone(), cx));
-        let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), cx));
+        let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), window, cx));
         let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), cx));
 
         let focus_handle = cx.focus_handle();
@@ -141,6 +141,12 @@ impl AppView {
     /// The services this shell and its views run on.
     pub fn services(&self) -> &Services {
         &self.services
+    }
+
+    /// The Work buckets tab. The screenshot driver reaches into it to set a
+    /// scenario up; the tab itself does not.
+    pub fn buckets_view(&self) -> &Entity<BucketsView> {
+        &self.buckets_view
     }
 
     /// The tab currently shown.

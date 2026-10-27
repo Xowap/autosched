@@ -4,6 +4,7 @@
 //! Reasons are deterministic and stable for a given simulation state; they are
 //! meant to be shown as reason tags in the Scheduling tab.
 
+use crate::issue::priority_label;
 use crate::schedule::params::StrategyParams;
 use crate::schedule::types::FocusHours;
 use crate::schedule::weights;
@@ -20,16 +21,6 @@ pub(crate) struct ReasonContext<'a> {
     pub served: f64,
     pub fair: f64,
     pub initial_surplus: f64,
-}
-
-fn priority_label(priority: u8) -> Option<&'static str> {
-    match priority {
-        1 => Some("Urgent"),
-        2 => Some("High"),
-        3 => Some("Medium"),
-        4 => Some("Low"),
-        _ => None,
-    }
 }
 
 /// Build the ordered list of reasons for one suggestion.
