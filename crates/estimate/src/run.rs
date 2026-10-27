@@ -4,7 +4,7 @@
 //! The job driver is the app's `JobRunner` (spec 12 §5); this module only
 //! knows the pipeline and the [`RunReport`] it produces.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use autosched_db::repo;
 use autosched_db::row::{EmbeddingRow, EstimateAspectRow, EstimateRow};
@@ -23,7 +23,7 @@ use crate::model::{self, FittedModel};
 use crate::regressor::{Method, points_hours, prior_prediction};
 
 /// Requests kept in flight (spec 06 §2).
-pub const CONCURRENCY: usize = 4;
+const CONCURRENCY: usize = 4;
 
 /// Paid calls one run may make when the caller does not set a cap: the
 /// `[openrouter] max_calls_per_run` default of spec 00.
@@ -37,8 +37,6 @@ const ESTIMATED_ASPECT_TOKENS: usize = 32;
 /// Options of [`run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
-    /// Cap on the number of issues (re-)extracted in this run.
-    pub limit: Option<usize>,
     /// Count the requests that would be made, and write nothing.
     pub dry_run: bool,
     /// Hard cap on the paid calls (chat + embeddings) one run may make
@@ -49,7 +47,6 @@ pub struct RunOptions {
 impl Default for RunOptions {
     fn default() -> Self {
         Self {
-            limit: None,
             dry_run: false,
             max_calls: DEFAULT_MAX_CALLS,
         }
@@ -60,12 +57,6 @@ impl RunOptions {
     /// Options for a full run under the default budget.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Cap the number of issues (re-)extracted.
-    pub fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = Some(limit);
-        self
     }
 
     /// Count the requests without making them.
@@ -90,19 +81,21 @@ pub struct ExtractionFailure {
     pub message: String,
 }
 
-/// What one `estimate run` did.
+/// What one run did.
 ///
 /// Everything is "would do" in a dry run: no request is made and nothing is
 /// written. The chat figures are exact there; the embedding figures count the
 /// texts a run would send — the texts currently stored for the issues that
 /// still need extraction, and [`ESTIMATED_ASPECT_TOKENS`] per text for the
 /// ones that have none (spec 06 §0).
+///
+/// This is what the Activity summary and the Settings › Estimation panel show
+/// (spec 06 §0, §6; spec 12 §2, §3): the calls made against the cache hits,
+/// the input tokens of a dry run, and the model that is now in use.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunReport {
     /// Whether nothing was written.
     pub dry_run: bool,
-    /// Cached issues considered.
-    pub issues: usize,
     /// Chat calls made (or that would be made): one per issue to extract.
     pub chat_calls: usize,
     /// Issues whose aspects were already cached.
@@ -114,17 +107,13 @@ pub struct RunReport {
     pub extraction_failures: Vec<ExtractionFailure>,
     /// Embeddings requests made (or that would be made).
     pub embedding_calls: usize,
-    /// Texts those requests carry (or would carry), deduplicated by text hash.
-    pub embedding_inputs: usize,
     /// Input tokens of those texts, estimated as chars/4.
     pub embedding_input_tokens: usize,
     /// Aspect vectors the cache already held for their issue: nothing to
     /// write, nothing to request.
     pub embeddings_cached: usize,
-    /// Vectors written from the vector of an identical text instead of a
-    /// request (spec 06 §0).
-    pub embeddings_reused: usize,
-    /// Vectors written.
+    /// Vectors written — from their own request or from the vector of an
+    /// identical text (spec 06 §0).
     pub embedded: usize,
     /// Labelled training examples used.
     pub training_examples: usize,
@@ -179,7 +168,6 @@ pub async fn run(
         &embedding_rows,
         extractor.model(),
         embedder.model(),
-        options.limit,
     )
     .await?;
     let budget_exceeded = plan.planned_calls() > options.max_calls;
@@ -194,16 +182,13 @@ pub async fn run(
         let state = model_state(db, embedder.model(), extractor.model()).await?;
         return Ok(RunReport {
             dry_run: true,
-            issues: cached.len(),
             chat_calls: plan.extract.len(),
             chat_calls_cached: plan.cached_extractions,
             chat_input_tokens: plan.chat_tokens,
             extraction_failures: Vec::new(),
             embedding_calls: plan.embedding_calls(),
-            embedding_inputs: plan.embedding_inputs(),
             embedding_input_tokens: plan.embedding_tokens(),
             embeddings_cached: plan.embeddings_current,
-            embeddings_reused: plan.embeddings_reused,
             embedded: 0,
             training_examples: state.examples,
             trained: state.trained,
@@ -349,10 +334,7 @@ pub async fn run(
     let mut rows = Vec::with_capacity(complete.len());
     for issue in &complete {
         let key = issue.issue.content.extraction_key(extractor.model());
-        if stored
-            .get(issue.issue_id())
-            .is_some_and(|row| row.model_version == version && row.content_hash == key)
-        {
+        if prediction_is_current(stored.get(issue.issue_id()), &version, &key) {
             predictions_cached += 1;
             continue;
         }
@@ -377,20 +359,13 @@ pub async fn run(
 
     Ok(RunReport {
         dry_run: false,
-        issues: cached.len(),
         chat_calls: plan.extract.len(),
         chat_calls_cached: plan.cached_extractions,
         chat_input_tokens,
         extraction_failures: failures,
         embedding_calls,
-        embedding_inputs: work.requests.len(),
         embedding_input_tokens: work.tokens,
         embeddings_cached: work.current,
-        embeddings_reused: work
-            .misses
-            .iter()
-            .filter(|miss| miss.donor.is_some())
-            .count(),
         embedded,
         training_examples: examples.len(),
         trained,
@@ -401,6 +376,14 @@ pub async fn run(
         predictions_cached,
         budget_exceeded: false,
     })
+}
+
+/// `true` when the stored estimate was computed from the same
+/// `(content_hash, model_version)` as the one the run would compute (spec 06
+/// §0): the prediction is then left alone. An issue with no estimate yet, or
+/// one written before the key columns existed (empty hashes), is recomputed.
+fn prediction_is_current(stored: Option<&EstimateRow>, version: &str, key: &str) -> bool {
+    stored.is_some_and(|row| row.model_version == version && row.content_hash == key)
 }
 
 /// What the cache says about the model right now: what a run would do next.
@@ -442,10 +425,7 @@ async fn model_state(
     let mut predictions_to_write = 0;
     for issue in &complete {
         let key = issue.issue.content.extraction_key(chat_model);
-        if stored
-            .get(issue.issue_id())
-            .is_some_and(|row| row.model_version == version && row.content_hash == key)
-        {
+        if prediction_is_current(stored.get(issue.issue_id()), &version, &key) {
             predictions_cached += 1;
         } else {
             predictions_to_write += 1;
@@ -474,9 +454,6 @@ struct Plan {
     chat_tokens: usize,
     /// Aspect vectors the cache already holds for their issue.
     embeddings_current: usize,
-    /// Vectors a run would copy from an identical text instead of requesting
-    /// them.
-    embeddings_reused: usize,
     /// Texts that would be requested, deduplicated by text hash.
     requests: EmbeddingRequests,
 }
@@ -486,11 +463,6 @@ impl Plan {
     fn embedding_calls(&self) -> usize {
         self.requests.requests.len().div_ceil(MAX_EMBED_BATCH)
             + self.requests.unknown_inputs.div_ceil(MAX_EMBED_BATCH)
-    }
-
-    /// Texts those requests would carry.
-    fn embedding_inputs(&self) -> usize {
-        self.requests.requests.len() + self.requests.unknown_inputs
     }
 
     /// Input tokens of those texts, estimated as chars/4.
@@ -513,7 +485,6 @@ async fn plan(
     embedding_rows: &HashMap<String, Vec<EmbeddingRow>>,
     chat_model: &str,
     embedding_model: &str,
-    limit: Option<usize>,
 ) -> Result<Plan> {
     let mut extract = Vec::new();
     let mut cached_extractions = 0;
@@ -528,9 +499,7 @@ async fn plan(
             extract.push(index);
         }
     }
-    if let Some(limit) = limit {
-        extract.truncate(limit);
-    }
+    let extracting: HashSet<usize> = extract.iter().copied().collect();
 
     let chat_tokens = extract
         .iter()
@@ -545,44 +514,47 @@ async fn plan(
     let mut texts: Vec<(String, String)> = Vec::new();
     let mut unknown_inputs = 0;
     for (index, issue) in cached.iter().enumerate() {
+        if extracting.contains(&index) {
+            // The stored texts are only candidates: every one of them is
+            // about to be produced again, so a set this crate would never have
+            // written (an unknown aspect name, a mangled size hint) is simply
+            // not reusable.
+            match aspect_rows.get(&issue.content.issue_id) {
+                Some(rows) => match Aspects::from_rows(&issue.content.identifier, rows) {
+                    Ok(aspects) => texts.extend(
+                        TEXT_ASPECTS
+                            .iter()
+                            .zip(aspects.texts())
+                            .map(|(_, text)| (text_hash(&text), text)),
+                    ),
+                    Err(_) => unknown_inputs += TEXT_ASPECTS.len(),
+                },
+                None => unknown_inputs += TEXT_ASPECTS.len(),
+            }
+            continue;
+        }
+        // These aspects are current, so they are not rewritten: a set that
+        // cannot be read back is a real inconsistency, reported rather than
+        // silently re-requested.
+        let Some(rows) = aspect_rows.get(&issue.content.issue_id) else {
+            continue;
+        };
+        let aspects = Aspects::from_rows(&issue.content.identifier, rows)?;
         let stored_rows = embedding_rows
             .get(&issue.content.issue_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let Some(rows) = aspect_rows.get(&issue.content.issue_id) else {
-            unknown_inputs += extract.contains(&index) as usize * TEXT_ASPECTS.len();
-            continue;
-        };
-        let Ok(aspects) = Aspects::from_rows(&issue.content.identifier, rows) else {
-            unknown_inputs += extract.contains(&index) as usize * TEXT_ASPECTS.len();
-            continue;
-        };
-        if extract.contains(&index) {
-            // Every text will be produced again: they are candidates.
-            texts.extend(
-                TEXT_ASPECTS
-                    .iter()
-                    .zip(aspects.texts())
-                    .map(|(_, text)| (text_hash(&text), text)),
-            );
-            continue;
-        }
         let missing = dataset::missing_embeddings(&aspects, stored_rows, embedding_model);
         embeddings_current += TEXT_ASPECTS.len() - missing.len();
         texts.extend(missing.into_iter().map(|miss| (miss.text_hash, miss.text)));
     }
 
     let requests = plan_requests(db, embedding_model, &texts, unknown_inputs).await?;
-    let embeddings_reused = texts
-        .iter()
-        .filter(|(hash, _)| matches!(requests.donors.get(hash), Some(Some(_))))
-        .count();
     Ok(Plan {
         extract,
         cached_extractions,
         chat_tokens,
         embeddings_current,
-        embeddings_reused,
         requests,
     })
 }

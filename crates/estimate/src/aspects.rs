@@ -267,18 +267,6 @@ impl Aspects {
         })
     }
 
-    /// The text of one of the five text aspects.
-    pub fn text(&self, aspect: &str) -> Option<&str> {
-        match aspect {
-            "outcome" => Some(&self.outcome),
-            "work_type" => Some(&self.work_type),
-            "technical_scope" => Some(&self.technical_scope),
-            "complexity" => Some(&self.complexity),
-            "domain" => Some(&self.domain),
-            _ => None,
-        }
-    }
-
     /// The five embedded texts, in [`TEXT_ASPECTS`] order.
     pub fn texts(&self) -> [String; 5] {
         [
@@ -441,7 +429,8 @@ impl IssueContent {
     /// The four parts are joined by newlines, with the description truncated
     /// the way the model receives it (spec 06 §1) and the children limited to
     /// the 30 titles that reach the prompt; the labels and the children keep
-    /// the order of the cache.
+    /// the order of the cache. It is the issue-content half of
+    /// [`Self::extraction_key`].
     pub fn content_hash(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(self.title.as_bytes());
@@ -558,8 +547,17 @@ mod tests {
         assert_eq!(aspects.size_hint, SizeHint::M);
         assert_eq!(aspects.uncertainty, Uncertainty::High);
         assert_eq!(aspects.texts().len(), 5);
-        assert_eq!(aspects.text("domain"), Some("logistics customer portal"));
-        assert_eq!(aspects.text("size_hint"), None, "not an embedded aspect");
+        assert_eq!(
+            aspects.texts(),
+            [
+                "The export button downloads a CSV.",
+                "feature — a new endpoint",
+                "Django REST API, PostgreSQL",
+                "two steps, no unknowns",
+                "logistics customer portal"
+            ],
+            "the five embedded texts, in TEXT_ASPECTS order"
+        );
     }
 
     #[test]
@@ -699,7 +697,9 @@ mod tests {
         other.children_titles.push("Part two".to_owned());
         assert_ne!(other.content_hash(), hash);
 
-        // Fields the extraction does not read do not change the hash.
+        // Fields outside the spec 06 §1 hash — the issue id, the project, the
+        // parent and the Linear points — do not change it: the key is exactly
+        // the four parts §1 prescribes.
         other = content.clone();
         other.issue_id = "other".to_owned();
         other.project_name = None;

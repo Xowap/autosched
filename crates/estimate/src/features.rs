@@ -24,10 +24,10 @@ pub struct Pca {
 
 impl Pca {
     /// Most components one aspect contributes (spec 06 §4).
-    pub const MAX_COMPONENTS: usize = 8;
+    const MAX_COMPONENTS: usize = 8;
 
     /// `k = min(8, n − 1)` components for `n` training rows (spec 06 §4).
-    pub fn components_for(rows: usize) -> usize {
+    fn components_for(rows: usize) -> usize {
         rows.saturating_sub(1).min(Self::MAX_COMPONENTS)
     }
 
@@ -115,11 +115,6 @@ impl Pca {
         self.components.len()
     }
 
-    /// The dimension of the vectors this PCA was fitted on.
-    pub fn dim(&self) -> usize {
-        self.dim
-    }
-
     /// Project `vector` onto the components.
     pub fn transform(&self, vector: &[f32]) -> Result<Vec<f64>> {
         if self.components.is_empty() {
@@ -198,10 +193,9 @@ impl FeatureLayout {
         self.aspect_dims() + Self::NUMERIC_DIMS
     }
 
-    /// Index of the `size_hint` ordinal, when the vector has this layout.
-    pub fn size_hint_index(&self) -> Option<usize> {
-        let index = self.aspect_dims() + 1 + 1 + Self::PRIORITY_COUNT + 2;
-        Some(index)
+    /// Index of the `size_hint` ordinal in a feature vector of this layout.
+    fn size_hint_index(&self) -> usize {
+        self.aspect_dims() + 1 + 1 + Self::PRIORITY_COUNT + 2
     }
 
     /// The `size_hint` stored in a feature vector, or `None` when the vector
@@ -210,7 +204,7 @@ impl FeatureLayout {
         if features.len() != self.dims() {
             return None;
         }
-        let ordinal = features[self.size_hint_index()?];
+        let ordinal = features[self.size_hint_index()];
         if !(0.0..=4.0).contains(&ordinal) {
             return None;
         }
@@ -353,7 +347,7 @@ mod tests {
             let layout = FeatureLayout::new(components);
             assert_eq!(layout.aspect_dims(), components * 5);
             assert_eq!(layout.dims(), components * 5 + 13);
-            let index = layout.size_hint_index().expect("index");
+            let index = layout.size_hint_index();
             let mut features = vec![0.0; layout.dims()];
             features[index] = 4.0;
             assert_eq!(layout.size_hint(&features), Some(SizeHint::Xl));
@@ -383,7 +377,7 @@ mod tests {
             first[1].abs() < 1e-4,
             "the second component carries no variance"
         );
-        assert_eq!(pca.dim(), 2);
+        assert_eq!(pca.dim, 2);
     }
 
     #[test]
@@ -432,7 +426,7 @@ mod tests {
 
         let one = Pca::fit(&[vec![1.0, 2.0]]).expect("fit");
         assert_eq!(one.components(), 0);
-        assert_eq!(one.dim(), 2);
+        assert_eq!(one.dim, 2);
     }
 
     #[test]

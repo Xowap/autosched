@@ -27,10 +27,6 @@ pub struct CachedIssue {
     pub priority: u8,
     /// Due date, when the issue has one.
     pub due_date: Option<NaiveDate>,
-    /// Number of labels.
-    pub label_count: usize,
-    /// Number of cached sub-issues.
-    pub children: usize,
     /// `state_type == completed` (spec 06 §3).
     pub completed: bool,
 }
@@ -44,13 +40,13 @@ impl CachedIssue {
                 .description
                 .as_deref()
                 .map_or(0, |description| description.chars().count()),
-            children: self.children,
+            children: self.content.children_titles.len(),
             priority: self.priority,
             linear_estimate: self.content.linear_estimate,
             size_hint: aspects.size_hint,
             uncertainty: aspects.uncertainty,
             has_due_date: self.due_date.is_some(),
-            label_count: self.label_count,
+            label_count: self.content.labels.len(),
         }
     }
 }
@@ -113,8 +109,6 @@ pub fn cached_issues(issues: &[IssueRow]) -> Result<Vec<CachedIssue>> {
             },
             priority: node.priority,
             due_date: node.due_date,
-            label_count: node.labels.len(),
-            children: children.get(issue.id.as_str()).map_or(0, Vec::len),
             completed: node.state_type == autosched_core::issue::StateType::Completed,
         });
     }
@@ -147,11 +141,6 @@ impl IssueFeatures {
     /// e.g. `KFF-129`.
     pub fn identifier(&self) -> &str {
         &self.issue.content.identifier
-    }
-
-    /// The hash of the content the aspects were extracted from.
-    pub fn content_hash(&self) -> String {
-        self.issue.content.content_hash()
     }
 
     /// The numeric features of spec 06 §4.
@@ -428,10 +417,9 @@ mod tests {
             vec!["Issue KFF-3", "Issue KFF-2"],
             "ordered by sub_issue_sort_order"
         );
-        assert_eq!(parent.children, 2);
         assert_eq!(parent.content.parent_title, None);
         assert!(parent.completed);
-        assert_eq!(parent.label_count, 2);
+        assert_eq!(parent.content.labels.len(), 2);
         assert_eq!(parent.priority, 2);
         assert_eq!(
             parent.due_date,

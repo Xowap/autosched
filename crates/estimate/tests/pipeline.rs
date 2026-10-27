@@ -7,8 +7,8 @@ mod common;
 
 use autosched_db::repo;
 use autosched_estimate::{
-    ASPECT_KEYS, Embedder, Error, EvalReport, FAKE_EXTRACTOR_MODEL, FOLDS, FakeEmbedder,
-    FakeExtractor, Method, RunOptions, SizeHint, TEXT_ASPECTS, eval, run, show, text_hash,
+    ASPECT_KEYS, Embedder, Error, EvalReport, FOLDS, FakeEmbedder, FakeExtractor, Method,
+    RunOptions, SizeHint, TEXT_ASPECTS, eval, run, show, text_hash,
 };
 use common::*;
 
@@ -18,9 +18,6 @@ const DIM: usize = 256;
 
 /// The corpus size: well past the `gbm` threshold of spec 06 §5.
 const CORPUS: usize = 80;
-
-/// The chat model the tests pretend to ask.
-const CHAT: &str = FAKE_EXTRACTOR_MODEL;
 
 #[tokio::test]
 async fn run_learns_the_sizes_from_the_text_of_the_synthetic_corpus() {
@@ -35,20 +32,19 @@ async fn run_learns_the_sizes_from_the_text_of_the_synthetic_corpus() {
         .expect("run");
 
     assert!(!report.dry_run);
-    assert_eq!(report.issues, CORPUS);
     assert_eq!(report.chat_calls, CORPUS, "one chat per issue to extract");
     assert_eq!(report.chat_calls_cached, 0, "nothing was cached yet");
     assert!(report.chat_input_tokens > 0);
     assert!(report.extraction_failures.is_empty());
-    // Every aspect vector is written, but identical texts are requested once
-    // (spec 06 §0).
+    // Every aspect vector is written; identical texts share one request and a
+    // request carries at most 64 of them (spec 06 §0, §2).
     assert_eq!(report.embedded, CORPUS * 5);
     assert_eq!(report.embeddings_cached, 0, "the cache started empty");
-    assert!(report.embedding_inputs <= CORPUS * 5);
-    assert_eq!(
-        report.embedding_calls,
-        report.embedding_inputs.div_ceil(64),
-        "one request per 64 texts"
+    assert!(report.embedding_calls >= 1);
+    assert!(
+        report.embedding_calls <= report.embedded.div_ceil(64),
+        "one request per 64 texts at most: {}",
+        report.embedding_calls
     );
     assert!(report.embedding_input_tokens > 0);
     assert_eq!(report.training_examples, CORPUS);
@@ -179,10 +175,8 @@ async fn a_second_run_makes_no_paid_call() {
     assert_eq!(second.chat_input_tokens, 0);
     assert_eq!(embedder.calls(), first.embedding_calls, "no new embedding");
     assert_eq!(second.embedding_calls, 0);
-    assert_eq!(second.embedded, 0);
     assert_eq!(second.embeddings_cached, 40 * 5, "every vector is cached");
-    assert_eq!(second.embeddings_reused, 0, "nothing had to be copied");
-    assert_eq!(second.embedding_inputs, 0);
+    assert_eq!(second.embedded, 0, "nothing was written");
     assert_eq!(second.training_examples, 40);
     assert!(!second.trained, "the artefact already carries this version");
     assert_eq!(second.model_version, first.model_version);
@@ -228,11 +222,13 @@ async fn editing_a_description_re_embeds_only_the_changed_texts() {
          and keep the previous selection"
             .to_owned(),
     );
-    let before = fake_aspects(&content_of(&corpus.issues[4])).await;
-    let after = fake_aspects(&content_of(&edited)).await;
+    let before = fake_aspects(&content_of(&corpus.issues[4])).await.texts();
+    let after = fake_aspects(&content_of(&edited)).await.texts();
     let changed: Vec<&str> = TEXT_ASPECTS
         .into_iter()
-        .filter(|aspect| before.text(aspect) != after.text(aspect))
+        .zip(before.iter().zip(after.iter()))
+        .filter(|(_, (before, after))| before != after)
+        .map(|(aspect, _)| aspect)
         .collect();
     assert!(
         !changed.is_empty() && changed.len() < TEXT_ASPECTS.len(),
@@ -251,11 +247,9 @@ async fn editing_a_description_re_embeds_only_the_changed_texts() {
         "only {changed:?} were re-embedded"
     );
     assert_eq!(
-        report.embedding_inputs + report.embeddings_reused,
-        changed.len(),
-        "every changed text is either requested or copied from its twin"
+        report.embedding_calls, 1,
+        "the changed texts in one request"
     );
-    assert!(report.embedding_inputs >= 1);
     assert_eq!(embedder.calls(), calls + 1, "one more request");
     assert_eq!(
         report.embeddings_cached,
@@ -314,8 +308,6 @@ async fn one_changed_aspect_text_re_embeds_only_that_text() {
     assert_eq!(report.chat_calls, 0, "the extraction key did not change");
     assert_eq!(report.chat_calls_cached, 13);
     assert_eq!(report.embedded, 1, "only the edited text");
-    assert_eq!(report.embedding_inputs, 1);
-    assert_eq!(report.embeddings_reused, 0);
     assert_eq!(report.embedding_calls, 1, "one request");
     assert_eq!(embedder.calls(), calls + 1);
     // The prediction key of spec 06 §0 is (content_hash, model_version):
@@ -360,15 +352,22 @@ async fn another_embedding_model_retrains_and_re_predicts() {
 async fn identical_texts_are_embedded_once() {
     let db = db().await;
 
-    // Two tickets with the same title and description (a duplicate), then a
-    // third one added after the first run.
-    let mut first = issue("a", "KFF-1");
-    first.title = "Fix the export".to_owned();
-    first.description = Some("The CSV export is broken for large tenants.".to_owned());
-    let mut second = first.clone();
-    second.id = "b".to_owned();
-    second.identifier = "KFF-2".to_owned();
-    seed_issues(&db, &[first.clone(), second]).await;
+    // Fourteen tickets with exactly the same title and description (duplicates
+    // of one another). Their seventy aspect texts are five distinct texts
+    // (spec 06 §0), which is what makes the request count tell them apart:
+    // seventy texts would need two requests, five need one.
+    let mut template = issue("dup-0", "KFF-10");
+    template.title = "Fix the export".to_owned();
+    template.description = Some("The CSV export is broken for large tenants.".to_owned());
+    let twins: Vec<_> = (0..14)
+        .map(|index| {
+            let mut twin = template.clone();
+            twin.id = format!("dup-{index}");
+            twin.identifier = format!("KFF-{}", 10 + index);
+            twin
+        })
+        .collect();
+    seed_issues(&db, &twins).await;
 
     let extractor = CountingExtractor::new();
     let embedder = CountingEmbedder::new(DIM);
@@ -376,39 +375,26 @@ async fn identical_texts_are_embedded_once() {
         .await
         .expect("first run");
 
+    assert_eq!(report.chat_calls, 14, "the chat cache is per issue content");
     assert_eq!(
-        report.chat_calls, 2,
-        "the chat cache is per content + model"
+        report.embedding_calls, 1,
+        "the fourteen issues share all five aspect texts"
     );
-    assert_eq!(
-        report.embedding_inputs, 5,
-        "the two issues share all five aspect texts"
-    );
-    assert_eq!(report.embedding_calls, 1);
-    assert_eq!(report.embedded, 10, "but every row is written");
+    assert_eq!(report.embedded, 14 * 5, "but every row is written");
     assert_eq!(report.embeddings_cached, 0, "the cache started empty");
-    assert_eq!(
-        report.embeddings_reused, 0,
-        "the first of the twins was requested"
-    );
-    assert_eq!(embedder.calls(), 1, "one request for both issues");
+    assert_eq!(embedder.calls(), 1, "one request for all of them");
 
-    // A third duplicate, after the fact: no request at all (spec 06 §0).
-    let mut third = first.clone();
-    third.id = "c".to_owned();
-    third.identifier = "KFF-3".to_owned();
-    seed_issues(&db, &[third]).await;
+    // A fifteenth duplicate, after the fact: no request at all (spec 06 §0).
+    let mut fifteenth = template.clone();
+    fifteenth.id = "dup-14".to_owned();
+    fifteenth.identifier = "KFF-24".to_owned();
+    seed_issues(&db, &[fifteenth]).await;
     let report = run(&db, &extractor, &embedder, RunOptions::new(), now())
         .await
-        .expect("run after the third duplicate");
+        .expect("run after the fifteenth duplicate");
     assert_eq!(report.embedding_calls, 0);
-    assert_eq!(report.embedding_inputs, 0);
     assert_eq!(report.embedded, 5, "copied from the cached vector");
-    assert_eq!(
-        report.embeddings_reused, 5,
-        "every text of the third duplicate was copied"
-    );
-    assert_eq!(report.embeddings_cached, 2 * 5, "the twins are current");
+    assert_eq!(report.embeddings_cached, 14 * 5, "the twins are current");
     assert_eq!(embedder.calls(), 1, "still the single request");
 }
 
@@ -539,18 +525,17 @@ async fn the_dry_run_counts_the_calls_and_the_tokens_without_making_them() {
     .expect("dry run");
 
     assert!(report.dry_run);
-    assert_eq!(report.issues, 70);
     assert_eq!(report.chat_calls, 70, "one chat per issue to extract");
     assert!(
         report.chat_input_tokens > 70 * 4,
         "the prompts are counted: {}",
         report.chat_input_tokens
     );
-    assert_eq!(report.embedding_calls, report.embedding_inputs.div_ceil(64));
-    assert!(
-        report.embedding_inputs >= 70 * 5 / 4,
-        "five texts per issue, minus the dedupe: {}",
-        report.embedding_inputs
+    assert_eq!(
+        report.embedding_calls,
+        (70 * TEXT_ASPECTS.len()).div_ceil(64),
+        "nothing is stored yet, so the five texts of every issue are counted, \
+         one request per 64 of them"
     );
     assert!(report.embedding_input_tokens > 0);
     assert!(report.trained, "the first run would train");
@@ -571,7 +556,6 @@ async fn the_dry_run_counts_the_calls_and_the_tokens_without_making_them() {
     .expect("a dry run never spends, so the cap cannot stop it");
     assert!(capped.budget_exceeded);
     assert_eq!(capped.chat_calls, 70);
-    assert_eq!(extractor.calls(), 0);
     assert_eq!(extractor.calls(), 0, "a dry run calls nothing");
     assert_eq!(embedder.calls(), 0, "a dry run calls nothing");
     assert_eq!(
@@ -602,46 +586,9 @@ async fn the_dry_run_counts_the_calls_and_the_tokens_without_making_them() {
     assert_eq!(report.chat_calls_cached, 70);
     assert_eq!(report.chat_input_tokens, 0);
     assert_eq!(report.embedding_calls, 0);
-    assert_eq!(report.embedding_inputs, 0);
     assert!(!report.trained);
     assert_eq!(report.predictions_cached, 70);
     assert_eq!(report.predicted, 0);
-}
-
-#[tokio::test]
-async fn the_limit_caps_how_many_issues_are_extracted() {
-    let db = db().await;
-    let corpus = synthetic(30, 11);
-    seed_synthetic(&db, &corpus).await;
-
-    let extractor = CountingExtractor::new();
-    let embedder = CountingEmbedder::new(DIM);
-    let report = run(
-        &db,
-        &extractor,
-        &embedder,
-        RunOptions::new().with_limit(9),
-        now(),
-    )
-    .await
-    .expect("run");
-
-    assert_eq!(report.chat_calls, 9, "--limit caps the chat calls");
-    assert_eq!(report.chat_calls_cached, 0);
-    assert_eq!(extractor.calls(), 9);
-    assert_eq!(
-        report.training_examples, 9,
-        "the extracted issues are labelled"
-    );
-    assert_eq!(
-        report.predicted, 9,
-        "the nine extracted issues are estimated"
-    );
-    assert!(
-        report.metrics.metrics(Method::Knn).is_none(),
-        "fewer than ten labels: the prior is the only eligible method"
-    );
-    assert_eq!(report.method, Some(Method::Prior));
 }
 
 #[tokio::test]
@@ -795,16 +742,13 @@ async fn show_explains_one_issue() {
     .await
     .expect("run");
 
-    let report = show(&db, "KFF-104", CHAT, embedder.model())
-        .await
-        .expect("show");
-    assert_eq!(report.identifier, "KFF-104");
-    assert!(report.aspects_current);
-    assert_eq!(report.extraction_key.len(), 64);
+    let report = show(&db, "KFF-104", embedder.model()).await.expect("show");
     assert_eq!(report.aspects.len(), ASPECT_KEYS.len());
     assert_eq!(report.aspects[0].0, "outcome");
     assert_eq!(report.aspects[5].0, "size_hint");
-    assert!(report.estimate.is_some(), "the run estimated it");
+    let estimate = report.estimate.expect("the run estimated it");
+    assert!(estimate.hours > 0.0);
+    assert_eq!(estimate.issue_id, "issue-004");
 
     assert_eq!(report.neighbours.len(), 10, "capped at NEIGHBOURS");
     for pair in report.neighbours.windows(2) {
@@ -858,7 +802,7 @@ async fn show_explains_one_issue() {
     );
     assert!(mate.estimated_hours.is_some(), "the estimate is reported");
 
-    let unknown = show(&db, "KFF-999", CHAT, embedder.model()).await;
+    let unknown = show(&db, "KFF-999", embedder.model()).await;
     assert!(unknown.is_err(), "an unknown identifier is reported");
 }
 
@@ -868,7 +812,7 @@ async fn show_requires_current_embeddings() {
     let corpus = synthetic(4, 19);
     seed_synthetic(&db, &corpus).await;
 
-    let error = show(&db, "KFF-100", CHAT, "fake/hash-bow-256")
+    let error = show(&db, "KFF-100", "fake/hash-bow-256")
         .await
         .expect_err("nothing extracted yet");
     assert!(error.to_string().contains("estimation job"), "{error}");

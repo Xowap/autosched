@@ -3,8 +3,6 @@
 //! embeddings batch, the retry of an invalid reply, and the backoff on `429`
 //! and `5xx`. No test ever talks to the real OpenRouter.
 
-mod common;
-
 use std::time::Duration;
 
 use autosched_estimate::{

@@ -78,27 +78,12 @@ impl Method {
         }
     }
 
-    /// Parse a stored method name.
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|method| method.name() == name)
-    }
-
     /// Fewest training rows the method is eligible with (spec 06 §5).
     pub fn min_samples(self) -> usize {
         match self {
             Method::Prior => 0,
             Method::Knn => 10,
             Method::Gbm => 40,
-        }
-    }
-
-    /// Rank from the simplest to the most complex, for the tie-break of
-    /// spec 06 §5.
-    pub fn rank(self) -> u8 {
-        match self {
-            Method::Prior => 0,
-            Method::Knn => 1,
-            Method::Gbm => 2,
         }
     }
 }
@@ -141,12 +126,6 @@ impl Prior {
     }
 }
 
-impl Default for Prior {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Regressor for Prior {
     fn method(&self) -> Method {
         Method::Prior
@@ -184,21 +163,15 @@ pub fn prior_prediction(hours: f64) -> Prediction {
 /// anchors are clamped to the nearest one.
 pub fn points_hours(points: f64) -> f64 {
     const ANCHORS: [(f64, f64); 5] = [(1.0, 1.0), (2.0, 2.0), (3.0, 4.0), (5.0, 8.0), (8.0, 16.0)];
-    if points <= ANCHORS[0].0 {
-        return ANCHORS[0].1;
-    }
-    if points >= ANCHORS[ANCHORS.len() - 1].0 {
-        return ANCHORS[ANCHORS.len() - 1].1;
-    }
-    for pair in ANCHORS.windows(2) {
-        let (low_points, low_hours) = pair[0];
-        let (high_points, high_hours) = pair[1];
-        if points <= high_points {
-            let fraction = (points - low_points) / (high_points - low_points);
-            return f64::exp2(low_hours.log2() * (1.0 - fraction) + high_hours.log2() * fraction);
-        }
-    }
-    ANCHORS[ANCHORS.len() - 1].1
+    // The window `points` falls in; the clamp turns the two ends of the table
+    // into the two flat ends of the mapping.
+    let high = ANCHORS
+        .partition_point(|(anchor_points, _)| *anchor_points < points)
+        .clamp(1, ANCHORS.len() - 1);
+    let (low_points, low_hours) = ANCHORS[high - 1];
+    let (high_points, high_hours) = ANCHORS[high];
+    let fraction = ((points - low_points) / (high_points - low_points)).clamp(0.0, 1.0);
+    f64::exp2(low_hours.log2() * (1.0 - fraction) + high_hours.log2() * fraction)
 }
 
 /// The cosine kNN of spec 06 §5.
@@ -220,12 +193,6 @@ impl Knn {
             labels: Vec::new(),
             neighbours: 0,
         }
-    }
-}
-
-impl Default for Knn {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -497,8 +464,8 @@ fn to_data(rows: &[TrainingRow]) -> DataVec {
 }
 
 /// The `q` quantile of a sorted sample (linear interpolation between the two
-/// neighbouring order statistics).
-fn quantile(sorted: &[f64], q: f64) -> f64 {
+/// neighbouring order statistics); `q = 0.5` is the median.
+pub(crate) fn quantile(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -613,13 +580,11 @@ mod tests {
         assert_eq!(Method::Prior.name(), "prior");
         assert_eq!(Method::Knn.name(), "knn");
         assert_eq!(Method::Gbm.name(), "gbm");
-        assert_eq!(Method::parse("gbm"), Some(Method::Gbm));
-        assert_eq!(Method::parse("svm"), None);
         assert_eq!(Method::Prior.min_samples(), 0);
         assert_eq!(Method::Knn.min_samples(), 10);
         assert_eq!(Method::Gbm.min_samples(), 40);
-        assert_eq!(Method::Prior.rank(), 0);
-        assert_eq!(Method::Gbm.rank(), 2);
+        // The tie-break of spec 06 §5 reads this order: simplest first.
+        assert_eq!(Method::ALL, [Method::Prior, Method::Knn, Method::Gbm]);
     }
 
     #[test]
@@ -652,9 +617,11 @@ mod tests {
         // Between the anchors: geometric interpolation (2 → 3 doubles twice
         // over three points, so 2.5 is ×√2).
         assert!((points_hours(2.5) - 2.0 * 2f64.sqrt()).abs() < 1e-9);
+        assert!((points_hours(4.0) - 4.0 * 2f64.sqrt()).abs() < 1e-9);
         // Outside: clamped.
         assert_eq!(points_hours(0.5), 1.0);
         assert_eq!(points_hours(13.0), 16.0);
+        assert_eq!(points_hours(1.0), points_hours(-3.0));
     }
 
     #[test]

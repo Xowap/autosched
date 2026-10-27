@@ -13,8 +13,8 @@ use crate::embedder::text_hash;
 use crate::error::{Error, Result};
 use crate::regressor::cosine;
 
-/// How many neighbours `show` reports.
-pub const NEIGHBOURS: usize = 10;
+/// How many neighbours [`show`] reports.
+const NEIGHBOURS: usize = 10;
 
 /// One nearest neighbour of the shown issue.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,19 +29,14 @@ pub struct Neighbour {
     pub estimated_hours: Option<f64>,
 }
 
-/// What `estimate show` prints (spec 06 §6).
+/// What the issue details show for one issue (spec 06 §6): its aspects, its
+/// estimate and the tickets the model would learn the most from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShowReport {
-    /// e.g. `KFF-129`.
-    pub identifier: String,
-    /// The extraction cache key of the current content, chat model and prompt
-    /// (spec 06 §0).
-    pub extraction_key: String,
-    /// Whether the stored aspects were extracted for that key.
-    pub aspects_current: bool,
-    /// The stored `(aspect, text)` rows, in spec 06 §1 order.
+    /// The stored `(aspect, text)` rows, in spec 06 §1 order; empty when the
+    /// issue has not been extracted yet.
     pub aspects: Vec<(String, String)>,
-    /// The stored estimate.
+    /// The stored estimate, when the pipeline produced one.
     pub estimate: Option<EstimateRow>,
     /// The nearest issues, closest first.
     pub neighbours: Vec<Neighbour>,
@@ -55,11 +50,11 @@ pub struct ShowReport {
 /// predicts in.
 ///
 /// Fails when the identifier is unknown, or when the issue has no complete
-/// set of vectors current for its aspect texts (run `estimate run` first).
+/// set of vectors current for its aspect texts (the estimation job has not run
+/// for it yet).
 pub async fn show(
     db: &DatabaseConnection,
     identifier: &str,
-    chat_model: &str,
     embedding_model: &str,
 ) -> Result<ShowReport> {
     let cached = dataset::all_cached_issues(db).await?;
@@ -67,22 +62,22 @@ pub async fn show(
         .iter()
         .find(|issue| issue.content.identifier == identifier)
         .ok_or_else(|| Error::Model(format!("unknown issue {identifier}")))?;
-    let extraction_key = issue.content.extraction_key(chat_model);
 
     let (aspect_rows, embedding_rows) = dataset::grouped_rows(db).await?;
-    let rows = aspect_rows.get(&issue.content.issue_id);
-    let aspects_current = rows.is_some_and(|rows| {
-        rows.len() == ASPECT_KEYS.len() && rows.iter().all(|row| row.content_hash == extraction_key)
-    });
-    let aspects = ordered_aspects(rows.map(Vec::as_slice).unwrap_or(&[]));
+    let aspects = ordered_aspects(
+        aspect_rows
+            .get(&issue.content.issue_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    );
 
-    let estimate = repo::estimates::get_estimate(db, &issue.content.issue_id).await?;
-    let hours = dataset::worked_hours_split(db).await?;
-    let estimates: HashMap<String, f64> = repo::estimates::estimates(db)
+    let estimates: HashMap<String, EstimateRow> = repo::estimates::estimates(db)
         .await?
         .into_iter()
-        .map(|row| (row.issue_id, row.hours))
+        .map(|row| (row.issue_id.clone(), row))
         .collect();
+    let estimate = estimates.get(&issue.content.issue_id).cloned();
+    let hours = dataset::worked_hours_split(db).await?;
 
     let target = concatenated(
         embedding_rows.get(&issue.content.issue_id),
@@ -115,7 +110,7 @@ pub async fn show(
             identifier: other.content.identifier.clone(),
             similarity: cosine(&candidate, &target)?,
             worked_hours: hours.get(&other.content.identifier).copied(),
-            estimated_hours: estimates.get(&other.content.issue_id).copied(),
+            estimated_hours: estimates.get(&other.content.issue_id).map(|row| row.hours),
         });
     }
     neighbours.sort_by(|a, b| {
@@ -127,9 +122,6 @@ pub async fn show(
     neighbours.truncate(NEIGHBOURS);
 
     Ok(ShowReport {
-        identifier: issue.content.identifier.clone(),
-        extraction_key,
-        aspects_current,
         aspects,
         estimate,
         neighbours,

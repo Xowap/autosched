@@ -4,8 +4,6 @@
 //! `autosched-db`, the models are the fakes of the crate, and the synthetic
 //! corpus is generated from a fixed seed.
 
-#![allow(dead_code)]
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use autosched_core::worklog::WorkInterval;
@@ -181,8 +179,6 @@ pub struct Synthetic {
     pub issues: Vec<IssueRow>,
     /// The intervals that make each issue's worked hours its label.
     pub intervals: Vec<WorkInterval>,
-    /// The worked hours of every identifier.
-    pub hours: Vec<(String, f64)>,
     /// The cluster each issue was drawn from, in issue order.
     ///
     /// The clusters are drawn at random — *not* `index % 5`, which would line
@@ -218,7 +214,6 @@ pub fn synthetic(count: usize, seed: u64) -> Synthetic {
     let mut rng = Rng::new(seed);
     let mut issues = Vec::with_capacity(count);
     let mut intervals = Vec::with_capacity(count);
-    let mut hours = Vec::with_capacity(count);
     let mut clusters = Vec::with_capacity(count);
 
     for index in 0..count {
@@ -251,14 +246,12 @@ pub fn synthetic(count: usize, seed: u64) -> Synthetic {
             index as i64,
             worked,
         ));
-        hours.push((format!("KFF-{:03}", 100 + index), worked));
         clusters.push(cluster);
     }
 
     Synthetic {
         issues,
         intervals,
-        hours,
         clusters,
     }
 }
@@ -290,12 +283,6 @@ impl CountingExtractor {
     /// How many extractions were asked for.
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
-    }
-}
-
-impl Default for CountingExtractor {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -389,9 +376,4 @@ pub fn content_of(row: &IssueRow) -> IssueContent {
         children_titles: Vec::new(),
         linear_estimate: row.linear_estimate,
     }
-}
-
-/// The stored hours of the synthetic corpus, by identifier.
-pub fn hours_map(corpus: &Synthetic) -> std::collections::HashMap<String, f64> {
-    corpus.hours.iter().cloned().collect()
 }

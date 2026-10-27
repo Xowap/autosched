@@ -9,7 +9,7 @@ use crate::dataset::{
 use crate::error::Result;
 use crate::features::FeatureLayout;
 use crate::model::{fit_pca, input_of, training_rows};
-use crate::regressor::{FittedRegressor, Method, Regressor};
+use crate::regressor::{FittedRegressor, Method, Regressor, quantile};
 
 /// Folds of the cross-validation (spec 06 §5).
 pub const FOLDS: usize = 5;
@@ -143,7 +143,7 @@ pub fn cross_validate(examples: &[TrainingExample], folds: usize) -> Result<Eval
         metrics.push(MethodMetrics {
             method: *method,
             mae_ln,
-            median_ape: median(&percentages),
+            median_ape: quantile(&percentages, 0.5),
         });
     }
 
@@ -162,19 +162,6 @@ pub fn cross_validate(examples: &[TrainingExample], folds: usize) -> Result<Eval
         methods: metrics,
         selected,
     })
-}
-
-/// The median of a sorted sample.
-fn median(sorted: &[f64]) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let middle = sorted.len() / 2;
-    if sorted.len() % 2 == 1 {
-        sorted[middle]
-    } else {
-        (sorted[middle - 1] + sorted[middle]) / 2.0
-    }
 }
 
 /// Cross-validate the methods over the stored aspects and embeddings, for the
@@ -220,14 +207,6 @@ mod tests {
         }
         assert_eq!(counts, [2, 2, 2, 2, 2]);
         assert_eq!(fold_of(7, 5), 2);
-    }
-
-    #[test]
-    fn median_of_even_and_odd_samples() {
-        assert_eq!(median(&[]), 0.0);
-        assert_eq!(median(&[1.0]), 1.0);
-        assert_eq!(median(&[1.0, 3.0]), 2.0);
-        assert_eq!(median(&[1.0, 2.0, 6.0]), 2.0);
     }
 
     #[test]
