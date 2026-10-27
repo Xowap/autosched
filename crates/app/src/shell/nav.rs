@@ -150,7 +150,8 @@ impl NavItem {
 /// The pill sits on the item's own surface, so it takes the sidebar's background
 /// on the selected item and the sidebar's accent on a resting one: the two
 /// sidebar tokens the theme keeps apart in both modes, instead of a neutral
-/// fill that collapses into one of them.
+/// fill that collapses into one of them. Its text is the accent's foreground,
+/// which the theme keeps readable on both.
 fn count_pill(page: Page, count: usize, active: bool, cx: &App) -> impl IntoElement + use<> {
     div()
         .id(count_id(page))
@@ -164,6 +165,6 @@ fn count_pill(page: Page, count: usize, active: bool, cx: &App) -> impl IntoElem
             cx.theme().tokens.sidebar_accent
         })
         .text_xs()
-        .text_color(cx.theme().muted_foreground)
+        .text_color(cx.theme().sidebar_accent_foreground)
         .child(SharedString::from(count.to_string()))
 }
