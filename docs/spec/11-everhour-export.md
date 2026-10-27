@@ -106,7 +106,9 @@ window (GPUI multi-window, ~1000×700, id root `everhour-preview`):
   continuous segments as horizontal bars over the 04:00–04:00 window, each
   ticket a colour) so the user sees what was done and when.
 - **Apply** (id `export-apply`, label "Export N days to Everhour"): posts the
-  "Will export" days, shows progress per day, then refreshes the plan (those
+  "Will export" days as one run of the job runner (the button shows the run
+  in flight; a run is a few seconds of POSTs, so no per-day progress), then
+  refreshes the plan (those
   days now show `Already in Everhour`). Disabled-looking or fake states are
   not allowed: the button exists only when there is at least one day to export.
 

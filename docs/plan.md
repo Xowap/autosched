@@ -98,7 +98,7 @@ Spec 14, including the shared day-timeline component (reused by T18).
 ### T22 — Multi-account sync & attribution — status: done — deps T19
 Spec 13: per-account Linear sync jobs, identifier resolution with ambiguity, account tags in issue rows.
 
-### T18 — Everhour export — status: wip — deps T15, T21, T22
+### T18 — Everhour export — status: done — deps T15, T21, T22
 Spec 11 + 13 (per Everhour account). New crate `crates/everhour` (Adapter) + `autosched-core::export` allocation (04:00 day boundary) + `ExportPlan` + the export preview window (§3b, reusing T21's timeline); `[everhour]` config (`base_url`, `api_key_env`). AC: §1 core tests, wiremock client tests, preview window UI test (range, scroll, apply) on the demo DB with a mocked Everhour; manual check of the Linear task-id scheme on the real account documented (orchestrator provides the key).
 
 ## E2E track (spec 10) — happy paths through the real UI
