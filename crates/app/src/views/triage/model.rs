@@ -60,8 +60,6 @@ pub struct Due {
 /// One member of a work sequence, flattened for the details pane.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
-    /// Linear UUID.
-    pub id: String,
     /// Human readable identifier.
     pub identifier: String,
     /// Title.
@@ -70,8 +68,6 @@ pub struct Member {
     pub depth: usize,
     /// State kind, for the row's icon.
     pub state: StateType,
-    /// State name as configured in Linear.
-    pub state_name: String,
     /// Whether the state name is one of the configured review states
     /// (`docs/spec/03`), which the row shows as review rather than progress.
     pub in_review: bool,
@@ -113,17 +109,9 @@ pub struct Sequence {
     /// Remaining hours of the sequence, when at least one of its open leaves
     /// has an estimate (`docs/spec/06`); `None` means "not known yet".
     pub estimate_hours: Option<f64>,
-    /// The actionable head, when the sequence has one (`docs/spec/03`).
-    pub head: Option<String>,
-    /// Every member, in the sequence's own order.
+    /// Every member, in the sequence's own order, the head among them
+    /// ([`Member::is_head`], `docs/spec/03`).
     pub members: Vec<Member>,
-}
-
-impl Sequence {
-    /// The head member, for the details pane's highlight.
-    pub fn head_member(&self) -> Option<&Member> {
-        self.members.iter().find(|member| member.is_head)
-    }
 }
 
 /// One entry of the "Assign to bucket…" picker (`docs/spec/08`): a bucket path
@@ -307,8 +295,7 @@ impl Rows<'_> {
             due: due(self.graph, seq),
             sub_issues: self.graph.children_of(&root.id).len(),
             estimate_hours: estimate_hours(self.graph, seq, self.estimates, self.worked),
-            head,
-            members: members(self.graph, seq)?,
+            members: members(self.graph, seq, head.as_deref())?,
         })
     }
 }
@@ -353,7 +340,7 @@ fn estimate_hours(
 /// The depths come from one walk of the member set. A member the walk cannot
 /// reach means the sequence is not the tree `docs/spec/03` defines, so it is
 /// an error rather than a row at depth zero.
-fn members(graph: &IssueGraph, seq: &WorkSequence) -> Result<Vec<Member>> {
+fn members(graph: &IssueGraph, seq: &WorkSequence, head: Option<&str>) -> Result<Vec<Member>> {
     let in_sequence: HashSet<&str> = seq.members.iter().map(String::as_str).collect();
     let mut depths: HashMap<&str, usize> = HashMap::new();
     let mut queue: Vec<(&str, usize)> = vec![(seq.root_id.as_str(), 0)];
@@ -372,7 +359,6 @@ fn members(graph: &IssueGraph, seq: &WorkSequence) -> Result<Vec<Member>> {
         }
     }
 
-    let head = sequence::head(graph, seq);
     seq.members
         .iter()
         .map(|member_id| {
@@ -386,14 +372,12 @@ fn members(graph: &IssueGraph, seq: &WorkSequence) -> Result<Vec<Member>> {
                 )
             })?;
             Ok(Member {
-                id: node.id.clone(),
                 identifier: node.identifier.clone(),
                 title: node.title.clone(),
                 depth,
                 state: node.state_type,
-                state_name: node.state_name.clone(),
                 in_review: graph.is_in_review(&node.id),
-                is_head: head.as_deref() == Some(node.id.as_str()),
+                is_head: head == Some(node.id.as_str()),
             })
         })
         .collect()
@@ -475,14 +459,6 @@ pub fn format_hours(hours: f64) -> String {
     format!("{}h", text.trim_end_matches('0').trim_end_matches('.'))
 }
 
-/// The team key of an identifier (`GAZ-102` → `GAZ`).
-pub fn team_key_of(identifier: &str) -> &str {
-    identifier
-        .split_once('-')
-        .map(|(team, _)| team)
-        .unwrap_or(identifier)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -508,6 +484,15 @@ mod tests {
         let discards = repo::discards::list(db).await.expect("discards");
         let buckets = repo::buckets::list(db).await.expect("buckets");
         TriageData::build(dataset, &issues, &discards, &buckets).expect("build")
+    }
+
+    /// The head of a row, the way the details pane highlights it.
+    fn head_of(sequence: &Sequence) -> &Member {
+        sequence
+            .members
+            .iter()
+            .find(|member| member.is_head)
+            .expect("the sequence has a head")
     }
 
     #[tokio::test]
@@ -574,8 +559,8 @@ mod tests {
         assert_eq!(gaz.members[0].depth, 0);
         assert_eq!(gaz.members[1].depth, 1);
         assert_eq!(gaz.members[2].depth, 2, "GAZ-102 sits under GAZ-101");
-        assert_eq!(gaz.head_member().expect("a head").identifier, "GAZ-103");
-        assert!(!gaz.head_member().expect("a head").in_review);
+        assert_eq!(head_of(gaz).identifier, "GAZ-103");
+        assert!(!head_of(gaz).in_review);
     }
 
     #[tokio::test]
@@ -590,7 +575,7 @@ mod tests {
             .find(|sequence| sequence.identifier == "FAH-50")
             .expect("FAH-50 is back in triage");
 
-        assert_eq!(food.head_member().expect("a head").identifier, "FAH-52");
+        assert_eq!(head_of(food).identifier, "FAH-52");
         let due = food.due.expect("FAH-50 has a deadline");
         assert!(due.hard, "the head carries the hard-deadline label");
         assert_eq!(due.date, demo::date() + chrono::Duration::days(3));
@@ -700,11 +685,5 @@ mod tests {
         assert_eq!(format_hours(7.9), "8h");
         assert_eq!(format_hours(0.25), "0.25h");
         assert_eq!(format_hours(2.75), "2.75h");
-    }
-
-    #[test]
-    fn a_team_key_is_the_identifier_prefix() {
-        assert_eq!(team_key_of("GAZ-102"), "GAZ");
-        assert_eq!(team_key_of("nonsense"), "nonsense");
     }
 }

@@ -11,13 +11,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    base::TestSupportExt as _, div, prelude::FluentBuilder as _, rems,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, base::TestSupportExt as _,
+    div, prelude::FluentBuilder as _, rems,
 };
 
 use super::TriageView;
 use super::list::{due_badge, priority_icon, priority_label};
-use super::model::{Member, Sequence};
+use super::model::{Member, Sequence, TriageData};
 
 /// Element id of the scrolling details pane.
 const DETAILS_ID: &str = "triage-details";
@@ -44,13 +44,13 @@ impl TriageView {
     /// The details pane: the selected sequence, or how to select one.
     pub(super) fn render_details(
         &self,
-        _window: &mut Window,
+        data: &TriageData,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let row = self
             .selected
             .as_deref()
-            .and_then(|root_id| self.data().and_then(|data| data.sequence(root_id)));
+            .and_then(|root_id| data.sequence(root_id));
 
         let content = match row {
             Some(row) => self.render_sequence(row, cx),

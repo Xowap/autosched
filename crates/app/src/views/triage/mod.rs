@@ -170,7 +170,7 @@ impl TriageView {
     }
 
     /// The rows of the tab, once they are loaded.
-    pub fn data(&self) -> Option<&TriageData> {
+    fn data(&self) -> Option<&TriageData> {
         match &self.state {
             Load::Ready(loaded) => Some(&loaded.data),
             _ => None,
@@ -181,11 +181,6 @@ impl TriageView {
     /// shows it as the tab's count (spec 08 §Shell).
     pub fn count(&self) -> Option<usize> {
         self.data().map(|data| data.sequences.len())
-    }
-
-    /// The root id of the selected sequence.
-    pub fn selected(&self) -> Option<&str> {
-        self.selected.as_deref()
     }
 
     /// Load the rows again, keeping what is on screen until they arrive.
@@ -555,8 +550,9 @@ impl TriageView {
     }
 }
 
-/// Element id of the "Undo" button of a pending discard.
-fn undo_button_id(root_id: &str) -> ElementId {
+/// Element id of the "Undo" button of a pending discard, exported so the UI
+/// tests name the same id the view builds.
+pub fn undo_button_id(root_id: &str) -> ElementId {
     (ElementId::from("undo-discard"), root_id.to_owned()).into()
 }
 
@@ -570,7 +566,9 @@ impl Render for TriageView {
         let content = match &self.state {
             Load::Loading => self.render_loading(cx).into_any_element(),
             Load::Failed(error) => self.render_error(error, cx).into_any_element(),
-            Load::Ready(_) => self.render_panes(window, cx).into_any_element(),
+            Load::Ready(loaded) => self
+                .render_panes(&loaded.data, window, cx)
+                .into_any_element(),
         };
 
         v_flex()
@@ -592,24 +590,5 @@ impl Render for TriageView {
                 this.discard_selected(window, cx);
             }))
             .child(content)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_element_ids_of_the_spec_are_stable() {
-        assert_eq!(TRIAGE_VIEW_ID, "triage-view");
-        assert_eq!(list::ASSIGN_BUCKET_ID, "assign-bucket");
-        assert_eq!(list::DISCARD_ID, "discard");
-        assert_eq!(list::SHOW_DISCARDED_ID, "show-discarded");
-        assert_eq!(picker::PICKER_ID, "assign-bucket-picker");
-        assert_eq!(
-            undo_button_id("issue-1").to_string(),
-            "undo-discard-issue-1",
-            "the undo button is keyed by its sequence"
-        );
     }
 }

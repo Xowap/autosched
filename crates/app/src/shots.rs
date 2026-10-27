@@ -25,8 +25,9 @@ use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext
 
 use crate::app_view::{AppView, MainTab};
 use crate::data::Dataset;
+use crate::demo;
 use crate::services::Services;
-use crate::views::triage::{ASSIGN_BUCKET_ID, DISCARD_ID, EMPTY_ID};
+use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
 
 /// One screenshot: a name, and the function that drives the shell into the
@@ -57,7 +58,8 @@ impl Scenario {
 /// `buckets-drag-over`, …) beside them.
 ///
 /// A scenario that leaves the database in a state the others do not expect
-/// (`empty-triage` places everything) comes last.
+/// (`triage-nested` unplaces a sequence, `empty-triage` places everything)
+/// comes after the ones that need the demo dataset untouched.
 pub fn scenarios() -> &'static [Scenario] {
     static SCENARIOS: &[Scenario] = &[
         Scenario {
@@ -73,6 +75,18 @@ pub fn scenarios() -> &'static [Scenario] {
             drive: |window, cx, app_view| {
                 show_triage(window, cx, app_view);
                 window.click(ASSIGN_BUCKET_ID, cx);
+                window.render_frame(cx);
+            },
+        },
+        // A sequence with sub-issues and a hard deadline, selected in the
+        // details pane (spec 08: the flattened sequence, the `Hard` badge).
+        Scenario {
+            name: "triage-nested",
+            setup: Some(unplace_food_home),
+            ready: Some(triage_loaded),
+            drive: |window, cx, app_view| {
+                show_triage(window, cx, app_view);
+                window.click(row_id(NESTED_TRIAGE), cx);
                 window.render_frame(cx);
             },
         },
@@ -114,12 +128,30 @@ fn show_triage(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
     show_tab(MainTab::Triage, window, cx, app_view);
 }
 
-/// Whether the Triage tab has its rows: it enables "Discard" once a row is
-/// loaded and selected.
+/// The first row of the demo triage set (`docs/spec/09` §Demo dataset), which
+/// the `triage` scenarios select to show a filled details pane.
+const FIRST_TRIAGE: &str = "FAH-60";
+
+/// The sequence `triage-nested` puts back in triage: three levels deep, with a
+/// hard deadline (`docs/spec/09` §Demo dataset).
+const NESTED_TRIAGE: &str = "FAH-50";
+
+/// Whether the Triage tab shows its rows. Every scenario's window opens after
+/// its setup ran, so the first load already carries the rows it drives.
 fn triage_loaded(window: &mut Window, _: &mut App) -> bool {
-    window
-        .try_find(DISCARD_ID)
-        .is_some_and(|button| button.disabled() != Some(true))
+    window.try_find(row_id(FIRST_TRIAGE)).is_some()
+}
+
+/// Put `FAH-50` back in triage, so a scenario can show a nested sequence with
+/// a hard deadline (the demo dataset places it in `Clients / Food@Home`).
+fn unplace_food_home(services: &Services) {
+    let database = services.database().clone();
+    let root = demo::issue_id(NESTED_TRIAGE);
+    let receiver = services.spawn(async move { repo::placements::remove(&database, &root).await });
+
+    futures::executor::block_on(receiver)
+        .expect("the setup task runs")
+        .expect("FAH-50 is back in triage");
 }
 
 /// Put every triage sequence in the root of the tree, so triage is empty.

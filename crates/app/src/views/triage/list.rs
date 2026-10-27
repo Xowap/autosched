@@ -8,7 +8,7 @@
 //! than one per row.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -23,7 +23,7 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _,
 };
 
-use super::model::{BucketPath, Due, Sequence, format_hours, team_key_of};
+use super::model::{Due, Sequence, TriageData, format_hours};
 use super::{LIST_WIDTH_REMS, PANES_ID, TriageView};
 
 /// Element id of the "Assign to bucket…" button (spec 08).
@@ -36,7 +36,7 @@ pub const DISCARD_ID: &str = "discard";
 pub const SHOW_DISCARDED_ID: &str = "show-discarded";
 
 /// Element id of the scrolling list itself; the tab's keyboard owner.
-pub const LIST_ID: &str = "triage-list";
+const LIST_ID: &str = "triage-list";
 
 /// Element id of the discarded section's heading.
 const DISCARDED_ID: &str = "triage-discarded";
@@ -64,6 +64,7 @@ impl TriageView {
     /// The two panes of the tab: the list and the details (spec 08 §Triage).
     pub(super) fn render_panes(
         &self,
+        data: &TriageData,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -73,38 +74,31 @@ impl TriageView {
                 resizable_panel()
                     .size(rem * LIST_WIDTH_REMS)
                     .size_range(rem * 16. ..rem * 34.)
-                    .child(self.render_list(window, cx)),
+                    .child(self.render_list(data, cx)),
             )
-            .child(resizable_panel().child(self.render_details(window, cx)))
+            .child(resizable_panel().child(self.render_details(data, cx)))
     }
 
     /// The list pane: its commands, the rows of the triage set, and the
     /// discarded sequences when they are shown.
     pub(super) fn render_list(
         &self,
-        _window: &mut Window,
+        data: &TriageData,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let data = self.data();
-        let empty = data.is_none_or(|data| data.sequences.is_empty());
-        let discarded = data
-            .map(|data| data.discarded.as_slice())
-            .unwrap_or_default();
         let selected = self.selected.clone();
+        let discarded = data.discarded.as_slice();
         let discarded_shown = self.show_discarded && !discarded.is_empty();
         let rows: Vec<AnyElement> = data
-            .map(|data| {
-                data.sequences
-                    .iter()
-                    .map(|row| self.render_row(row, selected.as_deref(), cx))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .sequences
+            .iter()
+            .map(|row| self.render_row(row, selected.as_deref(), cx))
+            .collect();
 
         // Nothing to list and nothing to reveal: the empty state stands in
         // for the list itself, so it fills the pane instead of floating above
         // an area that can no longer scroll.
-        let list: AnyElement = if empty && !discarded_shown {
+        let list: AnyElement = if data.sequences.is_empty() && !discarded_shown {
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -168,7 +162,12 @@ impl TriageView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(self.render_commands(cx))
+            // The commands act on a selected row, so they exist with the rows
+            // and not before them: an empty triage has nothing to assign or
+            // discard, and its empty state says so.
+            .when(!data.sequences.is_empty(), |this| {
+                this.child(self.render_commands(data, cx))
+            })
             .child(list)
             .when(!discarded.is_empty(), |this| {
                 this.child(
@@ -202,11 +201,13 @@ impl TriageView {
             })
     }
 
-    /// The commands of the tab, above the list they act on.
-    fn render_commands(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let count = self.data().map(|data| data.sequences.len());
-        let selected = self.selected.is_some();
-
+    /// The commands of the tab, above the list they act on. They are drawn
+    /// only when the list has rows, so each has a selected row to act on.
+    fn render_commands(
+        &self,
+        data: &TriageData,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         h_flex()
             .flex_shrink_0()
             .gap_2()
@@ -220,17 +221,16 @@ impl TriageView {
                     .min_w_0()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(match count {
-                        Some(count) => SharedString::from(format!("{count} to triage")),
-                        None => SharedString::from("Loading…"),
-                    }),
+                    .child(SharedString::from(format!(
+                        "{} to triage",
+                        data.sequences.len()
+                    ))),
             )
-            .child(self.assign_control(cx))
+            .child(self.assign_control(data, cx))
             .child(
                 Button::new(DISCARD_ID)
                     .label("Discard")
                     .ghost()
-                    .disabled(!selected)
                     .tooltip("Shortcut: d")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.discard_selected(window, cx);
@@ -310,13 +310,11 @@ impl TriageView {
                     .pl_6()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(Tag::secondary().xsmall().child(SharedString::from(
-                        if row.team_key.is_empty() {
-                            team_key_of(&row.identifier).to_owned()
-                        } else {
-                            row.team_key.clone()
-                        },
-                    )))
+                    .child(
+                        Tag::secondary()
+                            .xsmall()
+                            .child(SharedString::from(row.team_key.clone())),
+                    )
                     .when_some(row.due, |this, due| this.child(due_badge(due, cx)))
                     .when(row.sub_issues > 0, |this| {
                         this.child(SharedString::from(format!(
@@ -454,12 +452,4 @@ pub(super) fn due_badge(due: Due, cx: &Context<TriageView>) -> AnyElement {
             this.child(Tag::danger().xsmall().child("Hard"))
         })
         .into_any_element()
-}
-
-/// A bucket target as the picker shows it (spec 08: "Clients / Primagaz").
-pub(super) fn bucket_icon(target: &BucketPath) -> IconName {
-    match target.id {
-        Some(_) => IconName::Folder,
-        None => IconName::Inbox,
-    }
 }

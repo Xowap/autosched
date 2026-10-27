@@ -28,6 +28,12 @@ fn fixed_now() -> DateTime<Utc> {
 /// Open the production shell exactly the way the binary does: this test is the
 /// composition root and injects its own services.
 fn open_shell(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    // The tabs load from the database on a real tokio runtime (spec 00
+    // §Runtime model), so their tasks finish on another thread and wake the
+    // GPUI task from there. GPUI's test scheduler only accepts that when the
+    // test allows parking (gpui-kit, "External I/O Testing").
+    cx.dispatcher.allow_parking();
+
     let runtime = runtime::start().expect("a tokio runtime");
     let database = runtime.block_on(autosched_db::testing::memory_db());
     let services = Services::new(

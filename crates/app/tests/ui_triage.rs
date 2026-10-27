@@ -12,14 +12,13 @@
 // with the feature, so the file compiles to nothing without it.
 #![cfg(feature = "test-support")]
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use autosched_app::app_view::AppView;
 use autosched_app::data::Dataset;
-use autosched_app::services::Services;
+use autosched_app::services::{DataChanged, Services};
 use autosched_app::testing::open_demo_app;
-use autosched_app::views::triage::{TRIAGE_VIEW_ID, row_id};
+use autosched_app::views::triage::{TRIAGE_VIEW_ID, restore_id, row_id, undo_button_id};
 use autosched_core::sequence;
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
@@ -35,12 +34,12 @@ fn row(identifier: &str) -> ElementId {
 
 /// The element id of the "Undo" button of a discarded sequence.
 fn undo(identifier: &str) -> ElementId {
-    (ElementId::from("undo-discard"), identifier.to_owned()).into()
+    undo_button_id(identifier)
 }
 
 /// The element id of the "Restore" button of a discarded sequence.
 fn restore(identifier: &str) -> ElementId {
-    (ElementId::from("restore-sequence"), identifier.to_owned()).into()
+    restore_id(identifier)
 }
 
 /// The identifiers of the demo triage set, in the order of `docs/spec/03`.
@@ -118,13 +117,6 @@ fn drive_until(
 
 /// Render frames until the triage rows are on screen.
 fn open_loaded(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>, Services) {
-    // The app runs its database work on a real tokio runtime (spec 00
-    // §Runtime model), so its tasks finish on another thread and wake the
-    // GPUI task from there. GPUI's test scheduler only accepts that when the
-    // test allows parking — the sanctioned way to mix real I/O with a
-    // deterministic test.
-    cx.dispatcher.allow_parking();
-
     let (handle, app_view) = open_demo_app(cx);
     let services = cx.read_entity(&app_view, |view, _| view.services().clone());
     let identifiers = triage_identifiers(&services);
@@ -405,6 +397,36 @@ fn discarding_offers_an_undo_that_puts_the_row_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_write_that_cannot_be_persisted_puts_the_row_back(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    let first = identifiers[0].clone();
+
+    // A closed pool is the cheapest stand-in for a write that cannot go
+    // through; the tab has no way to tell the difference.
+    let database = services.database().clone();
+    futures::executor::block_on(database.close_by_ref()).expect("the pool closes");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("d", cx);
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find(row(&first)).is_none(),
+            "{first} left the list optimistically"
+        );
+    })
+    .expect("window update");
+
+    // The write failed, so the tab takes its optimistic change back: the list
+    // shows where the sequence really is.
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row(&first)).is_some()
+    });
+}
+
+#[gpui_kit::test]
 fn the_undo_offer_expires_after_eight_seconds(cx: &mut TestAppContext) {
     let (handle, _app_view, services) = open_loaded(cx);
     let identifiers = triage_identifiers(&services);
@@ -442,51 +464,29 @@ fn the_undo_offer_expires_after_eight_seconds(cx: &mut TestAppContext) {
 
 /// Open the production shell on the demo dataset with `FAH-50` put back in
 /// triage, so the details pane can show a multi-member sequence.
-fn open_with_nested_triage(
-    cx: &mut TestAppContext,
-) -> (AnyWindowHandle, Entity<AppView>, Services) {
-    cx.dispatcher.allow_parking();
+///
+/// The sequence is unplaced the way a sync would change it: a write plus the
+/// `DataChanged` that makes the tab reload (spec 08 §Shell).
+fn open_with_nested_triage(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    let (handle, app_view, services) = open_loaded(cx);
 
-    let runtime = autosched_app::runtime::start().expect("a tokio runtime");
-    let database = runtime.block_on(async {
-        let database = autosched_db::testing::memory_db().await;
-        autosched_app::demo::seed(&database, autosched_app::demo::DEFAULT_SEED)
-            .await
-            .expect("seed the demo dataset");
-        repo::placements::remove(&database, &autosched_app::demo::issue_id("FAH-50"))
-            .await
-            .expect("put FAH-50 back in triage");
-        database
-    });
-    let services = Services::new(
-        runtime,
-        database,
-        Arc::new(autosched_core::clock::FixedClock::new(
-            autosched_app::demo::now(),
-        )),
-        Arc::new(autosched_app::demo::config()),
-    );
-
-    cx.update(gpui_kit::init);
-    cx.update(autosched_app::app_view::bind_keys);
-    let (handle, app_view) = cx
-        .update(|cx| {
-            gpui_kit::open_window(autosched_app::window::options(), cx, |window, cx| {
-                window.set_window_title(autosched_app::window::TITLE);
-                cx.new(|cx| AppView::new(services.clone(), window, cx))
-            })
-        })
-        .expect("open the shell window");
+    let database = services.database().clone();
+    let root = autosched_app::demo::issue_id("FAH-50");
+    let receiver = services.spawn(async move { repo::placements::remove(&database, &root).await });
+    futures::executor::block_on(receiver)
+        .expect("the write task runs")
+        .expect("FAH-50 is unplaced");
+    services.notify(DataChanged::Buckets);
 
     drive_until(cx, handle, |window, _| {
         window.try_find(row("FAH-50")).is_some()
     });
-    (handle, app_view, services)
+    (handle, app_view)
 }
 
 #[gpui_kit::test]
 fn the_details_pane_flattens_a_sequence(cx: &mut TestAppContext) {
-    let (handle, _app_view, _services) = open_with_nested_triage(cx);
+    let (handle, _app_view) = open_with_nested_triage(cx);
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);

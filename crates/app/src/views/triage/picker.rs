@@ -7,7 +7,7 @@
 //! offered and what choosing one does.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, ThemeStyled as _,
+    ActiveTheme as _, IconName, IndexPath, ThemeStyled as _,
     button::Button,
     command::{Command, CommandItem},
     popover::Popover,
@@ -19,8 +19,8 @@ use gpui_kit::{
 };
 
 use super::TriageView;
-use super::list::{ASSIGN_BUCKET_ID, bucket_icon};
-use super::model::BucketPath;
+use super::list::ASSIGN_BUCKET_ID;
+use super::model::{BucketPath, TriageData};
 
 /// Element id of the picker surface.
 pub const PICKER_ID: &str = "assign-bucket-picker";
@@ -31,11 +31,12 @@ const WIDTH_REMS: f32 = 20.;
 
 impl TriageView {
     /// The "Assign to bucket…" button and the picker it opens.
-    pub(super) fn assign_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let targets = self
-            .data()
-            .map(|data| data.buckets.clone())
-            .unwrap_or_default();
+    pub(super) fn assign_control(
+        &self,
+        data: &TriageData,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let targets = data.buckets.clone();
         let picker = self.picker.clone();
         let weak = cx.weak_entity();
         let open = self.picker_open;
@@ -57,7 +58,6 @@ impl TriageView {
             .trigger(
                 Button::new(ASSIGN_BUCKET_ID)
                     .label("Assign to bucket…")
-                    .disabled(self.selected.is_none())
                     .tooltip("Shortcut: a"),
             )
             .content(move |_, _, cx| {
@@ -70,14 +70,14 @@ impl TriageView {
                     .item(
                         CommandItem::new()
                             .label(BucketPath::ROOT_LABEL)
-                            .icon(bucket_icon(&root_target()))
+                            .icon(IconName::Inbox)
                             .keywords(["root", "top", "none"]),
                     )
                     .separator()
                     .items(targets.iter().skip(1).map(|target| {
                         CommandItem::new()
                             .label(SharedString::from(target.label.clone()))
-                            .icon(bucket_icon(target))
+                            .icon(IconName::Folder)
                     }))
                     .empty(|_, _, cx| {
                         div()
@@ -101,13 +101,5 @@ impl TriageView {
                     .w(rems(WIDTH_REMS))
                     .child(command)
             })
-    }
-}
-
-/// The implicit root as a picker target (spec 08: the list offers "Root").
-fn root_target() -> BucketPath {
-    BucketPath {
-        id: None,
-        label: BucketPath::ROOT_LABEL.to_owned(),
     }
 }
