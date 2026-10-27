@@ -33,3 +33,14 @@ pub fn account_tag(account: &str) -> Tag {
         .xsmall()
         .child(SharedString::from(account.to_owned()))
 }
+
+/// The accessible name of a row that shows a ticket: the identity its lines
+/// show (spec 08 §Triage), plus the account it comes from while more than one
+/// Linear account is configured (spec 13) — where the tag is the only thing
+/// that carries it for a reader who is not looking at pixels.
+pub fn ticket_label(identifier: &str, title: &str, account: Option<&str>) -> SharedString {
+    match account {
+        Some(account) => SharedString::from(format!("{identifier} {title} \u{b7} {account}")),
+        None => SharedString::from(format!("{identifier} {title}")),
+    }
+}

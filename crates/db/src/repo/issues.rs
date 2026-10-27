@@ -10,7 +10,7 @@ use crate::entity;
 use crate::error::{Error, Result};
 use crate::repo::relations;
 use crate::repo::util::upsert_on_primary_key;
-use crate::row::IssueRow;
+use crate::row::{IssueRelationRow, IssueRow};
 
 /// Insert or replace one cached issue (keyed by its Linear id).
 pub async fn upsert<C>(db: &C, row: &IssueRow) -> Result<()>
@@ -63,15 +63,27 @@ where
 }
 
 /// Look an issue up by its identifier (e.g. `KFF-129`).
+///
+/// An identifier names one issue **per account** (spec 13), so several
+/// workspaces using the same team key make it name several: this answers only
+/// when it names one, and fails loudly otherwise instead of returning whichever
+/// row the database happened to give first.
 pub async fn get_by_identifier<C>(db: &C, identifier: &str) -> Result<Option<IssueRow>>
 where
     C: ConnectionTrait,
 {
-    Ok(entity::issue::Entity::find()
+    let rows = entity::issue::Entity::find()
         .filter(entity::issue::Column::Identifier.eq(identifier))
-        .one(db)
-        .await?
-        .map(IssueRow::from))
+        .all(db)
+        .await?;
+    match <[_; 1]>::try_from(rows) {
+        Ok([row]) => Ok(Some(IssueRow::from(row))),
+        Err(rows) if rows.is_empty() => Ok(None),
+        Err(rows) => Err(Error::AmbiguousIdentifier {
+            identifier: identifier.to_owned(),
+            accounts: rows.len(),
+        }),
+    }
 }
 
 /// Every cached issue, ordered by identifier.
@@ -97,16 +109,26 @@ pub async fn load_issue_graph<C>(db: &C, config: &GraphConfig) -> Result<IssueGr
 where
     C: ConnectionTrait,
 {
-    let nodes = list(db)
-        .await?
-        .into_iter()
-        .map(|row| row.to_issue_node())
+    let rows = list(db).await?;
+    graph_of(&rows, &relations::list(db).await?, config)
+}
+
+/// The graph of `docs/spec/03` built from rows already read: a caller that has
+/// the cached issues in hand (the app needs their team key, description and
+/// account as well, spec 13) reads the table once.
+pub fn graph_of(
+    rows: &[IssueRow],
+    relations: &[IssueRelationRow],
+    config: &GraphConfig,
+) -> Result<IssueGraph> {
+    let nodes = rows
+        .iter()
+        .map(IssueRow::to_issue_node)
         .collect::<Result<Vec<_>>>()?;
 
     let mut graph = IssueGraph::new(nodes);
-    for relation in relations::list(db)
-        .await?
-        .into_iter()
+    for relation in relations
+        .iter()
         .filter(|relation| relation.relation_type == relations::BLOCKS)
     {
         graph.add_blocker(&relation.issue_id, &relation.related_issue_id);

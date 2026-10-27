@@ -30,7 +30,7 @@ use autosched_core::workhours::WorkSchedule;
 use autosched_core::worklog::{Attribution, WorkInterval, worked_hours, worked_hours_between};
 use autosched_db::position;
 use autosched_db::repo::tree::ChildRef;
-use autosched_db::row::{BucketRow, PlacementRow};
+use autosched_db::row::{BucketRow, IssueRow, LinearAccountRow, PlacementRow};
 use autosched_db::{Settings, repo};
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::DatabaseConnection;
@@ -54,20 +54,6 @@ pub async fn graph_config(db: &DatabaseConnection, settings: &Settings) -> Resul
     Ok(config)
 }
 
-/// The cached issues and their `blocks` relations, as an [`IssueGraph`].
-pub async fn load_issue_graph(db: &DatabaseConnection, settings: &Settings) -> Result<IssueGraph> {
-    let graph_config = graph_config(db, settings).await?;
-    Ok(repo::issues::load_issue_graph(db, &graph_config).await?)
-}
-
-/// Whether a Linear account is connected.
-///
-/// The empty states of spec 12 §2 hang on this: with no account the pages tell
-/// the user to connect Linear instead of claiming there is nothing to show.
-pub async fn has_linear_account(db: &DatabaseConnection) -> Result<bool> {
-    Ok(!repo::accounts::linear(db).await?.is_empty())
-}
-
 /// The connected Linear accounts and the account of every cached ticket
 /// (`docs/spec/13-multi-account.md`).
 ///
@@ -85,22 +71,20 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    /// Read the accounts and the ticket of each of them.
-    pub async fn load(db: &DatabaseConnection) -> Result<Self> {
-        let names: HashMap<i32, String> = repo::accounts::linear(db)
-            .await?
-            .into_iter()
-            .map(|account| (account.id, account.name))
+    /// From the cached ticket rows and the connected accounts, already read.
+    pub fn new(issues: &[IssueRow], accounts: &[LinearAccountRow]) -> Self {
+        let names: HashMap<i32, String> = accounts
+            .iter()
+            .map(|account| (account.id, account.name.clone()))
             .collect();
-        let by_issue = repo::issues::list(db)
-            .await?
-            .into_iter()
+        let by_issue = issues
+            .iter()
             .filter_map(|row| {
                 let name = names.get(&row.account_id?)?;
-                Some((row.id, name.clone()))
+                Some((row.id.clone(), name.clone()))
             })
             .collect();
-        Ok(Self { names, by_issue })
+        Self { names, by_issue }
     }
 
     /// Whether any Linear account is connected (spec 12 §2 empty states).
@@ -121,9 +105,40 @@ impl Accounts {
     }
 }
 
+/// Everything that comes from the `issue` table, read once: the cached tickets
+/// (spec 01), the graph of spec 03 built from them and the Linear account each
+/// comes from (spec 13).
+struct Cache {
+    /// Every cached ticket, ordered by identifier.
+    issues: Vec<IssueRow>,
+    /// The work sequences of the connected accounts.
+    graph: IssueGraph,
+    /// Where each ticket comes from.
+    accounts: Accounts,
+}
+
+/// Read the `issue` table once and derive what the views render from it.
+async fn load_cache(db: &DatabaseConnection, settings: &Settings) -> Result<Cache> {
+    let issues = repo::issues::list(db).await?;
+    let graph = repo::issues::graph_of(
+        &issues,
+        &repo::relations::list(db).await?,
+        &graph_config(db, settings).await?,
+    )?;
+    let accounts = Accounts::new(&issues, &repo::accounts::linear(db).await?);
+    Ok(Cache {
+        issues,
+        graph,
+        accounts,
+    })
+}
+
 /// The data the triage and scheduling commands work on.
 pub struct Dataset {
-    /// The cached issues of the configured user.
+    /// The cached issues of the configured user (spec 01), already read: the
+    /// Triage tab's details pane shows their team key, description and account.
+    pub issues: Vec<IssueRow>,
+    /// The work sequences of the connected accounts.
     pub graph: IssueGraph,
     /// Estimated hours per issue id (spec 06); leaves that are missing fall
     /// back to the core default.
@@ -144,9 +159,11 @@ pub struct Dataset {
 impl Dataset {
     /// Load the whole dataset from the database and the configuration.
     pub async fn load(db: &DatabaseConnection, settings: &Settings) -> Result<Self> {
-        let graph = load_issue_graph(db, settings).await?;
+        let cache = load_cache(db, settings).await?;
         Ok(Self {
-            graph,
+            issues: cache.issues,
+            graph: cache.graph,
+            accounts: cache.accounts,
             estimates: estimates(db).await?,
             worked: worked(db).await?,
             placed: repo::placements::placed_issue_ids(db)
@@ -157,7 +174,6 @@ impl Dataset {
                 .await?
                 .into_iter()
                 .collect(),
-            accounts: Accounts::load(db).await?,
         })
     }
 }
@@ -701,17 +717,18 @@ impl BucketData {
         now: DateTime<Utc>,
     ) -> Result<Self> {
         let intervals = repo::worklog::intervals(db).await?;
+        let cache = load_cache(db, settings).await?;
         let from = now - Duration::days(WORKED_WINDOW_DAYS);
         Ok(Self {
             buckets: repo::buckets::list(db).await?,
             placements: repo::placements::list(db).await?,
-            graph: load_issue_graph(db, settings).await?,
+            graph: cache.graph,
+            accounts: cache.accounts,
             estimates: estimates(db).await?,
             worked: worked_hours(&intervals, Attribution::Full),
             worked_recent: worked_hours_between(&intervals, from, now),
             intervals,
             schedule: settings.work_schedule()?,
-            accounts: Accounts::load(db).await?,
             now,
         })
     }
@@ -969,9 +986,10 @@ mod tests {
 
     async fn demo_tree(params: &StrategyParams) -> (DatabaseConnection, IssueGraph, SchedNode) {
         let db = demo_db().await;
-        let graph = load_issue_graph(&db, &fresh_settings())
+        let graph = load_cache(&db, &fresh_settings())
             .await
-            .expect("graph");
+            .expect("graph")
+            .graph;
         let tree = load_sched_tree(&db, &fresh_settings(), params, demo::now())
             .await
             .expect("tree");
@@ -983,7 +1001,7 @@ mod tests {
         let db = demo_db().await;
         let settings = fresh_settings();
 
-        assert!(has_linear_account(&db).await.expect("accounts"));
+        assert!(accounts(&db).await.any());
         let config = graph_config(&db, &settings).await.expect("config");
         assert_eq!(config.me, vec![demo::USER.to_owned()]);
         assert_eq!(
@@ -995,7 +1013,7 @@ mod tests {
     #[tokio::test]
     async fn a_database_without_an_account_has_no_viewer_and_says_so() {
         let db = autosched_db::testing::memory_db().await;
-        assert!(!has_linear_account(&db).await.expect("accounts"));
+        assert!(!accounts(&db).await.any());
         assert_eq!(
             graph_config(&db, &fresh_settings())
                 .await
@@ -1013,7 +1031,7 @@ mod tests {
         let db = demo_db().await;
         let root = demo::issue_id("KFF-300");
 
-        let accounts = Accounts::load(&db).await.expect("accounts");
+        let accounts = accounts(&db).await;
         assert!(accounts.any());
         assert_eq!(
             accounts.tag(&root),
@@ -1029,7 +1047,7 @@ mod tests {
         )
         .await
         .expect("the second account");
-        let accounts = Accounts::load(&db).await.expect("accounts");
+        let accounts = accounts(&db).await;
         assert_eq!(
             accounts.tag(&root),
             Some(demo::ACCOUNT_NAME),
@@ -1050,8 +1068,17 @@ mod tests {
         autosched_db::repo::issues::upsert(&db, &issue)
             .await
             .expect("the ticket moves");
-        let accounts = Accounts::load(&db).await.expect("accounts");
+        let accounts = accounts(&db).await;
         assert_eq!(accounts.tag(&root), Some("Personal workspace"));
+    }
+
+    /// The account tags as the pages load them: the cached tickets and the
+    /// connected accounts, read once.
+    async fn accounts(db: &DatabaseConnection) -> Accounts {
+        load_cache(db, &fresh_settings())
+            .await
+            .expect("the cache")
+            .accounts
     }
 
     #[test]
@@ -1562,9 +1589,10 @@ mod tests {
     /// priority of each sequence (spec 04 §Placement order).
     async fn demo_graph() -> IssueGraph {
         let db = demo_db().await;
-        load_issue_graph(&db, &fresh_settings())
+        load_cache(&db, &fresh_settings())
             .await
             .expect("graph")
+            .graph
     }
 
     /// The position the sequence of `identifier` is placed at among the

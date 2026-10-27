@@ -154,17 +154,14 @@ pub struct TriageData {
 
 impl TriageData {
     /// Derive the tab's model from data that is already loaded.
-    ///
-    /// `issues` must cover every node of the graph: the graph is built from the
-    /// same table, so a root without a row is a bug, not an empty value.
     pub fn build(
         dataset: &Dataset,
-        issues: &[IssueRow],
         discards: &[DiscardRow],
         buckets: &[BucketRow],
     ) -> Result<Self> {
         let graph = &dataset.graph;
-        let details: HashMap<&str, IssueDetail> = issues
+        let details: HashMap<&str, IssueDetail> = dataset
+            .issues
             .iter()
             .map(|row| (row.id.as_str(), IssueDetail::of(row, &dataset.accounts)))
             .collect();
@@ -219,7 +216,6 @@ impl TriageData {
 /// order (`docs/spec/03`) and never an approximation of it.
 pub struct Snapshot {
     dataset: Dataset,
-    issues: Vec<IssueRow>,
     discards: Vec<DiscardRow>,
     buckets: Vec<BucketRow>,
     placements: Vec<PlacementRow>,
@@ -230,7 +226,6 @@ impl Snapshot {
     pub async fn load(db: &DatabaseConnection, settings: &autosched_db::Settings) -> Result<Self> {
         Ok(Self {
             dataset: Dataset::load(db, settings).await?,
-            issues: repo::issues::list(db).await?,
             discards: repo::discards::list(db).await?,
             buckets: repo::buckets::list(db).await?,
             placements: repo::placements::list(db).await?,
@@ -255,7 +250,7 @@ impl Snapshot {
 
     /// The rows of the tab.
     pub fn model(&self) -> Result<TriageData> {
-        TriageData::build(&self.dataset, &self.issues, &self.discards, &self.buckets)
+        TriageData::build(&self.dataset, &self.discards, &self.buckets)
     }
 
     /// The sequence takes a placement, so it leaves triage.
@@ -512,10 +507,9 @@ mod tests {
 
     /// The tab's model over a dataset a test has adjusted.
     async fn build(db: &DatabaseConnection, dataset: &Dataset) -> TriageData {
-        let issues = repo::issues::list(db).await.expect("issues");
         let discards = repo::discards::list(db).await.expect("discards");
         let buckets = repo::buckets::list(db).await.expect("buckets");
-        TriageData::build(dataset, &issues, &discards, &buckets).expect("build")
+        TriageData::build(dataset, &discards, &buckets).expect("build")
     }
 
     /// The head of a row, the way the details pane highlights it.
