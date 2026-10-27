@@ -5,6 +5,12 @@ work on next from Linear tickets. **The specs in `docs/spec/` are the source
 of truth** — read `docs/spec/00-overview.md` first, then the spec(s) of the
 area you touch. The task board is `docs/plan.md`.
 
+## Product shape
+
+A desktop application only — **no CLI** for the user (spec 12). Everything
+(config, sync status, errors, diagnostics) is visible and operable in the UI;
+all state including configuration is in SQLite, secrets in the OS keyring.
+
 ## Ground rules
 
 - Rust edition 2024, toolchain stable (1.98). Workspace deps are declared once
@@ -18,7 +24,7 @@ area you touch. The task board is `docs/plan.md`.
   examples are vendored read-only in `.reference/gpui-kit/` — grep it for
   real API usage instead of guessing (`crates/component/src/**`,
   `crates/kit/tests/**`, `examples/**`). Full docs: `.reference/gpui-kit-llms-full.txt`.
-- Errors: `thiserror` in libraries, `anyhow` in the app/CLI. Logging with
+- Errors: `thiserror` in libraries, `anyhow` in the app. Logging with
   `tracing`. No `unwrap()`/`expect()` outside tests except for true invariants
   (with a message).
 - DB: sea-orm 2.x entities in `crates/db/src/entity/`, migrations in
@@ -37,7 +43,7 @@ area you touch. The task board is `docs/plan.md`.
    trait when there is more than one implementation (real + fake). No
    `static`/`lazy_static`/`OnceCell` singletons, no GPUI `Global` for app
    services, no `std::env::var` outside the composition root
-   (`crates/app/src/main.rs` / CLI entry). The composition root is the only
+   (`crates/app/src/main.rs`). The composition root is the only
    place that builds concrete implementations and wires them together.
 2. **Clear boundaries.** Each crate/module has one responsibility and a small
    public API; internals stay private (`pub(crate)`). Name the GoF pattern
@@ -80,6 +86,7 @@ cargo build -p autosched-app                       # build the app
 cargo test -p <crate>                              # test one crate (fast loop)
 scripts/check.sh                                   # full gate: fmt, clippy, tests, plugin tests
 cargo run -p autosched-app -- --demo               # live app on seeded demo data
+scripts/e2e.sh                                     # end-to-end scenarios (spec 10)
 cargo run -p autosched-app --features test-support --bin autosched-shots -- --out target/shots
 cd plugins/work-report && bun test                 # plugin tests
 ```

@@ -60,7 +60,7 @@ async fn first_run_lists_then_tails_every_file() {
     assert_eq!(summary.source, "remote:laptop");
     assert_eq!(summary.files, 2);
     assert_eq!(summary.events, 3);
-    assert_eq!(summary.inserted, 3);
+    assert_eq!(summary.written, 3);
     assert!(summary.failures.is_empty());
     assert_eq!(
         shell.commands(),
@@ -173,7 +173,7 @@ async fn regenerated_backfill_file_is_read_again_from_zero() {
         .await
         .expect("second ingest");
     assert_eq!(summary.files, 1);
-    assert_eq!(summary.inserted, 0, "the event is already known");
+    assert_eq!(summary.written, 0, "the event is already known");
     assert_eq!(
         shell.commands().last().expect("a tail command"),
         &tail_command(ROOT, "backfill/2026-10-20.jsonl", 0)

@@ -85,7 +85,7 @@ async fn first_run_reads_every_file_and_stores_cursors() {
     assert_eq!(summary.lines, 6);
     assert_eq!(summary.invalid, 0);
     assert_eq!(summary.events, 6);
-    assert_eq!(summary.inserted, 6);
+    assert_eq!(summary.written, 6);
 
     let live = root.join("live/2026-10-27.jsonl");
     let backfill = root.join("backfill/2026-10-20.jsonl");
@@ -146,7 +146,7 @@ async fn appended_lines_are_picked_up_from_the_cursor() {
     assert_eq!(summary.files, 1);
     assert_eq!(summary.bytes, (line.len() + 1) as u64);
     assert_eq!(summary.events, 1);
-    assert_eq!(summary.inserted, 1);
+    assert_eq!(summary.written, 1);
 }
 
 #[tokio::test]
@@ -170,7 +170,7 @@ async fn partial_line_is_left_for_the_next_run() {
     append_file(&root.join("live/2026-10-27.jsonl"), &format!("{tail}\n"));
     let complete = ingest_local(&db, &root, now()).await.expect("rest ingest");
     assert_eq!(complete.events, 1);
-    assert_eq!(complete.inserted, 1);
+    assert_eq!(complete.written, 1);
 }
 
 #[tokio::test]
@@ -192,7 +192,7 @@ async fn invalid_lines_are_counted_and_skipped() {
     assert_eq!(summary.invalid, 2, "bad JSON and the empty line");
     assert_eq!(summary.lines, 9, "the tree file and the new one");
     assert_eq!(summary.events, 7);
-    assert_eq!(summary.inserted, 7);
+    assert_eq!(summary.written, 7);
 
     // The offending lines are behind the cursor: they are not retried.
     let again = ingest_local(&db, &root, now())
@@ -238,7 +238,7 @@ async fn regenerated_backfill_file_is_reread_but_deduped() {
     assert_eq!(summary.files, 1, "the backfill file is read again from 0");
     assert_eq!(summary.bytes, rewritten.len() as u64);
     assert_eq!(summary.events, 2);
-    assert_eq!(summary.inserted, 0, "the ids are already known");
+    assert_eq!(summary.written, 0, "the ids are already known");
 }
 
 #[tokio::test]
@@ -267,7 +267,7 @@ async fn truncated_live_file_is_read_again_from_zero() {
         .await
         .expect("second ingest");
     assert_eq!(summary.files, 1);
-    assert_eq!(summary.inserted, 0);
+    assert_eq!(summary.written, 0);
 }
 
 #[tokio::test]

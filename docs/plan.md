@@ -53,42 +53,51 @@ Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of 
 ### T09 — Work-report ingestion + report CLI — `crates/worklog` — status: done — deps T04, T05
 Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `ssh_args`; `max_tickets_per_message` rule in core (05 §6.1); library entry points for ingest / report / backfill (CLI wiring in T10).
 
-### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: T10a done, T10b wip (split: T10a now = seed, composition root, DB, `triage`/`place`/`schedule`/`dev seed` CLI, SchedNode assembly, `--demo`; T10b after T07–T09 = `sync`, `worklog *`, `restore` CLI) — deps T01, T05 (T10b: T07, T08, T09; T10b also implements `[worklog] exclude_directories`, spec 05 §6 rule 0, and the highest-confidence upsert of work events, spec 05 §5)
-Specs: 09 §Demo dataset, 00 §Configuration, rust-patterns §CLI. Composition root: read `AUTOSCHED_CONFIG`/`AUTOSCHED_DB`/`AUTOSCHED_NOW`/secret env vars in main.rs, open the DB, build clients, inject. Wire CLI subcommands `sync`, `worklog ingest|report|backfill`, `restore`, `triage`, `place`, `schedule`, `dev seed`. Implements the `db → SchedNode` assembly (placements + buckets + sequences + estimates + intervals → `SchedNode`, in `autosched-db` or a small app module) used by both the `schedule` CLI and T14. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
+### T10 — Demo seed + app data wiring — status: T10a done (its CLI subcommands are removed by T19)
+T10b was cancelled (it was CLI wiring). Its library items moved: `exclude_directories` + highest-confidence upsert → **T10c**.
 
-### T11 — Estimation pipeline — `crates/estimate` — status: todo — deps T05, T09
-Specs: 06. AC: wiremock tests for chat + embeddings; Fake extractor/embedder; PCA; prior/knn/gbm with CV selection; `autosched estimate run|eval|show` CLI (`--offline` uses fakes); tests on a synthetic dataset where size correlates with text.
+### T10c — Worklog rules: excluded directories + confidence upsert — status: done
+Spec 05 §5 (upsert keeps highest confidence) and §6 rule 0 (excluded directories, from Settings). Library + tests only.
 
-## Phase 3 — UI tabs (after T10)
+### T11 — Estimation pipeline — `crates/estimate` — status: done (follow-up in T15: widen the extraction key to every prompt input, spec 06 §1, + bump PROMPT_VERSION)
 
-### T12 — Triage tab — status: todo — deps T10
-Specs: 08 §Triage, 03 §Triage. AC: features of the spec; UI tests: assign from triage, discard + undo, keyboard nav; shots `triage`, `triage-assign-open`, `empty-triage`.
+## Phase 3 — the application (specs 08, 12, 13, 14)
 
-### T13 — Work buckets tab — status: todo — deps T10
-Specs: 08 §Work buckets. AC: tree, DnD (into, before/after, root, cycle refused), inspector with name/weight editing, context menu; UI tests for DnD + weight; shots `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`.
+### T12 — Triage page — status: wip — deps T10
+### T13 — Work buckets page — status: wip — deps T10
+### T14 — Scheduling page — status: wip — deps T10, T03
+(Specs 08 + their tests/screenshots, as briefed. They are built as tab views; T20 moves them into the sidebar shell.)
 
-### T14 — Scheduling tab — status: todo — deps T10, T03
-Specs: 08 §Scheduling, 04. First update `schedule/srr.rs` to the revised **visit order** of 04 (each round ordered by descending weight; test: a hard nearly-infeasible deadline is rank 1 under every preset). Uses the `db → SchedNode` assembly from T10. AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
+### T19 — Settings in SQLite + keyring + Settings window — status: todo — deps T10
+Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.
 
-### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
-Specs: 00 runtime model, 08 §Shell. The status bar and `sync-now` button are introduced here, wired to real job state (they must not exist before). AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
+### T15 — JobRunner, status panel, notifications, Activity page — status: todo — deps T19, T07, T08, T09, T11
+Spec 12 §1 (status panel, title bar actions), §3, §4, §5: `job_run` and `log_entry` tables, tracing layer into SQLite, JobRunner with periodic + manual jobs (Linear sync per account, ingestion local+remotes, estimation, replication), status watch channels, DataChanged, Notifications with Details, diagnose() hints, Activity page with job runs, error chains, log viewer, health cards. Restore from Settings › Backup (reopen on the restored DB) and on first start.
 
-### T18 — Everhour export — status: todo — deps T09, T10b
-Spec 11. New crate `crates/everhour` (Adapter) + `autosched-core::export` allocation + shared `ExportPlan` + `autosched everhour export` CLI + the export preview window (§3b, after T15 so the shell is stable); `[everhour]` config (`base_url`, `api_key_env`). AC: §1 core tests, wiremock client tests, dry-run plan output and `--apply` on a temp DB with a mocked Everhour; manual check of the Linear task-id scheme on the real account documented (orchestrator provides the key).
+### T20 — Application shell v2 — status: todo — deps T12, T13, T14, T15
+Spec 12 §1: sidebar navigation (Triage / Work buckets / Scheduling / Work log / Activity with real badges), title bar actions, first-start welcome, cross-page navigation ("Show in buckets", status rows → Activity, empty states → Settings sections).
 
-## E2E track (spec 10) — happy paths, multi-feature scenarios, real pieces
+### T21 — Work log page — status: todo — deps T15, T10c
+Spec 14, including the shared day-timeline component (reused by T18).
 
-### E0 — E2E harness + E2E-1 — status: todo — deps T06, T09
-`crates/e2e` fixtures (TempHome, FakeLlm, OpenCode, Sshd, Autosched; UiDriver spike: prove AT-SPI can see and click the GPUI Kit window, document the decision), `scripts/e2e.sh`, scenario E2E-1.
-### E1 — E2E-4 disaster recovery — status: todo — deps E0, T07 (+ `daemon` CLI)
-### E2 — E2E-2 Linear → schedule — status: todo — deps E0, T08, T11, T14 (+ `triage`/`place`/`schedule` CLI)
-### E3 — E2E-3 UI on the real binary — status: todo — deps E0, T12, T13, T14
+### T22 — Multi-account sync & attribution — status: todo — deps T19
+Spec 13: per-account Linear sync jobs, identifier resolution with ambiguity, account tags in issue rows.
 
-Every later task that adds a user-visible feature must keep `scripts/e2e.sh` green; reviewers run the scenarios touching their task.
+### T18 — Everhour export — status: todo — deps T15, T21, T22
+Spec 11 + 13 (per Everhour account). New crate `crates/everhour` (Adapter) + `autosched-core::export` allocation (04:00 day boundary) + `ExportPlan` + the export preview window (§3b, reusing T21's timeline); `[everhour]` config (`base_url`, `api_key_env`). AC: §1 core tests, wiremock client tests, preview window UI test (range, scroll, apply) on the demo DB with a mocked Everhour; manual check of the Linear task-id scheme on the real account documented (orchestrator provides the key).
+
+## E2E track (spec 10) — happy paths through the real UI
+
+### E0 — E2E harness (fixtures, UiDriver via AT-SPI spike, scripts/e2e.sh) — status: todo — deps T19, T15
+### E1 — E2E-1 conversations → Work log → Everhour — status: todo — deps E0, T18, T21
+### E2 — E2E-2 plan the work — status: todo — deps E0, T20, T22
+### E3 — E2E-3 disaster recovery — status: todo — deps E0, T15
+
+Every later task that adds a user-visible feature keeps `scripts/e2e.sh` green.
 
 ## Phase 4 — real data
 
-### T16 — Full backfill, plugin installer, end-to-end on real data — status: todo — deps all
-Specs: 05 §3 install, 06 §7. AC: `autosched plugin install`, `autosched backfill`; documented run on the user's real history (requires credentials — orchestrator coordinates).
+### T16 — Plugin installer + history import in the UI, run on real data — status: todo — deps T15, T19
+Specs: 05 §3 install, §4, 06 §7: Settings › Work reports › Install plugin (local + remote), Import history (local + remote), Settings › Estimation › Train on history; documented run on the user's real data (orchestrator coordinates credentials).
 
 ### T17 — README & user docs — status: todo

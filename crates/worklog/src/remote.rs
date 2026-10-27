@@ -131,8 +131,8 @@ pub struct RemoteIngestSummary {
     pub invalid: usize,
     /// Events handed to the repository.
     pub events: usize,
-    /// Rows actually inserted.
-    pub inserted: usize,
+    /// Rows written: new events plus the ones whose confidence was upgraded.
+    pub written: usize,
     /// Commands that failed, in order.
     pub failures: Vec<RemoteFailure>,
 }
@@ -207,7 +207,7 @@ pub async fn ingest_remote(
 
     summary.events = events.len();
     if !events.is_empty() {
-        summary.inserted = autosched_db::repo::worklog::insert_events(db, &events).await?;
+        summary.written = autosched_db::repo::worklog::insert_events(db, &events).await?;
     }
     if summary.files > 0 {
         cursor::save(db, &source, &position, now).await?;

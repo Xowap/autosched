@@ -199,6 +199,27 @@ pub async fn embeddings_for_issue(
         .collect())
 }
 
+/// The first embedding made from the text `text_hash` with `embedding_model`,
+/// whatever issue it belongs to (spec 06 §0: a vector is looked up by the text
+/// it embeds, so identical texts are embedded once).
+///
+/// Ordered by issue id so the choice is deterministic when the same text has
+/// been embedded for several issues.
+pub async fn embedding_by_text(
+    db: &impl ConnectionTrait,
+    text_hash: &str,
+    embedding_model: &str,
+) -> Result<Option<EmbeddingRow>> {
+    Ok(entity::embedding::Entity::find()
+        .filter(entity::embedding::Column::TextHash.eq(text_hash))
+        .filter(entity::embedding::Column::Model.eq(embedding_model))
+        .order_by_asc(entity::embedding::Column::IssueId)
+        .order_by_asc(entity::embedding::Column::Aspect)
+        .one(db)
+        .await?
+        .map(EmbeddingRow::from))
+}
+
 /// One embedding, identified by its whole primary key.
 pub async fn embedding(
     db: &impl ConnectionTrait,

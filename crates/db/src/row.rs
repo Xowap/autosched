@@ -174,19 +174,26 @@ row_dto! {
         dim: i32,
         /// Little-endian `f32`s; see [`crate::vector`] to encode/decode.
         vector: Vec<u8>,
+        /// Extraction key of the issue the text came from.
         content_hash: String,
+        /// `sha256` of the embedded text (spec 06 §0).
+        text_hash: String,
     }
 }
 
 impl EmbeddingRow {
     /// Build a row from an in-memory vector, encoding it as little-endian
     /// `f32`s and deriving `dim` from its length.
+    ///
+    /// `text_hash` is the `sha256` of the text the vector was made from
+    /// (`autosched_estimate::text_hash`), the key identical texts share.
     pub fn from_vector(
         issue_id: impl Into<String>,
         aspect: impl Into<String>,
         model: impl Into<String>,
         vector: &[f32],
         content_hash: impl Into<String>,
+        text_hash: impl Into<String>,
     ) -> Self {
         Self {
             issue_id: issue_id.into(),
@@ -195,6 +202,7 @@ impl EmbeddingRow {
             dim: vector.len() as i32,
             vector: crate::vector::encode_f32_le(vector),
             content_hash: content_hash.into(),
+            text_hash: text_hash.into(),
         }
     }
 
@@ -214,6 +222,9 @@ row_dto! {
         model_version: String,
         /// `gbm` / `knn` / `prior`.
         method: String,
+        /// Extraction key of the content the prediction was computed from
+        /// (spec 06 §0); empty means "recompute".
+        content_hash: String,
         created_at: DateTimeUtc,
     }
 }

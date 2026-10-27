@@ -159,6 +159,69 @@ async fn embeddings_round_trip_little_endian_f32() {
 }
 
 #[tokio::test]
+async fn embeddings_are_looked_up_by_text_hash() {
+    let db = memory_db().await;
+
+    let mut first = embedding("issue-1", "title", &[1.0, 0.0]);
+    first.text_hash = "text-1".to_owned();
+    let mut second = embedding("issue-2", "outcome", &[1.0, 0.0]);
+    second.text_hash = "text-1".to_owned();
+    let mut other = embedding("issue-3", "title", &[0.0, 1.0]);
+    other.text_hash = "text-2".to_owned();
+    let mut other_model = embedding("issue-4", "title", &[1.0, 0.0]);
+    other_model.text_hash = "text-1".to_owned();
+    other_model.model = "another/embedder".to_owned();
+    estimates::upsert_embeddings(&db, &[first, second, other, other_model])
+        .await
+        .expect("embeddings");
+
+    // The same text, whichever issue holds it; the first by issue id wins.
+    let found = estimates::embedding_by_text(&db, "text-1", "qwen/qwen3-embedding-8b")
+        .await
+        .expect("lookup")
+        .expect("a vector");
+    assert_eq!(found.issue_id, "issue-1");
+    assert_eq!(found.text_hash, "text-1");
+
+    // The model is part of the key (spec 06 §0).
+    let found = estimates::embedding_by_text(&db, "text-1", "another/embedder")
+        .await
+        .expect("lookup")
+        .expect("a vector");
+    assert_eq!(found.issue_id, "issue-4");
+
+    assert_eq!(
+        estimates::embedding_by_text(&db, "text-1", "unknown-model")
+            .await
+            .expect("lookup"),
+        None
+    );
+    assert_eq!(
+        estimates::embedding_by_text(&db, "text-9", "qwen/qwen3-embedding-8b")
+            .await
+            .expect("lookup"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn estimate_rows_carry_the_prediction_cache_key() {
+    let db = memory_db().await;
+
+    let mut row = estimate("issue-1", 4.0);
+    assert_eq!(row.content_hash, "hash-1");
+    row.content_hash = "content-and-model".to_owned();
+    estimates::upsert_estimate(&db, &row).await.expect("insert");
+
+    let stored = estimates::get_estimate(&db, "issue-1")
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(stored.content_hash, "content-and-model");
+    assert_eq!(stored.model_version, "v1");
+}
+
+#[tokio::test]
 async fn artifact_crud_and_active_switch() {
     let db = memory_db().await;
 
