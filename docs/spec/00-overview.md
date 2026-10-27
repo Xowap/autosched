@@ -135,6 +135,7 @@ ssh_args = []                  # extra args for ssh, e.g. ["-p", "2222"]
 [everhour]
 base_url = "https://api.everhour.com"
 api_key_env = "EVERHOUR_API_KEY"
+day_boundary = "04:00"         # local time at which a work day ends
 
 [replication]
 enabled = false

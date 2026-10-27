@@ -8,8 +8,11 @@ or part of the past, **only on days that are empty in Everhour**.
 Input: the merged per-ticket intervals (`merge_by_ticket`, spec 05 §6) over
 the requested range, and the user's timezone.
 
-1. **Split at local midnight.** Everhour records time per date, so every
-   interval is cut at 00:00 in `tz`; each piece belongs to one local date.
+1. **Split at the day boundary, 04:00 local time** (`[everhour]
+   day_boundary = "04:00"`). Everhour records time per date; work between
+   00:00 and 04:00 belongs to the previous date (late-night work stays on the
+   day it started). Every interval is cut at 04:00 in `tz`; each piece
+   belongs to the date whose 04:00–04:00 window contains it.
 2. **Continuous work segments.** Per date, a segment is a maximal set of
    intervals (any tickets) whose union is connected — intervals that overlap
    or touch chain into one segment.
@@ -32,7 +35,7 @@ pub fn allocate(intervals: &TicketIntervals, from: NaiveDate, to: NaiveDate, tz:
 
 Required tests: the example above; disjoint intervals → separate segments;
 a chain A–B–C where A and C do not overlap but both touch B → one segment;
-a segment crossing midnight → two dates; rounding keeps the day total.
+a segment from 23:00 to 01:30 stays on one date; a segment crossing 04:00 → two dates; DST-change night; rounding keeps the day total.
 
 ## 2. Everhour client (`autosched-everhour` crate, Adapter)
 
@@ -60,7 +63,7 @@ default `EVERHOUR_API_KEY`, read in the composition root), JSON. Rate limit
 1. Recompute allocations for the range (optionally restricted to the given
    tickets: other tickets still shape the segments but are not exported).
 2. Fetch the user's Everhour records for the range; keep only **empty** dates
-   (and dates strictly before today in `tz`: the current day is never exported).
+   (and only dates whose 04:00–04:00 window has fully ended: the current day is never exported).
 3. Resolve every ticket of the kept dates to an Everhour task. Tickets that
    do not exist in Everhour are **not reported**: their entries are dropped
    (their time is not redistributed to other tickets) and listed as
