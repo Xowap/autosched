@@ -29,7 +29,7 @@ match the WAL header and the cumulative checksum chain verifies.
    (01). SQLite checkpoints and deletes the WAL when the last connection
    closes, so continuity across restarts cannot be proven cheaply: **every
    process start begins a new generation** (the DB is small): `PRAGMA
-   wal_checkpoint(TRUNCATE)`, then `VACUUM INTO '<tmp>'` → upload as snapshot,
+   wal_checkpoint(TRUNCATE)`, then a **byte copy of the DB file** (not `VACUUM INTO`: it renumbers pages, so later WAL frames would not apply) → upload as snapshot,
    write `meta.json`, update `latest.json`. On graceful shutdown, ship
    pending frames before closing the pool.
 2. **Tick (every 1 s, and on `DataChanged`)**: read the `-wal` file from the
