@@ -303,9 +303,12 @@ impl SettingsWindow {
             })
             .when(backup_off, |this| {
                 this.child(
-                    Label::new("Turn the backup on to edit the endpoint and the credentials.")
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
+                    Label::new(
+                        "The backup is off: nothing is shipped to the bucket, and the \
+                         credentials are not needed yet.",
+                    )
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
                 )
             })
             .child(self.render_section_actions(section, cx))
