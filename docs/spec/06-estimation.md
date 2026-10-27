@@ -26,6 +26,10 @@ intermediate step, so a re-run costs nothing unless inputs changed.
 | Trained model + CV metrics | same `model_version` — retraining is skipped when unchanged | `model_artifact` |
 | Predictions | `(issue content_hash, model_version)` — only recomputed when either changes | `estimate` |
 
+Scope: a run only extracts and embeds the issues worth paying for — the
+**open** ones (to predict) and the completed ones that are **labels** (§3).
+Closed issues without reported work are never sent to the API.
+
 Rules: never call the API for something already cached; batch embeddings
 (≤ 64 inputs) and dedupe texts inside a batch; `max_calls_per_run` of
 Settings › Estimation (default 500) caps paid calls per run — exceeding it stops

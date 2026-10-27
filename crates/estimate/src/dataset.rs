@@ -29,6 +29,8 @@ pub struct CachedIssue {
     pub due_date: Option<NaiveDate>,
     /// `state_type == completed` (spec 06 §3).
     pub completed: bool,
+    /// Not completed, canceled or duplicate: an issue to predict.
+    pub open: bool,
 }
 
 impl CachedIssue {
@@ -110,6 +112,7 @@ pub fn cached_issues(issues: &[IssueRow]) -> Result<Vec<CachedIssue>> {
             priority: node.priority,
             due_date: node.due_date,
             completed: node.state_type == autosched_core::issue::StateType::Completed,
+            open: !node.state_type.is_closed(),
         });
     }
     Ok(cached)
@@ -118,6 +121,27 @@ pub fn cached_issues(issues: &[IssueRow]) -> Result<Vec<CachedIssue>> {
 /// Every cached issue as [`CachedIssue`].
 pub async fn all_cached_issues(db: &DatabaseConnection) -> Result<Vec<CachedIssue>> {
     cached_issues(&repo::issues::list(db).await?)
+}
+
+/// The cached issues worth paying for (spec 06 §0): the open ones, which get
+/// predicted, and the completed ones that are labels (spec 06 §3). Closed
+/// issues nobody reported work on would cost calls and teach nothing.
+pub async fn pipeline_issues(db: &DatabaseConnection) -> Result<Vec<CachedIssue>> {
+    let hours = worked_hours_split(db).await?;
+    Ok(all_cached_issues(db)
+        .await?
+        .into_iter()
+        .filter(|issue| issue.open || is_label(issue, &hours))
+        .collect())
+}
+
+/// `true` when `issue` is a training label: completed with at least
+/// [`MIN_LABEL_HOURS`] worked hours of its own (spec 06 §3).
+fn is_label(issue: &CachedIssue, hours: &HashMap<String, f64>) -> bool {
+    issue.completed
+        && hours
+            .get(&issue.content.identifier)
+            .is_some_and(|worked| *worked >= MIN_LABEL_HOURS)
 }
 
 /// One issue that has everything the pipeline needs: current aspects and the
@@ -233,18 +257,13 @@ pub fn training_examples(
 ) -> Vec<TrainingExample> {
     let mut examples = Vec::new();
     for issue in issues {
-        if !issue.issue.completed {
+        if !is_label(&issue.issue, hours) {
             continue;
         }
-        let Some(worked) = hours.get(issue.identifier()) else {
-            continue;
-        };
-        if *worked < MIN_LABEL_HOURS {
-            continue;
-        }
+        let worked = hours[issue.identifier()];
         examples.push(TrainingExample {
             issue: issue.clone(),
-            hours: *worked,
+            hours: worked,
             y: worked.ln(),
         });
     }

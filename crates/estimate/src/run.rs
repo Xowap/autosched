@@ -158,7 +158,7 @@ pub async fn run(
     options: RunOptions,
     now: DateTime<Utc>,
 ) -> Result<RunReport> {
-    let cached = dataset::all_cached_issues(db).await?;
+    let cached = dataset::pipeline_issues(db).await?;
     let (aspect_rows, embedding_rows) = dataset::grouped_rows(db).await?;
 
     // 1. Plan what has to be paid for; stop before the first call when the
@@ -572,7 +572,7 @@ async fn plan(
 /// row written, which of those a cached vector can serve, and which have to be
 /// requested.
 async fn embedding_work(db: &DatabaseConnection, embedding_model: &str) -> Result<EmbeddingWork> {
-    let cached = dataset::all_cached_issues(db).await?;
+    let cached = dataset::pipeline_issues(db).await?;
     let (aspect_rows, embedding_rows) = dataset::grouped_rows(db).await?;
 
     let mut current = 0;

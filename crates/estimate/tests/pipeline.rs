@@ -357,6 +357,7 @@ async fn identical_texts_are_embedded_once() {
     // (spec 06 §0), which is what makes the request count tell them apart:
     // seventy texts would need two requests, five need one.
     let mut template = issue("dup-0", "KFF-10");
+    template.state_type = "unstarted".to_owned();
     template.title = "Fix the export".to_owned();
     template.description = Some("The CSV export is broken for large tenants.".to_owned());
     let twins: Vec<_> = (0..14)
@@ -442,6 +443,30 @@ async fn a_new_label_retrains_the_model() {
     assert_eq!(
         second.predicted, 14,
         "the model changed: every estimate too"
+    );
+}
+
+#[tokio::test]
+async fn closed_issues_without_reported_work_are_never_paid_for() {
+    let db = db().await;
+    let mut open = issue("open", "KFF-1");
+    open.state_type = "started".to_owned();
+    let labelled = issue("labelled", "KFF-2");
+    let unlabelled = issue("unlabelled", "KFF-3");
+    let mut canceled = issue("canceled", "KFF-4");
+    canceled.state_type = "canceled".to_owned();
+    seed_issues(&db, &[open, labelled, unlabelled, canceled]).await;
+    seed_intervals(&db, &[interval("KFF-2", 0, 2.0), interval("KFF-4", 3, 2.0)]).await;
+
+    let extractor = CountingExtractor::new();
+    let embedder = CountingEmbedder::new(DIM);
+    let report = run(&db, &extractor, &embedder, RunOptions::new(), now())
+        .await
+        .expect("run");
+
+    assert_eq!(
+        report.chat_calls, 2,
+        "the open issue and the label only, not the unlabelled or canceled ones"
     );
 }
 
