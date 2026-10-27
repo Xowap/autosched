@@ -163,7 +163,8 @@ pub async fn move_bucket(
 
 /// Move a bucket inside `new_parent` at an explicit `position` (computed by
 /// the caller with [`crate::position::between`] over the parent's children of
-/// both tables, so it collides with none of them).
+/// both tables, so it collides with none of them, or by
+/// [`crate::repo::tree::reorder`] when they leave no room).
 ///
 /// Fails with [`Error::BucketCycle`] when `new_parent` is the bucket itself or
 /// one of its descendants.

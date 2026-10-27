@@ -226,9 +226,11 @@ impl Snapshot {
 
     /// Where the sequence rooted at `root_id` lands in `bucket` (`None` = the
     /// implicit root) when it is assigned from triage: inserted by its
-    /// priority among that bucket's sequences (spec 04 §Placement order).
-    pub fn insertion_position(&self, root_id: &str, bucket: Option<i32>) -> Result<f64> {
-        data::insertion_position(
+    /// priority among that bucket's sequences, or the bucket's queue renumbered
+    /// when the neighbours leave no room for a position (spec 04 §Placement
+    /// order).
+    pub fn placement(&self, root_id: &str, bucket: Option<i32>) -> Result<data::Placement> {
+        data::priority_placement(
             &self.dataset.graph,
             &self.buckets,
             &self.placements,

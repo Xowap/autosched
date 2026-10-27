@@ -2,42 +2,40 @@
 //!
 //! Siblings are ordered by an `f64` `position`. Inserting between two
 //! neighbours takes the midpoint, so an insertion never has to rewrite the
-//! whole list. When the gap gets too small (or the two neighbours are out of
-//! order) [`between`] fails and the caller renumbers the siblings with
-//! [`crate::repo::tree::reorder`].
+//! whole list. When the gap is smaller than what an `f64` step can land in (or
+//! the two neighbours are out of order) [`between`] fails instead of returning
+//! a value one of them already holds, and the caller renumbers the siblings
+//! with [`crate::repo::tree::reorder`].
 
 use crate::error::{Error, Result};
 
 /// Distance between two consecutive positions of a freshly renumbered list.
 const STEP: f64 = 1.0;
 
-/// Position to append an element after `last` (the largest position among the
-/// target's children), or the first position when the list is empty.
-pub fn append(last: Option<f64>) -> f64 {
-    last.map_or(STEP, |last| last + STEP)
-}
-
 /// Position strictly between `prev` and `next`, mirroring "insert after
 /// `prev`" (`next = None`) and "insert before `next`" (`prev = None`).
 ///
 /// Both `None` means the first element of an empty list.
+///
+/// The result is always *strictly* on the free side of both neighbours: when no
+/// `f64` lands there — two neighbours closer than one step apart, an inverted or
+/// equal pair, a `prev` at the top of the range — this fails with
+/// [`Error::NoSpaceBetween`] rather than return a position a sibling already
+/// holds.
 pub fn between(prev: Option<f64>, next: Option<f64>) -> Result<f64> {
     let position = match (prev, next) {
         (None, None) => STEP,
         (Some(prev), None) => prev + STEP,
         (None, Some(next)) => next - STEP,
-        (Some(prev), Some(next)) => {
-            if !matches!(prev.partial_cmp(&next), Some(std::cmp::Ordering::Less)) {
-                return Err(Error::NoSpaceBetween {
-                    prev: Some(prev),
-                    next: Some(next),
-                });
-            }
-            prev + (next - prev) / 2.0
-        }
+        (Some(prev), Some(next)) if prev < next => prev + (next - prev) / 2.0,
+        (Some(_), Some(_)) => return Err(Error::NoSpaceBetween { prev, next }),
     };
 
-    if position.is_finite() {
+    // The arithmetic above rounds: `prev + STEP` is `prev` once the neighbours
+    // are closer than an `f64` step, and the midpoint of two adjacent `f64`s is
+    // one of them. `is_none_or` also rejects a NaN, which is in no gap.
+    let inside = prev.is_none_or(|prev| prev < position) && next.is_none_or(|next| position < next);
+    if inside {
         Ok(position)
     } else {
         Err(Error::NoSpaceBetween { prev, next })
@@ -53,12 +51,6 @@ pub fn spaced(len: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn append_after_last() {
-        assert_eq!(append(None), 1.0);
-        assert_eq!(append(Some(4.0)), 5.0);
-    }
 
     #[test]
     fn between_two_neighbours() {
@@ -77,6 +69,22 @@ mod tests {
         assert!(between(Some(3.0), Some(2.0)).is_err());
         assert!(between(Some(f64::NAN), Some(1.0)).is_err());
         assert!(between(Some(f64::INFINITY), None).is_err());
+    }
+
+    #[test]
+    fn between_rejects_a_gap_no_f64_lands_in() {
+        // The two neighbours are consecutive `f64`s: their midpoint rounds onto
+        // one of them, and a position a sibling holds is no position.
+        let prev = 1.0_f64;
+        let next = f64::from_bits(prev.to_bits() + 1);
+        assert!(matches!(
+            between(Some(prev), Some(next)),
+            Err(Error::NoSpaceBetween { .. })
+        ));
+        // A step past the last position runs out of room at the top of the
+        // range, and before the first one at the bottom.
+        assert!(between(Some(f64::MAX), None).is_err());
+        assert!(between(None, Some(f64::MIN)).is_err());
     }
 
     #[test]

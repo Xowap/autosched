@@ -810,12 +810,12 @@ async fn a_drop_that_needs_a_renumber_numbers_both_tables_together(cx: &mut Test
     let primagaz = bucket_id(cx, &app_view, "Primagaz");
     let food_at_home = bucket_id(cx, &app_view, "Food@Home");
 
-    // Squeeze the two children of Clients onto the same position by hand — no
-    // write path of the app produces that any more (spec 04 §Inputs), but a
-    // database an older version left behind can hold it — so the next drop
-    // between them leaves no room to aim at and has to renumber the siblings
-    // (spec 01 §positions, `Error::NoSpaceBetween`).
-    let position = stored_position(cx, &app_view, primagaz);
+    // Squeeze the two children of Clients onto two neighbouring `f64`s by hand
+    // — no write path of the app produces a gap that small, but a queue
+    // reordered between the same two rows often enough reaches one — so the
+    // next drop between them leaves no position to aim at and has to renumber
+    // the siblings (spec 01 §positions, `Error::NoSpaceBetween`).
+    let position = f64::from_bits(stored_position(cx, &app_view, primagaz).to_bits() + 1);
     let database = services(cx, &app_view).database().clone();
     let receiver = services(cx, &app_view).spawn(async move {
         Ok::<_, anyhow::Error>(
@@ -1201,7 +1201,7 @@ async fn a_weight_change_reloads_the_scheduling_list(cx: &mut TestAppContext) {
 
     // Weight 0 kills the bucket: it and its subtree leave the schedule
     // (spec 04 §Node weights). Nothing announces the change by hand here.
-    show_tab(cx, handle, &app_view, MainTab::Buckets);
+    click_page(handle, Page::Buckets, cx);
     cx.update_window(handle, |_, window, cx| {
         window.click(bucket_row_id(clients), cx);
         window.click(BUCKET_WEIGHT_ID, cx);

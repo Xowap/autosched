@@ -36,8 +36,8 @@
 //! - `params`: [`StrategyParams`] and the [`StrategyPreset`]s.
 //! - `weights`: priority factor, urgency, size factor and node weights.
 //! - `history`: the decayed served hours (`served_hours_decayed`).
-//! - `placement`: [`insertion_position`] — where a newly placed sequence lands
-//!   in a bucket's queue (spec 04 §Placement order).
+//! - `placement`: [`insertion_index`] / [`insertion_position`] — where a newly
+//!   placed sequence lands in a bucket's queue (spec 04 §Placement order).
 //! - `srr`: the simulation itself.
 //! - `explain`: human-readable reasons.
 
@@ -51,7 +51,7 @@ mod weights;
 
 pub use history::served_hours_decayed;
 pub use params::{StrategyParams, StrategyPreset};
-pub use placement::insertion_position;
+pub use placement::{insertion_index, insertion_position};
 pub use types::{
     FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, Suggestion,
 };

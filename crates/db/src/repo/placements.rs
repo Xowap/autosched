@@ -52,7 +52,8 @@ where
 
 /// Place — or move — a sequence in `bucket_id` at an explicit `position`
 /// (computed by the caller with [`crate::position::between`] over the parent's
-/// children of both tables, so it collides with none of them).
+/// children of both tables, so it collides with none of them, or by
+/// [`crate::repo::tree::reorder`] when they leave no room).
 pub async fn place<C>(
     db: &C,
     issue_id: &str,
@@ -60,6 +61,32 @@ pub async fn place<C>(
     position: f64,
     now: DateTimeUtc,
 ) -> Result<PlacementRow>
+where
+    C: ConnectionTrait,
+{
+    write(db, issue_id, bucket_id, position, now).await?;
+    Ok(PlacementRow {
+        issue_id: issue_id.to_owned(),
+        bucket_id,
+        position,
+        placed_at: now,
+    })
+}
+
+/// The `placement` write of one sequence: the row of `issue_id` takes
+/// `bucket_id` and `position`, whether it is already placed somewhere or not.
+///
+/// One statement — an upsert on `issue_id` — so a sequence assigned from triage
+/// (no row at all yet) and a sequence moved between buckets are the same write,
+/// and a renumbering that holds a sequence with no row yet
+/// ([`crate::repo::tree::reorder`]) creates it in the same transaction.
+pub(crate) async fn write<C>(
+    db: &C,
+    issue_id: &str,
+    bucket_id: Option<i32>,
+    position: f64,
+    now: DateTimeUtc,
+) -> Result<()>
 where
     C: ConnectionTrait,
 {
@@ -81,12 +108,7 @@ where
         )
         .exec_without_returning(db)
         .await?;
-    Ok(PlacementRow {
-        issue_id: issue_id.to_owned(),
-        bucket_id,
-        position,
-        placed_at: now,
-    })
+    Ok(())
 }
 
 /// Append a sequence at the end of `bucket_id`, after its child buckets too

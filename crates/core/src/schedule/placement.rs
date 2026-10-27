@@ -12,7 +12,8 @@ use crate::issue::priority_rank;
 /// `autosched_db::position`.
 const STEP: f64 = 1.0;
 
-/// Position at which a sequence of `priority` is inserted among `siblings`.
+/// The slot a sequence of `priority` takes among `siblings`: the index it is
+/// inserted at.
 ///
 /// `siblings` are the children of one bucket in queue order: the position of
 /// each child and, for a placed sequence, the priority of its work sequence
@@ -23,26 +24,36 @@ const STEP: f64 = 1.0;
 /// near the top of the queue, a no-priority one at the bottom, and equal
 /// priorities keep arrival order.
 ///
-/// The result is a position in the convention of `autosched_db::position`
-/// (spec 04: "using the db crate's `position::between` convention"): the
-/// midpoint between the two neighbours the slot lies between, a step before
-/// the first child and a step after the last.
-///
-/// It only *reports* where the slot is. The children of a bucket share one
-/// position space and the caller writes the position its neighbours leave room
-/// for through `autosched_db::position::between` — the fallible form of the same
-/// arithmetic, because the gap between two positions can be too small for an
-/// `f64` to land in (the caller then renumbers the siblings).
-pub fn insertion_position(siblings: &[(f64, Option<u8>)], priority: u8) -> f64 {
+/// This is the rule itself, and it reads no position: a caller that writes the
+/// position of the slot (`autosched_db::position::between` of the neighbours
+/// `siblings[index - 1]` and `siblings[index]`, the fallible form of the
+/// arithmetic of [`insertion_position`]) needs the *slot*, not a number an
+/// `f64` may not be able to tell apart from a neighbour.
+pub fn insertion_index(siblings: &[(f64, Option<u8>)], priority: u8) -> usize {
     let rank = priority_rank(priority);
-    let index = siblings
+    siblings
         .iter()
         .position(|(_, sibling)| sibling.is_some_and(|sibling| priority_rank(sibling) > rank))
-        .unwrap_or(siblings.len());
+        .unwrap_or(siblings.len())
+}
 
-    let prev = index.checked_sub(1).map(|before| siblings[before].0);
-    let next = siblings.get(index).map(|(position, _)| *position);
-    between(prev, next)
+/// Position at which a sequence of `priority` is inserted among `siblings` —
+/// the spec's `insertion_position` of 04 §Placement order: the slot
+/// [`insertion_index`] picks, in the `position::between` convention.
+///
+/// The result is a midpoint, a step before the first child or a step after the
+/// last. It is a midpoint of numbers, not a position that is known to be free:
+/// the children of a bucket share one position space and the gap between two of
+/// them can be too small for an `f64` to land in, which is why the caller
+/// writes `autosched_db::position::between` of the same two neighbours — the
+/// fallible form of the arithmetic here (the caller then renumbers the
+/// siblings).
+pub fn insertion_position(siblings: &[(f64, Option<u8>)], priority: u8) -> f64 {
+    let index = insertion_index(siblings, priority);
+    between(
+        index.checked_sub(1).map(|before| siblings[before].0),
+        siblings.get(index).map(|(position, _)| *position),
+    )
 }
 
 /// The midpoint convention of `autosched_db::position::between`.

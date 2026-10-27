@@ -15,12 +15,11 @@ use autosched_core::schedule::{
 };
 use autosched_core::sequence::{self, Deadline, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
-use autosched_db::error::Error;
 use autosched_db::position;
 use autosched_db::row::{BucketRow, PlacementRow};
 use chrono::{DateTime, NaiveDate, Utc};
 
-use crate::data::{self, BucketChild, BucketData, RowId};
+use crate::data::{self, BucketChild, BucketData, Placement, RowId};
 
 /// The aggregates of a bucket's subtree (spec 08 §Work buckets inspector).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -147,26 +146,6 @@ pub enum DropTarget {
         row: RowId,
         /// `true` for the lower quarter: insert after `row`.
         after: bool,
-    },
-}
-
-/// What a drop does to the tree (spec 08 §Work buckets).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Drop {
-    /// The row takes this position inside this bucket.
-    Between {
-        /// The bucket the row moves into (`None` = the implicit root).
-        parent: Option<i32>,
-        /// The position to write (spec 01: between its neighbours).
-        position: f64,
-    },
-    /// The two neighbours leave no room for a position between them: the
-    /// bucket's children must be renumbered in this order first (spec 01).
-    Renumber {
-        /// The bucket whose children are renumbered.
-        parent: Option<i32>,
-        /// The children in their new order, the dropped row included.
-        order: Vec<RowId>,
     },
 }
 
@@ -458,16 +437,16 @@ impl BucketModel {
     ///
     /// A sequence dropped *on* a bucket row is inserted by priority in that
     /// bucket's queue (spec 04 §Placement order); a bucket is appended last
-    /// (spec 08). An `Order` drop takes the midpoint between the two
-    /// neighbours it lands between, and asks for a renumbering when they leave
-    /// no room (spec 01).
-    pub fn drop_placement(&self, source: &RowId, target: &DropTarget) -> Option<Drop> {
+    /// (spec 08). An `Order` drop aims between the two rows it landed between:
+    /// one position, or — when they leave no room for one ([`Placement`]) — a
+    /// renumbering of the siblings.
+    pub fn drop_placement(&self, source: &RowId, target: &DropTarget) -> Option<Placement> {
         // A sequence dropped on a bucket row does not land last like a bucket:
         // it takes its priority slot in that bucket's queue, the position the
         // Triage tab writes when it assigns the same sequence there (spec 04
         // §Placement order).
         if let (DropTarget::Into(bucket), RowId::Sequence(root_id)) = (target, source) {
-            let position = data::insertion_position(
+            return data::priority_placement(
                 &self.graph,
                 &self.buckets,
                 &self.placements,
@@ -476,11 +455,7 @@ impl BucketModel {
                 root_id,
             )
             .inspect_err(|error| tracing::error!(?error, "cannot tell where the row goes"))
-            .ok()?;
-            return Some(Drop::Between {
-                parent: *bucket,
-                position,
-            });
+            .ok();
         }
 
         let parent = match target {
@@ -507,27 +482,7 @@ impl BucketModel {
             }
         };
 
-        let prev = index
-            .checked_sub(1)
-            .and_then(|index| siblings.get(index))
-            .map(|child| child.position);
-        let next = siblings.get(index).map(|child| child.position);
-
-        match position::between(prev, next) {
-            Ok(position) => Some(Drop::Between { parent, position }),
-            Err(Error::NoSpaceBetween { .. }) => {
-                let mut order: Vec<RowId> =
-                    siblings.iter().map(|child| child.row.clone()).collect();
-                order.insert(index, source.clone());
-                Some(Drop::Renumber { parent, order })
-            }
-            // `between` only fails on neighbours without room, which is the
-            // case above.
-            Err(error) => {
-                tracing::error!(?error, "cannot place a drop between its neighbours");
-                None
-            }
-        }
+        Some(Placement::at(parent, &siblings, index, source))
     }
 
     /// The drop that moves `row` one place up (`delta < 0`) or down
@@ -1073,11 +1028,11 @@ mod tests {
             .expect("Internal has children");
 
         match drop {
-            Drop::Between { parent, position } => {
+            Placement::At { parent, position } => {
                 assert_eq!(parent, Some(internal));
                 assert!(position > highest, "{position} must be last");
             }
-            Drop::Renumber { .. } => panic!("there is room after the last child"),
+            Placement::Renumber { .. } => panic!("there is room after the last child"),
         }
     }
 
@@ -1102,7 +1057,7 @@ mod tests {
             .drop_placement(&kerfufoo, &DropTarget::Into(Some(someday)))
             .expect("a sequence can be dropped into a bucket");
         match drop {
-            Drop::Between { parent, position } => {
+            Placement::At { parent, position } => {
                 assert_eq!(parent, Some(someday));
                 let food_position = model
                     .children_of(Some(someday))
@@ -1115,7 +1070,7 @@ mod tests {
                     "High {position} must land above Medium {food_position}"
                 );
             }
-            Drop::Renumber { .. } => panic!("the demo positions leave room"),
+            Placement::Renumber { .. } => panic!("the demo positions leave room"),
         }
     }
 
@@ -1185,11 +1140,11 @@ mod tests {
         let primagaz_position = model.children_of(Some(clients))[0].position;
         let food_position = model.children_of(Some(clients))[1].position;
         match drop {
-            Drop::Between { parent, position } => {
+            Placement::At { parent, position } => {
                 assert_eq!(parent, Some(clients));
                 assert!(primagaz_position < position && position < food_position);
             }
-            Drop::Renumber { .. } => panic!("the demo positions leave room"),
+            Placement::Renumber { .. } => panic!("the demo positions leave room"),
         }
 
         // Dropping after Food@Home lands past it.
@@ -1203,8 +1158,8 @@ mod tests {
             )
             .expect("a drop after a sibling");
         match drop {
-            Drop::Between { position, .. } => assert!(position > food_position),
-            Drop::Renumber { .. } => panic!("the demo positions leave room"),
+            Placement::At { position, .. } => assert!(position > food_position),
+            Placement::Renumber { .. } => panic!("the demo positions leave room"),
         }
     }
 

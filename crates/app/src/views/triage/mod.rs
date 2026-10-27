@@ -40,6 +40,7 @@ use gpui_kit::{
     base::TestSupportExt as _, div,
 };
 
+use crate::data::{self, RowId};
 use crate::services::{DataChanged, Services};
 use crate::shell::{Page, PageHeader};
 
@@ -332,7 +333,7 @@ impl TriageView {
     /// Run a write and, when it fails, undo the optimistic change and say so.
     fn persist(
         &mut self,
-        write: impl Future<Output = autosched_db::Result<()>> + Send + 'static,
+        write: impl Future<Output = anyhow::Result<()>> + Send + 'static,
         revert: impl FnOnce(&mut Snapshot) + 'static,
         failure: OnFailure,
         window: &mut Window,
@@ -378,8 +379,8 @@ impl TriageView {
         let Load::Ready(loaded) = &self.state else {
             return;
         };
-        let position = match loaded.snapshot.insertion_position(&root_id, bucket_id) {
-            Ok(position) => position,
+        let placement = match loaded.snapshot.placement(&root_id, bucket_id) {
+            Ok(placement) => placement,
             Err(error) => {
                 tracing::error!(%error, identifier, "cannot tell where the sequence goes");
                 window.push_notification(
@@ -393,20 +394,21 @@ impl TriageView {
         self.focus_handle.focus(window, cx);
 
         let database = self.services.database().clone();
-        let placed = root_id.clone();
+        let placed = RowId::Sequence(root_id.clone());
         let reverted = root_id.clone();
         let now = self.services.now();
         let services = self.services.clone();
         self.persist(
             async move {
-                let written =
-                    repo::placements::place(&database, &placed, bucket_id, position, now).await;
+                // The one write of a placement: a free position, or the bucket
+                // renumbered when its queue leaves no room for one.
+                let written = data::write_placement(&database, &placed, &placement, now).await;
                 // A placement is a row of the bucket tree, so the tabs that show
                 // the tree reload (spec 08 §Shell).
                 if written.is_ok() {
                     services.notify(DataChanged::Buckets);
                 }
-                written.map(|_| ())
+                written
             },
             move |snapshot| snapshot.unplace(&reverted),
             OnFailure::report(format!("Couldn't place {identifier} in {label}.")),
@@ -431,9 +433,8 @@ impl TriageView {
         let reverted = root_id.clone();
         self.persist(
             async move {
-                repo::discards::discard(&database, &discarded, None, now)
-                    .await
-                    .map(|_| ())
+                repo::discards::discard(&database, &discarded, None, now).await?;
+                Ok(())
             },
             move |snapshot| snapshot.restore(&reverted),
             OnFailure {
@@ -506,7 +507,10 @@ impl TriageView {
         let restored = root_id.to_owned();
         let reverted = root_id.to_owned();
         self.persist(
-            async move { repo::discards::undo(&database, &restored).await.map(|_| ()) },
+            async move {
+                repo::discards::undo(&database, &restored).await?;
+                Ok(())
+            },
             move |snapshot| snapshot.discard(&reverted, now),
             OnFailure::report(format!("Couldn't restore {identifier}.")),
             window,

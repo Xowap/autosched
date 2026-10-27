@@ -15,7 +15,10 @@
 //! ([`crate::repo::placements::place`], [`crate::repo::buckets::move_bucket_to`]):
 //! a drag & drop knows exactly which two neighbours it landed between and takes
 //! [`crate::position::between`] of them, a value strictly inside that gap and so
-//! free by construction.
+//! free by construction; when the gap is too small for an `f64` to land in,
+//! `between` says so and the caller renumbers the siblings with [`reorder`]
+//! instead — one path, [`crate::position::between`] then [`reorder`], for every
+//! write that aims between two rows.
 
 use sea_orm::entity::prelude::*;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Set, TransactionTrait};
@@ -62,11 +65,15 @@ where
 
 /// The position a child appended to `parent_id` takes: one step past the last
 /// child of either table, or the first position when the bucket is empty.
+///
+/// [`position::between`] of the last child and nothing after it, so a queue
+/// whose positions reached the top of the `f64` range fails like any other gap
+/// no step fits in.
 pub async fn append_position<C>(db: &C, parent_id: Option<i32>) -> Result<f64>
 where
     C: ConnectionTrait,
 {
-    Ok(position::append(last_position(db, parent_id).await?))
+    position::between(last_position(db, parent_id).await?, None)
 }
 
 /// The largest position among the children of `parent_id`, in either table.
@@ -99,7 +106,7 @@ where
 {
     let mut last = last_position(db, parent_id).await?;
     for child in children {
-        let position = position::append(last);
+        let position = position::between(last, None)?;
         last = Some(position);
         write_child(db, child, parent_id, position, now).await?;
     }
@@ -109,10 +116,12 @@ where
 /// Make `order` the children of `parent_id` (`None` = the implicit root),
 /// numbered `1.0, 2.0, …` in one index space and one transaction.
 ///
-/// Every listed row is written, so this both renumbers a sibling list and
-/// moves the one row a drag & drop brought into it. Call it when
-/// [`crate::position::between`] reports that two neighbours leave no room, or
-/// after a multi-element drag & drop.
+/// Every listed row is written, so this both renumbers a sibling list and moves
+/// the one row a drag & drop brought into it. A placement the list holds that
+/// has no row yet is created ([`placements::write`]), which is how a sequence
+/// assigned from Triage lands in a queue too tight for a free position. Call it
+/// when [`crate::position::between`] reports that two neighbours leave no room,
+/// or after a multi-element drag & drop.
 pub async fn reorder(
     db: &DatabaseConnection,
     parent_id: Option<i32>,
@@ -133,6 +142,10 @@ pub async fn reorder(
 }
 
 /// Put one child into `parent_id` with `position`, in whichever table holds it.
+///
+/// A bucket row always exists: it moves. A placement goes through
+/// [`placements::place`]'s write, which creates the row of a sequence that has
+/// none yet — a renumbering can hold the sequence an assignment is bringing in.
 async fn write_child<C>(
     db: &C,
     child: &ChildRef,
@@ -157,16 +170,7 @@ where
                 .await?;
         }
         ChildRef::Placement(issue_id) => {
-            entity::placement::Entity::update_many()
-                .set(entity::placement::ActiveModel {
-                    bucket_id: Set(parent_id),
-                    position: Set(position),
-                    placed_at: Set(now),
-                    ..Default::default()
-                })
-                .filter(entity::placement::Column::IssueId.eq(issue_id.as_str()))
-                .exec(db)
-                .await?;
+            placements::write(db, issue_id, parent_id, position, now).await?;
         }
     }
     Ok(())
