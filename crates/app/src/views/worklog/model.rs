@@ -1,0 +1,1347 @@
+//! What the Work log page shows, read from the database
+//! (`docs/spec/14-work-log.md`).
+//!
+//! Everything here is a query over what the pipeline actually detected:
+//! `work_interval` for the time attributed to a ticket, `work_event` for the
+//! markers that started it and the signals it ignored, `issue` for the titles
+//! and for the set of tickets the rules accept (spec 05 §6 rule 1). Nothing is
+//! inferred from a counter kept in memory: a restarted app shows the same page.
+//!
+//! The day windows, the cut of the intervals at the day boundary and the ISO
+//! weeks come from `autosched_core::day`; the merging of the intervals and the
+//! verdict on the markers come from `autosched_core::worklog` — the same
+//! functions the ingestion and the rest of the app run, so the page cannot
+//! disagree with them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+use anyhow::{Context as _, Result, bail};
+use autosched_core::day::{self, DayBoundary};
+use autosched_core::worklog::{
+    IntervalParams, IntervalTuning, MarkerReport, MarkerSource, MarkerVerdict, WorkEvent,
+    WorkInterval, marker_report, merge_by_ticket, merge_ranges, wall_clock,
+};
+use autosched_db::repo;
+use autosched_db::settings::Settings;
+use chrono::{DateTime, NaiveDate, Utc};
+use chrono_tz::Tz;
+use sea_orm::DatabaseConnection;
+
+/// What the Work log asks the database for, and shows (spec 14 §Header).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorklogRequest {
+    /// First day of the range.
+    pub from: NaiveDate,
+    /// Last day of the range, included.
+    pub to: NaiveDate,
+    /// A machine to restrict the page to.
+    pub machine: Option<String>,
+    /// Ticket search: an identifier or a title fragment, empty for everything.
+    pub search: String,
+}
+
+impl WorklogRequest {
+    /// Whether a row of `machine` is shown.
+    fn keeps_machine(&self, machine: &str) -> bool {
+        self.machine
+            .as_deref()
+            .is_none_or(|wanted| wanted == machine)
+    }
+}
+
+/// Everything the page shows at once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorklogData {
+    /// The local time zone the times are shown in.
+    pub tz: Tz,
+    /// The days that carry work or an ignored signal, newest first.
+    pub days: Vec<WorklogDay>,
+    /// The ISO weeks of the range that carry work, newest first.
+    pub weeks: Vec<WeekTotals>,
+    /// Every machine that reported in the range, in name order.
+    pub machines: Vec<String>,
+    /// Attributed hours over the whole range.
+    pub hours: f64,
+    /// Wall-clock hours the range's days cover (spec 11 §1): the sum of the
+    /// days' own wall clocks, so `hours > wall_hours` exactly when tickets were
+    /// worked on in parallel.
+    pub wall_hours: f64,
+    /// How many days of the range carry work.
+    pub worked_days: usize,
+    /// The markers of the range's sessions and what the rules did with them,
+    /// oldest first. The day rows show the ignored ones, the detail pane the
+    /// markers of the ticket it describes.
+    reports: Vec<MarkerReport>,
+    /// Where every ticket's time came from, by day: the stored (per session)
+    /// intervals of the range, cut at the day boundary.
+    pieces: BTreeMap<(NaiveDate, String), Vec<SessionPiece>>,
+}
+
+/// An inclusive range of local days.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateRange {
+    /// First day.
+    pub from: NaiveDate,
+    /// Last day, included.
+    pub to: NaiveDate,
+}
+
+impl DateRange {
+    /// The range of `from …= to`.
+    pub fn new(from: NaiveDate, to: NaiveDate) -> Self {
+        Self { from, to }
+    }
+
+    /// The days of the range, oldest first.
+    pub fn days(self) -> Vec<NaiveDate> {
+        day::days_between(self.from, self.to)
+    }
+}
+
+/// One day of the range that carries work or an ignored signal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorklogDay {
+    /// The day, as the boundary names it (04:00 to 04:00 by default).
+    pub date: NaiveDate,
+    /// Start of its window, for the timeline.
+    pub start: DateTime<Utc>,
+    /// End of its window.
+    pub end: DateTime<Utc>,
+    /// The tickets worked on, most time first.
+    pub tickets: Vec<WorklogTicket>,
+    /// The signals of the day the rules ignored and no listed ticket owns,
+    /// oldest first.
+    pub ignored: Vec<IgnoredSignal>,
+    /// Hours attributed to the day's tickets, summed: a ticket worked on in
+    /// parallel with another is credited its own time (Full attribution,
+    /// spec 05 §6 step 6), which is what "worked hours" means everywhere else
+    /// in the app.
+    pub hours: f64,
+    /// Wall-clock hours the day's tickets cover: the union of the day's
+    /// intervals, whichever ticket they belong to (spec 11 §1 steps 2 and 4).
+    /// It is the time that actually passed, so it is smaller than [`Self::hours`]
+    /// as soon as two tickets were worked on at once.
+    pub wall_hours: f64,
+}
+
+impl WorklogDay {
+    /// Whether the day has time attributed to a ticket.
+    pub fn has_work(&self) -> bool {
+        !self.tickets.is_empty()
+    }
+}
+
+/// One ticket worked on in a day.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorklogTicket {
+    /// Ticket identifier.
+    pub ticket: String,
+    /// Its title, when the cache knows the issue.
+    pub title: Option<String>,
+    /// Hours attributed to the ticket in this day.
+    pub hours: f64,
+    /// The ticket's merged intervals inside the day's window, oldest first.
+    pub intervals: Vec<Interval>,
+}
+
+impl WorklogTicket {
+    /// The identifier and title, as one line: `KFF-129 · Seminal`.
+    pub fn label(&self) -> String {
+        match &self.title {
+            Some(title) => format!("{} · {title}", self.ticket),
+            None => self.ticket.clone(),
+        }
+    }
+}
+
+/// One merged interval of a ticket: the fused `[start, end)` the report line of
+/// spec 05 §6 shows, exactly as `merge_by_ticket` yields it
+/// ([`autosched_core::worklog::TicketIntervals`]) — the shape the work-report
+/// line and the day timeline both read.
+pub type Interval = (DateTime<Utc>, DateTime<Utc>);
+
+/// The hours `duration` stands for, as every figure of the page is expressed.
+pub fn hours_of(duration: chrono::Duration) -> f64 {
+    duration.num_seconds().max(0) as f64 / 3600.0
+}
+
+/// A marker the rules ignored, with the reason (spec 05 §6, spec 14).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IgnoredSignal {
+    /// What the rules did with it, which is the reason it is not work.
+    pub verdict: MarkerVerdict,
+    /// Ticket the marker named.
+    pub ticket: String,
+    /// When the marker was seen.
+    pub ts: DateTime<Utc>,
+    /// Machine the session ran on.
+    pub machine: String,
+    /// How the marker was detected.
+    pub source: Option<MarkerSource>,
+    /// The detector's confidence.
+    pub confidence: Option<f64>,
+    /// The excerpt the detector based its decision on.
+    pub evidence: Option<String>,
+}
+
+impl IgnoredSignal {
+    /// Why the signal was ignored, as the page words it (spec 14 §Ticket
+    /// detail: "with the reason, so mis-detections are explainable").
+    pub fn reason(&self) -> &'static str {
+        match self.verdict {
+            MarkerVerdict::Accepted => "",
+            MarkerVerdict::LowConfidence => "below the confidence threshold",
+            MarkerVerdict::TooManyTicketsInMessage => "the message lists too many tickets",
+            MarkerVerdict::UnknownTicket => "the ticket is not cached",
+            MarkerVerdict::ExcludedDirectory => "the directory is excluded",
+        }
+    }
+}
+
+impl From<&MarkerReport> for IgnoredSignal {
+    fn from(report: &MarkerReport) -> Self {
+        Self {
+            verdict: report.verdict,
+            ticket: report.ticket.clone(),
+            ts: report.ts,
+            machine: report.machine.clone(),
+            source: report.source,
+            confidence: report.confidence,
+            evidence: report.evidence.clone(),
+        }
+    }
+}
+
+/// The time of one ISO week of the range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeekTotals {
+    /// ISO year and week (`W43`).
+    pub week: (i32, u32),
+    /// Hours attributed in the week.
+    pub hours: f64,
+    /// Wall-clock hours its days cover ([`WorklogDay::wall_hours`], summed).
+    pub wall_hours: f64,
+    /// Days of the week that carry work.
+    pub days: usize,
+}
+
+impl WeekTotals {
+    /// The week as the summary strip shows it: `W43`.
+    pub fn label(&self) -> String {
+        format!("W{}", self.week.1)
+    }
+}
+
+/// One session's contribution to a merged interval.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionPiece {
+    /// Machine the session ran on.
+    pub machine: String,
+    /// Session id.
+    pub session_id: String,
+    /// Working directory the session reported, when its events carried one.
+    pub directory: Option<String>,
+    /// Start of this session's piece.
+    pub start: DateTime<Utc>,
+    /// End of this session's piece.
+    pub end: DateTime<Utc>,
+}
+
+impl SessionPiece {
+    /// The session as the detail pane lists it: `zbook · ses_…`, with the
+    /// directory when the reports carried one.
+    pub fn label(&self) -> String {
+        match &self.directory {
+            Some(directory) => format!("{} · {} · {directory}", self.machine, self.session_id),
+            None => format!("{} · {}", self.machine, self.session_id),
+        }
+    }
+}
+
+/// A merged interval with the sessions its time came from (spec 14 §Ticket
+/// detail).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntervalSessions {
+    /// Start of the fused interval (UTC).
+    pub start: DateTime<Utc>,
+    /// End of the fused interval (UTC).
+    pub end: DateTime<Utc>,
+    /// The stored intervals it fuses, one per session, oldest first.
+    pub sessions: Vec<SessionPiece>,
+}
+
+/// Everything the detail pane of the selected ticket and day shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TicketDetail {
+    /// Ticket identifier.
+    pub ticket: String,
+    /// Its title, when the cache knows the issue.
+    pub title: Option<String>,
+    /// The day the detail is about.
+    pub date: NaiveDate,
+    /// The ticket's merged intervals in that day, with their sessions.
+    pub intervals: Vec<IntervalSessions>,
+    /// The ticket's merged intervals over the whole range, oldest first: the
+    /// report line of spec 05 §6 for the range the page shows.
+    pub range_intervals: Vec<Interval>,
+    /// Hours attributed to the ticket in that day.
+    pub day_hours: f64,
+    /// Hours attributed to the ticket over the whole range.
+    pub range_hours: f64,
+    /// The markers that started work on the ticket that day, oldest first.
+    pub markers: Vec<MarkerReport>,
+    /// The markers of that ticket the rules ignored, oldest first.
+    pub ignored: Vec<IgnoredSignal>,
+}
+
+impl WorklogData {
+    /// Load the page: the work intervals of the range and the events of the
+    /// sessions that reported in it.
+    ///
+    /// The rules of spec 05 §6 are per session (a directory drops a session
+    /// whole, a message batches markers), so the whole event set of those
+    /// sessions is read and the rules run over it here, with the configured
+    /// tuning and the identifiers of the cached issues — the same inputs the
+    /// ingestion derived the stored intervals with.
+    pub async fn load(
+        db: &DatabaseConnection,
+        settings: &Settings,
+        home: &Path,
+        request: &WorklogRequest,
+    ) -> Result<Self> {
+        if request.to < request.from {
+            bail!(
+                "the range ends ({}) before it starts ({})",
+                request.to,
+                request.from
+            );
+        }
+        let tz = settings.timezone()?;
+        let boundary = settings.day_boundary()?;
+        let tuning = settings.interval_tuning(home)?;
+        let (start, end) = day::range_window(request.from, request.to, boundary, tz)
+            .with_context(|| boundary_error(boundary, request))?;
+
+        let intervals = repo::worklog::intervals_between(db, start, end).await?;
+        let events = repo::worklog::events_of_sessions_in(db, start, end).await?;
+        let issues = repo::issues::list(db).await?;
+        let known: HashSet<String> = issues
+            .iter()
+            .map(|issue| issue.identifier.clone())
+            .collect();
+        let titles: HashMap<String, String> = issues
+            .into_iter()
+            .map(|issue| (issue.identifier, issue.title))
+            .collect();
+
+        Self::build(
+            request, tz, boundary, tuning, known, titles, &intervals, &events,
+        )
+    }
+
+    /// Assemble the page from what was loaded.
+    ///
+    /// Everything here is a function of the arguments — the figures, the days,
+    /// the weeks, the verdicts — so the tests drive it without a database.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        request: &WorklogRequest,
+        tz: Tz,
+        boundary: DayBoundary,
+        tuning: IntervalTuning,
+        known_tickets: HashSet<String>,
+        titles: HashMap<String, String>,
+        intervals: &[WorkInterval],
+        events: &[WorkEvent],
+    ) -> Result<Self> {
+        let range = DateRange::new(request.from, request.to);
+
+        // The machine filter is a filter on the data, not a view of it: the
+        // hours, the tickets, the timeline and the ignored signals all follow
+        // it, and a day left with nothing drops out of the list.
+        let intervals: Vec<WorkInterval> = intervals
+            .iter()
+            .filter(|interval| request.keeps_machine(&interval.machine))
+            .cloned()
+            .collect();
+
+        let split = day::split_by_day(&intervals, range.from, range.to, boundary, tz)
+            .with_context(|| boundary_error(boundary, request))?;
+
+        // The directory of a session is a property of its events, not of its
+        // intervals (spec 01): the oldest event to carry one wins — where the
+        // session ran — and every piece of that session reports it. The events
+        // are loaded oldest first, so the first one seen is the oldest.
+        let mut directories: HashMap<(String, String), String> = HashMap::new();
+        for event in events {
+            if let Some(directory) = &event.directory {
+                directories
+                    .entry((event.machine.clone(), event.session_id.clone()))
+                    .or_insert_with(|| directory.clone());
+            }
+        }
+
+        let params = IntervalParams::new(tuning, known_tickets);
+        let search = Search::new(&request.search);
+        let reports: Vec<MarkerReport> = marker_report(events, &params)
+            .into_iter()
+            .filter(|report| request.keeps_machine(&report.machine))
+            .collect();
+
+        // The ignored signals of each day. The accepted markers are the work
+        // itself: they are shown on the ticket they started, never as a
+        // signal.
+        let mut ignored_by_day: BTreeMap<NaiveDate, Vec<IgnoredSignal>> = BTreeMap::new();
+        for report in &reports {
+            if report.verdict == MarkerVerdict::Accepted
+                || !search.keeps(
+                    &report.ticket,
+                    titles.get(&report.ticket).map(String::as_str),
+                )
+            {
+                continue;
+            }
+            ignored_by_day
+                .entry(day::day_of(report.ts, boundary, tz))
+                .or_default()
+                .push(IgnoredSignal::from(report));
+        }
+
+        let mut pieces: BTreeMap<(NaiveDate, String), Vec<SessionPiece>> = BTreeMap::new();
+        for (date, day_pieces) in &split {
+            for piece in day_pieces {
+                let directory = directories
+                    .get(&(piece.machine.clone(), piece.session_id.clone()))
+                    .cloned();
+                pieces
+                    .entry((*date, piece.ticket.clone()))
+                    .or_default()
+                    .push(SessionPiece {
+                        machine: piece.machine.clone(),
+                        session_id: piece.session_id.clone(),
+                        directory,
+                        start: piece.start,
+                        end: piece.end,
+                    });
+            }
+        }
+
+        let mut days: Vec<WorklogDay> = Vec::new();
+        for date in range.days() {
+            let (start, end) = day::window(date, boundary, tz).with_context(|| {
+                format!(
+                    "the day boundary {} does not exist on {date}",
+                    boundary.time()
+                )
+            })?;
+
+            let mut tickets: Vec<WorklogTicket> = Vec::new();
+            let day_pieces = split.get(&date).map(Vec::as_slice).unwrap_or(&[]);
+            for (ticket, ticket_intervals) in merge_by_ticket(day_pieces) {
+                let title = titles.get(&ticket).cloned();
+                if !search.keeps(&ticket, title.as_deref()) {
+                    continue;
+                }
+                let intervals: Vec<Interval> = ticket_intervals;
+                let hours: f64 = intervals
+                    .iter()
+                    .map(|(start, end)| hours_of(*end - *start))
+                    .sum();
+                tickets.push(WorklogTicket {
+                    ticket,
+                    title,
+                    hours,
+                    intervals,
+                });
+            }
+            // Most time first; ties broken by identifier, so the order is not
+            // the map's own.
+            tickets.sort_by(|left, right| {
+                right
+                    .hours
+                    .total_cmp(&left.hours)
+                    .then_with(|| left.ticket.cmp(&right.ticket))
+            });
+
+            // A signal of a ticket the day lists belongs to that ticket's
+            // detail; the day keeps the ones no listed ticket owns. Every
+            // ignored marker is therefore readable in exactly one place, and
+            // always the one a user can reach: a ticket with no work that day
+            // has no detail to open.
+            let listed: BTreeSet<&str> = tickets.iter().map(|row| row.ticket.as_str()).collect();
+            let ignored: Vec<IgnoredSignal> = ignored_by_day
+                .remove(&date)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|signal| !listed.contains(signal.ticket.as_str()))
+                .collect();
+
+            if tickets.is_empty() && ignored.is_empty() {
+                continue;
+            }
+            let hours = tickets.iter().map(|ticket| ticket.hours).sum();
+            // The wall clock is the union of the intervals of the tickets the
+            // day lists, so it follows the same machine and search filters as
+            // they do (spec 11 §1 steps 2 and 4).
+            let wall_hours = hours_of(wall_clock(
+                &tickets
+                    .iter()
+                    .flat_map(|ticket| ticket.intervals.iter().copied())
+                    .collect::<Vec<_>>(),
+            ));
+            days.push(WorklogDay {
+                date,
+                start,
+                end,
+                tickets,
+                ignored,
+                hours,
+                wall_hours,
+            });
+        }
+        days.reverse();
+
+        let hours = days.iter().map(|day| day.hours).sum();
+        let wall_hours = days.iter().map(|day| day.wall_hours).sum();
+        let worked_days = days.iter().filter(|day| day.has_work()).count();
+        let weeks = week_totals(&days);
+
+        let mut machines: Vec<String> = intervals
+            .iter()
+            .map(|interval| interval.machine.clone())
+            .chain(events.iter().map(|event| event.machine.clone()))
+            .collect();
+        machines.sort();
+        machines.dedup();
+
+        Ok(Self {
+            tz,
+            days,
+            weeks,
+            machines,
+            hours,
+            wall_hours,
+            worked_days,
+            reports,
+            pieces,
+        })
+    }
+
+    /// The day of `date`, when the page lists one.
+    pub fn day(&self, date: NaiveDate) -> Option<&WorklogDay> {
+        self.days.iter().find(|day| day.date == date)
+    }
+
+    /// The detail of `ticket` in `date` (spec 14 §Ticket detail): its intervals
+    /// with the sessions they come from, the markers that started the work and
+    /// the signals of that ticket the rules ignored.
+    ///
+    /// `None` when the day or the ticket is not what the page lists: the page
+    /// never describes something it does not show.
+    pub fn detail(&self, date: NaiveDate, ticket: &str) -> Option<TicketDetail> {
+        let day = self.day(date)?;
+        let shown = day.tickets.iter().find(|row| row.ticket == ticket)?;
+        let pieces = self
+            .pieces
+            .get(&(date, ticket.to_owned()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let in_day = |report: &&MarkerReport| {
+            report.ticket == ticket && report.ts >= day.start && report.ts < day.end
+        };
+
+        // The report line of spec 05 §6 is per ticket over a range, so the
+        // day's intervals are merged again across the days of the range.
+        let range_intervals = merge_ranges(
+            &self
+                .days
+                .iter()
+                .flat_map(|day| day.tickets.iter())
+                .filter(|row| row.ticket == ticket)
+                .flat_map(|row| row.intervals.iter().copied())
+                .collect::<Vec<_>>(),
+        );
+
+        Some(TicketDetail {
+            ticket: ticket.to_owned(),
+            title: shown.title.clone(),
+            date,
+            intervals: shown
+                .intervals
+                .iter()
+                .map(|(start, end)| IntervalSessions {
+                    start: *start,
+                    end: *end,
+                    sessions: pieces
+                        .iter()
+                        .filter(|piece| piece.start < *end && *start < piece.end)
+                        .cloned()
+                        .collect(),
+                })
+                .collect(),
+            range_intervals,
+            day_hours: shown.hours,
+            range_hours: self
+                .days
+                .iter()
+                .flat_map(|day| day.tickets.iter())
+                .filter(|row| row.ticket == ticket)
+                .map(|row| row.hours)
+                .sum(),
+            markers: self
+                .reports
+                .iter()
+                .filter(|report| report.verdict == MarkerVerdict::Accepted)
+                .filter(in_day)
+                .cloned()
+                .collect(),
+            ignored: self
+                .reports
+                .iter()
+                .filter(|report| report.verdict != MarkerVerdict::Accepted)
+                .filter(in_day)
+                .map(IgnoredSignal::from)
+                .collect(),
+        })
+    }
+}
+
+/// The ask, as one readable sentence, for the error of an impossible window.
+fn boundary_error(boundary: DayBoundary, request: &WorklogRequest) -> String {
+    format!(
+        "the day boundary {} does not exist every day of {} … {}",
+        boundary.time(),
+        request.from,
+        request.to
+    )
+}
+
+/// The hours of every ISO week the days belong to, newest first.
+fn week_totals(days: &[WorklogDay]) -> Vec<WeekTotals> {
+    let mut weeks: BTreeMap<(i32, u32), WeekTotals> = BTreeMap::new();
+    for day in days {
+        let week = day::iso_week(day.date);
+        let total = weeks.entry(week).or_insert(WeekTotals {
+            week,
+            hours: 0.0,
+            wall_hours: 0.0,
+            days: 0,
+        });
+        total.hours += day.hours;
+        total.wall_hours += day.wall_hours;
+        if day.has_work() {
+            total.days += 1;
+        }
+    }
+    let mut totals: Vec<WeekTotals> = weeks.into_values().collect();
+    totals.reverse();
+    totals
+}
+
+/// The ticket search of the header (spec 14): an identifier or a title
+/// fragment, case-insensitively.
+struct Search {
+    needle: String,
+}
+
+impl Search {
+    /// The search for `query`; an empty query keeps everything.
+    fn new(query: &str) -> Self {
+        Self {
+            needle: query.trim().to_lowercase(),
+        }
+    }
+
+    /// Whether the ticket named `identifier` with `title` is shown.
+    fn keeps(&self, identifier: &str, title: Option<&str>) -> bool {
+        if self.needle.is_empty() {
+            return true;
+        }
+        identifier.to_lowercase().contains(&self.needle)
+            || title.is_some_and(|title| title.to_lowercase().contains(&self.needle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use autosched_core::worklog::{
+        EventKind, MarkerSource, Role, WORK_EVENT_VERSION, WorkInterval,
+    };
+    use autosched_db::testing::memory_db;
+    use chrono::{Datelike as _, Duration};
+    use chrono_tz::Europe::Madrid;
+    use sea_orm::DatabaseConnection;
+
+    use crate::demo;
+
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("a valid date")
+    }
+
+    fn instant(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .expect("a valid instant")
+            .with_timezone(&Utc)
+    }
+
+    /// A request over `from …= to`, unfiltered.
+    fn ask(from: NaiveDate, to: NaiveDate) -> WorklogRequest {
+        WorklogRequest {
+            from,
+            to,
+            machine: None,
+            search: String::new(),
+        }
+    }
+
+    /// The tuning of the demo settings, with no excluded directory: the tests
+    /// hand it work events of their own.
+    fn tuning() -> IntervalTuning {
+        IntervalTuning {
+            idle_gap: Duration::minutes(20),
+            trailing_pad: Duration::minutes(5),
+            ..IntervalTuning::default()
+        }
+    }
+
+    fn interval(ticket: &str, machine: &str, start: &str, end: &str) -> WorkInterval {
+        WorkInterval {
+            ticket: ticket.to_owned(),
+            start: instant(start),
+            end: instant(end),
+            session_id: format!("ses_{machine}_{ticket}"),
+            machine: machine.to_owned(),
+        }
+    }
+
+    /// A marker event for `ticket` in `session` on `machine`.
+    fn marker(
+        ticket: &str,
+        machine: &str,
+        session: &str,
+        ts: &str,
+        confidence: f64,
+        directory: &str,
+    ) -> WorkEvent {
+        WorkEvent {
+            v: WORK_EVENT_VERSION,
+            id: format!("{session}-{ticket}"),
+            kind: EventKind::Marker,
+            ts: instant(ts),
+            machine: machine.to_owned(),
+            session_id: session.to_owned(),
+            parent_session_id: None,
+            directory: Some(directory.to_owned()),
+            role: None,
+            message_id: Some(format!("{session}-m1")),
+            ticket: Some(ticket.to_owned()),
+            source: Some(MarkerSource::UserIntent),
+            confidence: Some(confidence),
+            evidence: Some(format!("evidence for {ticket}")),
+        }
+    }
+
+    /// A user activity event, which keeps a session's work running.
+    fn activity(machine: &str, session: &str, ts: &str) -> WorkEvent {
+        WorkEvent {
+            v: WORK_EVENT_VERSION,
+            id: format!("{session}-{ts}"),
+            kind: EventKind::Activity,
+            ts: instant(ts),
+            machine: machine.to_owned(),
+            session_id: session.to_owned(),
+            parent_session_id: None,
+            directory: Some("/home/remys/dev/foo".to_owned()),
+            role: Some(Role::User),
+            message_id: Some(format!("{session}-{ts}")),
+            ticket: None,
+            source: None,
+            confidence: None,
+            evidence: None,
+        }
+    }
+
+    fn titles(rows: &[(&str, &str)]) -> HashMap<String, String> {
+        rows.iter()
+            .map(|(identifier, title)| ((*identifier).to_owned(), (*title).to_owned()))
+            .collect()
+    }
+
+    fn known(rows: &[&str]) -> HashSet<String> {
+        rows.iter()
+            .map(|identifier| (*identifier).to_owned())
+            .collect()
+    }
+
+    /// Build the page without a database.
+    fn build(
+        request: &WorklogRequest,
+        intervals: &[WorkInterval],
+        events: &[WorkEvent],
+        titles: HashMap<String, String>,
+        known: HashSet<String>,
+    ) -> WorklogData {
+        WorklogData::build(
+            request,
+            Madrid,
+            DayBoundary::default(),
+            tuning(),
+            known,
+            titles,
+            intervals,
+            events,
+        )
+        .expect("the range has a window every day")
+    }
+
+    // ----- the demo dataset, through the real query path ------------------
+
+    async fn demo_db() -> (DatabaseConnection, Settings) {
+        let db = memory_db().await;
+        demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
+        (db, demo::settings())
+    }
+
+    #[tokio::test]
+    async fn the_page_shows_the_work_the_reports_recorded() {
+        let (db, settings) = demo_db().await;
+        let request = ask(demo::date() - Duration::days(20), demo::date());
+        let data = WorklogData::load(&db, &settings, std::path::Path::new("/tmp"), &request)
+            .await
+            .expect("the page loads");
+
+        assert!(!data.days.is_empty(), "the demo dataset has work history");
+        assert!(data.hours > 0.0, "and it is attributed to tickets");
+        // Every machine of the demo reports, in name order (spec 14 §Header).
+        assert_eq!(data.machines, ["desktop", "zbook"], "{:?}", demo::MACHINES);
+        assert!(
+            data.days[0].date > data.days[1].date,
+            "newest day first: {:?}",
+            data.days.iter().map(|day| day.date).collect::<Vec<_>>()
+        );
+
+        for day in &data.days {
+            for ticket in &day.tickets {
+                assert!(ticket.hours > 0.0, "{ticket:?}");
+                for interval in &ticket.intervals {
+                    assert!(
+                        interval.0 >= day.start && interval.1 <= day.end,
+                        "{} is outside the window of {}",
+                        ticket.ticket,
+                        day.date
+                    );
+                }
+            }
+            let hours: f64 = day.tickets.iter().map(|ticket| ticket.hours).sum();
+            assert!((day.hours - hours).abs() < 1e-9);
+            assert!(
+                day.wall_hours <= day.hours + 1e-9,
+                "the clock cannot have run longer than the sum of the shares: {day:?}"
+            );
+        }
+
+        // The weeks add up to the whole range.
+        let week_hours: f64 = data.weeks.iter().map(|week| week.hours).sum();
+        assert!((week_hours - data.hours).abs() < 1e-6);
+        assert_eq!(
+            data.worked_days,
+            data.days.iter().filter(|day| day.has_work()).count()
+        );
+
+        // And the detail of a ticket of a day describes it: its sessions come
+        // from the stored intervals, which carry machine and session.
+        let day = data.days.iter().find(|day| day.has_work()).expect("a day");
+        let ticket = &day.tickets[0];
+        let detail = data
+            .detail(day.date, &ticket.ticket)
+            .expect("the ticket is listed");
+        assert_eq!(detail.day_hours, ticket.hours);
+        assert!(detail.range_hours >= detail.day_hours);
+        assert_eq!(detail.intervals.len(), ticket.intervals.len());
+        for interval in &detail.intervals {
+            assert!(
+                !interval.sessions.is_empty(),
+                "a stored interval names its session: {interval:?}"
+            );
+            for session in &interval.sessions {
+                assert!(
+                    session.directory.is_some(),
+                    "the demo events carry a directory"
+                );
+            }
+        }
+        assert!(
+            !detail.markers.is_empty(),
+            "every demo interval was started by a marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_demo_scenario_has_work_in_the_week_of_the_demo_instant() {
+        // The `worklog` screenshot and the UI tests open on "this week": the
+        // demo dataset must have work there, or the interesting page would
+        // only ever be an empty state.
+        let (db, settings) = demo_db().await;
+        let monday =
+            demo::date() - Duration::days(i64::from(demo::date().weekday().num_days_from_monday()));
+        let request = ask(monday, monday + Duration::days(6));
+        let data = WorklogData::load(&db, &settings, std::path::Path::new("/tmp"), &request)
+            .await
+            .expect("the page loads");
+        assert!(
+            !data.days.is_empty(),
+            "no day of the demo week has work: {:?}",
+            data.days
+        );
+    }
+
+    // ----- the figures, on hand-made work --------------------------------
+
+    #[test]
+    fn a_day_cuts_its_intervals_at_the_boundary() {
+        // 2026-10-20 23:00 CEST → 2026-10-21 01:30 CEST stays on the 20th's
+        // working day (spec 11 §1); 08:00 → 11:00 is the 21st's.
+        let intervals = vec![
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T21:00:00Z",
+                "2026-10-20T23:30:00Z",
+            ),
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-21T06:00:00Z",
+                "2026-10-21T09:00:00Z",
+            ),
+        ];
+        let data = build(
+            &ask(date(2026, 10, 20), date(2026, 10, 21)),
+            &intervals,
+            &[],
+            titles(&[("KFF-1", "Seminal")]),
+            known(&["KFF-1"]),
+        );
+
+        assert_eq!(
+            data.days.iter().map(|day| day.date).collect::<Vec<_>>(),
+            [date(2026, 10, 21), date(2026, 10, 20)],
+            "newest first"
+        );
+        let night = data.day(date(2026, 10, 20)).expect("the night's day");
+        assert_eq!(night.tickets[0].intervals.len(), 1);
+        assert_eq!(
+            night.tickets[0].intervals[0].0,
+            instant("2026-10-20T21:00:00Z")
+        );
+        assert!((night.hours - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tickets_worked_in_parallel_are_both_credited() {
+        // Two sessions at once on two tickets (the user's own case): each is
+        // credited its full time, and the day's total is their sum.
+        let intervals = vec![
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T08:00:00Z",
+                "2026-10-20T10:00:00Z",
+            ),
+            interval(
+                "FAH-2",
+                "desktop",
+                "2026-10-20T09:00:00Z",
+                "2026-10-20T11:00:00Z",
+            ),
+        ];
+        let data = build(
+            &ask(date(2026, 10, 20), date(2026, 10, 20)),
+            &intervals,
+            &[],
+            titles(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
+            known(&["KFF-1", "FAH-2"]),
+        );
+
+        let day = &data.days[0];
+        assert_eq!(day.tickets.len(), 2);
+        assert!((day.tickets[0].hours - 2.0).abs() < 1e-6);
+        assert!((day.tickets[1].hours - 2.0).abs() < 1e-6);
+        assert!(
+            (day.hours - 4.0).abs() < 1e-6,
+            "Full attribution counts both: {}",
+            day.hours
+        );
+        // The clock only ran for the two hours the two intervals overlap in,
+        // which is what the page shows beside the sum (spec 11 §1).
+        assert!(
+            (day.wall_hours - 3.0).abs() < 1e-6,
+            "09:00 to 11:00 is three hours: {}",
+            day.wall_hours
+        );
+        assert!((data.wall_hours - 3.0).abs() < 1e-6);
+        assert!(
+            (data.weeks[0].wall_hours - 3.0).abs() < 1e-6,
+            "the week's wall clock is the sum of its days': {:?}",
+            data.weeks
+        );
+        assert!(
+            data.wall_hours < data.hours,
+            "the range's wall clock is what says the total is a sum of shares"
+        );
+        assert_eq!(
+            data.machines,
+            ["desktop".to_owned(), "zbook".to_owned()],
+            "the header offers both machines"
+        );
+    }
+
+    #[test]
+    fn a_day_without_parallel_work_has_a_wall_clock_equal_to_its_total() {
+        let intervals = vec![
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T08:00:00Z",
+                "2026-10-20T09:00:00Z",
+            ),
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T09:00:00Z",
+                "2026-10-20T10:00:00Z",
+            ),
+        ];
+        let data = build(
+            &ask(date(2026, 10, 20), date(2026, 10, 20)),
+            &intervals,
+            &[],
+            titles(&[("KFF-1", "Seminal")]),
+            known(&["KFF-1"]),
+        );
+        assert!((data.days[0].hours - 2.0).abs() < 1e-6);
+        assert!((data.days[0].wall_hours - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_machine_filter_takes_the_rows_and_the_hours_with_it() {
+        let intervals = vec![
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T08:00:00Z",
+                "2026-10-20T10:00:00Z",
+            ),
+            interval(
+                "FAH-2",
+                "desktop",
+                "2026-10-20T09:00:00Z",
+                "2026-10-20T11:00:00Z",
+            ),
+        ];
+        let mut request = ask(date(2026, 10, 20), date(2026, 10, 20));
+        request.machine = Some("desktop".to_owned());
+        let data = build(
+            &request,
+            &intervals,
+            &[],
+            titles(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
+            known(&["KFF-1", "FAH-2"]),
+        );
+
+        assert_eq!(data.days[0].tickets.len(), 1);
+        assert_eq!(data.days[0].tickets[0].ticket, "FAH-2");
+        assert!((data.hours - 2.0).abs() < 1e-6);
+
+        // A machine that reported nothing is an empty page, not an error.
+        let mut request = ask(date(2026, 10, 20), date(2026, 10, 20));
+        request.machine = Some("laptop".to_owned());
+        let data = build(&request, &intervals, &[], HashMap::new(), known(&["KFF-1"]));
+        assert!(data.days.is_empty());
+    }
+
+    #[test]
+    fn the_search_keeps_the_identifier_and_the_title() {
+        let intervals = vec![
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T08:00:00Z",
+                "2026-10-20T10:00:00Z",
+            ),
+            interval(
+                "FAH-2",
+                "zbook",
+                "2026-10-20T09:00:00Z",
+                "2026-10-20T11:00:00Z",
+            ),
+        ];
+        let titles = titles(&[("KFF-1", "Seminal"), ("FAH-2", "Factures Primagaz")]);
+
+        let mut request = ask(date(2026, 10, 20), date(2026, 10, 20));
+        request.search = "kff".to_owned();
+        let data = build(
+            &request,
+            &intervals,
+            &[],
+            titles.clone(),
+            known(&["KFF-1", "FAH-2"]),
+        );
+        assert_eq!(data.days[0].tickets.len(), 1);
+        assert_eq!(data.days[0].tickets[0].ticket, "KFF-1");
+
+        let mut request = ask(date(2026, 10, 20), date(2026, 10, 20));
+        request.search = "primagaz".to_owned();
+        let data = build(
+            &request,
+            &intervals,
+            &[],
+            titles,
+            known(&["KFF-1", "FAH-2"]),
+        );
+        assert_eq!(data.days[0].tickets.len(), 1);
+        assert_eq!(data.days[0].tickets[0].ticket, "FAH-2");
+    }
+
+    #[test]
+    fn a_day_with_only_an_ignored_signal_still_appears() {
+        // No interval at all: the page would be empty, and the reason the
+        // pipeline saw nothing (the ticket is not cached) has to stay visible.
+        let events = vec![marker(
+            "KFF-9",
+            "zbook",
+            "ses_1",
+            "2026-10-20T08:00:00Z",
+            0.8,
+            "/home/remys/dev/foo",
+        )];
+        let data = build(
+            &ask(date(2026, 10, 20), date(2026, 10, 20)),
+            &[],
+            &events,
+            HashMap::new(),
+            known(&["KFF-1"]),
+        );
+
+        assert_eq!(data.days.len(), 1);
+        let day = &data.days[0];
+        assert!(!day.has_work());
+        assert_eq!(day.hours, 0.0);
+        assert_eq!(day.ignored.len(), 1);
+        assert_eq!(day.ignored[0].ticket, "KFF-9");
+        assert_eq!(day.ignored[0].verdict, MarkerVerdict::UnknownTicket);
+        assert_eq!(day.ignored[0].reason(), "the ticket is not cached");
+        assert_eq!(data.worked_days, 0);
+    }
+
+    #[test]
+    fn an_ignored_signal_of_a_listed_ticket_belongs_to_its_detail() {
+        // The ticket was worked on that day (a confident marker), and a cheap
+        // mention of the same ticket the rules dropped: the day keeps no
+        // signal for it, the detail shows it.
+        let events = vec![
+            activity("zbook", "ses_1", "2026-10-20T08:00:00Z"),
+            marker(
+                "KFF-1",
+                "zbook",
+                "ses_1",
+                "2026-10-20T08:00:00Z",
+                0.8,
+                "/dev/foo",
+            ),
+            marker(
+                "KFF-1",
+                "zbook",
+                "ses_2",
+                "2026-10-20T12:00:00Z",
+                0.4,
+                "/dev/foo",
+            ),
+        ];
+        // The stored interval names the session the events report, so the
+        // detail can join the two and say where the work ran.
+        let intervals = vec![WorkInterval {
+            ticket: "KFF-1".to_owned(),
+            start: instant("2026-10-20T08:00:00Z"),
+            end: instant("2026-10-20T09:00:00Z"),
+            session_id: "ses_1".to_owned(),
+            machine: "zbook".to_owned(),
+        }];
+        let data = build(
+            &ask(date(2026, 10, 20), date(2026, 10, 20)),
+            &intervals,
+            &events,
+            titles(&[("KFF-1", "Seminal")]),
+            known(&["KFF-1"]),
+        );
+
+        let day = &data.days[0];
+        assert_eq!(day.tickets.len(), 1);
+        assert!(
+            day.ignored.is_empty(),
+            "the day's list is for signals no listed ticket owns: {:?}",
+            day.ignored
+        );
+
+        let detail = data.detail(day.date, "KFF-1").expect("the detail");
+        assert_eq!(detail.markers.len(), 1);
+        assert_eq!(detail.markers[0].verdict, MarkerVerdict::Accepted);
+        assert_eq!(detail.markers[0].source, Some(MarkerSource::UserIntent));
+        assert_eq!(
+            detail.markers[0].evidence.as_deref(),
+            Some("evidence for KFF-1")
+        );
+        assert_eq!(detail.ignored.len(), 1);
+        assert_eq!(detail.ignored[0].verdict, MarkerVerdict::LowConfidence);
+        assert_eq!(detail.ignored[0].reason(), "below the confidence threshold");
+
+        // The sessions of the interval are named, with where they ran.
+        assert_eq!(detail.intervals.len(), 1);
+        assert_eq!(detail.intervals[0].sessions.len(), 1);
+        assert_eq!(detail.intervals[0].sessions[0].machine, "zbook");
+        assert_eq!(detail.intervals[0].sessions[0].session_id, "ses_1");
+        assert_eq!(
+            detail.intervals[0].sessions[0].label(),
+            "zbook · ses_1 · /home/remys/dev/foo",
+            "the directory comes from the session's events"
+        );
+
+        // The report line of spec 05 §6 is what the detail shows.
+        let line =
+            autosched_core::worklog::format_report_line("KFF-1", &detail.range_intervals, Madrid);
+        assert_eq!(
+            line, "KFF-1: worked on from [2026-10-20 10:00, 2026-10-20 11:00]  (1h0m)",
+            "CEST is UTC+2 in October"
+        );
+    }
+
+    #[test]
+    fn a_signal_of_an_excluded_directory_says_so() {
+        let events = vec![marker(
+            "KFF-1",
+            "zbook",
+            "ses_1",
+            "2026-10-20T08:00:00Z",
+            0.9,
+            "/home/remys/offworld-nexus/autosched",
+        )];
+        let mut tuning = tuning();
+        tuning.exclude_directories = vec![std::path::PathBuf::from(
+            "/home/remys/offworld-nexus/autosched",
+        )];
+        let data = WorklogData::build(
+            &ask(date(2026, 10, 20), date(2026, 10, 20)),
+            Madrid,
+            DayBoundary::default(),
+            tuning,
+            known(&["KFF-1"]),
+            titles(&[("KFF-1", "Seminal")]),
+            &[],
+            &events,
+        )
+        .expect("the range has a window");
+
+        assert_eq!(data.days[0].ignored.len(), 1);
+        assert_eq!(
+            data.days[0].ignored[0].verdict,
+            MarkerVerdict::ExcludedDirectory
+        );
+        assert_eq!(
+            data.days[0].ignored[0].reason(),
+            "the directory is excluded",
+            "the reason names what the user can change in Settings"
+        );
+    }
+
+    #[test]
+    fn a_range_without_any_report_has_no_day() {
+        let data = build(
+            &ask(date(2026, 10, 20), date(2026, 10, 26)),
+            &[],
+            &[],
+            HashMap::new(),
+            HashSet::new(),
+        );
+        assert!(data.days.is_empty());
+        assert!(data.weeks.is_empty());
+        assert_eq!(data.hours, 0.0);
+        assert_eq!(data.worked_days, 0);
+        assert!(data.detail(date(2026, 10, 20), "KFF-1").is_none());
+    }
+
+    #[test]
+    fn the_weeks_are_iso_weeks_newest_first() {
+        let intervals = vec![
+            // Monday 2026-10-19 and Sunday 2026-10-25 are week 43; Monday
+            // 2026-10-26 opens week 44.
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-19T08:00:00Z",
+                "2026-10-19T09:00:00Z",
+            ),
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-25T08:00:00Z",
+                "2026-10-25T10:00:00Z",
+            ),
+            interval(
+                "FAH-2",
+                "zbook",
+                "2026-10-26T08:00:00Z",
+                "2026-10-26T09:00:00Z",
+            ),
+        ];
+        let data = build(
+            &ask(date(2026, 10, 19), date(2026, 10, 26)),
+            &intervals,
+            &[],
+            titles(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
+            known(&["KFF-1", "FAH-2"]),
+        );
+
+        assert_eq!(
+            data.weeks.iter().map(WeekTotals::label).collect::<Vec<_>>(),
+            ["W44", "W43"]
+        );
+        assert!((data.weeks[1].hours - 3.0).abs() < 1e-6);
+        assert_eq!(data.weeks[1].days, 2, "the two days of week 43");
+        assert!((data.weeks[0].hours - 1.0).abs() < 1e-6);
+        assert_eq!(data.weeks[0].days, 1);
+    }
+
+    #[test]
+    fn a_reversed_range_is_an_error() {
+        // `build` windows the days it is given, so the guard lives in `load`:
+        // the demo test below covers it end to end.
+        assert!(
+            build(
+                &ask(date(2026, 10, 26), date(2026, 10, 20)),
+                &[],
+                &[],
+                HashMap::new(),
+                HashSet::new()
+            )
+            .days
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn load_refuses_a_reversed_range() {
+        let (db, settings) = demo_db().await;
+        let request = ask(demo::date(), demo::date() - Duration::days(3));
+        let error = WorklogData::load(&db, &settings, std::path::Path::new("/tmp"), &request)
+            .await
+            .expect_err("a range that ends before it starts");
+        assert!(
+            error.to_string().contains("before it starts"),
+            "error was {error}"
+        );
+    }
+}

@@ -20,6 +20,8 @@
 //!   hours to [`FocusHours`].
 //! - [`worklog`]: the JSONL work-report contract ([`WorkEvent`]) and the
 //!   derivation of [`WorkInterval`]s from it.
+//! - [`day`]: the local day windows the Work log and the Everhour export cut
+//!   their time at ([`DayBoundary`]).
 //!
 //! # Public API
 //!
@@ -28,6 +30,7 @@
 //! can `use autosched_core::{IssueGraph, WorkSequence, WorkSchedule, …}`.
 
 pub mod clock;
+pub mod day;
 pub mod issue;
 pub mod schedule;
 pub mod sequence;
@@ -37,6 +40,7 @@ pub mod worklog;
 mod util;
 
 pub use clock::{Clock, FixedClock, SystemClock};
+pub use day::DayBoundary;
 pub use issue::{GraphConfig, IssueGraph, IssueNode, StateType, priority_rank};
 pub use schedule::{
     FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams,

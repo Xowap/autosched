@@ -13,7 +13,9 @@
 
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Alias, Expr, ExprTrait as _, OnConflict};
-use sea_orm::{DatabaseConnection, QueryOrder, QuerySelect, Set, TransactionTrait};
+use sea_orm::{
+    DatabaseConnection, QueryOrder, QuerySelect, QueryTrait as _, Set, TransactionTrait,
+};
 use serde::Serialize;
 
 use autosched_core::worklog::{EventKind, MarkerSource, Role, WorkEvent, WorkInterval};
@@ -120,6 +122,40 @@ where
     C: ConnectionTrait,
 {
     let models = entity::work_event::Entity::find()
+        .order_by_asc(entity::work_event::Column::Ts)
+        .order_by_asc(entity::work_event::Column::Id)
+        .all(db)
+        .await?;
+    models.into_iter().map(event_from_model).collect()
+}
+
+/// Every event of every session that has an event in `[from, to)`, oldest
+/// first (`docs/spec/14-work-log.md` §Ticket detail).
+///
+/// The rules of `docs/spec/05-work-reports.md` §6 are *per session* — rule 0
+/// drops a session whole for its directory, rule 1 counts the tickets of a
+/// message — so a caller that wants to know what the rules did with the
+/// markers of a window needs the whole session, not just the events inside the
+/// window. A session that has no event in the window is not loaded: what a
+/// page shows is always about the window it shows.
+pub async fn events_of_sessions_in<C>(
+    db: &C,
+    from: DateTimeUtc,
+    to: DateTimeUtc,
+) -> Result<Vec<WorkEvent>>
+where
+    C: ConnectionTrait,
+{
+    let sessions = entity::work_event::Entity::find()
+        .select_only()
+        .column(entity::work_event::Column::SessionId)
+        .filter(entity::work_event::Column::Ts.gte(from))
+        .filter(entity::work_event::Column::Ts.lt(to))
+        .distinct()
+        .into_query();
+
+    let models = entity::work_event::Entity::find()
+        .filter(entity::work_event::Column::SessionId.in_subquery(sessions))
         .order_by_asc(entity::work_event::Column::Ts)
         .order_by_asc(entity::work_event::Column::Id)
         .all(db)

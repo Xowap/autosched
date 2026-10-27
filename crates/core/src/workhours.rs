@@ -105,7 +105,10 @@ pub fn available_focus_hours(
 
 /// Resolves a local wall-clock time in `tz`, taking the earlier instant of an
 /// ambiguous (repeated) hour and `None` for a nonexistent one (DST gap).
-fn local_datetime(tz: &Tz, date: NaiveDate, time: NaiveTime) -> Option<DateTime<Tz>> {
+///
+/// `pub(crate)` because the day windows of [`crate::day`] resolve their
+/// boundary the same way: one convention for the whole crate.
+pub(crate) fn local_datetime(tz: &Tz, date: NaiveDate, time: NaiveTime) -> Option<DateTime<Tz>> {
     match tz.from_local_datetime(&date.and_time(time)) {
         MappedLocalTime::Single(dt) => Some(dt),
         MappedLocalTime::Ambiguous(earlier, _) => Some(earlier),
