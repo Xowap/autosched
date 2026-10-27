@@ -171,7 +171,7 @@ const EXPLAINED_RANK: usize = 7;
 
 /// Whether the Scheduling tab shows its suggestion list.
 fn schedule_loaded(window: &mut Window, _: &mut App) -> bool {
-    window.try_find(LOADING_ID).is_none() && window.try_find(("suggestion", 1)).is_some()
+    window.try_find(LOADING_ID).is_none() && window.try_find(("suggestion", 1usize)).is_some()
 }
 
 /// Show `tab` and settle the layout.
@@ -196,7 +196,8 @@ fn unplace_food_home(services: &Services) -> Undo {
     let db = services.database().clone();
     let root = demo::issue_id(NESTED_TRIAGE);
     blocking(services, async move {
-        repo::placements::remove(&db, &root).await.map(|_| ())
+        repo::placements::remove(&db, &root).await?;
+        Ok::<_, anyhow::Error>(())
     })
     .expect("FAH-50 is back in triage");
 
@@ -297,8 +298,7 @@ fn blocking<T: Send + 'static>(
     services: &Services,
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    futures::executor::block_on(services.spawn(work))
-        .context("a scenario setup task stopped")?
+    futures::executor::block_on(services.spawn(work)).context("a scenario setup task stopped")?
 }
 
 // ----- rendering ----------------------------------------------------------
