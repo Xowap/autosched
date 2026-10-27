@@ -7,6 +7,12 @@
 //! (`docs/spec/04` §Work hours) and the scheduling tree of
 //! `docs/spec/04` §Inputs.
 //!
+//! It also owns the rows of that tree: their identity ([`RowId`]), their order
+//! ([`children_by_parent`]), where a row placed in a bucket lands
+//! ([`Placement`], [`priority_placement`]) and the one write of a placement
+//! ([`write_placement`]) — so the tabs that move a row cannot disagree about
+//! what they are writing.
+//!
 //! It lives in the app because it mixes several repositories with the
 //! algorithms and the clock: `autosched-db` stays a persistence layer and
 //! nothing else consumes the tree.
@@ -23,6 +29,7 @@ use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
 use autosched_core::worklog::{Attribution, WorkInterval, worked_hours, worked_hours_between};
 use autosched_db::position;
+use autosched_db::repo::tree::ChildRef;
 use autosched_db::row::{BucketRow, PlacementRow};
 use autosched_db::{Config, repo};
 use chrono::{DateTime, Duration, NaiveTime, Utc, Weekday};
@@ -416,12 +423,15 @@ pub enum RowId {
     Sequence(String),
 }
 
-/// The children of every bucket (and of the implicit root), in position order.
+/// The children of every bucket (and of the implicit root), in queue order.
 ///
-/// Buckets and placements have independent position spaces (they are two
-/// tables), so ties are broken by kind — buckets first — and then by id
-/// (`docs/spec/04` §Inputs: "ties: `position`, then id"). The result is
-/// deterministic whatever the order of the two input slices.
+/// Buckets and placements live in two tables but share one position space
+/// (`docs/spec/04` §Inputs): every write path numbers them together
+/// (`autosched_db::repo::tree`) and the migration renumbered the rows written
+/// before that, so no two children of a bucket hold the same position and the
+/// order has no tie to break. The two lists arrive sorted by position then id
+/// (`repo::buckets::list`, `repo::placements::list`) and come buckets first, so
+/// a row an older version left behind still reads deterministically.
 pub fn children_by_parent(
     buckets: &[BucketRow],
     placements: &[PlacementRow],
@@ -446,51 +456,30 @@ pub fn children_by_parent(
             });
     }
     for siblings in children.values_mut() {
-        siblings.sort_by(|left, right| {
-            left.position
-                .total_cmp(&right.position)
-                .then_with(|| row_key(&left.row).cmp(&row_key(&right.row)))
-        });
+        siblings.sort_by(|left, right| left.position.total_cmp(&right.position));
     }
     children
 }
 
-/// Tie-break key of two siblings sharing a position: buckets before sequences,
-/// then by bucket id / root issue id.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum RowKey<'a> {
-    Bucket(i32),
-    Sequence(&'a str),
-}
-
-fn row_key(row: &RowId) -> RowKey<'_> {
-    match row {
-        RowId::Bucket(id) => RowKey::Bucket(*id),
-        RowId::Sequence(root_id) => RowKey::Sequence(root_id),
-        // The implicit root is never a child of a bucket.
-        RowId::Root => RowKey::Bucket(ROOT_BUCKET_ID as i32),
-    }
-}
-
-/// The position at which the work sequence rooted at `root_id` is inserted
-/// into `bucket` (`None` = the implicit root) when it is placed there — assigned
-/// from triage or dropped on the bucket's row (`docs/spec/04` §Placement order).
+/// Where the work sequence rooted at `root_id` lands when it is placed in
+/// `bucket` (`None` = the implicit root) — assigned from triage or dropped on
+/// the bucket's row (`docs/spec/04` §Placement order).
 ///
 /// The queue of a bucket is its children in `position` order (`docs/spec/04`
-/// §Inputs): [`autosched_core::schedule::insertion_position`] compares the
-/// priority of each placed sequence (`None` for a child bucket, which the
-/// comparison ignores) and picks the slot, and the position written is
-/// [`autosched_db::position::between`] of the children the sequence lands
-/// between. `exclude` is the row a move is about: a sequence dropped inside its
-/// own bucket is not one of its own neighbours.
-pub fn insertion_position(
+/// §Inputs) and [`autosched_core::schedule::insertion_index`] gives the slot:
+/// just before the first sibling sequence of a strictly lower priority, child
+/// buckets ignored. The [`Placement`] that comes back writes that slot — one
+/// free position, or a renumbering of the bucket when its neighbours leave no
+/// `f64` in their gap. `exclude` is the row a move is about: a sequence dropped
+/// inside its own bucket is not one of its own neighbours.
+pub fn priority_placement(
     graph: &IssueGraph,
     buckets: &[BucketRow],
     placements: &[PlacementRow],
     bucket: Option<i32>,
     exclude: Option<&RowId>,
     root_id: &str,
-) -> Result<f64> {
+) -> Result<Placement> {
     let placing = priority(graph, root_id)
         .with_context(|| format!("the placed sequence {root_id} is not in the issue graph"))?;
     let by_parent = children_by_parent(buckets, placements);
@@ -512,20 +501,116 @@ pub fn insertion_position(
         })
         .collect();
 
-    // The slot the core picked, as the child it goes before: the first child
-    // whose position is not before it. Two children of different kinds can
-    // share a position — a bucket and a placement live in two tables — and such
-    // a group is entered from its top, the only place an `f64` orders the new
-    // sequence above the whole group.
-    let slot = autosched_core::schedule::insertion_position(&siblings, placing);
-    let index = siblings
-        .iter()
-        .position(|(position, _)| *position >= slot)
-        .unwrap_or(children.len());
-    Ok(position::between(
-        index.checked_sub(1).map(|prev| children[prev].position),
-        children.get(index).map(|child| child.position),
-    )?)
+    // The slot the core picked, as the children it lies between: the index is
+    // the core's answer itself — a position could round onto a neighbour and
+    // name the wrong gap (spec 04 §Placement order).
+    let index = autosched_core::schedule::insertion_index(&siblings, placing);
+    Ok(Placement::at(
+        bucket,
+        &children,
+        index,
+        &RowId::Sequence(root_id.to_owned()),
+    ))
+}
+
+/// How a row of the tree is written into its parent — the two writes of
+/// `docs/spec/01` §positions, and the one place they are told apart.
+///
+/// The child buckets and the placements of a bucket share one position space
+/// (`docs/spec/04` §Inputs), so a row is written either at one position none of
+/// its siblings holds, or by renumbering the whole sibling list in one index
+/// space when the two neighbours it lands between leave no `f64` between them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Placement {
+    /// Write this position on the row, in `parent` (`None` = the implicit root).
+    At {
+        /// The bucket the row goes into.
+        parent: Option<i32>,
+        /// The position it takes among the children of `parent`.
+        position: f64,
+    },
+    /// Renumber every child of `parent` as `order` — the row that moves
+    /// included — with [`autosched_db::repo::tree::reorder`].
+    Renumber {
+        /// The bucket whose children are renumbered.
+        parent: Option<i32>,
+        /// Its children, in the order they take, the moved row included.
+        order: Vec<RowId>,
+    },
+}
+
+impl Placement {
+    /// The placement of `source` at `index` among `siblings`, the children of
+    /// `parent` (`index <= siblings.len()`; `siblings` does not contain
+    /// `source`).
+    ///
+    /// [`autosched_db::position::between`] gives the midpoint of the two
+    /// neighbours it lands between; when it refuses — equal or inverted
+    /// neighbours, a gap no `f64` lands in — the answer is the same: the
+    /// siblings are renumbered and `source` takes its slot in the new
+    /// numbering, in one write.
+    pub fn at(
+        parent: Option<i32>,
+        siblings: &[&BucketChild],
+        index: usize,
+        source: &RowId,
+    ) -> Self {
+        let prev = index
+            .checked_sub(1)
+            .and_then(|index| siblings.get(index))
+            .map(|child| child.position);
+        let next = siblings.get(index).map(|child| child.position);
+
+        match position::between(prev, next) {
+            Ok(position) => Placement::At { parent, position },
+            Err(_) => {
+                let mut order: Vec<RowId> =
+                    siblings.iter().map(|child| child.row.clone()).collect();
+                order.insert(index, source.clone());
+                Placement::Renumber { parent, order }
+            }
+        }
+    }
+}
+
+/// Write `placement` — the one write that puts a row of the tree into a bucket.
+///
+/// The drop of the Work buckets tab and the assignment of Triage both come
+/// through here, so [`autosched_db::position::between`] running out of room
+/// means one and the same thing in both tabs: renumber, through
+/// [`autosched_db::repo::tree::reorder`].
+pub async fn write_placement(
+    db: &DatabaseConnection,
+    row: &RowId,
+    placement: &Placement,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    match placement {
+        Placement::At { parent, position } => match row {
+            RowId::Root => bail!("the implicit root cannot be moved"),
+            RowId::Bucket(id) => {
+                repo::buckets::move_bucket_to(db, *id, *parent, *position, now).await?;
+            }
+            RowId::Sequence(root_id) => {
+                repo::placements::place(db, root_id, *parent, *position, now).await?;
+            }
+        },
+        Placement::Renumber { parent, order } => {
+            let order: Result<Vec<ChildRef>> = order.iter().map(child_ref).collect();
+            repo::tree::reorder(db, *parent, &order?, now).await?;
+        }
+    }
+    Ok(())
+}
+
+/// How the database names a row of the tree. The implicit root is not a child
+/// of any bucket (`docs/spec/00` §Glossary), so it has no name.
+fn child_ref(row: &RowId) -> Result<ChildRef> {
+    Ok(match row {
+        RowId::Bucket(id) => ChildRef::Bucket(*id),
+        RowId::Sequence(root_id) => ChildRef::Placement(root_id.clone()),
+        RowId::Root => bail!("the implicit root is never a child of a bucket"),
+    })
 }
 
 /// The priority of the work sequence rooted at `root_id` (spec 04 `SeqInfo`), or
@@ -941,15 +1026,16 @@ mod tests {
         };
         assert_eq!((*id, name.as_str(), *weight), (0, "", 1));
 
-        // Top level: the three top-level buckets interleaved with the root
-        // placements by position. REMY-20 is idle, so it is not schedulable.
+        // Top level: the three top-level buckets, then the root placements —
+        // one queue, one position space (spec 04 §Inputs). REMY-20 is idle, so
+        // it is not schedulable.
         assert_eq!(
             children_of(&tree, "")
                 .iter()
                 .map(|node| node_name(&graph, node))
                 .collect::<Vec<_>>(),
             [
-                "Clients", "LOG-20", "Internal", "LOG-32", "Someday", "REMY-5"
+                "Clients", "Internal", "Someday", "LOG-20", "LOG-32", "REMY-5"
             ]
         );
 
@@ -1316,17 +1402,17 @@ mod tests {
         load_issue_graph(&db, &fresh_config()).await.expect("graph")
     }
 
-    /// The position the sequence of `identifier` is inserted at among the
+    /// The position the sequence of `identifier` is placed at among the
     /// children of the root, `buckets` + `placements` (spec 04 §Placement
     /// order).
-    fn insertion_position(
+    fn placed_at(
         graph: &IssueGraph,
         buckets: &[BucketRow],
         placements: &[PlacementRow],
         exclude: Option<&RowId>,
         identifier: &str,
     ) -> f64 {
-        super::insertion_position(
+        match priority_placement(
             graph,
             buckets,
             placements,
@@ -1335,56 +1421,91 @@ mod tests {
             &demo::issue_id(identifier),
         )
         .expect("the demo rows")
+        {
+            Placement::At { position, .. } => position,
+            Placement::Renumber { .. } => panic!("the demo positions leave room"),
+        }
     }
 
     #[tokio::test]
     async fn the_insertion_puts_a_sequence_in_its_priority_slot() {
         // KFF-300 is High (2), LOG-32 Medium (3), FAH-60 Urgent (1), GAZ-100
-        // High (2), KFF-321 has no priority.
+        // High (2), KFF-321 has no priority. The children of a bucket share one
+        // position space (spec 04 §Inputs), so their neighbours are distinct.
         let graph = demo_graph().await;
         let buckets = vec![test_bucket(1, None, 1.0)];
         let placements = vec![
-            test_placement(&demo::issue_id("KFF-300"), None, 1.0),
-            test_placement(&demo::issue_id("LOG-32"), None, 2.0),
+            test_placement(&demo::issue_id("KFF-300"), None, 2.0),
+            test_placement(&demo::issue_id("LOG-32"), None, 3.0),
         ];
 
-        // Urgent goes above everything, the child bucket included: the
+        // Urgent goes before the first sequence of a strictly lower priority:
+        // the High. The child bucket before it stays where it is — the
         // comparison ignores a bucket.
         assert_eq!(
-            insertion_position(&graph, &buckets, &placements, None, "FAH-60"),
-            0.0
+            placed_at(&graph, &buckets, &placements, None, "FAH-60"),
+            1.5
         );
         // An equal priority keeps arrival order: after the High, before the
         // Medium.
         assert_eq!(
-            insertion_position(&graph, &buckets, &placements, None, "GAZ-100"),
-            1.5
+            placed_at(&graph, &buckets, &placements, None, "GAZ-100"),
+            2.5
         );
         // No priority goes after the last child, the bucket included.
         assert_eq!(
-            insertion_position(&graph, &buckets, &placements, None, "KFF-321"),
-            3.0
-        );
-    }
-
-    #[tokio::test]
-    async fn the_insertion_enters_a_shared_position_from_the_top() {
-        // The child bucket and the Medium sequence share position 2.0: a High
-        // ticket lands *before* both, the only place an f64 orders it above the
-        // whole group.
-        let graph = demo_graph().await;
-        let buckets = vec![test_bucket(1, None, 2.0)];
-        let placements = vec![test_placement(&demo::issue_id("LOG-32"), None, 2.0)];
-        assert_eq!(
-            insertion_position(&graph, &buckets, &placements, None, "LOG-20"),
-            1.0
+            placed_at(&graph, &buckets, &placements, None, "KFF-321"),
+            4.0
         );
     }
 
     #[tokio::test]
     async fn the_insertion_appends_to_an_empty_bucket() {
         let graph = demo_graph().await;
-        assert_eq!(insertion_position(&graph, &[], &[], None, "KFF-300"), 1.0);
+        assert_eq!(placed_at(&graph, &[], &[], None, "KFF-300"), 1.0);
+    }
+
+    /// A priority slot whose neighbours leave no `f64` between them renumbers
+    /// the bucket's children instead of writing a position one of them holds
+    /// (`docs/spec/01` §positions, `Error::NoSpaceBetween`).
+    #[tokio::test]
+    async fn a_priority_slot_without_room_renumbers_the_siblings() {
+        let graph = demo_graph().await;
+        // FAH-60 (Urgent) and LOG-32 (Medium) sit one `f64` step apart, so the
+        // High ticket that lands between them has no free position to take.
+        let placements = vec![
+            test_placement(&demo::issue_id("FAH-60"), None, 2.0),
+            test_placement(
+                &demo::issue_id("LOG-32"),
+                None,
+                f64::from_bits(2.0_f64.to_bits() + 1),
+            ),
+        ];
+
+        match priority_placement(
+            &graph,
+            &[],
+            &placements,
+            None,
+            None,
+            &demo::issue_id("GAZ-100"),
+        )
+        .expect("the demo rows")
+        {
+            Placement::At { position, .. } => panic!("{position} is not free"),
+            Placement::Renumber { parent, order } => {
+                assert_eq!(parent, None);
+                assert_eq!(
+                    order,
+                    vec![
+                        RowId::Sequence(demo::issue_id("FAH-60")),
+                        RowId::Sequence(demo::issue_id("GAZ-100")),
+                        RowId::Sequence(demo::issue_id("LOG-32")),
+                    ],
+                    "the High takes its slot in one index space"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1397,7 +1518,7 @@ mod tests {
             test_placement(&demo::issue_id("LOG-32"), None, 2.0),
         ];
         assert_eq!(
-            insertion_position(
+            placed_at(
                 &graph,
                 &[],
                 &placements,

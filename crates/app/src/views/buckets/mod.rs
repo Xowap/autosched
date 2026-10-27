@@ -17,7 +17,7 @@ mod inspector;
 mod model;
 mod tree;
 
-pub use model::{BucketModel, BucketStats, Drop, DropTarget, PlacedSequence, SequenceMember};
+pub use model::{BucketModel, BucketStats, DropTarget, PlacedSequence, SequenceMember};
 #[cfg(any(test, feature = "test-support"))]
 pub use tree::quarter_point;
 pub use tree::{ROOT_ROW_ID, RowDrag, RowZone, row_zone};
@@ -42,9 +42,8 @@ use tokio::sync::broadcast;
 
 use autosched_db::repo;
 use autosched_db::repo::buckets::{MAX_WEIGHT, MIN_WEIGHT};
-use autosched_db::repo::tree::ChildRef;
 
-use crate::data::{self, RowId};
+use crate::data::{self, Placement, RowId};
 use crate::services::{DataChanged, Services};
 use crate::shell::{Page, PageHeader};
 use crate::views::buckets::model::RowsSnapshot;
@@ -679,32 +678,23 @@ impl BucketsView {
             .services
             .spawn(async move { repo::buckets::create(&db, parent, NEW_BUCKET_NAME, now).await });
 
-        cx.spawn_in(window, async move |this, cx| {
-            let created = receiver.await;
-            let _ = cx.update(|window, cx| {
-                let _ = this.update(cx, |view, cx| match created {
-                    Ok(Ok(bucket)) => {
-                        // A new sub-bucket inside a collapsed parent would be
-                        // invisible; the user asked for it, so show it.
-                        if let Some(parent) = bucket.parent_id {
-                            view.expanded.insert(parent);
-                        }
-                        view.selection = Some(RowId::Bucket(bucket.id));
-                        view.edit_new_bucket_name = true;
-                        view.reload(window, cx);
-                    }
-                    Ok(Err(error)) => {
-                        tracing::error!(%error, "cannot create a bucket");
-                        window.push_notification(
-                            Notification::error(format!("Couldn't create the bucket. {error}")),
-                            cx,
-                        );
-                    }
-                    Err(_) => tracing::error!("the database task that creates a bucket stopped"),
-                });
-            });
-        })
-        .detach();
+        self.persist_then(
+            None,
+            "Couldn't create the bucket",
+            receiver,
+            |view, bucket, window, cx| {
+                // A new sub-bucket inside a collapsed parent would be
+                // invisible; the user asked for it, so show it.
+                if let Some(parent) = bucket.parent_id {
+                    view.expanded.insert(parent);
+                }
+                view.selection = Some(RowId::Bucket(bucket.id));
+                view.edit_new_bucket_name = true;
+                view.reload(window, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     /// Delete a bucket; its children move to its parent (spec 08 §Work
@@ -716,26 +706,17 @@ impl BucketsView {
             .services
             .spawn(async move { repo::buckets::delete(&db, id, now).await });
 
-        cx.spawn_in(window, async move |this, cx| {
-            let deleted = receiver.await;
-            let _ = cx.update(|window, cx| {
-                let _ = this.update(cx, |view, cx| match deleted {
-                    Ok(Ok(())) => {
-                        view.selection = None;
-                        view.reload(window, cx);
-                    }
-                    Ok(Err(error)) => {
-                        tracing::error!(%error, bucket = id, "cannot delete a bucket");
-                        window.push_notification(
-                            Notification::error(format!("Couldn't delete the bucket. {error}")),
-                            cx,
-                        );
-                    }
-                    Err(_) => tracing::error!("the database task that deletes a bucket stopped"),
-                });
-            });
-        })
-        .detach();
+        self.persist_then(
+            None,
+            "Couldn't delete the bucket",
+            receiver,
+            |view, (), window, cx| {
+                view.selection = None;
+                view.reload(window, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     /// Move a placed sequence back to triage: its placement goes (spec 08 §Work
@@ -849,17 +830,17 @@ impl BucketsView {
             return;
         };
         let parent = match &drop {
-            Drop::Between { parent, .. } | Drop::Renumber { parent, .. } => *parent,
+            Placement::At { parent, .. } | Placement::Renumber { parent, .. } => *parent,
         };
 
         let before = self.model().map(BucketModel::snapshot);
         let source = source.clone();
         if let Some(model) = self.model_mut() {
             match &drop {
-                Drop::Between { position, .. } => model.move_row(&source, parent, *position),
+                Placement::At { position, .. } => model.move_row(&source, parent, *position),
                 // The renumbering writes every child of the bucket, the dropped
                 // row included, so it moves it too.
-                Drop::Renumber { order, .. } => model.set_positions(parent, order),
+                Placement::Renumber { order, .. } => model.set_positions(parent, order),
             }
         }
         self.expand_into(parent, cx);
@@ -867,21 +848,12 @@ impl BucketsView {
 
         let db = self.services.database().clone();
         let now = self.services.now();
-        // Scheduling visits the children in queue order, so it has to recompute
-        // as soon as the new order is written (spec 08 §Work buckets).
-        let services = self.services.clone();
-        let receiver = self.services.spawn(async move {
-            let written = match drop {
-                Drop::Between { position, .. } => {
-                    move_row(&db, &source, parent, position, now).await
-                }
-                Drop::Renumber { order, .. } => renumber(&db, parent, &order, now).await,
-            };
-            if written.is_ok() {
-                services.notify(DataChanged::Buckets);
-            }
-            written
-        });
+        // Scheduling visits the children in queue order, so it recomputes as
+        // soon as the new order is written: [`Self::persist`] announces the
+        // change (spec 08 §Work buckets).
+        let receiver = self
+            .services
+            .spawn(async move { data::write_placement(&db, &source, &drop, now).await });
         self.persist(before, "Couldn't move it", receiver, window, cx);
     }
 
@@ -898,6 +870,12 @@ impl BucketsView {
 
     /// Persist one optimistic change: put the previous rows back and say what
     /// failed when the write does not land (spec 08 §Async & state rules).
+    ///
+    /// The write landed on a bucket or a placement, so Scheduling (which reads
+    /// the queue order and the weights) has to recompute: every mutation of the
+    /// tab announces [`DataChanged::Buckets`] from
+    /// [`Self::persist_then`], after the write, the one place all of them go
+    /// through.
     fn persist<T: 'static, E: std::fmt::Display + 'static>(
         &mut self,
         before: Option<RowsSnapshot>,
@@ -906,11 +884,33 @@ impl BucketsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.persist_then(before, failure, receiver, |_, _, _, _| (), window, cx);
+    }
+
+    /// [`Self::persist`] for the two commands that need what the write brought
+    /// back — the new bucket, the rows a deletion re-parented.
+    ///
+    /// `on_written` runs once the write landed, with the change already
+    /// announced: a command that has to reload the rows does it from there, so
+    /// a command without anything to do on success reads as one call to
+    /// [`Self::persist`] (spec 08 §Shell).
+    fn persist_then<T: 'static, E: std::fmt::Display + 'static>(
+        &mut self,
+        before: Option<RowsSnapshot>,
+        failure: &'static str,
+        receiver: oneshot::Receiver<Result<T, E>>,
+        on_written: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             let written = receiver.await;
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |view, cx| match written {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(written)) => {
+                        view.services.notify(DataChanged::Buckets);
+                        on_written(view, written, window, cx);
+                    }
                     Ok(Err(error)) => {
                         if let Some(before) = before.as_ref()
                             && let Some(model) = view.model_mut()
@@ -1087,51 +1087,6 @@ fn weight_from(text: &str) -> Option<i32> {
             .unwrap_or(i32::MAX)
             .clamp(MIN_WEIGHT, MAX_WEIGHT),
     )
-}
-
-/// Move one row to its new bucket and position (spec 01).
-async fn move_row(
-    db: &sea_orm::DatabaseConnection,
-    row: &RowId,
-    parent: Option<i32>,
-    position: f64,
-    now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<()> {
-    match row {
-        RowId::Root => anyhow::bail!("the implicit root cannot be moved"),
-        RowId::Bucket(id) => {
-            repo::buckets::move_bucket_to(db, *id, parent, position, now).await?;
-        }
-        RowId::Sequence(root_id) => {
-            repo::placements::place(db, root_id, parent, position, now).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Make `order` the children of `parent` (spec 01 §positions).
-///
-/// Buckets and placements are two tables but one sibling order, so the whole
-/// list — the row the drag moved included — is numbered in one write
-/// (`repo::tree`).
-async fn renumber(
-    db: &sea_orm::DatabaseConnection,
-    parent: Option<i32>,
-    order: &[RowId],
-    now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<()> {
-    let order: Vec<ChildRef> = order.iter().map(child_ref).collect::<anyhow::Result<_>>()?;
-    Ok(repo::tree::reorder(db, parent, &order, now).await?)
-}
-
-/// How the database names a child row. The implicit root is not a child of any
-/// bucket (spec 00 §Glossary), so an order never holds one.
-fn child_ref(row: &RowId) -> anyhow::Result<ChildRef> {
-    Ok(match row {
-        RowId::Bucket(id) => ChildRef::Bucket(*id),
-        RowId::Sequence(root_id) => ChildRef::Placement(root_id.clone()),
-        RowId::Root => anyhow::bail!("the implicit root is never a child of a bucket"),
-    })
 }
 
 /// Element id of a bucket row: `("bucket-row", id)` (spec 08 §Work buckets),

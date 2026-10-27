@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use autosched_app::app_view::AppView;
 use autosched_app::data::Dataset;
+use autosched_app::demo;
 use autosched_app::services::{DataChanged, Services};
 use autosched_app::testing::open_demo_app;
 use autosched_app::views::triage::{TRIAGE_VIEW_ID, restore_id, row_id, undo_button_id};
@@ -382,6 +383,73 @@ fn assigning_an_urgent_row_places_it_above_a_medium_one(cx: &mut TestAppContext)
         |bucket_id| bucket_id == &Some(someday),
     );
     assert_eq!(bucket, Some(someday), "it went into Someday");
+}
+
+/// A ticket assigned from triage into a queue whose neighbours leave no `f64`
+/// between them renumbers that bucket's children instead of writing a position
+/// one of them holds (spec 01 §positions, `Error::NoSpaceBetween`).
+#[gpui_kit::test]
+fn assigning_where_no_position_is_free_renumbers_the_queue(cx: &mut TestAppContext) {
+    let (handle, app_view, services) = open_loaded(cx);
+    let someday = bucket_id(&services, "Someday");
+    // FAH-61 (Medium) is alone in Someday; put LOG-31 (no priority) one `f64`
+    // step above it: no position is left between them.
+    let medium = placement_position(&services, "FAH-61").expect("FAH-61 is placed");
+    let squeezed = f64::from_bits(medium.to_bits() + 1);
+    let log_31 = identifiers_root(&services, "LOG-31");
+    let database = services.database().clone();
+    let receiver = services.spawn(async move {
+        repo::placements::place(&database, &log_31, Some(someday), squeezed, demo::now()).await
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the placement is written");
+
+    // The tab computes the slot of an assignment from the rows it loaded, so it
+    // has to see the squeezed queue first.
+    cx.update(|cx| app_view.read(cx).services().notify(DataChanged::Buckets));
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row("LOG-31")).is_none()
+    });
+
+    // REMY-6 is Medium: it lands after FAH-61 and before the no-priority row,
+    // the very gap that leaves no room.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row("REMY-6"), cx);
+        window.render_frame(cx);
+        window.press("a", cx);
+    })
+    .expect("window update");
+    drive_until(cx, handle, |window, _| window.try_find("command").is_some());
+    cx.update_window(handle, |_, window, cx| {
+        window.input("someday", cx);
+    })
+    .expect("window update");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row("REMY-6")).is_none()
+    });
+
+    wait_for_db(
+        || placement_position(&services, "REMY-6"),
+        |position| position.is_some(),
+    )
+    .expect("the placement was written");
+    assert_eq!(
+        (
+            placement_position(&services, "FAH-61"),
+            placement_position(&services, "REMY-6"),
+            placement_position(&services, "LOG-31"),
+        ),
+        (Some(1.0), Some(2.0), Some(3.0)),
+        "Someday's queue is renumbered in one index space, the new row in its slot"
+    );
 }
 
 /// The position of a placement, if the sequence is placed at all.

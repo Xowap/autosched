@@ -10,13 +10,18 @@
 //!   [`Error::BucketCycle`].
 //! * Deleting a bucket never cascades: its children buckets and its
 //!   placements are re-parented to its parent in one transaction.
+//!
+//! A bucket and a placement of the same parent share one position space
+//! (docs/spec/04 §Inputs): the positions of every write path come from
+//! [`crate::repo::tree`] or from [`crate::position::between`] of two adjacent
+//! children.
 
 use sea_orm::entity::prelude::*;
 use sea_orm::{ConnectionTrait, DatabaseConnection, QueryOrder, Set, TransactionTrait};
 
 use crate::entity;
 use crate::error::{Error, Result};
-use crate::position;
+use crate::repo::tree;
 use crate::row::BucketRow;
 
 /// Highest weight accepted by the `CHECK` constraint.
@@ -81,19 +86,19 @@ where
     get(db, id).await?.ok_or(Error::BucketNotFound(id))
 }
 
-/// Create a bucket inside `parent_id`, appended last among its siblings.
+/// Create a bucket inside `parent_id`, appended last among its siblings —
+/// buckets and placements together (docs/spec/04 §Inputs).
 pub async fn create(
     db: &DatabaseConnection,
     parent_id: Option<i32>,
     name: &str,
     now: DateTimeUtc,
 ) -> Result<BucketRow> {
-    let siblings = children(db, parent_id).await?;
     let active = entity::bucket::ActiveModel {
         parent_id: Set(parent_id),
         name: Set(name.to_owned()),
         weight: Set(DEFAULT_WEIGHT),
-        position: Set(append_position(&siblings, parent_id)),
+        position: Set(tree::append_position(db, parent_id).await?),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -141,7 +146,8 @@ pub fn check_weight(weight: i32) -> Result<()> {
     }
 }
 
-/// Move a bucket inside `new_parent`, appended last among its new siblings.
+/// Move a bucket inside `new_parent`, appended last among its new siblings —
+/// buckets and placements together (docs/spec/04 §Inputs).
 ///
 /// Fails with [`Error::BucketCycle`] when `new_parent` is the bucket itself or
 /// one of its descendants.
@@ -151,19 +157,14 @@ pub async fn move_bucket(
     new_parent: Option<i32>,
     now: DateTimeUtc,
 ) -> Result<BucketRow> {
-    let siblings = children(db, new_parent).await?;
-    move_bucket_to(
-        db,
-        id,
-        new_parent,
-        append_position(&siblings, new_parent),
-        now,
-    )
-    .await
+    let position = tree::append_position(db, new_parent).await?;
+    move_bucket_to(db, id, new_parent, position, now).await
 }
 
 /// Move a bucket inside `new_parent` at an explicit `position` (computed by
-/// the caller with [`crate::position::between`]).
+/// the caller with [`crate::position::between`] over the parent's children of
+/// both tables, so it collides with none of them, or by
+/// [`crate::repo::tree::reorder`] when they leave no room).
 ///
 /// Fails with [`Error::BucketCycle`] when `new_parent` is the bucket itself or
 /// one of its descendants.
@@ -185,48 +186,21 @@ pub async fn move_bucket_to(
 }
 
 /// Delete a bucket. Its children buckets and its placements move to its
-/// parent, then the bucket row is removed — all in one transaction.
+/// parent — after the children the parent already has, in their own order, with
+/// positions of their own (docs/spec/04 §Inputs: one position space per bucket)
+/// — then the bucket row is removed, all in one transaction.
 pub async fn delete(db: &DatabaseConnection, id: i32, now: DateTimeUtc) -> Result<()> {
     db.transaction::<_, _, Error>(|txn| {
         Box::pin(async move {
             let parent_id = require(txn, id).await?.parent_id;
-
-            entity::bucket::Entity::update_many()
-                .set(entity::bucket::ActiveModel {
-                    parent_id: Set(parent_id),
-                    updated_at: Set(now),
-                    ..Default::default()
-                })
-                .filter(entity::bucket::Column::ParentId.eq(id))
-                .exec(txn)
-                .await?;
-
-            entity::placement::Entity::update_many()
-                .set(entity::placement::ActiveModel {
-                    bucket_id: Set(parent_id),
-                    ..Default::default()
-                })
-                .filter(entity::placement::Column::BucketId.eq(id))
-                .exec(txn)
-                .await?;
-
+            let children = tree::children(txn, Some(id)).await?;
+            tree::append_children(txn, parent_id, &children, now).await?;
             entity::bucket::Entity::delete_by_id(id).exec(txn).await?;
             Ok(())
         })
     })
     .await?;
     Ok(())
-}
-
-/// Position to append a child of `parent_id` (last sibling + 1, or 1.0 when
-/// the bucket is empty).
-pub fn append_position(all: &[BucketRow], parent_id: Option<i32>) -> f64 {
-    let last = all
-        .iter()
-        .filter(|bucket| bucket.parent_id == parent_id)
-        .map(|bucket| bucket.position)
-        .reduce(f64::max);
-    position::append(last)
 }
 
 /// Ids of every descendant of `id` (children, grandchildren, ...), excluding
@@ -291,13 +265,6 @@ mod tests {
     fn subtree_lists_descendants_only() {
         assert_eq!(subtree_ids(&tree(), 1), vec![3, 4]);
         assert_eq!(subtree_ids(&tree(), 2), Vec::<i32>::new());
-    }
-
-    #[test]
-    fn append_position_uses_the_last_sibling() {
-        assert_eq!(append_position(&tree(), None), 3.0);
-        assert_eq!(append_position(&tree(), Some(1)), 3.0);
-        assert_eq!(append_position(&tree(), Some(2)), 1.0);
     }
 
     #[test]

@@ -115,6 +115,15 @@ fn stored_weight(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> i3
     await_result(receiver)
 }
 
+/// The name a bucket has in the database.
+fn stored_name(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> String {
+    let database = services(cx, app_view).database().clone();
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, id).await?.name)
+    });
+    await_result(receiver)
+}
+
 /// The parent a bucket has in the database (`None` = the root of the tree).
 fn stored_parent(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> Option<i32> {
     let database = services(cx, app_view).database().clone();
@@ -801,10 +810,12 @@ async fn a_drop_that_needs_a_renumber_numbers_both_tables_together(cx: &mut Test
     let primagaz = bucket_id(cx, &app_view, "Primagaz");
     let food_at_home = bucket_id(cx, &app_view, "Food@Home");
 
-    // Squeeze the two children of Clients onto the same position: the next
-    // drop between them leaves no room to aim at, so the drop has to renumber
+    // Squeeze the two children of Clients onto two neighbouring `f64`s by hand
+    // — no write path of the app produces a gap that small, but a queue
+    // reordered between the same two rows often enough reaches one — so the
+    // next drop between them leaves no position to aim at and has to renumber
     // the siblings (spec 01 §positions, `Error::NoSpaceBetween`).
-    let position = stored_position(cx, &app_view, primagaz);
+    let position = f64::from_bits(stored_position(cx, &app_view, primagaz).to_bits() + 1);
     let database = services(cx, &app_view).database().clone();
     let receiver = services(cx, &app_view).spawn(async move {
         Ok::<_, anyhow::Error>(
@@ -1129,9 +1140,8 @@ async fn a_dragged_row_reorders_the_queue_and_the_scheduling_order(cx: &mut Test
 
 #[gpui_kit::test]
 async fn a_sequence_dropped_on_the_root_row_takes_its_priority_slot(cx: &mut TestAppContext) {
-    // The root mixes buckets and sequences that share positions (the two
-    // tables number their children apart): the High ticket still has to land
-    // above the Medium one (spec 04 §Placement order).
+    // The root mixes buckets and sequences in one queue: the High ticket still
+    // has to land above the Medium one (spec 04 §Placement order).
     let (handle, app_view) = open_buckets(cx).await;
     let logistics = stored_placement_position(cx, &app_view, "LOG-20").expect("LOG-20 is placed");
     let logistics_below =
@@ -1178,4 +1188,149 @@ async fn a_sequence_dropped_on_the_root_row_takes_its_priority_slot(cx: &mut Tes
         );
     })
     .expect("window update");
+}
+
+/// A weight changed on the Work buckets tab reaches the Scheduling tab
+/// (spec 08 §Shell): the write announces `DataChanged::Buckets`, so the list
+/// recomputes instead of showing the queue of a moment ago.
+#[gpui_kit::test]
+async fn a_weight_change_reloads_the_scheduling_list(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let before = show_schedule_until_current(cx, handle, &app_view);
+
+    // Weight 0 kills the bucket: it and its subtree leave the schedule
+    // (spec 04 §Node weights). Nothing announces the change by hand here.
+    click_page(handle, Page::Buckets, cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+        window.click(BUCKET_WEIGHT_ID, cx);
+        window.press("ctrl-a", cx);
+        window.input("0", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| stored_weight(cx, &app_view, clients) == 0);
+
+    // Waiting for the list to be the schedule of the database again only
+    // succeeds if the tab recomputed on the notification: the queue the tab
+    // renders is the one it loaded, not one it re-reads on becoming visible.
+    let after = show_schedule_until_current(cx, handle, &app_view);
+    assert_ne!(before, after, "the killed bucket left the list");
+    assert!(
+        after.iter().all(|identifier| before.contains(identifier)),
+        "killing a bucket only takes suggestions away: {after:?} vs {before:?}"
+    );
+}
+
+/// Every mutation of the tab — a weight, a name, a new bucket, a move, a
+/// deletion and a move back to triage — announces `DataChanged::Buckets`
+/// (spec 08 §Shell), so the Scheduling tab never shows a stale list.
+#[gpui_kit::test]
+async fn every_bucket_mutation_announces_the_change(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let mut changes = services(cx, &app_view).subscribe();
+
+    // A weight (the inspector's field).
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+        window.click(BUCKET_WEIGHT_ID, cx);
+        window.press("ctrl-a", cx);
+        window.input("42", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| stored_weight(cx, &app_view, clients) == 42);
+    assert_announced(cx, &mut changes);
+
+    // A name.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(BUCKET_NAME_ID, cx);
+        window.press("ctrl-a", cx);
+        window.input("Customers", cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| stored_name(cx, &app_view, clients) == "Customers");
+    assert_announced(cx, &mut changes);
+
+    // A new bucket, inside the selection.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(NEW_BUCKET_ID, cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| {
+        selected_bucket(cx, &app_view).is_some_and(|created| {
+            created != clients
+                && cx.update(|cx| {
+                    app_view
+                        .read(cx)
+                        .buckets_view()
+                        .read(cx)
+                        .model()
+                        .expect("the rows are loaded")
+                        .bucket(created)
+                        .is_some()
+                })
+        })
+    });
+    let created = selected_bucket(cx, &app_view).expect("the new bucket is selected");
+    assert_eq!(stored_parent(cx, &app_view, created), Some(clients));
+    assert_announced(cx, &mut changes);
+
+    // A move: `Alt+↑` takes the new bucket one place up in Clients' queue.
+    let before_move = stored_position(cx, &app_view, created);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(bucket_row_id(created), cx);
+        window.press("alt-up", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| {
+        stored_position(cx, &app_view, created) < before_move
+    });
+    assert_announced(cx, &mut changes);
+
+    // A deletion, confirmed in the dialog.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(BUCKET_DELETE_ID, cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+    cx.update_window(handle, |_, window, cx| {
+        window.within("dialog").click("ok", cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| {
+        cx.update(|cx| {
+            app_view
+                .read(cx)
+                .buckets_view()
+                .read(cx)
+                .model()
+                .expect("the rows are loaded")
+                .bucket(created)
+                .is_none()
+        })
+    });
+    assert_announced(cx, &mut changes);
+
+    // Move to triage: the placement of the selected sequence goes.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(sequence_row_id("KFF-300"), cx);
+        window.click(SEQ_TO_TRIAGE_ID, cx);
+    })
+    .expect("window update");
+    wait_until(cx, |cx| placed_bucket(cx, &app_view, "KFF-300").is_none());
+    assert_announced(cx, &mut changes);
+}
+
+/// Wait for the tab's next write to announce `DataChanged::Buckets`.
+fn assert_announced(
+    cx: &mut TestAppContext,
+    changes: &mut tokio::sync::broadcast::Receiver<DataChanged>,
+) {
+    wait_until(cx, |_| {
+        matches!(changes.try_recv(), Ok(DataChanged::Buckets))
+    });
 }

@@ -1,14 +1,17 @@
 //! `placement` repository — which bucket a work sequence lives in.
 //!
 //! A placement is keyed by the root issue of the work sequence. `bucket_id`
-//! `None` means the implicit root bucket.
+//! `None` means the implicit root bucket. A placement shares its parent's
+//! position space with the parent's child buckets (docs/spec/04 §Inputs), so
+//! the positions come from [`crate::repo::tree`] or from
+//! [`crate::position::between`] of two adjacent children.
 
 use sea_orm::entity::prelude::*;
 use sea_orm::{ConnectionTrait, QueryOrder, Set};
 
 use crate::entity;
 use crate::error::Result;
-use crate::position;
+use crate::repo::tree;
 use crate::row::PlacementRow;
 
 /// Every placement, ordered by bucket (the implicit root first) then position.
@@ -48,7 +51,9 @@ where
 }
 
 /// Place — or move — a sequence in `bucket_id` at an explicit `position`
-/// (computed by the caller with [`crate::position::between`]).
+/// (computed by the caller with [`crate::position::between`] over the parent's
+/// children of both tables, so it collides with none of them, or by
+/// [`crate::repo::tree::reorder`] when they leave no room).
 pub async fn place<C>(
     db: &C,
     issue_id: &str,
@@ -56,6 +61,32 @@ pub async fn place<C>(
     position: f64,
     now: DateTimeUtc,
 ) -> Result<PlacementRow>
+where
+    C: ConnectionTrait,
+{
+    write(db, issue_id, bucket_id, position, now).await?;
+    Ok(PlacementRow {
+        issue_id: issue_id.to_owned(),
+        bucket_id,
+        position,
+        placed_at: now,
+    })
+}
+
+/// The `placement` write of one sequence: the row of `issue_id` takes
+/// `bucket_id` and `position`, whether it is already placed somewhere or not.
+///
+/// One statement — an upsert on `issue_id` — so a sequence assigned from triage
+/// (no row at all yet) and a sequence moved between buckets are the same write,
+/// and a renumbering that holds a sequence with no row yet
+/// ([`crate::repo::tree::reorder`]) creates it in the same transaction.
+pub(crate) async fn write<C>(
+    db: &C,
+    issue_id: &str,
+    bucket_id: Option<i32>,
+    position: f64,
+    now: DateTimeUtc,
+) -> Result<()>
 where
     C: ConnectionTrait,
 {
@@ -77,15 +108,11 @@ where
         )
         .exec_without_returning(db)
         .await?;
-    Ok(PlacementRow {
-        issue_id: issue_id.to_owned(),
-        bucket_id,
-        position,
-        placed_at: now,
-    })
+    Ok(())
 }
 
-/// Append a sequence at the end of `bucket_id`.
+/// Append a sequence at the end of `bucket_id`, after its child buckets too
+/// (docs/spec/04 §Inputs).
 pub async fn append<C>(
     db: &C,
     issue_id: &str,
@@ -95,8 +122,7 @@ pub async fn append<C>(
 where
     C: ConnectionTrait,
 {
-    let siblings = in_bucket(db, bucket_id).await?;
-    let position = append_position(&siblings, bucket_id);
+    let position = tree::append_position(db, bucket_id).await?;
     place(db, issue_id, bucket_id, position, now).await
 }
 
@@ -124,41 +150,4 @@ where
         .into_iter()
         .map(|model| model.issue_id)
         .collect())
-}
-
-/// Position to append a placement inside `bucket_id` (last sibling + 1, or
-/// 1.0 when the bucket is empty).
-pub fn append_position(all: &[PlacementRow], bucket_id: Option<i32>) -> f64 {
-    let last = all
-        .iter()
-        .filter(|placement| placement.bucket_id == bucket_id)
-        .map(|placement| placement.position)
-        .reduce(f64::max);
-    position::append(last)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn placement(issue_id: &str, bucket_id: Option<i32>, position: f64) -> PlacementRow {
-        PlacementRow {
-            issue_id: issue_id.to_owned(),
-            bucket_id,
-            position,
-            placed_at: DateTimeUtc::from_timestamp(0, 0).expect("epoch"),
-        }
-    }
-
-    #[test]
-    fn append_position_is_per_bucket() {
-        let all = vec![
-            placement("KFF-1", None, 1.0),
-            placement("KFF-2", None, 2.5),
-            placement("KFF-3", Some(7), 4.0),
-        ];
-        assert_eq!(append_position(&all, None), 3.5);
-        assert_eq!(append_position(&all, Some(7)), 5.0);
-        assert_eq!(append_position(&all, Some(8)), 1.0);
-    }
 }
