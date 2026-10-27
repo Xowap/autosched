@@ -5,7 +5,7 @@ API key (keyring), viewer, cursor and unknown-identifier list.
 
 Read-only. GraphQL endpoint `https://api.linear.app/graphql`, header
 `Authorization: <LINEAR_API_KEY>` (personal API keys are sent without
-`Bearer`). HTTP via `reqwest` (rustls). Pagination with `first: 100` +
+`Bearer`). HTTP via `reqwest` (rustls). Pagination with `first: N` (25 issues per page, 50 per nested connection, so a query stays under Linear's complexity limit of 10 000) +
 `pageInfo { hasNextPage endCursor }`. Respect rate limits: on HTTP 429 or a
 `RATELIMITED` GraphQL error, back off exponentially (1s, 2s, 4s … max 60s).
 
@@ -29,7 +29,7 @@ labels { nodes { name } } parent { id } creator { id } assignee { id }
 children { nodes { id } }`.
 
 5. `fetch_by_identifiers(&[String])`: `issue(id: "KFF-129")` accepts
-   identifiers; batch with GraphQL aliases (≤ 50 per request). Used by the
+   identifiers; batch with GraphQL aliases (≤ 20 per request, same complexity budget). Used by the
    historical backfill (06 §7) for tickets that are not mine. Unknown
    identifiers (deleted / no access) are recorded in
    `setting["linear.<account id>.unknown_identifiers"]` and not retried for

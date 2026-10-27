@@ -39,7 +39,11 @@ all state including configuration is in SQLite, secrets in the OS keyring.
   that leaked threads once exhausted the machine's process table and crashed
   OpenCode and the user's apps. Never leave test binaries or app instances
   running after you finish; kill what you started (by PID, never `pkill -f`
-  with broad patterns).
+  with broad patterns). **The user runs `target/debug/autosched` himself**:
+  never kill an `autosched` process unless its PID is the one your own
+  `$STATE_DIR/app.pid` recorded (or a child you spawned) — first check that
+  `tr '\0' '\n' < /proc/<pid>/environ | grep DISPLAY` is your private
+  display. Prefer `scripts/isolated-app.sh stop`.
 - Never touch `.reference/` (read-only vendored docs) and never modify the
   user's real OpenCode DB or config except through the documented installer.
 - Keep `cargo clippy --workspace --all-targets -- -D warnings` and

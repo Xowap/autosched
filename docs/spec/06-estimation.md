@@ -67,7 +67,7 @@ JSON → one retry with the error appended, then skip the issue (logged).
 ## 2. Embeddings
 
 `POST https://openrouter.ai/api/v1/embeddings` with
-`config.openrouter.embedding_model` (default `qwen/qwen3-embedding-8b`),
+`config.openrouter.embedding_model` (default `openai/text-embedding-3-small`; widely allowed by OpenRouter provider policies, unlike `qwen/qwen3-embedding-8b` whose providers are often blocked),
 batched (≤ 64 inputs/request). Embed the 5 text aspects separately. L2-normalize
 and store as f32 LE blobs in `embedding`. Re-embed when `content_hash` or model
 changes.

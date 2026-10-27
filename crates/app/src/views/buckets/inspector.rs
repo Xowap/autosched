@@ -479,7 +479,7 @@ fn member_row(member: &SequenceMember, cx: &App) -> AnyElement {
 fn state_icon(state_type: StateType, cx: &App) -> AnyElement {
     let icon = match state_type {
         StateType::Completed => IconName::CircleCheck,
-        StateType::Canceled => IconName::CircleSlash,
+        StateType::Canceled | StateType::Duplicate => IconName::CircleSlash,
         StateType::Started => IconName::LoaderCircle,
         StateType::Triage | StateType::Backlog => IconName::CircleDashed,
         StateType::Unstarted => IconName::Circle,

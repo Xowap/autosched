@@ -25,7 +25,7 @@
 | `team_key` | text | |
 | `project_name` | text null | |
 | `state_name` | text | |
-| `state_type` | text | `triage`/`backlog`/`unstarted`/`started`/`completed`/`canceled` |
+| `state_type` | text | `triage`/`backlog`/`unstarted`/`started`/`completed`/`canceled`/`duplicate` (duplicate = canceled) |
 | `priority` | int | Linear: 0 none, 1 urgent, 2 high, 3 medium, 4 low |
 | `linear_estimate` | real null | points declared in Linear |
 | `due_date` | text null | `YYYY-MM-DD` |

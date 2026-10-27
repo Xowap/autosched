@@ -25,19 +25,27 @@ pub enum StateType {
     Started,
     /// Completed (done).
     Completed,
-    /// Canceled (wontfix / duplicate).
+    /// Canceled (wontfix).
     Canceled,
+    /// Marked as a duplicate of another issue; treated like
+    /// [`StateType::Canceled`].
+    Duplicate,
 }
 
 impl StateType {
-    /// `true` for [`StateType::Completed`] and [`StateType::Canceled`].
+    /// `true` for [`StateType::Completed`], [`StateType::Canceled`] and
+    /// [`StateType::Duplicate`].
     pub fn is_closed(self) -> bool {
-        matches!(self, StateType::Completed | StateType::Canceled)
+        matches!(
+            self,
+            StateType::Completed | StateType::Canceled | StateType::Duplicate
+        )
     }
 
-    /// `true` for [`StateType::Canceled`] only.
+    /// `true` for [`StateType::Canceled`] and [`StateType::Duplicate`]: the
+    /// issue will not be worked on.
     pub fn is_canceled(self) -> bool {
-        matches!(self, StateType::Canceled)
+        matches!(self, StateType::Canceled | StateType::Duplicate)
     }
 }
 
@@ -669,6 +677,9 @@ mod tests {
     fn state_type_closed() {
         assert!(StateType::Completed.is_closed());
         assert!(StateType::Canceled.is_closed());
+        let duplicate: StateType =
+            serde_json::from_str("\"duplicate\"").expect("Linear's duplicate state");
+        assert!(duplicate.is_closed() && duplicate.is_canceled());
         assert!(!StateType::Started.is_closed());
         assert!(!StateType::Triage.is_closed());
     }
