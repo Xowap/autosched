@@ -374,19 +374,21 @@ impl AppView {
 
         cx.spawn_in(window, async move |this, cx| {
             let section = match receiver.await {
-                Ok(Ok(Some(key))) => section_from_key(&key).unwrap_or(SettingsSection::Linear),
-                // A key that names no section is a corrupted setting, not a
-                // section to guess at: Linear is where the first start begins.
-                Ok(Ok(None)) => SettingsSection::Linear,
+                Ok(Ok(Some(key))) => section_from_key(&key),
+                Ok(Ok(None)) => None,
                 Ok(Err(error)) => {
                     tracing::error!(%error, "cannot read {LAST_SECTION_KEY}");
-                    SettingsSection::Linear
+                    None
                 }
                 Err(_) => {
                     tracing::error!("the task that reads {LAST_SECTION_KEY} stopped");
-                    SettingsSection::Linear
+                    None
                 }
-            };
+            }
+            // A setting that names no section (a corrupted value, or a store
+            // that cannot be read) is not a section to guess at: Linear is
+            // where a first start begins (spec 12 §2).
+            .unwrap_or(SettingsSection::Linear);
             let _ = this.update_in(cx, |view, window, cx| {
                 view.open_settings(section, window, cx);
             });

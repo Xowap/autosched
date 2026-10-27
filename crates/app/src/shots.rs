@@ -32,7 +32,7 @@ use crate::data::{Dataset, RowId};
 use crate::demo;
 use crate::services::Services;
 use crate::settings::window::AccountKind;
-use crate::settings::{Field, SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
+use crate::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
 use crate::shell::{Page, nav_id};
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
 use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
@@ -914,6 +914,7 @@ fn display_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Field;
 
     #[test]
     fn every_scenario_has_a_name() {

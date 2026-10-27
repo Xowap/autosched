@@ -103,7 +103,26 @@ pub const ACCOUNT_NAME: &str = "Demo workspace";
 /// first account is `1`.
 pub const ACCOUNT_ID: i32 = 1;
 
+/// `organization.urlKey` of the demo workspace, as the `viewer` query reports
+/// it (`docs/spec/12-application.md` §2: the account's detected workspace).
+pub const WORKSPACE_URL_KEY: &str = "demo-workspace";
+
+/// Linear UUID of the demo workspace.
+const WORKSPACE_ID: &str = "workspace-demo";
+
 // --------------------------------------------------------------- the table
+
+/// The viewer of the demo workspace, as the Linear `viewer` query returns it.
+pub fn viewer() -> autosched_linear::Viewer {
+    autosched_linear::Viewer {
+        id: USER.to_owned(),
+        name: USER_NAME.to_owned(),
+        organization: autosched_linear::Organization {
+            id: WORKSPACE_ID.to_owned(),
+            url_key: WORKSPACE_URL_KEY.to_owned(),
+        },
+    }
+}
 
 /// The lifecycle of a demo issue, as the `state_type` / `state_name` columns
 /// of `docs/spec/01-data-model.md`.
@@ -740,6 +759,7 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
     // one account, with the viewer the `viewer` query would report.
     let account = accounts::create_linear(db, ACCOUNT_NAME, DEFAULT_LINEAR_BASE_URL, now).await?;
     accounts::set_linear_viewer(db, account.id, USER, USER_NAME).await?;
+    accounts::set_linear_workspace(db, account.id, WORKSPACE_ID, WORKSPACE_URL_KEY).await?;
 
     let rows: Vec<IssueRow> = workspace()
         .iter()
@@ -826,15 +846,7 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
 
     // The workspace belongs to `USER`; record it the way a sync records the
     // detected viewer, so `triage` / `schedule` find "me" on a fresh config.
-    settings::set(
-        db,
-        autosched_linear::VIEWER_KEY,
-        &autosched_linear::Viewer {
-            id: USER.to_owned(),
-            name: USER_NAME.to_owned(),
-        },
-    )
-    .await?;
+    settings::set(db, autosched_linear::VIEWER_KEY, &viewer()).await?;
 
     Ok(Summary {
         issues: rows.len(),
@@ -1266,10 +1278,7 @@ mod tests {
             )
             .await
             .expect("viewer"),
-            Some(autosched_linear::Viewer {
-                id: USER.to_owned(),
-                name: USER_NAME.to_owned(),
-            })
+            Some(viewer())
         );
     }
 

@@ -20,6 +20,20 @@ pub enum FieldKind {
     List,
     /// A secret: never read back from the keyring, only written.
     Secret,
+    /// A setting that takes effect at once, edited with a `Switch`.
+    Switch,
+    /// One of a short visible set, edited with a `Select`.
+    Select,
+}
+
+impl FieldKind {
+    /// Whether the field is edited by a text control of its own.
+    ///
+    /// A `Switch` and a `Select` are built by the renderer of their field: the
+    /// form keeps no text state for them.
+    pub fn has_input(self) -> bool {
+        !matches!(self, FieldKind::Switch | FieldKind::Select)
+    }
 }
 
 /// One editable field of a stored settings section.
@@ -228,6 +242,8 @@ impl Field {
     /// How the field is edited.
     pub fn kind(self) -> FieldKind {
         match self {
+            Field::DefaultStrategy => FieldKind::Select,
+            Field::BackupEnabled => FieldKind::Switch,
             Field::MaxCallsPerRun
             | Field::IdleGapMinutes
             | Field::TrailingPadMinutes

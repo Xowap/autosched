@@ -38,12 +38,16 @@ use crate::settings::section::{SettingsSection, label_of};
 use crate::settings::window::{
     ADD_REMOTE_ID, About, AccountKind, AccountRef, FORM_ID, KEYRING_NOTICE_ID, NAV_ID,
     OPEN_DATA_FOLDER_ID, SETTINGS_WINDOW_ID, SettingsWindow, Status, StatusKey, account_button_id,
-    account_card_id, account_input_id, account_key, add_id, remote_key, remove_remote_id, test_id,
-    test_remote_id,
+    account_card_id, account_input_id, account_key, add_id, one_line, remote_key, remove_remote_id,
+    test_id, test_remote_id,
 };
 
 /// Element id of the Work hours preview line (spec 12 §2: "live preview").
 const FOCUS_PREVIEW_ID: &str = "settings-focus-preview";
+
+/// How much of a store's message the keyring notice shows: a notice band is not
+/// a log viewer, and the cause comes first.
+const KEYRING_NOTICE_CHARS: usize = 240;
 
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -229,7 +233,7 @@ impl SettingsWindow {
             Ok(()) => None,
             // The store's own words: it knows whether the service is missing,
             // locked or down.
-            Err(error) => Some(one_line_message(error)),
+            Err(error) => Some(one_line(error, KEYRING_NOTICE_CHARS)),
         };
         div()
             .id(KEYRING_NOTICE_ID)
@@ -438,16 +442,17 @@ impl SettingsWindow {
             }
         }
 
-        if field == Field::DefaultStrategy {
-            return row.child(self.render_strategy(cx));
-        }
-        if field == Field::BackupEnabled {
-            let enabled = self.draft.backup.enabled;
-            return row.child(Switch::new(field.input_id()).checked(enabled).on_click(
-                cx.listener(move |view: &mut SettingsWindow, checked, _, cx| {
-                    view.set_backup_enabled(*checked, cx);
-                }),
-            ));
+        match field.kind() {
+            FieldKind::Select => return row.child(self.render_strategy(cx)),
+            FieldKind::Switch => {
+                let enabled = self.draft.backup.enabled;
+                return row.child(Switch::new(field.input_id()).checked(enabled).on_click(
+                    cx.listener(move |view: &mut SettingsWindow, checked, _, cx| {
+                        view.set_backup_enabled(*checked, cx);
+                    }),
+                ));
+            }
+            _ => {}
         }
 
         // The id lives on the input itself, the way the kit's own controls
@@ -542,7 +547,7 @@ impl SettingsWindow {
                 )
             })
             .children(cards)
-            .child(self.render_status(StatusKey::Section(section_of(kind)), cx))
+            .child(self.render_status(StatusKey::Section(kind.section()), cx))
             .into_any_element()
     }
 
@@ -564,6 +569,16 @@ impl SettingsWindow {
         } else {
             "API key: not set"
         };
+        // What the service reported about itself (spec 12 §2: the detected
+        // workspace and user are read-only). Everhour has no workspace, so its
+        // card says nothing about one.
+        let mut facts = vec![key_state.to_owned()];
+        if let Some(workspace) = &draft.workspace {
+            facts.push(format!("Detected workspace: {workspace}"));
+        } else if account.kind == AccountKind::Linear {
+            facts.push("Detected workspace: none yet — run Test connection".to_owned());
+        }
+        facts.push(detected);
 
         v_flex()
             .id(account_card_id(account))
@@ -678,11 +693,11 @@ impl SettingsWindow {
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_6()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(Label::new(key_state))
-                    .child(Label::new(detected)),
+                    .children(facts.into_iter().map(Label::new)),
             )
             .child(self.render_status(StatusKey::Account(account), cx))
             .into_any_element()
@@ -908,15 +923,6 @@ impl SettingsWindow {
     }
 }
 
-/// A store message as one line the notice band can show.
-fn one_line_message(message: &str) -> String {
-    let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
-    match message.char_indices().nth(240) {
-        Some((index, _)) => format!("{}…", &message[..index]),
-        None => message,
-    }
-}
-
 /// The facts of the Database group of About.
 fn database_facts(about: &About) -> Vec<(String, String)> {
     vec![
@@ -1032,13 +1038,5 @@ fn status_id_of(key: StatusKey) -> ElementId {
             format!("remote.{index}"),
         )
             .into(),
-    }
-}
-
-/// The section an account list belongs to.
-fn section_of(kind: AccountKind) -> SettingsSection {
-    match kind {
-        AccountKind::Linear => SettingsSection::Linear,
-        AccountKind::Everhour => SettingsSection::Everhour,
     }
 }

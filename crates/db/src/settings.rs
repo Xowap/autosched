@@ -12,7 +12,7 @@
 //! [`Settings::interval_tuning`]) and field-level validation
 //! ([`Settings::validate`]) whose errors name the field the UI must point at.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use autosched_core::issue::GraphConfig;
 use autosched_core::schedule::StrategyPreset;
@@ -747,20 +747,6 @@ pub fn parse_weekday(value: &str) -> Option<Weekday> {
     }
 }
 
-/// A three-letter name of `weekday`, the spelling `config.work_hours.days`
-/// uses.
-pub fn weekday_name(weekday: Weekday) -> &'static str {
-    match weekday {
-        Weekday::Mon => "mon",
-        Weekday::Tue => "tue",
-        Weekday::Wed => "wed",
-        Weekday::Thu => "thu",
-        Weekday::Fri => "fri",
-        Weekday::Sat => "sat",
-        Weekday::Sun => "sun",
-    }
-}
-
 /// Whether `value` is an absolute HTTP(S) URL.
 fn is_http_url(value: &str) -> bool {
     let value = value.trim();
@@ -772,14 +758,6 @@ fn url_with_scheme(value: &str, scheme: &str) -> bool {
     value
         .strip_prefix(scheme)
         .is_some_and(|rest| !rest.trim().is_empty())
-}
-
-/// The `~` expansion of every excluded directory, as the worklog reads it.
-pub fn expand_directories(directories: &[String], home: &Path) -> Vec<PathBuf> {
-    directories
-        .iter()
-        .map(|directory| crate::paths::expand_path(directory, home))
-        .collect()
 }
 
 #[cfg(test)]
@@ -946,8 +924,8 @@ mod tests {
         assert_eq!(
             tuning.exclude_directories,
             vec![
-                PathBuf::from("/home/remy/dev/scratch"),
-                PathBuf::from("/srv/work")
+                std::path::PathBuf::from("/home/remy/dev/scratch"),
+                std::path::PathBuf::from("/srv/work")
             ]
         );
     }

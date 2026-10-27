@@ -26,8 +26,8 @@ pub struct WorkSchedule {
 }
 
 impl Default for WorkSchedule {
-    /// The defaults of `~/.config/autosched/config.toml`: Europe/Madrid,
-    /// Mon–Fri 09:00–18:00, half the time in meetings.
+    /// The defaults of `docs/spec/00-overview.md` §Configuration:
+    /// Europe/Madrid, Mon–Fri 09:00–18:00, half the time in meetings.
     fn default() -> Self {
         Self {
             tz: Europe::Madrid,

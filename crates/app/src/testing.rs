@@ -63,6 +63,8 @@ pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle
 /// The seeded account has a demo API key in the in-memory store, so the
 /// screenshots can show a connection that works: the key never leaves this
 /// process, and the live `--demo` app starts without one (its store is its own).
+/// The fake connections report the demo account's own viewer and workspace, so
+/// a Test connection leaves the seeded database alone.
 pub fn demo_services() -> Services {
     let runtime = runtime::start().expect("start the tokio runtime");
     let database = runtime.block_on(async {
@@ -84,7 +86,7 @@ pub fn demo_services() -> Services {
         Arc::new(FixedClock::new(demo::now())),
         demo::settings(),
         secrets as Arc<dyn autosched_db::secrets::Secrets>,
-        Arc::new(FakeConnections::default()),
+        Arc::new(FakeConnections::demo()),
     )
 }
 

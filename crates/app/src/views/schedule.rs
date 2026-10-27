@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use autosched_core::schedule::{StrategyParams, StrategyPreset, Suggestion};
+use autosched_db::Settings;
 use autosched_db::repo;
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{
@@ -1144,7 +1145,7 @@ async fn load(
         .spawn(async move {
             let params = match params {
                 Some(params) => params,
-                None => persisted_params(&db).await?,
+                None => persisted_params(&db, &settings).await?,
             };
             let scheduling = data::scheduling(&db, &settings, &params, now).await?;
             Ok((params, scheduling))
@@ -1153,12 +1154,17 @@ async fn load(
         .context("the scheduling load task stopped")?
 }
 
-/// The strategy parameters the database holds, or the Balanced defaults.
-async fn persisted_params(db: &DatabaseConnection) -> Result<StrategyParams> {
-    Ok(repo::settings::get::<StrategyParams>(db, PARAMS_SETTING)
+/// The parameters the tab opens on: what this page last tuned
+/// (`setting["schedule.params"]`), or the default strategy of the settings
+/// (spec 12 §2: "the strategy a page opens on").
+async fn persisted_params(db: &DatabaseConnection, settings: &Settings) -> Result<StrategyParams> {
+    let tuned = repo::settings::get::<StrategyParams>(db, PARAMS_SETTING)
         .await
-        .with_context(|| format!("setting {PARAMS_SETTING} is not readable"))?
-        .unwrap_or_default())
+        .with_context(|| format!("setting {PARAMS_SETTING} is not readable"))?;
+    Ok(match tuned {
+        Some(params) => params,
+        None => settings.default_strategy()?.params(),
+    })
 }
 
 #[cfg(test)]
@@ -1243,5 +1249,37 @@ mod tests {
         assert_eq!(sequences(3), "3 sequences are");
         assert_eq!(logged(45), "45 min");
         assert_eq!(logged(150), "2.5h");
+    }
+
+    /// The page opens on the strategy the settings name, until the page itself
+    /// has parameters to show (spec 12 §2: `default_strategy` is "the strategy
+    /// a page opens on").
+    #[tokio::test]
+    async fn the_default_strategy_is_what_the_page_opens_on() {
+        let db = autosched_db::testing::memory_db().await;
+        let mut settings = Settings::default();
+
+        assert_eq!(
+            persisted_params(&db, &settings).await.unwrap(),
+            autosched_core::schedule::StrategyPreset::Balanced.params()
+        );
+
+        settings.scheduling.default_strategy = autosched_core::schedule::StrategyPreset::QuickWins
+            .label()
+            .to_owned();
+        assert_eq!(
+            persisted_params(&db, &settings).await.unwrap(),
+            autosched_core::schedule::StrategyPreset::QuickWins.params()
+        );
+
+        // What this page tuned is what it shows again.
+        let tuned = StrategyParams {
+            alpha: 1.234,
+            ..StrategyParams::default()
+        };
+        repo::settings::set(&db, PARAMS_SETTING, &tuned)
+            .await
+            .expect("the parameters are stored");
+        assert_eq!(persisted_params(&db, &settings).await.unwrap(), tuned);
     }
 }

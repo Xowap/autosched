@@ -42,8 +42,6 @@ pub enum DataChanged {
     Replication,
     /// The last Linear sync attempt and its result.
     Sync,
-    /// Linear or Everhour accounts were added, edited or removed.
-    Accounts,
     /// A settings section was saved (spec 12 §2: applied live).
     Settings,
 }

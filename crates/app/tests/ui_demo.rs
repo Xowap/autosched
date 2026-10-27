@@ -7,7 +7,6 @@
 
 #![cfg(feature = "test-support")]
 
-use autosched_app::data;
 use autosched_app::demo;
 use autosched_app::runtime;
 use autosched_app::shell::{Page, PageHeader, nav_id};

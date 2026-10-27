@@ -124,10 +124,10 @@ fn field_id(path: &'static str) -> ElementId {
 }
 
 /// The id of one control of an account card.
-fn account_field(id: i32, part: &str) -> ElementId {
+fn account_field(kind: &str, id: i32, part: &str) -> ElementId {
     (
         ElementId::from("settings-account-field"),
-        format!("linear.{id}.{part}"),
+        format!("{kind}.{id}.{part}"),
     )
         .into()
 }
@@ -165,6 +165,16 @@ fn linear_accounts(fixture: &Fixture) -> Vec<autosched_db::row::LinearAccountRow
     let database = fixture.database.clone();
     run(&fixture.services, async move {
         repo::accounts::linear(&database)
+            .await
+            .expect("the accounts load")
+    })
+}
+
+/// The Everhour accounts of the fixture's database.
+fn everhour_accounts(fixture: &Fixture) -> Vec<autosched_db::row::EverhourAccountRow> {
+    let database = fixture.database.clone();
+    run(&fixture.services, async move {
+        repo::accounts::everhour(&database)
             .await
             .expect("the accounts load")
     })
@@ -353,14 +363,24 @@ async fn a_linear_account_is_added_saved_tested_and_deleted(cx: &mut TestAppCont
     wait_for_ui(cx, handle, "the account card", |window, cx| {
         window.render_frame(cx);
         window
-            .try_find(account_button(account.id, "save"))
+            .try_find(account_button("linear", account.id, "save"))
             .is_some()
     });
 
     // Name it, paste a key and save: the row and the keyring are written.
-    type_into(cx, handle, account_field(account.id, "name"), "Work");
-    type_into(cx, handle, account_field(account.id, "key"), "lin_api_key");
-    click(cx, handle, account_button(account.id, "save"));
+    type_into(
+        cx,
+        handle,
+        account_field("linear", account.id, "name"),
+        "Work",
+    );
+    type_into(
+        cx,
+        handle,
+        account_field("linear", account.id, "key"),
+        "lin_api_key",
+    );
+    click(cx, handle, account_button("linear", account.id, "save"));
 
     wait_until(cx, |_| linear_account(&fixture, account.id).name == "Work");
     wait_until(cx, |_| {
@@ -371,8 +391,8 @@ async fn a_linear_account_is_added_saved_tested_and_deleted(cx: &mut TestAppCont
     });
 
     // Test connection stores what the service reported about itself, and the
-    // card shows it.
-    click(cx, handle, account_button(account.id, "test"));
+    // card shows it (spec 12 §2: the detected workspace and user).
+    click(cx, handle, account_button("linear", account.id, "test"));
     wait_until(cx, |_| {
         linear_account(&fixture, account.id).viewer_id.as_deref() == Some("viewer-fake")
     });
@@ -383,9 +403,24 @@ async fn a_linear_account_is_added_saved_tested_and_deleted(cx: &mut TestAppCont
                 .is_some_and(|draft| draft.detected.as_deref() == Some("Fake Viewer (viewer-fake)"))
         })
     });
+    assert_eq!(
+        linear_account(&fixture, account.id)
+            .workspace_url_key
+            .as_deref(),
+        Some("fake-workspace"),
+        "the detected workspace is stored on the account (spec 13)"
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view
+            .accounts()
+            .draft(account_ref)
+            .and_then(|draft| draft.workspace.clone())),
+        Some("fake-workspace".to_owned()),
+        "the card shows the workspace the connection reported"
+    );
 
     // Delete asks first, then removes the row and its key.
-    click(cx, handle, account_button(account.id, "remove"));
+    click(cx, handle, account_button("linear", account.id, "remove"));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
@@ -401,12 +436,66 @@ async fn a_linear_account_is_added_saved_tested_and_deleted(cx: &mut TestAppCont
 }
 
 /// The id of one button of an account card.
-fn account_button(id: i32, action: &str) -> gpui_kit::ElementId {
+fn account_button(kind: &str, id: i32, action: &str) -> gpui_kit::ElementId {
     (
         gpui_kit::ElementId::from("settings-account"),
-        format!("{action}-linear.{id}"),
+        format!("{action}-{kind}.{id}"),
     )
         .into()
+}
+
+#[gpui_kit::test]
+async fn an_everhour_account_is_added_and_tested(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(Settings::default(), Arc::new(FakeConnections::default()));
+    let (handle, view) = open_settings(cx, &fixture.services, SettingsSection::Everhour);
+    loaded(cx, handle, &view);
+
+    click(cx, handle, add_id("everhour"));
+    wait_until(cx, |_| !everhour_accounts(&fixture).is_empty());
+    let account = everhour_accounts(&fixture)
+        .into_iter()
+        .next()
+        .expect("the account was added");
+    let account_ref = AccountRef {
+        kind: AccountKind::Everhour,
+        id: account.id,
+    };
+
+    wait_for_ui(cx, handle, "the account card", |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(account_button("everhour", account.id, "test"))
+            .is_some()
+    });
+
+    // The key the user types is what the check runs with (it is not saved
+    // yet): the port answers with the fake user.
+    type_into(
+        cx,
+        handle,
+        account_field("everhour", account.id, "key"),
+        "ev_key",
+    );
+    click(cx, handle, account_button("everhour", account.id, "test"));
+    wait_until(cx, |cx| {
+        matches!(
+            status(cx, &view, StatusKey::Account(account_ref)),
+            Some(Status::Done(message)) if message.contains("Fake User")
+        )
+    });
+    assert_eq!(
+        run(&fixture.services, {
+            let database = fixture.database.clone();
+            async move {
+                repo::accounts::everhour_by_id(&database, account.id)
+                    .await
+                    .expect("the account loads")
+                    .user_id
+            }
+        }),
+        Some("9001".to_owned()),
+        "the detected user is stored on the account (spec 12 §2)"
+    );
 }
 
 /// A keyring that cannot be used at all: the state of a session without a
@@ -482,6 +571,39 @@ async fn the_first_start_opens_settings_on_linear(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.try_find(SettingsSection::Linear.body_id()).is_some()
     });
+}
+
+#[gpui_kit::test]
+async fn adding_an_account_ends_the_first_start_empty_state(cx: &mut TestAppContext) {
+    // An empty database: the app opens Settings, and Triage says to connect
+    // Linear.
+    let fixture = Fixture::new(Settings::default(), Arc::new(FakeConnections::default()));
+    let (handle, _) = open_app(fixture.services.clone(), cx);
+    wait_until(cx, |cx| !settings_windows(cx).is_empty());
+    let settings = settings_windows(cx)[0];
+    wait_for_ui(cx, settings, "the Linear section", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(SettingsSection::Linear.body_id()).is_some()
+    });
+    wait_for_ui(cx, handle, "the triage empty state", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(CONNECT_LINEAR_ID).is_some()
+    });
+
+    click(cx, settings, add_id("linear"));
+    wait_until(cx, |_| !linear_accounts(&fixture).is_empty());
+
+    // The pages hear that the account list changed: triage is no longer a
+    // database without an account.
+    wait_for_ui(
+        cx,
+        handle,
+        "triage without the connect prompt",
+        |window, cx| {
+            window.render_frame(cx);
+            window.try_find(CONNECT_LINEAR_ID).is_none() && window.try_find(EMPTY_ID).is_some()
+        },
+    );
 }
 
 #[gpui_kit::test]

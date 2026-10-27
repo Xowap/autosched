@@ -175,6 +175,14 @@ impl AccountKind {
             AccountKind::Everhour => "Everhour",
         }
     }
+
+    /// The section that lists the accounts of this kind.
+    pub fn section(self) -> SettingsSection {
+        match self {
+            AccountKind::Linear => SettingsSection::Linear,
+            AccountKind::Everhour => SettingsSection::Everhour,
+        }
+    }
 }
 
 /// Which account a control belongs to.
@@ -187,7 +195,7 @@ pub struct AccountRef {
 }
 
 /// The window's copy of one account row: what the form edits.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AccountDraft {
     /// Display name.
     pub name: String,
@@ -199,6 +207,9 @@ pub struct AccountDraft {
     pub typed_key: Option<String>,
     /// Whether the keyring holds a key for this account.
     pub has_key: bool,
+    /// The detected workspace's short name, read-only (spec 12 §2). `None` for
+    /// Everhour, which has no workspace, or before the detection.
+    pub workspace: Option<String>,
     /// The detected user, read-only (spec 12 §2).
     pub detected: Option<String>,
 }
@@ -212,6 +223,7 @@ impl AccountDraft {
             enabled: row.enabled,
             typed_key: None,
             has_key,
+            workspace: row.workspace_url_key.clone(),
             detected: detected(row.viewer_name.as_deref(), row.viewer_id.as_deref()),
         }
     }
@@ -224,6 +236,7 @@ impl AccountDraft {
             enabled: row.enabled,
             typed_key: None,
             has_key,
+            workspace: None,
             detected: detected(row.user_name.as_deref(), row.user_id.as_deref()),
         }
     }
@@ -235,6 +248,23 @@ fn detected(name: Option<&str>, id: Option<&str>) -> Option<String> {
         (_, None) => None,
         (Some(name), Some(id)) => Some(format!("{name} ({id})")),
         (None, Some(id)) => Some(id.to_owned()),
+    }
+}
+
+impl std::fmt::Debug for AccountDraft {
+    /// The draft holds the key the user typed and has not saved yet, so it
+    /// describes itself by what it has instead of printing it
+    /// (`docs/spec/12-application.md` §2: a secret never reaches a log).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountDraft")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("enabled", &self.enabled)
+            .field("typed_key", &self.typed_key.as_deref().map(|_| "<typed>"))
+            .field("has_key", &self.has_key)
+            .field("workspace", &self.workspace)
+            .field("detected", &self.detected)
+            .finish()
     }
 }
 
@@ -538,7 +568,7 @@ impl SettingsWindow {
         // The strategy control is retained state of its own: it is built here
         // and kept for the window's life.
         let labels = crate::settings::sections::strategy_labels();
-        let current = self.draft.scheduling.default_strategy.clone();
+        let current = Field::DefaultStrategy.value(&self.draft);
         let selected = labels
             .iter()
             .position(|label| *label == current)
@@ -575,6 +605,12 @@ impl SettingsWindow {
         self._subscriptions.clear();
 
         for field in Field::ALL {
+            // A switch and a select are drawn with the field they edit
+            // (`render_field`): nothing of the form holds text for them.
+            if !field.kind().has_input() {
+                continue;
+            }
+
             if field.kind() == FieldKind::Secret {
                 let name = field
                     .secret_name()
@@ -1056,6 +1092,20 @@ async fn about(database: &DatabaseConnection, path: Option<PathBuf>) -> Result<A
     })
 }
 
+/// `text` as one line of at most `limit` characters, with an ellipsis when it
+/// was longer.
+///
+/// Every message the window shows under a control comes from a chain of errors
+/// or from a service: those can be several lines long, and a status line is not
+/// a log viewer.
+pub(super) fn one_line(text: &str, limit: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(limit) {
+        Some((index, _)) => format!("{}…", &text[..index]),
+        None => text,
+    }
+}
+
 /// The key of one account control.
 pub(super) fn account_key(account: AccountRef, part: &str) -> String {
     format!("{}.{}.{part}", account.kind.key(), account.id)
@@ -1078,12 +1128,18 @@ mod tests {
             name: format!("Account {id}"),
             enabled: true,
             base_url: "https://api.linear.app/graphql".to_owned(),
-            workspace_id: None,
-            workspace_url_key: None,
+            workspace_id: Some("workspace-1".to_owned()),
+            workspace_url_key: Some("offworld".to_owned()),
             viewer_id: viewer.map(|(id, _)| id.to_owned()),
             viewer_name: viewer.map(|(_, name)| name.to_owned()),
             created_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
         }
+    }
+
+    #[test]
+    fn a_message_is_folded_into_one_short_line() {
+        assert_eq!(one_line("a\nb   c", 80), "a b c");
+        assert_eq!(one_line("abcdef", 3), "abc…");
     }
 
     #[test]
@@ -1105,15 +1161,28 @@ mod tests {
     }
 
     #[test]
-    fn a_linear_draft_shows_the_detected_viewer_read_only() {
+    fn a_linear_draft_shows_the_detected_workspace_and_viewer_read_only() {
         let draft = AccountDraft::of_linear(&linear_row(1, Some(("user-me", "Rémy"))), true);
+        assert_eq!(draft.workspace.as_deref(), Some("offworld"));
         assert_eq!(draft.detected.as_deref(), Some("Rémy (user-me)"));
         assert!(draft.has_key);
         assert_eq!(draft.typed_key, None);
 
-        let undetected = AccountDraft::of_linear(&linear_row(2, None), false);
+        let mut undetected = linear_row(2, None);
+        undetected.workspace_url_key = None;
+        let undetected = AccountDraft::of_linear(&undetected, false);
+        assert_eq!(undetected.workspace, None);
         assert_eq!(undetected.detected, None);
         assert!(!undetected.has_key);
+    }
+
+    #[test]
+    fn a_draft_never_prints_the_key_that_was_typed() {
+        let mut draft = AccountDraft::of_linear(&linear_row(1, None), false);
+        draft.typed_key = Some("lin_api_secret".to_owned());
+        let printed = format!("{draft:?}");
+        assert!(!printed.contains("lin_api_secret"), "printed {printed}");
+        assert!(printed.contains("<typed>"), "printed {printed}");
     }
 
     #[test]
@@ -1140,6 +1209,12 @@ mod tests {
         assert_eq!(accounts.of_kind(AccountKind::Linear), &[second]);
         assert!(accounts.draft(first).is_none(), "the removed row is gone");
         assert!(accounts.draft(second).is_some());
+    }
+
+    #[test]
+    fn an_account_lives_in_the_section_that_lists_it() {
+        assert_eq!(AccountKind::Linear.section(), SettingsSection::Linear);
+        assert_eq!(AccountKind::Everhour.section(), SettingsSection::Everhour);
     }
 
     #[test]

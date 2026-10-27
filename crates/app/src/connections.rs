@@ -25,6 +25,11 @@ pub struct LinearViewer {
     pub id: String,
     /// Display name.
     pub name: String,
+    /// Linear UUID of the workspace the viewer belongs to (spec 13).
+    pub workspace_id: String,
+    /// The workspace's short name in its Linear URLs; the Settings window
+    /// shows it as the account's detected workspace (spec 12 §2).
+    pub workspace_url_key: String,
 }
 
 /// The authenticated Everhour user a Test connection reports.
@@ -85,6 +90,8 @@ impl Connections for LiveConnections {
         Ok(LinearViewer {
             id: viewer.id,
             name: viewer.name,
+            workspace_id: viewer.organization.id,
+            workspace_url_key: viewer.organization.url_key,
         })
     }
 
@@ -193,6 +200,8 @@ impl Default for FakeConnections {
             linear: Ok(LinearViewer {
                 id: "viewer-fake".to_owned(),
                 name: "Fake Viewer".to_owned(),
+                workspace_id: "workspace-fake".to_owned(),
+                workspace_url_key: "fake-workspace".to_owned(),
             }),
             everhour: Ok(EverhourUser {
                 id: "9001".to_owned(),
@@ -210,6 +219,23 @@ impl Default for FakeConnections {
 
 #[cfg(any(test, feature = "test-support"))]
 impl FakeConnections {
+    /// The answers of the demo dataset: the demo Linear account reports its own
+    /// viewer and workspace (`crate::demo::viewer`), so a screenshot of a Test
+    /// connection shows the account it was seeded with — and a scenario that
+    /// runs one leaves the demo database as it found it.
+    pub fn demo() -> Self {
+        let viewer = crate::demo::viewer();
+        Self {
+            linear: Ok(LinearViewer {
+                id: viewer.id,
+                name: viewer.name,
+                workspace_id: viewer.organization.id,
+                workspace_url_key: viewer.organization.url_key,
+            }),
+            ..Self::default()
+        }
+    }
+
     /// Every check fails with `message` — the error path of a Test button.
     pub fn failing(message: &str) -> Self {
         Self {

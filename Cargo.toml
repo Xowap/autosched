@@ -38,7 +38,6 @@ serde = { version = "1", features = ["derive"] }
 # without this feature a restarted app predicts differently from the process
 # that fitted the model.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-toml = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 anyhow = "1"

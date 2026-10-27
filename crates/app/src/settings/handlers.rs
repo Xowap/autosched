@@ -8,6 +8,7 @@
 
 use anyhow::{Context as _, Result, bail};
 use autosched_db::repo;
+use autosched_db::secrets::Secrets;
 use autosched_db::settings::RemoteMachine;
 use futures::channel::oneshot;
 use gpui_kit::component::WindowExt as _;
@@ -16,7 +17,9 @@ use gpui_kit::{Context, Window};
 use crate::connections::{EverhourUser, LinearViewer};
 use crate::services::DataChanged;
 use crate::settings::SettingsSection;
-use crate::settings::window::{AccountKind, AccountRef, SettingsWindow, Status, StatusKey};
+use crate::settings::window::{
+    AccountKind, AccountRef, SettingsWindow, Status, StatusKey, one_line,
+};
 
 impl SettingsWindow {
     /// Add an account of `kind` with a fresh name, then reload the list.
@@ -31,7 +34,7 @@ impl SettingsWindow {
         let now = self.services.now();
         let database = self.services.database().clone();
 
-        let key = StatusKey::Section(section_of(kind));
+        let key = StatusKey::Section(kind.section());
         self.set_status(key, Status::Working("Adding…".to_owned()), cx);
 
         let receiver = self.services.spawn(async move {
@@ -50,6 +53,10 @@ impl SettingsWindow {
             let result = outcome(receiver).await.map(|_| "Account added.".to_owned());
             let _ = this.update_in(cx, |view, window, cx| {
                 view.report(key, result, cx);
+                // The account changes the issue graph the pages load (its
+                // viewer is "me", spec 13), so they must not keep showing the
+                // state a database without accounts is in.
+                view.services.notify(DataChanged::Issues);
                 view.reload_accounts(window, cx);
             });
         })
@@ -146,13 +153,9 @@ impl SettingsWindow {
         let base_url = draft.base_url.clone();
 
         let receiver = self.services.spawn(async move {
-            let key = match typed {
-                Some(key) => key,
-                None => secrets.get(&secret_name).await?.unwrap_or_default(),
-            };
-            if key.trim().is_empty() {
+            let Some(key) = key_for(secrets.as_ref(), typed, &secret_name).await? else {
                 bail!("no API key is stored for this account: paste one and save");
-            }
+            };
             match account.kind {
                 AccountKind::Linear => {
                     let viewer: LinearViewer = connections.linear(&base_url, &key).await?;
@@ -161,6 +164,15 @@ impl SettingsWindow {
                         account.id,
                         &viewer.id,
                         &viewer.name,
+                    )
+                    .await?;
+                    // The workspace is what makes the account identifiable
+                    // among several (spec 12 §2, spec 13).
+                    repo::accounts::set_linear_workspace(
+                        &database,
+                        account.id,
+                        &viewer.workspace_id,
+                        &viewer.workspace_url_key,
                     )
                     .await?;
                     Ok::<_, anyhow::Error>(connected(viewer.name.as_str(), &viewer.id))
@@ -257,8 +269,7 @@ impl SettingsWindow {
                 .await
                 .map(|_| "Account deleted.".to_owned());
             let _ = this.update_in(cx, |view, window, cx| {
-                view.report(StatusKey::Section(section_of(account.kind)), result, cx);
-                view.services.notify(DataChanged::Accounts);
+                view.report(StatusKey::Section(account.kind.section()), result, cx);
                 view.services.notify(DataChanged::Issues);
                 view.reload_accounts(window, cx);
             });
@@ -339,13 +350,9 @@ impl SettingsWindow {
 
         let receiver = self.services.spawn(async move {
             let secret = autosched_db::settings::secret::OPENROUTER;
-            let key = match typed {
-                Some(key) => key,
-                None => secrets.get(secret).await?.unwrap_or_default(),
-            };
-            if key.trim().is_empty() {
+            let Some(key) = key_for(secrets.as_ref(), typed, secret).await? else {
                 bail!("no OpenRouter API key is set: paste one and save");
-            }
+            };
             let reply = connections.openrouter(&base_url, &key, &model).await?;
             Ok::<_, anyhow::Error>(format!(
                 "Connected: {model} answered {}",
@@ -378,19 +385,12 @@ impl SettingsWindow {
             .cloned();
 
         let receiver = self.services.spawn(async move {
-            let access_name = autosched_db::settings::secret::BACKUP_ACCESS_KEY;
-            let secret_name = autosched_db::settings::secret::BACKUP_SECRET_KEY;
-            let access = match typed_access {
-                Some(access) => access,
-                None => secrets.get(access_name).await?.unwrap_or_default(),
-            };
-            let secret = match typed_secret {
-                Some(secret) => secret,
-                None => secrets.get(secret_name).await?.unwrap_or_default(),
-            };
-            if access.trim().is_empty() || secret.trim().is_empty() {
+            use autosched_db::settings::secret;
+            let access = key_for(secrets.as_ref(), typed_access, secret::BACKUP_ACCESS_KEY).await?;
+            let secret = key_for(secrets.as_ref(), typed_secret, secret::BACKUP_SECRET_KEY).await?;
+            let (Some(access), Some(secret)) = (access, secret) else {
                 bail!("set the access key and the secret key first");
-            }
+            };
             let objects = connections.backup(&backup, &access, &secret).await?;
             Ok::<_, anyhow::Error>(format!(
                 "Connected: {objects} object(s) under {}/ in {}",
@@ -508,12 +508,17 @@ impl SettingsWindow {
     }
 }
 
-/// The section an account list belongs to.
-fn section_of(kind: AccountKind) -> SettingsSection {
-    match kind {
-        AccountKind::Linear => SettingsSection::Linear,
-        AccountKind::Everhour => SettingsSection::Everhour,
-    }
+/// The secret a Test button runs with: what the user typed and has not saved
+/// yet, or what the store holds.
+///
+/// `None` is "there is no key": the button then refuses to run, in its own
+/// words, because a check without a key would only report the missing key.
+async fn key_for(store: &dyn Secrets, typed: Option<String>, name: &str) -> Result<Option<String>> {
+    let key = match typed {
+        Some(typed) => Some(typed),
+        None => store.get(name).await?,
+    };
+    Ok(key.filter(|key| !key.trim().is_empty()))
 }
 
 /// Await a task's result; an error keeps its whole chain, on one line
@@ -535,15 +540,6 @@ fn connected(name: &str, id: &str) -> String {
     }
 }
 
-/// A message as one short line.
-fn one_line(text: &str, limit: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match text.char_indices().nth(limit) {
-        Some((index, _)) => format!("{}…", &text[..index]),
-        None => text,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -551,20 +547,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_message_is_folded_into_one_short_line() {
-        assert_eq!(one_line("a\nb   c", 80), "a b c");
-        assert_eq!(one_line("abcdef", 3), "abc…");
-    }
-
-    #[test]
-    fn an_account_lives_in_the_section_that_lists_it() {
-        assert_eq!(section_of(AccountKind::Linear), SettingsSection::Linear);
-        assert_eq!(section_of(AccountKind::Everhour), SettingsSection::Everhour);
-    }
-
-    #[test]
     fn a_connected_message_names_the_user_when_the_service_reported_one() {
         assert_eq!(connected("Rémy", "user-me"), "Connected as Rémy (user-me)");
         assert_eq!(connected("", "42"), "Connected as 42");
+    }
+
+    #[tokio::test]
+    async fn a_key_is_what_the_form_holds_or_what_the_store_has() {
+        let store = autosched_db::secrets::MemorySecrets::new();
+        store.set("linear/1", "stored-key").await.unwrap();
+
+        // The typed key wins: a Test button tests what the user sees.
+        assert_eq!(
+            key_for(&store, Some("typed-key".to_owned()), "linear/1")
+                .await
+                .unwrap(),
+            Some("typed-key".to_owned())
+        );
+        assert_eq!(
+            key_for(&store, None, "linear/1").await.unwrap(),
+            Some("stored-key".to_owned())
+        );
+        // Blank text is not a key, and a name without a secret is not one
+        // either.
+        assert_eq!(
+            key_for(&store, Some("   ".to_owned()), "linear/1")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(key_for(&store, None, "linear/2").await.unwrap(), None);
     }
 }

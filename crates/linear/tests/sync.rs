@@ -9,7 +9,7 @@ mod common;
 use std::collections::HashMap;
 
 use autosched_db::repo::{issues, relations, settings};
-use autosched_linear::{Error, SyncMode, Viewer, fetch_by_identifiers, sync};
+use autosched_linear::{Error, Organization, SyncMode, Viewer, fetch_by_identifiers, sync};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use common::*;
 use serde_json::{Value, json};
@@ -60,7 +60,11 @@ async fn full_sync_pages_mine_and_follows_the_structure_closure() {
         report.viewer,
         Viewer {
             id: ME.to_owned(),
-            name: "Rémy".to_owned()
+            name: "Rémy".to_owned(),
+            organization: Organization {
+                id: WORKSPACE.to_owned(),
+                url_key: "offworld".to_owned(),
+            }
         }
     );
     assert_eq!(report.issues, 7, "mine (2) + closure (5)");
@@ -125,7 +129,11 @@ async fn full_sync_pages_mine_and_follows_the_structure_closure() {
             .expect("viewer"),
         Some(Viewer {
             id: ME.to_owned(),
-            name: "Rémy".to_owned()
+            name: "Rémy".to_owned(),
+            organization: Organization {
+                id: WORKSPACE.to_owned(),
+                url_key: "offworld".to_owned(),
+            }
         })
     );
     assert_eq!(
