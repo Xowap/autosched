@@ -75,29 +75,30 @@ fn run() -> Result<()> {
 /// Open the desktop window, on the user's database or on the demo dataset.
 fn run_ui(options: &cli::Options, handle: Handle) -> Result<()> {
     // The demo database lives in a temporary directory that must outlive the
-    // window loop, so it is bound here.
-    let _demo_directory;
-    let (config, database, clock) = if options.demo {
+    // window loop, so the guard is kept here (and dropped at the end of the
+    // process).
+    let (config, database, clock, _demo_directory) = if options.demo {
         if options.db.is_some() {
             tracing::warn!("--demo ignores --db and AUTOSCHED_DB: it seeds a fresh database");
         }
-        _demo_directory = tempfile::Builder::new()
+        let directory = tempfile::Builder::new()
             .prefix("autosched-demo-")
             .tempdir()
             .context("cannot create the demo database directory")?;
-        let database = open_database(&handle, &_demo_directory.path().join("autosched.db"))?;
+        let database = open_database(&handle, &directory.path().join("autosched.db"))?;
         handle.block_on(async { demo::seed(&database, demo::DEFAULT_SEED).await })?;
         let now = env_value(NOW_ENV)?.unwrap_or_else(|| demo::NOW.to_owned());
         (
             Arc::new(demo::config()),
             database,
             clock_from(Some(now.as_str()))?,
+            Some(directory),
         )
     } else {
         let home = home_dir()?;
         let config = Arc::new(load_config(&home)?);
         let database = open_database(&handle, &database_path(options, &config, &home))?;
-        (config, database, clock_from_env()?)
+        (config, database, clock_from_env()?, None)
     };
 
     let services = Services::new(handle, database, clock, config);

@@ -38,23 +38,23 @@ const ROOT_BUCKET_WEIGHT: u32 = 1;
 ///
 /// `[user] linear_user_id` wins; when it is still empty — the sync fills it
 /// from the Linear `viewer` query (`docs/spec/02-linear-sync.md`) — the
-/// [`repo::settings::VIEWER`] setting is used. A configuration without a user
-/// cannot say what is mine, so it is an error instead of an empty answer.
+/// `linear.viewer` setting of the last sync is used. A configuration without a
+/// user cannot say what is mine, so it is an error instead of an empty answer.
 pub async fn user(db: &DatabaseConnection, config: &Config) -> Result<String> {
     if !config.user.linear_user_id.is_empty() {
         return Ok(config.user.linear_user_id.clone());
     }
 
-    let viewer = repo::settings::get::<String>(db, repo::settings::VIEWER)
+    let viewer = repo::settings::get::<autosched_linear::Viewer>(db, autosched_linear::VIEWER_KEY)
         .await
         .with_context(|| {
             format!(
-                "setting {} must hold the viewer id as a JSON string",
-                repo::settings::VIEWER
+                "setting {} does not hold the viewer of a sync",
+                autosched_linear::VIEWER_KEY
             )
         })?;
-    match viewer.filter(|viewer| !viewer.is_empty()) {
-        Some(viewer) => Ok(viewer),
+    match viewer.filter(|viewer| !viewer.id.is_empty()) {
+        Some(viewer) => Ok(viewer.id),
         None => bail!(
             "no Linear user configured: set [user] linear_user_id in config.toml \
              or run `autosched sync`"
@@ -245,8 +245,10 @@ enum Child {
 /// The children of every bucket (and of the implicit root), in position order.
 ///
 /// Buckets and placements have independent position spaces (they are two
-/// tables), so ties are broken by kind — buckets first — and then by the bucket
-/// name / root issue id, which keeps the tree deterministic.
+/// tables), so ties are broken by kind — buckets first — and, within a kind, by
+/// the row's rank in its own table, which is ordered by position then id
+/// (`docs/spec/04` §Inputs: "ties: `position`, then id"). The input order is
+/// stable in the two tables' own ordering, so the tree is deterministic.
 fn children_by_parent(
     buckets: &[BucketRow],
     placements: &[PlacementRow],
@@ -266,29 +268,23 @@ fn children_by_parent(
     }
     for siblings in children.values_mut() {
         siblings.sort_by(|left, right| {
-            let (left_position, left_rank, left_id) = sort_key(buckets, placements, *left);
-            let (right_position, right_rank, right_id) = sort_key(buckets, placements, *right);
-            left_position
-                .partial_cmp(&right_position)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left_rank.cmp(&right_rank))
-                .then_with(|| left_id.cmp(&right_id))
+            let left = sort_key(buckets, placements, *left);
+            let right = sort_key(buckets, placements, *right);
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
         });
     }
     children
 }
 
-/// `(position, kind, id)` of a child, the sort key of its sibling list.
-fn sort_key(buckets: &[BucketRow], placements: &[PlacementRow], child: Child) -> (f64, u8, String) {
+/// `(position, kind, rank-within-kind)` of a child, the sort key of its
+/// sibling list.
+fn sort_key(buckets: &[BucketRow], placements: &[PlacementRow], child: Child) -> (f64, u8, usize) {
     match child {
-        Child::Bucket(index) => {
-            let bucket = &buckets[index];
-            (bucket.position, 0, bucket.name.clone())
-        }
-        Child::Sequence(index) => {
-            let placement = &placements[index];
-            (placement.position, 1, placement.issue_id.clone())
-        }
+        Child::Bucket(index) => (buckets[index].position, 0, index),
+        Child::Sequence(index) => (placements[index].position, 1, index),
     }
 }
 
@@ -785,16 +781,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_viewer_setting_that_is_not_a_string_is_an_error() {
+    async fn a_viewer_setting_that_is_not_a_viewer_is_an_error() {
         let db = autosched_db::testing::memory_db().await;
-        autosched_db::repo::settings::set(&db, autosched_db::repo::settings::VIEWER, &json!(7))
-            .await
-            .expect("set");
-        let error = user(&db, &fresh_config()).await.expect_err("not a string");
+        autosched_db::repo::settings::set(
+            &db,
+            autosched_linear::VIEWER_KEY,
+            &json!({ "id": 7, "name": "me" }),
+        )
+        .await
+        .expect("set");
+        let error = user(&db, &fresh_config()).await.expect_err("not a viewer");
         assert!(
-            error
-                .to_string()
-                .contains(autosched_db::repo::settings::VIEWER),
+            error.to_string().contains(autosched_linear::VIEWER_KEY),
             "error was {error:#}"
         );
     }

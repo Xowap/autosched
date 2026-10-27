@@ -12,12 +12,6 @@ use serde::de::DeserializeOwned;
 use crate::entity;
 use crate::error::Result;
 
-/// Setting key holding the Linear user id of the workspace (`viewer` query of
-/// `docs/spec/02-linear-sync.md`). `docs/spec/00-overview.md` §Configuration
-/// leaves `[user] linear_user_id` empty until the sync has detected it; this
-/// key is what the sync stores it in.
-pub const VIEWER: &str = "linear.viewer";
-
 /// Raw JSON of a setting, if it exists.
 pub async fn get_raw(db: &impl ConnectionTrait, key: &str) -> Result<Option<String>> {
     Ok(entity::setting::Entity::find_by_id(key.to_owned())

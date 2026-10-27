@@ -5,8 +5,12 @@
 //! `key=value`, so agents and the e2e scenarios can assert on them. Every
 //! command receives its [`Context`] (open database, configuration, clock,
 //! runtime) from the composition root in `main.rs`: nothing here reads the
-//! environment, and the subcommands that T10b owns still report that they are
-//! missing.
+//! environment.
+//!
+//! Only the subcommands that work exist (spec 00 "No fake UI" also holds for
+//! the CLI): the ones T10b, T11 and T16 implement (`sync`, `worklog`,
+//! `estimate`, `restore`, `plugin install`, `backfill`) appear here when they
+//! do something.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -80,34 +84,6 @@ pub struct Context {
 /// The CLI surface, mirroring `docs/spec`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Sync issues from Linear.
-    Sync {
-        /// Re-fetch everything instead of continuing from the cursor.
-        #[arg(long)]
-        full: bool,
-    },
-    /// Work reports: ingest, report and backfill.
-    Worklog {
-        /// What to do.
-        #[command(subcommand)]
-        command: WorklogCommand,
-    },
-    /// The estimation pipeline.
-    Estimate {
-        /// What to do.
-        #[command(subcommand)]
-        command: EstimateCommand,
-    },
-    /// Restore the database from the replication bucket.
-    Restore,
-    /// Install the OpenCode work-report plugin.
-    Plugin {
-        /// What to do.
-        #[command(subcommand)]
-        command: PluginCommand,
-    },
-    /// Backfill your OpenCode history into work reports.
-    Backfill,
     /// List the sequences waiting in triage.
     Triage,
     /// Put a work sequence in a bucket.
@@ -142,35 +118,6 @@ pub enum Command {
         #[command(subcommand)]
         command: DevCommand,
     },
-}
-
-/// `autosched worklog …`
-#[derive(Debug, Subcommand)]
-pub enum WorklogCommand {
-    /// Read new work-report files into the database.
-    Ingest,
-    /// Print the derived work intervals.
-    Report,
-    /// Rewrite history into work-report files.
-    Backfill,
-}
-
-/// `autosched estimate …`
-#[derive(Debug, Subcommand)]
-pub enum EstimateCommand {
-    /// Estimate the remaining effort of open issues.
-    Run,
-    /// Evaluate the model on held-out data.
-    Eval,
-    /// Print the current estimates.
-    Show,
-}
-
-/// `autosched plugin …`
-#[derive(Debug, Subcommand)]
-pub enum PluginCommand {
-    /// Install the plugin into the OpenCode configuration.
-    Install,
 }
 
 /// `autosched dev …`
@@ -243,7 +190,6 @@ async fn run_async(command: Command, context: &Context) -> Result<()> {
         Command::Dev {
             command: DevCommand::Seed { seed: seed_value },
         } => seed(context, seed_value.unwrap_or(demo::DEFAULT_SEED)).await,
-        other => bail!("`autosched {}` is not implemented yet", path(&other)),
     }
 }
 
@@ -280,17 +226,20 @@ async fn place(
     bucket_path: Option<&str>,
     weight: Option<i32>,
 ) -> Result<()> {
+    // Validate before writing anything: a rejected command must not create
+    // buckets or move a sequence.
+    if let Some(weight) = weight {
+        if bucket_path.is_none() {
+            bail!("--weight needs --bucket: the root of the tree has no weight");
+        }
+        repo::buckets::check_weight(weight)?;
+    }
+
     let graph = data::load_issue_graph(&context.db, &context.config).await?;
     let now = context.clock.now();
 
     let (issue, root_id) = resolve_sequence(&graph, identifier)?;
     let root = identifier_of(&graph, &root_id)?;
-
-    // Validate before writing anything: a rejected command must not create
-    // buckets or move a sequence.
-    if weight.is_some() && bucket_path.is_none() {
-        bail!("--weight needs --bucket: the root of the tree has no weight");
-    }
 
     let bucket = match bucket_path {
         Some(path) => Some(ensure_bucket(&context.db, path, now).await?),
@@ -452,35 +401,6 @@ async fn ensure_bucket(
     Ok(repo::buckets::require(db, id).await?)
 }
 
-/// The command as the user would type it.
-fn path(command: &Command) -> String {
-    match command {
-        Command::Sync { .. } => "sync".to_owned(),
-        Command::Worklog { command } => match command {
-            WorklogCommand::Ingest => "worklog ingest".to_owned(),
-            WorklogCommand::Report => "worklog report".to_owned(),
-            WorklogCommand::Backfill => "worklog backfill".to_owned(),
-        },
-        Command::Estimate { command } => match command {
-            EstimateCommand::Run => "estimate run".to_owned(),
-            EstimateCommand::Eval => "estimate eval".to_owned(),
-            EstimateCommand::Show => "estimate show".to_owned(),
-        },
-        Command::Restore => "restore".to_owned(),
-        Command::Plugin { command } => match command {
-            PluginCommand::Install => "plugin install".to_owned(),
-        },
-        Command::Backfill => "backfill".to_owned(),
-        Command::Triage => "triage".to_owned(),
-        Command::Place { identifier, .. } => format!("place {identifier}"),
-        Command::Discard { identifier } => format!("discard {identifier}"),
-        Command::Schedule { .. } => "schedule".to_owned(),
-        Command::Dev { command } => match command {
-            DevCommand::Seed { .. } => "dev seed".to_owned(),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,21 +487,21 @@ mod tests {
     }
 
     #[test]
-    fn the_subcommands_of_t10b_are_still_stubs() {
-        for (argv, expected) in [
-            (vec!["autosched", "sync", "--full"], "sync"),
-            (vec!["autosched", "worklog", "ingest"], "worklog ingest"),
-            (vec!["autosched", "worklog", "report"], "worklog report"),
-            (vec!["autosched", "worklog", "backfill"], "worklog backfill"),
-            (vec!["autosched", "estimate", "run"], "estimate run"),
-            (vec!["autosched", "estimate", "eval"], "estimate eval"),
-            (vec!["autosched", "estimate", "show"], "estimate show"),
-            (vec!["autosched", "restore"], "restore"),
-            (vec!["autosched", "backfill"], "backfill"),
-            (vec!["autosched", "plugin", "install"], "plugin install"),
+    fn the_removed_subcommands_are_gone() {
+        // T10b, T11 and T16 add them back when they work (spec 00, "No fake
+        // UI": a command that only prints "not implemented" must not exist).
+        for argv in [
+            vec!["autosched", "sync"],
+            vec!["autosched", "worklog", "report"],
+            vec!["autosched", "estimate", "run"],
+            vec!["autosched", "restore"],
+            vec!["autosched", "backfill"],
+            vec!["autosched", "plugin", "install"],
         ] {
-            let cli = Cli::parse_from(argv);
-            assert_eq!(path(&cli.command.expect("a subcommand")), expected);
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "{argv:?} must not be a subcommand yet"
+            );
         }
     }
 }

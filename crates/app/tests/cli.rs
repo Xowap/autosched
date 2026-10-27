@@ -109,6 +109,24 @@ fn facts(output: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// The bucket names stored in `db`, as a later run would see them (no
+/// subcommand lists buckets yet, so this reads the SQLite file directly).
+fn bucket_names(db: &Path) -> Vec<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let connection = autosched_db::connect(db).await.expect("open the database");
+        autosched_db::repo::buckets::list(&connection)
+            .await
+            .expect("buckets")
+            .into_iter()
+            .map(|bucket| bucket.name)
+            .collect()
+    })
+}
+
 /// The value of a `key=value` fact, if present.
 fn fact<'a>(output: &'a str, key: &str) -> Option<&'a str> {
     facts(output)
@@ -289,6 +307,18 @@ fn place_rejects_what_it_cannot_do() {
         ],
     ));
     assert!(error.contains("1001"), "stderr was:\n{error}");
+
+    // A rejected command writes nothing: the bucket path does not exist and
+    // KFF-311 is still in triage.
+    let buckets = bucket_names(&db);
+    for created in ["out", "of", "range"] {
+        assert!(
+            !buckets.iter().any(|name| name == created),
+            "the rejected command created the bucket {created:?}: {buckets:?}"
+        );
+    }
+    let stdout = report(&fixture.run_on(&db, &["triage"]));
+    assert_eq!(fact(&stdout, "count"), Some("8"), "stdout was:\n{stdout}");
 }
 
 #[test]
@@ -393,22 +423,6 @@ fn schedule_honours_the_strategy_and_the_limit() {
     let error = failure(&fixture.run_on(&db, &["schedule", "--strategy", "nope"]));
     assert!(
         error.contains("invalid value") || error.contains("possible values"),
-        "stderr was:\n{error}"
-    );
-}
-
-#[test]
-fn the_subcommands_of_t10b_still_report_that_they_are_missing() {
-    let fixture = Fixture::new();
-    let error = failure(&fixture.run(&["sync", "--full"]));
-    assert!(
-        error.contains("`autosched sync` is not implemented yet"),
-        "stderr was:\n{error}"
-    );
-
-    let error = failure(&fixture.run(&["worklog", "report"]));
-    assert!(
-        error.contains("`autosched worklog report` is not implemented yet"),
         "stderr was:\n{error}"
     );
 }

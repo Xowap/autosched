@@ -20,7 +20,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context as _, Result, bail};
 use autosched_core::worklog::{
-    EventKind, IntervalParams, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent, derive_intervals,
+    EventKind, IntervalTuning, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent,
 };
 use autosched_db::Config;
 use autosched_db::repo::{
@@ -42,6 +42,10 @@ pub const OTHER_USER: &str = "user-other";
 /// The seed used when `--seed` is not given.
 pub const DEFAULT_SEED: u64 = 42;
 
+/// Display name of the demo user, as the Linear `viewer` query would return
+/// it (spec 09: `me = user-me`).
+const USER_NAME: &str = "Rémy";
+
 /// The instant the demo dataset is built around (spec 09, `--demo`).
 pub const NOW: &str = "2026-10-27T10:00:00+01:00";
 
@@ -58,7 +62,7 @@ const HISTORY_DAYS: i64 = 21;
 const SESSION_HOURS: f64 = 2.5;
 
 /// Cadence of the activity events inside a session. It must stay below the
-/// 20-minute idle gap of [`IntervalParams`], so a session derives exactly one
+/// 20-minute idle gap of [`IntervalTuning`], so a session derives exactly one
 /// interval.
 const ACTIVITY_MINUTES: i64 = 15;
 
@@ -797,12 +801,20 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
 
     let events = work_events(seed);
     worklog::insert_events(db, &events).await?;
-    let intervals = derive_intervals(&events, &IntervalParams::default());
-    worklog::replace_intervals(db, &intervals, now).await?;
+    let recomputed =
+        autosched_worklog::recompute_intervals(db, IntervalTuning::default(), now).await?;
 
     // The workspace belongs to `USER`; record it the way a sync records the
     // detected viewer, so `triage` / `schedule` find "me" on a fresh config.
-    settings::set(db, settings::VIEWER, &USER.to_owned()).await?;
+    settings::set(
+        db,
+        autosched_linear::VIEWER_KEY,
+        &autosched_linear::Viewer {
+            id: USER.to_owned(),
+            name: USER_NAME.to_owned(),
+        },
+    )
+    .await?;
 
     Ok(Summary {
         issues: rows.len(),
@@ -812,7 +824,7 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
         discards: discards_written,
         estimates: estimate_rows.len(),
         work_events: events.len(),
-        work_intervals: intervals.len(),
+        work_intervals: recomputed.intervals,
     })
 }
 
@@ -1222,10 +1234,16 @@ mod tests {
             summary.work_intervals
         );
         assert_eq!(
-            autosched_db::repo::settings::get::<String>(&db, settings::VIEWER)
-                .await
-                .expect("viewer"),
-            Some(USER.to_owned())
+            autosched_db::repo::settings::get::<autosched_linear::Viewer>(
+                &db,
+                autosched_linear::VIEWER_KEY
+            )
+            .await
+            .expect("viewer"),
+            Some(autosched_linear::Viewer {
+                id: USER.to_owned(),
+                name: USER_NAME.to_owned(),
+            })
         );
     }
 
