@@ -17,6 +17,7 @@
 //! 5. [`format_report_line`] renders the human report line of the spec header.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
@@ -146,6 +147,15 @@ pub struct IntervalTuning {
     /// confident tickets: such a message lists tickets, it does not start work
     /// on them (default 3).
     pub max_tickets_per_message: usize,
+    /// Sessions whose `directory` is one of these or under one of them are
+    /// ignored whole (spec 05 §6 rule 0): agents working *on* a repository
+    /// mention its tickets without working on them. Empty by default — the
+    /// excluded trees are a configuration, not a built-in guess. Paths are
+    /// compared component-wise, so a sibling directory that merely shares a
+    /// prefix is not excluded. They are taken as given: `~` (or anything else
+    /// user-specific) is expanded by the caller, this pure crate never looks at
+    /// the environment.
+    pub exclude_directories: Vec<PathBuf>,
 }
 
 impl Default for IntervalTuning {
@@ -155,6 +165,7 @@ impl Default for IntervalTuning {
             trailing_pad: Duration::minutes(5),
             min_confidence: 0.6,
             max_tickets_per_message: 3,
+            exclude_directories: Vec::new(),
         }
     }
 }
@@ -172,6 +183,9 @@ pub struct IntervalParams {
     /// Ignore every marker of a message carrying more than this many distinct
     /// confident tickets.
     pub max_tickets_per_message: usize,
+    /// Sessions whose `directory` is one of these or under one of them are
+    /// ignored whole (spec 05 §6 rule 0).
+    pub exclude_directories: Vec<PathBuf>,
     /// Identifiers of the cached issues; markers of unknown tickets are
     /// ignored. Always provided, never optional: an empty set means "no ticket
     /// is known" and drops every marker, it is *not* a wildcard — no silent
@@ -188,6 +202,7 @@ impl IntervalParams {
             trailing_pad: tuning.trailing_pad,
             min_confidence: tuning.min_confidence,
             max_tickets_per_message: tuning.max_tickets_per_message,
+            exclude_directories: tuning.exclude_directories,
             known_tickets,
         }
     }
@@ -235,6 +250,8 @@ struct SessionAcc {
     id: String,
     parent: Option<String>,
     first_ts: DateTime<Utc>,
+    /// Every `directory` one of the session's events carried (rule 0).
+    directories: BTreeSet<PathBuf>,
     activities: Vec<DateTime<Utc>>,
     /// `(ts, key of the message batch)` of every accepted marker.
     markers: Vec<(DateTime<Utc>, String)>,
@@ -250,6 +267,7 @@ impl SessionAcc {
             id: id.to_string(),
             parent: None,
             first_ts,
+            directories: BTreeSet::new(),
             activities: Vec::new(),
             markers: Vec::new(),
             ends: Vec::new(),
@@ -260,6 +278,21 @@ impl SessionAcc {
 
     fn latest_batch_at(&self, t: DateTime<Utc>) -> Option<&Batch> {
         self.batches.iter().rev().find(|b| b.ts <= t)
+    }
+
+    /// Whether the session ran inside an excluded tree (spec 05 §6 rule 0).
+    ///
+    /// A session's `directory` is not fixed for its whole life (a session can
+    /// move between checkouts), so it is excluded as soon as one of its events
+    /// carries a directory under an excluded one. Paths are compared the way a
+    /// filesystem does: on whole components, so a sibling that only shares a
+    /// prefix is a different tree.
+    fn excluded(&self, excluded: &[PathBuf]) -> bool {
+        self.directories.iter().any(|directory| {
+            excluded
+                .iter()
+                .any(|excluded| directory.starts_with(excluded))
+        })
     }
 }
 
@@ -302,6 +335,9 @@ fn active_at(
 
 /// Derive work intervals from raw work-report events (spec 05 §6).
 ///
+/// Every event of a session whose `directory` is under one of
+/// `p.exclude_directories` is ignored whole (rule 0), so such a session is
+/// never an active-ticket source for its children either.
 /// Markers below `p.min_confidence` (or whose ticket is not in
 /// `p.known_tickets`) are ignored, and so is every marker of a message
 /// carrying more than `p.max_tickets_per_message` distinct confident tickets
@@ -327,6 +363,11 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
             && let Some(parent) = &e.parent_session_id
         {
             acc.parent = Some(parent.clone());
+        }
+        if !p.exclude_directories.is_empty()
+            && let Some(directory) = &e.directory
+        {
+            acc.directories.insert(PathBuf::from(directory));
         }
         match e.kind {
             EventKind::Activity => acc.activities.push(e.ts),
@@ -359,6 +400,14 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
                 }
             }
         }
+    }
+
+    // Rule 0: a session that ran inside an excluded tree is dropped whole —
+    // its markers would attribute work that never happened, and its children
+    // must not inherit its tickets. Empty exclusion lists cost nothing, so the
+    // common case never walks the sessions.
+    if !p.exclude_directories.is_empty() {
+        sessions.retain(|_, acc| !acc.excluded(&p.exclude_directories));
     }
 
     // Sort and fold per-session data; merge batches that share a timestamp.
@@ -709,6 +758,20 @@ mod tests {
         )
     }
 
+    /// Default tunables that exclude `directories` (spec 05 §6 rule 0).
+    fn tuning_excluding(directories: &[&str]) -> IntervalTuning {
+        IntervalTuning {
+            exclude_directories: directories.iter().map(PathBuf::from).collect(),
+            ..IntervalTuning::default()
+        }
+    }
+
+    /// The same event, coming from `directory` (`None` = no directory known).
+    fn in_directory(mut event: WorkEvent, directory: Option<&str>) -> WorkEvent {
+        event.directory = directory.map(str::to_string);
+        event
+    }
+
     fn iv(ticket: &str, s: &str, e: &str) -> WorkInterval {
         WorkInterval {
             ticket: ticket.to_string(),
@@ -943,6 +1006,166 @@ mod tests {
         ];
         let params = params(&["FAH-84"]);
         assert!(derive_intervals(&events, &params).is_empty());
+    }
+
+    #[test]
+    fn excluded_directory_sessions_are_ignored() {
+        // The Autosched repo itself: the agent mentions KFF-129 while working
+        // on Autosched, which is not work on the ticket (spec 05 §6 rule 0).
+        let autosched = [
+            in_directory(
+                activity(
+                    "zbook",
+                    "ses_agent",
+                    "2026-10-20T09:00:00Z",
+                    Role::User,
+                    "m1",
+                ),
+                Some("/home/remys/offworld-nexus/autosched"),
+            ),
+            in_directory(
+                marker(
+                    "zbook",
+                    "ses_agent",
+                    None,
+                    "2026-10-20T09:00:00Z",
+                    "KFF-129",
+                    MarkerSource::UserIntent,
+                    0.9,
+                    "m1",
+                ),
+                Some("/home/remys/offworld-nexus/autosched/.worktrees/T10b"),
+            ),
+        ];
+        let other = vec![
+            in_directory(
+                activity(
+                    "zbook",
+                    "ses_work",
+                    "2026-10-20T09:00:00Z",
+                    Role::User,
+                    "w1",
+                ),
+                Some("/home/remys/dev/kerfufoo"),
+            ),
+            in_directory(
+                marker(
+                    "zbook",
+                    "ses_work",
+                    None,
+                    "2026-10-20T09:00:00Z",
+                    "FAH-84",
+                    MarkerSource::LinearTool,
+                    0.9,
+                    "w1",
+                ),
+                Some("/home/remys/dev/kerfufoo"),
+            ),
+        ];
+
+        let events: Vec<WorkEvent> = autosched.into_iter().chain(other).collect();
+        let tuning = tuning_excluding(&["/home/remys/offworld-nexus/autosched"]);
+        let out = derive_intervals(&events, &params_with(tuning, &["KFF-129", "FAH-84"]));
+
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].ticket, "FAH-84");
+        assert_eq!(out[0].session_id, "ses_work");
+
+        // Without the exclusion both sessions produce an interval.
+        let out = derive_intervals(&events, &params(&["KFF-129", "FAH-84"]));
+        assert_eq!(out.len(), 2, "{out:?}");
+
+        // Excluding the *other* tree keeps the agent session and drops the
+        // work session: the exclusion is a list, not a single directory.
+        let out = derive_intervals(
+            &events,
+            &params_with(
+                tuning_excluding(&["/home/remys/dev"]),
+                &["KFF-129", "FAH-84"],
+            ),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].ticket, "KFF-129");
+        assert_eq!(out[0].session_id, "ses_agent");
+    }
+
+    #[test]
+    fn exclusion_compares_whole_path_components() {
+        let events = vec![
+            in_directory(
+                activity(
+                    "zbook",
+                    "ses_sibling",
+                    "2026-10-20T09:00:00Z",
+                    Role::User,
+                    "m1",
+                ),
+                Some("/home/remys/offworld-nexus/autosched-extra"),
+            ),
+            in_directory(
+                marker(
+                    "zbook",
+                    "ses_sibling",
+                    None,
+                    "2026-10-20T09:00:00Z",
+                    "KFF-129",
+                    MarkerSource::UserIntent,
+                    0.9,
+                    "m1",
+                ),
+                Some("/home/remys/offworld-nexus/autosched-extra"),
+            ),
+        ];
+        let tuning = tuning_excluding(&["/home/remys/offworld-nexus/autosched"]);
+        assert_eq!(
+            derive_intervals(&events, &params_with(tuning, &["KFF-129"])).len(),
+            1,
+            "a directory that only shares a prefix is not under the excluded one"
+        );
+    }
+
+    #[test]
+    fn a_child_of_an_excluded_session_inherits_nothing() {
+        // The parent session ran in the excluded tree; the child (a subagent of
+        // the same run) must not inherit its ticket.
+        let parent = in_directory(
+            marker(
+                "zbook",
+                "parent",
+                None,
+                "2026-10-20T09:00:00Z",
+                "KFF-129",
+                MarkerSource::LinearTool,
+                0.9,
+                "p1",
+            ),
+            Some("/home/remys/offworld-nexus/autosched"),
+        );
+        let mut child = in_directory(
+            activity("zbook", "child", "2026-10-20T10:00:00Z", Role::User, "c1"),
+            Some("/home/remys/offworld-nexus/autosched"),
+        );
+        child.parent_session_id = Some("parent".to_owned());
+        // The child of an excluded parent, in a directory of its own.
+        let mut elsewhere = in_directory(
+            activity("zbook", "other", "2026-10-20T10:00:00Z", Role::User, "o1"),
+            Some("/home/remys/dev/foo"),
+        );
+        elsewhere.parent_session_id = Some("parent".to_owned());
+
+        let events = vec![parent.clone(), child, elsewhere.clone()];
+        let tuning = tuning_excluding(&["/home/remys/offworld-nexus/autosched"]);
+        let out = derive_intervals(&events, &params_with(tuning, &["KFF-129"]));
+        assert!(out.is_empty(), "{out:?}");
+
+        // Counterfactual: without the exclusion the child outside the tree does
+        // inherit the parent's ticket, so the assertion above is about rule 0.
+        let out = derive_intervals(&events, &params(&["KFF-129"]));
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(
+            out.iter().any(|i| i.session_id == "other"),
+            "the session outside the tree keeps working on the ticket: {out:?}"
+        );
     }
 
     #[test]

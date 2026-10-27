@@ -1,10 +1,12 @@
 //! Local work-report ingestion (spec 05 §5).
 //!
 //! Walks `work-reports/**.jsonl` under a root, reads only the bytes past the
-//! cursor of each file (see [`crate::cursor`]), inserts the events with
-//! `INSERT … ON CONFLICT DO NOTHING` and moves the cursors forward. The root is
-//! the machine directory (`<root>/live/…`, `<root>/backfill/…`); the caller
-//! passes it in, this crate never looks at `$HOME` or the environment.
+//! cursor of each file (see [`crate::cursor`]), inserts the events with the
+//! repository's idempotent insert
+//! ([`autosched_db::repo::worklog::insert_events`], which keeps the highest
+//! confidence of a repeated id) and moves the cursors forward. The root is
+//! passed in by the caller — the `work-reports/` tree, or one machine's
+//! directory under it; this crate never looks at `$HOME` or the environment.
 
 use std::path::{Path, PathBuf};
 
@@ -42,15 +44,17 @@ pub struct IngestSummary {
     pub invalid: usize,
     /// Events handed to the repository.
     pub events: usize,
-    /// Rows actually inserted (already-known events are deduped by id).
+    /// Rows written: new events plus the ones whose confidence was upgraded
+    /// (already-known events with an equal or lower confidence write nothing).
     pub inserted: usize,
 }
 
-/// Ingest every new byte of the work-report tree under `root` (spec 05 §5).
+/// Ingest every new byte of the `*.jsonl` files anywhere under `root`
+/// (spec 05 §5), at any depth, in sorted relative-path order.
 ///
 /// `now` stamps the cursor rows. The events are inserted with the repository's
-/// idempotent insert, so re-reading a rewritten backfill file is safe; nothing
-/// is ever removed.
+/// idempotent insert, so re-reading a rewritten backfill file is safe (the
+/// highest confidence of a repeated id wins); nothing is ever removed.
 pub async fn ingest_local(
     db: &DatabaseConnection,
     root: &Path,

@@ -131,7 +131,7 @@ pub struct RemoteIngestSummary {
     pub invalid: usize,
     /// Events handed to the repository.
     pub events: usize,
-    /// Rows actually inserted.
+    /// Rows written: new events plus the ones whose confidence was upgraded.
     pub inserted: usize,
     /// Commands that failed, in order.
     pub failures: Vec<RemoteFailure>,
