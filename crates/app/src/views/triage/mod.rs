@@ -1,0 +1,594 @@
+//! The Triage tab (`docs/spec/08` §Triage, `docs/spec/03` §Triage set): every
+//! work sequence of mine that is in no bucket yet, with the two commands that
+//! resolve one — **Assign to bucket…** and **Discard** — and the details of the
+//! selected sequence.
+//!
+//! The view is an `Entity<TriageView>` that owns its rows, its selection and
+//! its picker state. It receives the [`Services`] of the shell through its
+//! constructor and never reads global state; database work runs on the tokio
+//! runtime through [`Services::spawn`] and comes back on a GPUI task, so no
+//! frame waits for the disk (spec 08 §Async & state rules).
+//!
+//! Mutations follow the same rules: the in-memory snapshot changes first, the
+//! rows are re-derived from it, the write is persisted asynchronously, and a
+//! failed write puts the snapshot back and reports the error.
+
+mod details;
+mod list;
+mod model;
+mod picker;
+
+pub use list::{ASSIGN_BUCKET_ID, DISCARD_ID, EMPTY_ID, restore_id, row_id};
+
+use std::future::Future;
+use std::time::Duration;
+
+use autosched_db::repo;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, WindowExt as _,
+    button::Button,
+    command::CommandState,
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
+    notification::Notification,
+    spinner::Spinner,
+    v_flex,
+};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, ElementId, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    base::TestSupportExt as _, div,
+};
+
+use crate::services::{DataChanged, Services};
+
+use model::{BucketPath, Snapshot, TriageData};
+
+/// Element id of the view root (spec 08).
+pub const TRIAGE_VIEW_ID: &str = "triage-view";
+
+/// Key context of the tab; its shortcuts are bound to it.
+pub const KEY_CONTEXT: &str = "Triage";
+
+/// Element id of the pane group holding the list and the details.
+const PANES_ID: &str = "triage-panes";
+
+/// Width of the list pane at the default font size, in rem.
+const LIST_WIDTH_REMS: f32 = 24.;
+
+/// How long a discarded sequence can be put back (spec 08: "Undo for 8 s").
+const UNDO_WINDOW: Duration = Duration::from_secs(8);
+
+gpui_kit::actions!(
+    autosched_triage,
+    [
+        SelectPreviousTicket,
+        SelectNextTicket,
+        AssignToBucket,
+        DiscardSelected
+    ]
+);
+
+/// Bind the tab's shortcuts. The shell calls this where it binds its own, so
+/// the key map has one owner.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPreviousTicket, Some(KEY_CONTEXT)),
+        KeyBinding::new("down", SelectNextTicket, Some(KEY_CONTEXT)),
+        KeyBinding::new("a", AssignToBucket, Some(KEY_CONTEXT)),
+        KeyBinding::new("d", DiscardSelected, Some(KEY_CONTEXT)),
+    ]);
+}
+
+/// Marker type of the pending-discard notification, so the view can withdraw
+/// the offer when the write that produced it failed (`Notification::id1`).
+struct DiscardUndo;
+
+/// What the tab knows about its rows.
+enum Load {
+    /// The first load is still running; nothing may claim the list is empty.
+    Loading,
+    /// The rows, over the snapshot they were derived from.
+    Ready(Box<Loaded>),
+    /// Loading failed; the "Try again" control runs it again.
+    Failed(anyhow::Error),
+}
+
+/// The rows of the tab and the snapshot they came from.
+struct Loaded {
+    snapshot: Snapshot,
+    data: TriageData,
+}
+
+impl Loaded {
+    /// Re-derive the rows after an optimistic change to the snapshot.
+    fn refresh(&mut self) -> anyhow::Result<()> {
+        self.data = self.snapshot.model()?;
+        Ok(())
+    }
+}
+
+/// What to do when a write fails.
+struct OnFailure {
+    /// What the user is told.
+    message: String,
+    /// A notification the failed change had already offered, to withdraw.
+    withdraw: Option<ElementId>,
+}
+
+impl OnFailure {
+    /// A failure with nothing to withdraw.
+    fn report(message: String) -> Self {
+        Self {
+            message,
+            withdraw: None,
+        }
+    }
+}
+
+/// The Triage tab.
+pub struct TriageView {
+    services: Services,
+    /// The window the view runs in, for the notifications a failed write
+    /// raises from a task.
+    window: AnyWindowHandle,
+    /// The keyboard owner of the tab: ↑/↓ walk the list, `a` and `d` act on
+    /// the selected row.
+    focus_handle: FocusHandle,
+    /// Keeps the selected row in view while the keyboard walks the list.
+    list_scroll: ScrollHandle,
+    state: Load,
+    /// Root id of the selected sequence.
+    selected: Option<String>,
+    /// Whether "Assign to bucket…" is open.
+    picker_open: bool,
+    /// The picker's search field and keyboard navigation.
+    picker: Entity<CommandState>,
+    /// Whether the discarded sequences are listed (spec 08 `show-discarded`).
+    show_discarded: bool,
+}
+
+impl TriageView {
+    /// Build the tab and start loading its rows.
+    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let picker = cx.new(|cx| CommandState::new(window, cx));
+
+        let mut view = Self {
+            services,
+            window: window.window_handle(),
+            focus_handle: cx.focus_handle(),
+            list_scroll: ScrollHandle::new(),
+            state: Load::Loading,
+            selected: None,
+            picker_open: false,
+            picker,
+            show_discarded: false,
+        };
+        view.reload(cx);
+        view.watch_changes(cx);
+        view
+    }
+
+    /// The rows of the tab, once they are loaded.
+    fn data(&self) -> Option<&TriageData> {
+        match &self.state {
+            Load::Ready(loaded) => Some(&loaded.data),
+            _ => None,
+        }
+    }
+
+    /// How many sequences wait in triage, once they are loaded. The shell
+    /// shows it as the tab's count (spec 08 §Shell).
+    pub fn count(&self) -> Option<usize> {
+        self.data().map(|data| data.sequences.len())
+    }
+
+    /// Load the rows again, keeping what is on screen until they arrive.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        let config = services.config().clone();
+        let database = services.database().clone();
+        let receiver = services.spawn(async move { Snapshot::load(&database, &config).await });
+        let window = self.window;
+        let fresh = self.data().is_none();
+
+        cx.spawn(async move |this, cx| {
+            let result = match receiver.await {
+                Ok(Ok(snapshot)) => snapshot.model().map(|data| (snapshot, data)),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(anyhow::anyhow!("the database task was cancelled")),
+            };
+            if this.update(cx, |view, cx| view.apply(result, cx)).is_err() {
+                return;
+            }
+
+            // The shell focuses its own body while the first load is running;
+            // the list is the tab's keyboard owner, so it takes focus once the
+            // rows are there.
+            if fresh && let Ok(handle) = this.read_with(cx, |view, _| view.focus_handle.clone()) {
+                let _ = cx.update_window(window, |_, window, cx| handle.focus(window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Store the result of a load.
+    fn apply(&mut self, result: anyhow::Result<(Snapshot, TriageData)>, cx: &mut Context<Self>) {
+        match result {
+            Ok((snapshot, data)) => {
+                // A reload keeps the selection when the row is still there.
+                self.selected = self
+                    .selected
+                    .take()
+                    .filter(|root_id| data.sequence(root_id).is_some())
+                    .or_else(|| data.sequences.first().map(|row| row.root_id.clone()));
+                self.state = Load::Ready(Box::new(Loaded { snapshot, data }));
+            }
+            Err(error) => self.state = Load::Failed(error),
+        }
+        cx.notify();
+    }
+
+    /// Reload whenever the database reports a relevant change (spec 08
+    /// §Shell: every view reloads on a relevant `DataChanged`).
+    fn watch_changes(&self, cx: &mut Context<Self>) {
+        let mut events = self.services.subscribe();
+        cx.spawn(async move |this, cx| {
+            while let Ok(kind) = events.recv().await {
+                if !matches!(kind, DataChanged::Issues | DataChanged::Buckets) {
+                    continue;
+                }
+                if this.update(cx, |view, cx| view.reload(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Move the selection `offset` rows away, clamped to the list.
+    fn select_by(&mut self, offset: isize, cx: &mut Context<Self>) {
+        let Some(data) = self.data() else {
+            return;
+        };
+        if data.sequences.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .as_deref()
+            .and_then(|root_id| data.sequences.iter().position(|row| row.root_id == root_id))
+            .unwrap_or(0);
+        let next = (current as isize + offset).clamp(0, data.sequences.len() as isize - 1);
+        self.selected = data
+            .sequences
+            .get(next as usize)
+            .map(|row| row.root_id.clone());
+        // The rows are the scroll container's own children, so the selection's
+        // index in the list is the index the scroll handle knows.
+        self.list_scroll.scroll_to_item(next as usize);
+        cx.notify();
+    }
+
+    /// Select the sequence `root_id`, when it is in the list.
+    fn select(&mut self, root_id: &str, cx: &mut Context<Self>) {
+        if self
+            .data()
+            .and_then(|data| data.sequence(root_id))
+            .is_none()
+        {
+            return;
+        }
+        self.selected = Some(root_id.to_owned());
+        cx.notify();
+    }
+
+    /// The target of the selected row: its root id and identifier.
+    fn selected_row(&self) -> Option<(String, String)> {
+        let root_id = self.selected.clone()?;
+        let data = self.data()?;
+        let row = data.sequence(&root_id)?;
+        Some((root_id, row.identifier.clone()))
+    }
+
+    /// Apply an optimistic change to the snapshot and re-derive the rows.
+    ///
+    /// The same path serves a failed write: reverting is the opposite change.
+    fn change(&mut self, change: impl FnOnce(&mut Snapshot), cx: &mut Context<Self>) {
+        // Where the selected row sits now: a row that leaves hands the
+        // selection to the row that takes its index.
+        let index = self.selected.as_deref().and_then(|root_id| {
+            self.data()
+                .and_then(|data| data.sequences.iter().position(|row| row.root_id == root_id))
+        });
+
+        let Load::Ready(loaded) = &mut self.state else {
+            return;
+        };
+        change(&mut loaded.snapshot);
+        match loaded.refresh() {
+            Ok(()) => {
+                let selected = self.selected.clone();
+                let still_there = selected
+                    .as_deref()
+                    .is_some_and(|root_id| loaded.data.sequence(root_id).is_some());
+                if !still_there {
+                    self.selected = loaded
+                        .data
+                        .sequences
+                        .get(index.unwrap_or(0))
+                        .or_else(|| loaded.data.sequences.last())
+                        .map(|row| row.root_id.clone());
+                }
+            }
+            // The snapshot derived rows a moment ago; a failure here means the
+            // data changed under the tab, which the failed state shows.
+            Err(error) => self.state = Load::Failed(error),
+        }
+        cx.notify();
+    }
+
+    /// Run a write and, when it fails, undo the optimistic change and say so.
+    fn persist(
+        &mut self,
+        write: impl Future<Output = autosched_db::Result<()>> + Send + 'static,
+        revert: impl FnOnce(&mut Snapshot) + 'static,
+        failure: OnFailure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = self.services.spawn(write);
+        cx.spawn_in(window, async move |this, cx| {
+            let error = match receiver.await {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => format!("{error:#}"),
+                Err(_) => "the database task was cancelled".to_owned(),
+            };
+            tracing::error!(error, message = %failure.message, "a triage write failed");
+
+            if let Some(key) = failure.withdraw.clone() {
+                let _ = cx.update(|window, cx| {
+                    window.remove_notification1::<DiscardUndo>(key, cx);
+                });
+            }
+            let _ = this.update(cx, |view, cx| view.change(revert, cx));
+            let _ = cx.update(|window, cx| {
+                window.push_notification(Notification::error(failure.message.clone()), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Place the selected sequence in `target` (spec 08 "Assign to bucket…").
+    fn assign(&mut self, target: &BucketPath, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((root_id, identifier)) = self.selected_row() else {
+            return;
+        };
+        self.picker_open = false;
+        self.change(|snapshot| snapshot.place(&root_id), cx);
+        self.focus_handle.focus(window, cx);
+
+        let database = self.services.database().clone();
+        let bucket_id = target.id;
+        let label = target.label.clone();
+        let placed = root_id.clone();
+        let reverted = root_id.clone();
+        let now = self.services.now();
+        self.persist(
+            async move {
+                repo::placements::append(&database, &placed, bucket_id, now)
+                    .await
+                    .map(|_| ())
+            },
+            move |snapshot| snapshot.unplace(&reverted),
+            OnFailure::report(format!("Couldn't place {identifier} in {label}.")),
+            window,
+            cx,
+        );
+    }
+
+    /// Discard the selected sequence (spec 08 `discard`, shortcut `d`).
+    fn discard_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((root_id, identifier)) = self.selected_row() else {
+            return;
+        };
+        self.picker_open = false;
+        let now = self.services.now();
+        self.change(|snapshot| snapshot.discard(&root_id, now), cx);
+        self.offer_undo(&identifier, &root_id, window, cx);
+        self.focus_handle.focus(window, cx);
+
+        let database = self.services.database().clone();
+        let discarded = root_id.clone();
+        let reverted = root_id.clone();
+        self.persist(
+            async move {
+                repo::discards::discard(&database, &discarded, None, now)
+                    .await
+                    .map(|_| ())
+            },
+            move |snapshot| snapshot.restore(&reverted),
+            OnFailure {
+                message: format!("Couldn't discard {identifier}."),
+                withdraw: Some(undo_key(&root_id)),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Offer to put the sequence back for [`UNDO_WINDOW`] (spec 08).
+    fn offer_undo(
+        &self,
+        identifier: &str,
+        root_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = undo_key(root_id);
+        let weak = cx.weak_entity();
+        let root = root_id.to_owned();
+
+        window.push_notification(
+            Notification::new()
+                .id1::<DiscardUndo>(key.clone())
+                .message(format!("{identifier} discarded"))
+                .action({
+                    let weak = weak.clone();
+                    let root = root.clone();
+                    let key = key.clone();
+                    move |_: &mut Notification, _: &mut Window, _| {
+                        let weak = weak.clone();
+                        let root = root.clone();
+                        let key = key.clone();
+                        Button::new(undo_button_id(&root)).label("Undo").on_click(
+                            move |_, window, cx| {
+                                window.remove_notification1::<DiscardUndo>(key.clone(), cx);
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.restore_discard(&root, window, cx);
+                                });
+                            },
+                        )
+                    }
+                }),
+            cx,
+        );
+
+        // The offer is a window of opportunity, not a standing action: after
+        // eight seconds the sequence is simply discarded.
+        cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor().timer(UNDO_WINDOW).await;
+            let _ = cx.update(|window, cx| {
+                window.remove_notification1::<DiscardUndo>(key, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Put a discarded sequence back into triage (spec 08 "Undo" / "Restore").
+    fn restore_discard(&mut self, root_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(identifier) = self.identifier_of(root_id) else {
+            return;
+        };
+        let now = self.services.now();
+        self.change(|snapshot| snapshot.restore(root_id), cx);
+        self.focus_handle.focus(window, cx);
+
+        let database = self.services.database().clone();
+        let restored = root_id.to_owned();
+        let reverted = root_id.to_owned();
+        self.persist(
+            async move { repo::discards::undo(&database, &restored).await.map(|_| ()) },
+            move |snapshot| snapshot.discard(&reverted, now),
+            OnFailure::report(format!("Couldn't restore {identifier}.")),
+            window,
+            cx,
+        );
+    }
+
+    /// An identifier of `root_id`, whether the sequence is in triage or in the
+    /// discarded list.
+    fn identifier_of(&self, root_id: &str) -> Option<String> {
+        let data = self.data()?;
+        data.sequence(root_id)
+            .or_else(|| data.discarded.iter().find(|row| row.root_id == root_id))
+            .map(|row| row.identifier.clone())
+    }
+
+    /// Open the "Assign to bucket…" picker (spec 08, shortcut `a`).
+    fn open_picker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_row().is_none() || self.picker_open {
+            return;
+        }
+        self.picker_open = true;
+        cx.notify();
+    }
+
+    fn render_loading(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .child(Spinner::new().color(cx.theme().muted_foreground))
+    }
+
+    fn render_error(
+        &self,
+        error: &anyhow::Error,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_6()
+            .child(
+                Empty::new().header(
+                    EmptyHeader::new()
+                        .media(
+                            EmptyMedia::new()
+                                .with_variant(EmptyMediaVariant::Icon)
+                                .child(Icon::new(IconName::TriangleAlert)),
+                        )
+                        .title(EmptyTitle::new().child("Couldn't load triage"))
+                        .description(
+                            EmptyDescription::new().child(SharedString::from(format!("{error:#}"))),
+                        ),
+                ),
+            )
+            .child(
+                div().flex().justify_center().child(
+                    Button::new("retry-load")
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state = Load::Loading;
+                            this.reload(cx);
+                        })),
+                ),
+            )
+    }
+}
+
+/// Element id of the "Undo" button of a pending discard, exported so the UI
+/// tests name the same id the view builds.
+pub fn undo_button_id(root_id: &str) -> ElementId {
+    (ElementId::from("undo-discard"), root_id.to_owned()).into()
+}
+
+/// Notification key of a pending discard.
+fn undo_key(root_id: &str) -> ElementId {
+    (ElementId::from("discard-undo"), root_id.to_owned()).into()
+}
+
+impl Render for TriageView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.state {
+            Load::Loading => self.render_loading(cx).into_any_element(),
+            Load::Failed(error) => self.render_error(error, cx).into_any_element(),
+            Load::Ready(loaded) => self
+                .render_panes(&loaded.data, window, cx)
+                .into_any_element(),
+        };
+
+        v_flex()
+            .id(TRIAGE_VIEW_ID)
+            .role(Role::TabPanel)
+            .test_support()
+            .size_full()
+            .min_h_0()
+            .on_action(cx.listener(|this, _: &SelectPreviousTicket, _window, cx| {
+                this.select_by(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectNextTicket, _window, cx| {
+                this.select_by(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AssignToBucket, window, cx| {
+                this.open_picker(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DiscardSelected, window, cx| {
+                this.discard_selected(window, cx);
+            }))
+            .child(content)
+    }
+}

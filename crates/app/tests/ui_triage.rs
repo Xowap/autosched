@@ -1,0 +1,604 @@
+//! UI integration tests for the Triage tab (`docs/spec/09-testing.md` §UI
+//! integration tests, `docs/spec/08-ui.md` §Triage).
+//!
+//! ```text
+//! cargo test -p autosched-app --features test-support --test ui_triage
+//! ```
+//!
+//! Every test drives the production `AppView` in a headless window over the
+//! seeded demo database, and checks both what the tab shows and what it wrote.
+
+// The composition root of these tests (`autosched_app::testing`) exists only
+// with the feature, so the file compiles to nothing without it.
+#![cfg(feature = "test-support")]
+
+use std::time::Duration;
+
+use autosched_app::app_view::AppView;
+use autosched_app::data::Dataset;
+use autosched_app::services::{DataChanged, Services};
+use autosched_app::testing::open_demo_app;
+use autosched_app::views::triage::{TRIAGE_VIEW_ID, restore_id, row_id, undo_button_id};
+use autosched_core::sequence;
+use autosched_db::repo;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext, Window};
+
+/// How long a test waits for the runtime and the tab to catch up.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The element id of the list row of `identifier` (spec 08).
+fn row(identifier: &str) -> ElementId {
+    row_id(identifier)
+}
+
+/// The element id of the "Undo" button of a discarded sequence.
+fn undo(identifier: &str) -> ElementId {
+    undo_button_id(identifier)
+}
+
+/// The element id of the "Restore" button of a discarded sequence.
+fn restore(identifier: &str) -> ElementId {
+    restore_id(identifier)
+}
+
+/// The identifiers of the demo triage set, in the order of `docs/spec/03`.
+fn triage_identifiers(services: &Services) -> Vec<String> {
+    let config = services.config().clone();
+    let database = services.database().clone();
+    let receiver = services.spawn(async move {
+        let dataset = Dataset::load(&database, &config).await?;
+        let sequences = sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded);
+        Ok::<Vec<String>, anyhow::Error>(
+            sequences
+                .iter()
+                .map(|seq| {
+                    dataset
+                        .graph
+                        .node(&seq.root_id)
+                        .expect("a triage root is cached")
+                        .identifier
+                        .clone()
+                })
+                .collect(),
+        )
+    });
+
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the demo dataset loads")
+}
+
+/// The id of the bucket called `name`.
+fn bucket_id(services: &Services, name: &str) -> i32 {
+    let database = services.database().clone();
+    let name = name.to_owned();
+    let receiver = services.spawn(async move {
+        Ok::<i32, anyhow::Error>(
+            repo::buckets::list(&database)
+                .await?
+                .into_iter()
+                .find(|bucket| bucket.name == name)
+                .expect("the demo dataset has that bucket")
+                .id,
+        )
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the bucket list loads")
+}
+
+/// Render frames — and let the tokio runtime finish its writes — until the
+/// window satisfies `check`.
+fn drive_until(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    mut check: impl FnMut(&mut Window, &mut App) -> bool,
+) {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        cx.run_until_parked();
+        let ready = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                check(window, cx)
+            })
+            .expect("the test window is open");
+        if ready {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the window did not reach the expected state within {TIMEOUT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Render frames until the triage rows are on screen.
+fn open_loaded(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>, Services) {
+    let (handle, app_view) = open_demo_app(cx);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+    let identifiers = triage_identifiers(&services);
+    assert_eq!(identifiers.len(), 8, "the demo dataset leaves 8 in triage");
+
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row(&identifiers[0])).is_some()
+    });
+    (handle, app_view, services)
+}
+
+/// Wait for the database to show what the tab already shows.
+fn wait_for_db<T>(mut query: impl FnMut() -> T, check: impl Fn(&T) -> bool) -> T {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let value = query();
+        if check(&value) {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the database did not reach the expected state within {TIMEOUT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Let a toast animation settle.
+///
+/// GPUI's motion runs off the wall clock, so a test that clicks a freshly
+/// pushed notification has to wait it out: mid-slide the button is painted
+/// somewhere else than where the layout puts it.
+fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(20));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("the test window is open");
+    }
+}
+
+/// The placed root ids of the database.
+fn placements(services: &Services) -> Vec<String> {
+    let database = services.database().clone();
+    let receiver =
+        services.spawn(async move { repo::placements::placed_issue_ids(&database).await });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the placement list loads")
+}
+
+/// The discarded root ids of the database.
+fn discards(services: &Services) -> Vec<String> {
+    let database = services.database().clone();
+    let receiver =
+        services.spawn(async move { repo::discards::discarded_issue_ids(&database).await });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the discard list loads")
+}
+
+#[gpui_kit::test]
+fn the_list_shows_the_triage_set(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        for identifier in &identifiers {
+            let row = window.find(row(identifier));
+            assert!(row.visible(), "{identifier} is on screen");
+        }
+        assert!(
+            window.try_find(row("KFF-320")).is_none(),
+            "a discarded sequence is not in triage"
+        );
+        assert!(
+            window.try_find(row("KFF-300")).is_none(),
+            "a placed sequence is not in triage"
+        );
+
+        assert!(
+            window.try_find(TRIAGE_VIEW_ID).is_some(),
+            "the tab is on screen"
+        );
+        assert_eq!(
+            window.find(row(&identifiers[0])).selected(),
+            Some(true),
+            "the first row is selected"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+fn the_keyboard_walks_the_list(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        window.press("down", cx);
+        assert_eq!(
+            window.find(row(&identifiers[1])).selected(),
+            Some(true),
+            "↓ selects the next row"
+        );
+        assert_eq!(window.find(row(&identifiers[0])).selected(), Some(false));
+
+        window.press("down", cx);
+        window.press("up", cx);
+        assert_eq!(
+            window.find(row(&identifiers[1])).selected(),
+            Some(true),
+            "↑ comes back"
+        );
+
+        // Clamped at the top: the first row stays selected.
+        for _ in 0..3 {
+            window.press("up", cx);
+        }
+        assert_eq!(
+            window.find(row(&identifiers[0])).selected(),
+            Some(true),
+            "↑ at the top keeps the first row"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+fn assigning_a_row_places_the_sequence(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    let first = identifiers[0].clone();
+    let expected = triage_identifiers(&services).len();
+    let primagaz = bucket_id(&services, "Primagaz");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("a", cx);
+    })
+    .expect("window update");
+
+    drive_until(cx, handle, |window, _| window.try_find("command").is_some());
+
+    cx.update_window(handle, |_, window, cx| {
+        // The picker is a searchable list of bucket paths: type one…
+        window.input("primagaz", cx);
+    })
+    .expect("window update");
+    // …let the palette apply the query (it reports the change on the effect
+    // cycle after the keystrokes)…
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // …and take the highlighted target.
+        window.press("enter", cx);
+    })
+    .expect("window update");
+
+    // The palette confirms on the next effect cycle, so the tab's answer to it
+    // is asserted on the frame after that.
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row(&first)).is_none()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command").is_none(), "the picker is gone");
+    })
+    .expect("window update");
+
+    let root_id = identifiers_root(&services, &first);
+    let placed = wait_for_db(|| placements(&services), |ids| ids.contains(&root_id));
+    assert!(placed.contains(&root_id), "the placement was written");
+
+    let bucket = wait_for_db(
+        || {
+            let database = services.database().clone();
+            let root = root_id.clone();
+            let receiver = services.spawn(async move { repo::placements::list(&database).await });
+            futures::executor::block_on(receiver)
+                .expect("the query task runs")
+                .expect("the placement list loads")
+                .into_iter()
+                .find(|placement| placement.issue_id == root)
+                .expect("the placement is there")
+                .bucket_id
+        },
+        |bucket_id| bucket_id == &Some(primagaz),
+    );
+    assert_eq!(bucket, Some(primagaz), "it went into Clients / Primagaz");
+
+    let identifiers_after = triage_identifiers(&services);
+    assert_eq!(
+        identifiers_after.len(),
+        expected - 1,
+        "the sequence is out of triage"
+    );
+}
+
+/// The root issue id of `identifier`.
+fn identifiers_root(services: &Services, identifier: &str) -> String {
+    let config = services.config().clone();
+    let database = services.database().clone();
+    let identifier = identifier.to_owned();
+    let receiver = services.spawn(async move {
+        let dataset = Dataset::load(&database, &config).await?;
+        Ok::<String, anyhow::Error>(
+            dataset
+                .graph
+                .nodes()
+                .find(|node| node.identifier == identifier)
+                .expect("the identifier is cached")
+                .id
+                .clone(),
+        )
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the demo dataset loads")
+}
+
+#[gpui_kit::test]
+fn discarding_offers_an_undo_that_puts_the_row_back(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    let first = identifiers[0].clone();
+    let root_id = identifiers_root(&services, &first);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("d", cx);
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find(row(&first)).is_none(),
+            "{first} left the list as soon as it was discarded"
+        );
+        assert!(
+            window.try_find(undo(&root_id)).is_some(),
+            "the notification offers an undo"
+        );
+    })
+    .expect("window update");
+
+    wait_for_db(|| discards(&services), |ids| ids.contains(&root_id));
+
+    // The toast animates in: click it once it is painted and settled.
+    drive_until(cx, handle, |window, _| {
+        window
+            .try_find(undo(&root_id))
+            .is_some_and(|element| element.visible())
+    });
+    settle(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(undo(&root_id), cx);
+        window.render_frame(cx);
+
+        assert!(
+            window.find(row(&first)).visible(),
+            "{first} is back in the list"
+        );
+    })
+    .expect("window update");
+
+    wait_for_db(|| discards(&services), |ids| !ids.contains(&root_id));
+    assert_eq!(
+        triage_identifiers(&services).len(),
+        8,
+        "the sequence is in triage again"
+    );
+}
+
+#[gpui_kit::test]
+fn a_write_that_cannot_be_persisted_puts_the_row_back(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    let first = identifiers[0].clone();
+
+    // A closed pool is the cheapest stand-in for a write that cannot go
+    // through; the tab has no way to tell the difference.
+    let database = services.database().clone();
+    futures::executor::block_on(database.close_by_ref()).expect("the pool closes");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("d", cx);
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find(row(&first)).is_none(),
+            "{first} left the list optimistically"
+        );
+    })
+    .expect("window update");
+
+    // The write failed, so the tab takes its optimistic change back: the list
+    // shows where the sequence really is.
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row(&first)).is_some()
+    });
+}
+
+#[gpui_kit::test]
+fn the_undo_offer_expires_after_eight_seconds(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    let first = identifiers[0].clone();
+    let root_id = identifiers_root(&services, &first);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("d", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(undo(&root_id)).is_some());
+    })
+    .expect("window update");
+
+    wait_for_db(|| discards(&services), |ids| ids.contains(&root_id));
+
+    // Nothing else closes it: the offer is a window of opportunity, and the
+    // window closes on its own.
+    cx.executor()
+        .advance_clock(Duration::from_secs(8) + Duration::from_secs(1));
+    drive_until(cx, handle, |window, _| {
+        window.try_find(undo(&root_id)).is_none()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(row(&first)).is_none(),
+            "the sequence stays discarded"
+        );
+    })
+    .expect("window update");
+    assert!(discards(&services).contains(&root_id));
+}
+
+/// Open the production shell on the demo dataset with `FAH-50` put back in
+/// triage, so the details pane can show a multi-member sequence.
+///
+/// The sequence is unplaced the way a sync would change it: a write plus the
+/// `DataChanged` that makes the tab reload (spec 08 §Shell).
+fn open_with_nested_triage(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    let (handle, app_view, services) = open_loaded(cx);
+
+    let database = services.database().clone();
+    let root = autosched_app::demo::issue_id("FAH-50");
+    let receiver = services.spawn(async move { repo::placements::remove(&database, &root).await });
+    futures::executor::block_on(receiver)
+        .expect("the write task runs")
+        .expect("FAH-50 is unplaced");
+    services.notify(DataChanged::Buckets);
+
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row("FAH-50")).is_some()
+    });
+    (handle, app_view)
+}
+
+#[gpui_kit::test]
+fn the_details_pane_flattens_a_sequence(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_with_nested_triage(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row("FAH-50"), cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            window.find(row("FAH-50")).selected(),
+            Some(true),
+            "clicking a row selects it"
+        );
+
+        // FAH-50 › FAH-51 › FAH-52 is three levels deep, and FAH-53 sits under
+        // FAH-50: the pane lists them all, each indented by its depth.
+        let members = ["FAH-50", "FAH-51", "FAH-52", "FAH-53"];
+        let lefts: Vec<Option<f32>> = members
+            .iter()
+            .map(|identifier| {
+                window
+                    .try_find((ElementId::from("triage-member"), (*identifier).to_owned()))
+                    .map(|member| f32::from(member.bounds().left()))
+            })
+            .collect();
+        assert!(
+            lefts.iter().all(Option::is_some),
+            "every member is listed: {lefts:?}"
+        );
+        assert!(
+            lefts[0] < lefts[1] && lefts[1] < lefts[2],
+            "the members are indented by depth: {lefts:?}"
+        );
+        assert!(
+            lefts[0] < lefts[3],
+            "FAH-53 is a child of the root too: {lefts:?}"
+        );
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+fn the_show_discarded_toggle_lists_and_restores(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    // KFF-320 is discarded in the demo dataset: it has no triage row.
+    let root_id = identifiers_root(&services, "KFF-320");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(restore("KFF-320")).is_none(),
+            "hidden by default"
+        );
+
+        window.click("show-discarded", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(restore("KFF-320")).is_some(),
+            "listed when toggled"
+        );
+    })
+    .expect("window update");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(restore("KFF-320"), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(restore("KFF-320")).is_none(),
+            "it left the list"
+        );
+        assert!(
+            window.find(row("KFF-320")).visible(),
+            "the sequence is back in triage"
+        );
+    })
+    .expect("window update");
+
+    wait_for_db(|| discards(&services), |ids| !ids.contains(&root_id));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_keeps_the_selected_row_in_view(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+
+    // A short window leaves room for three rows at most, so walking to the
+    // last one has to scroll.
+    cx.simulate_window_resize(
+        handle,
+        gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(360.)),
+    );
+    drive_until(cx, handle, |window, _| {
+        window.find(row(&identifiers[0])).visible()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..identifiers.len() {
+            window.press("down", cx);
+        }
+
+        let last = &identifiers[identifiers.len() - 1];
+        assert_eq!(
+            window.find(row(last)).selected(),
+            Some(true),
+            "the last row is selected"
+        );
+        assert!(
+            window.find(row(last)).visible(),
+            "the selected row is scrolled into view"
+        );
+        assert!(
+            !window.find(row(&identifiers[0])).visible(),
+            "the first row scrolled out of the viewport"
+        );
+    })
+    .expect("window update");
+}
