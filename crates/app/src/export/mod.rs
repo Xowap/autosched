@@ -93,6 +93,11 @@ pub const LOADING_ID: &str = "export-loading";
 /// Element id of the state that says nothing can be exported.
 pub const EMPTY_ID: &str = "export-empty";
 
+/// Element id of the indicator a replan of another range shows
+/// (spec 11 §3b: the plan is computed "in the background with a spinner,
+/// never blocking the UI").
+pub const PLANNING_ID: &str = "export-planning";
+
 /// Element id of the line that reads what the last export did
 /// (spec 11 §3 step 4: "shows what was posted").
 pub const RESULT_ID: &str = "export-result";
@@ -191,6 +196,10 @@ pub struct ExportWindow {
     /// Which plan is the current one: a plan started before the range changed
     /// must not put its answer on screen.
     load: u64,
+    /// Whether a plan is in flight. The previous one stays on screen while it
+    /// is (the window never blocks and never blanks), and the header says the
+    /// new one is on its way.
+    pending: bool,
     /// What the last export run did, once it finished (spec 11 §3 step 4).
     last_run: Option<String>,
     /// The window's two panes, with the widths the user gave them.
@@ -224,6 +233,7 @@ impl ExportWindow {
             selected: None,
             choices: Choices::new(),
             load: 0,
+            pending: false,
             last_run: None,
             panes,
             _subscriptions: subscriptions,
@@ -300,6 +310,7 @@ impl ExportWindow {
     /// Load the plan of the range (spec 11 §3).
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.load = self.load.wrapping_add(1);
+        self.pending = true;
         let load = self.load;
         let range = self.range(cx);
         let request = ExportRequest {
@@ -330,6 +341,7 @@ impl ExportWindow {
         if load != self.load {
             return;
         }
+        self.pending = false;
         self.state = match result {
             Ok(data) => {
                 // A day the new plan does not hold is not selected.
@@ -521,6 +533,15 @@ impl ExportWindow {
                     .child(div().w(px(210.)).child(self.range_control.clone())),
             )
             .child(div().flex_1())
+            .when(self.pending, |row| {
+                row.child(
+                    div()
+                        .id(PLANNING_ID)
+                        .test_support()
+                        .aria_label(SharedString::from("Planning…"))
+                        .child(Spinner::new().color(cx.theme().muted_foreground)),
+                )
+            })
             .child(
                 div()
                     .text_xs()

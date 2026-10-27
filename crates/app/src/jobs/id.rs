@@ -24,8 +24,8 @@ pub enum JobId {
     Backup,
     /// The Everhour export (`docs/spec/11-everhour-export.md` §3). Manual
     /// only — the preview's **Export N days to Everhour** asks for it — but it
-    /// keeps the status row of `docs/spec/12-application.md` §1 ("Everhour only
-    /// if configured").
+    /// keeps the status row of `docs/spec/12-application.md` §1, where the job
+    /// is listed as "Everhour".
     EverhourExport,
     /// A restore from the bucket (spec 12 §2, spec 07 §Restore). Manual only:
     /// it has no status row, but its runs are in Activity.
@@ -65,7 +65,7 @@ impl JobId {
             JobId::WorkReports => "Work reports".to_owned(),
             JobId::Estimates => "Estimates".to_owned(),
             JobId::Backup => "Backup".to_owned(),
-            JobId::EverhourExport => "Everhour export".to_owned(),
+            JobId::EverhourExport => "Everhour".to_owned(),
             JobId::Restore => "Restore".to_owned(),
         }
     }

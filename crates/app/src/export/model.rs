@@ -43,7 +43,7 @@ pub struct ExportRequest {
 }
 
 /// Everything the preview shows at once.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExportData {
     /// The plan of the range: per day, per account, what will be posted.
     pub plan: ExportPlan,
