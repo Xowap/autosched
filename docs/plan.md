@@ -21,13 +21,13 @@ Specs: 00 (runtime model), 08 §Shell, 09 §Screenshots. Skills: gpui-kit, gpui-
 - `[profile.dev.package]` opt-levels per GPUI Kit installation docs in root Cargo.toml.
 - AC: `cargo run -p autosched-app` opens a window; shots produced and non-blank; UI test green; clippy clean.
 
-### T02 — Core: issue graph, sequences, heads, triage, work hours, clock — `crates/core` — status: todo
+### T02 — Core: issue graph, sequences, heads, triage, work hours, clock — `crates/core` — status: done
 Specs: 03 (all), 04 §Work hours. AC: all tests listed in 03 + work-hours tests in 04 exist and pass; `IssueGraph`, `WorkSequence`, `head`, `heads_in_order`, `triage`, `remaining_hours`, `sequence_deadlines`, `available_focus_hours`, `Clock`/`FixedClock`/`SystemClock` public and documented.
 
-### T03 — Core: hierarchical surplus round robin scheduler — `crates/core/src/schedule/` — status: todo
+### T03 — Core: hierarchical surplus round robin scheduler — `crates/core/src/schedule/` — status: done
 Specs: 04 (all). Uses its own input types (`SchedNode`, `SeqInfo`, …); work-hours function from T02 may not exist yet — define `trait FocusHours { fn available(&self, deadline: NaiveDate) -> f64 }` input so tests can inject values; T02's function will implement it later. AC: every test in 04 §Required tests incl. proptest; presets; `Suggestion.reasons` human readable.
 
-### T04 — Core: work-interval derivation — `crates/core/src/worklog.rs` — status: todo
+### T04 — Core: work-interval derivation — `crates/core/src/worklog.rs` — status: done
 Specs: 05 §1 (event shape, as Rust types with serde), §6. AC: all §6 tests; report-line formatter; serde round-trip of the JSONL contract.
 
 ### T05 — DB: migrations, entities, repositories, config — `crates/migration`, `crates/db` — status: todo
@@ -35,6 +35,9 @@ Specs: 01, 00 §Configuration, skill autosched-rust-patterns. AC: initial migrat
 
 ### T06 — OpenCode work-report plugin + history backfill — `plugins/work-report` — status: todo
 Specs: 05 §1–§4. TypeScript + bun. AC: JSON schema; `detector.ts` with ≥ 25 table tests; V2 plugin capturing prompts/assistant messages/tools/skills into JSONL; `backfill.ts` working **read-only** on a copy of `~/.local/share/opencode/opencode.db` (run it with `--out /tmp/opencode/wr-test` and paste its summary); `bun test` green; README with install instructions.
+
+### C1 — Contract `autosched-core` (T02+T03+T04 merged without a contract phase) — status: wip
+Reviewer-only task on the whole `crates/core`. Must include: one `Deadline` type (`sequence::Deadline`, schedule reuses it), one `WorkSchedule` (`workhours`), `struct ScheduleFocusHours { now, schedule }` implementing `schedule::FocusHours` via `workhours::available_focus_hours`; consistent naming across modules; DI check (`SystemClock` is the only wall-clock reader); delete defensive code and speculative API.
 
 ## Phase 2 — integrations (after their deps)
 
