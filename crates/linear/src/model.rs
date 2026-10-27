@@ -1,0 +1,318 @@
+//! The GraphQL nodes Linear sends, and their conversion to the cached rows of
+//! `docs/spec/01-data-model.md`.
+//!
+//! These types mirror the wire format one to one (hence the `camelCase`
+//! renames) so that [`IssueRaw::to_row`] can keep the node verbatim in
+//! `issue.raw_json`. Conversions fail loudly on anything Linear should never
+//! send: a workflow state outside the six of the data model, a priority
+//! outside `0..=4`, a `dueDate` that is not `YYYY-MM-DD`.
+
+use autosched_core::issue::StateType;
+use autosched_db::repo::relations::BLOCKS;
+use autosched_db::row::{IssueRelationRow, IssueRow};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+/// `PageInfo` of a cursor-paginated connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PageInfo {
+    pub(crate) has_next_page: bool,
+    #[serde(default)]
+    pub(crate) end_cursor: Option<String>,
+}
+
+impl PageInfo {
+    /// The cursor to follow, failing when Linear claims there is a next page
+    /// without offering a cursor that moves forward (which would loop).
+    pub(crate) fn next_cursor(
+        &self,
+        previous: Option<&str>,
+        operation: &'static str,
+    ) -> Result<String> {
+        match self.end_cursor.as_deref() {
+            Some(cursor) if Some(cursor) != previous => Ok(cursor.to_owned()),
+            _ => Err(Error::MissingEndCursor { operation }),
+        }
+    }
+}
+
+/// A Relay connection as far as this crate needs it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Connection<T> {
+    pub(crate) page_info: PageInfo,
+    pub(crate) nodes: Vec<T>,
+}
+
+/// `relationship #label` — just the id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct IdOnly {
+    pub(crate) id: String,
+}
+
+/// `team { key }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TeamRaw {
+    pub(crate) key: String,
+}
+
+/// `project { name }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ProjectRaw {
+    pub(crate) name: String,
+}
+
+/// `state { name type }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StateRaw {
+    pub(crate) name: String,
+    #[serde(rename = "type")]
+    pub(crate) state_type: String,
+}
+
+/// `labels { nodes { name } }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LabelsRaw {
+    pub(crate) nodes: Vec<LabelRaw>,
+}
+
+/// One label.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LabelRaw {
+    pub(crate) name: String,
+}
+
+/// One entry of `relations`: this issue is the source of the relation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RelationRaw {
+    pub(crate) id: String,
+    #[serde(rename = "type")]
+    pub(crate) relation_type: String,
+    pub(crate) related_issue: IdOnly,
+}
+
+/// One entry of `inverseRelations`: this issue is the target of the relation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InverseRelationRaw {
+    pub(crate) id: String,
+    #[serde(rename = "type")]
+    pub(crate) relation_type: String,
+    pub(crate) issue: IdOnly,
+}
+
+/// An `Issue` node as the fragment of `docs/spec/02-linear-sync.md` selects it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IssueRaw {
+    pub(crate) id: String,
+    pub(crate) identifier: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    pub(crate) url: String,
+    /// Linear priority: `0` none … `4` low (a `Float!` on the wire).
+    pub(crate) priority: f64,
+    #[serde(default)]
+    pub(crate) estimate: Option<f64>,
+    #[serde(default)]
+    pub(crate) due_date: Option<String>,
+    pub(crate) sort_order: f64,
+    #[serde(default)]
+    pub(crate) sub_issue_sort_order: Option<f64>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub(crate) started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) canceled_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) archived_at: Option<DateTime<Utc>>,
+    pub(crate) team: TeamRaw,
+    #[serde(default)]
+    pub(crate) project: Option<ProjectRaw>,
+    pub(crate) state: StateRaw,
+    pub(crate) labels: LabelsRaw,
+    #[serde(default)]
+    pub(crate) parent: Option<IdOnly>,
+    #[serde(default)]
+    pub(crate) creator: Option<IdOnly>,
+    #[serde(default)]
+    pub(crate) assignee: Option<IdOnly>,
+    pub(crate) children: Connection<IdOnly>,
+    pub(crate) relations: Connection<RelationRaw>,
+    pub(crate) inverse_relations: Connection<InverseRelationRaw>,
+}
+
+impl IssueRaw {
+    /// The Linear UUID of the creator, when there is one.
+    pub(crate) fn creator_id(&self) -> Option<&str> {
+        self.creator.as_ref().map(|user| user.id.as_str())
+    }
+
+    /// The Linear UUID of the assignee, when there is one.
+    pub(crate) fn assignee_id(&self) -> Option<&str> {
+        self.assignee.as_ref().map(|user| user.id.as_str())
+    }
+
+    /// The row to cache for this node.
+    ///
+    /// `me` is the Linear user id of the sync (`linear.viewer`), `now` the
+    /// `synced_at` timestamp.
+    pub(crate) fn to_row(&self, me: &str, now: DateTime<Utc>) -> Result<IssueRow> {
+        let priority = self.priority()?;
+        let due_date = self.due_date()?;
+        let labels = self
+            .labels
+            .nodes
+            .iter()
+            .map(|label| label.name.clone())
+            .collect::<Vec<_>>();
+        Ok(IssueRow {
+            id: self.id.clone(),
+            identifier: self.identifier.clone(),
+            title: self.title.clone(),
+            description: self.description.clone(),
+            url: self.url.clone(),
+            team_key: self.team.key.clone(),
+            project_name: self.project.as_ref().map(|project| project.name.clone()),
+            state_name: self.state.name.clone(),
+            state_type: self.validated_state_type()?.to_owned(),
+            priority,
+            linear_estimate: self.estimate,
+            due_date,
+            labels_json: serde_json::to_string(&labels)?,
+            parent_id: self.parent.as_ref().map(|parent| parent.id.clone()),
+            sort_order: self.sort_order,
+            sub_issue_sort_order: self.sub_issue_sort_order,
+            creator_id: self.creator_id().map(str::to_owned),
+            assignee_id: self.assignee_id().map(str::to_owned),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            started_at: self.started_at,
+            completed_at: self.completed_at,
+            canceled_at: self.canceled_at,
+            archived_at: self.archived_at,
+            is_mine: self.creator_id() == Some(me) || self.assignee_id() == Some(me),
+            // The node exactly as Linear sent it (plus any nested page this
+            // crate had to fetch separately to make it complete).
+            raw_json: serde_json::to_string(self)?,
+            synced_at: now,
+        })
+    }
+
+    /// `issue_relation` rows of this node: the relations it is the source of,
+    /// plus the inverse ones (where it is the target). The row is always
+    /// `(source, target, type)`, so `blocks` reads "`issue_id` blocks
+    /// `related_issue_id`" (`docs/spec/01-data-model.md`).
+    ///
+    /// Relations can be listed twice (once from each side); the upsert is
+    /// keyed by the Linear relation id, so that is harmless.
+    pub(crate) fn relation_rows(&self) -> Vec<IssueRelationRow> {
+        let outgoing = self
+            .relations
+            .nodes
+            .iter()
+            .map(|relation| IssueRelationRow {
+                id: relation.id.clone(),
+                issue_id: self.id.clone(),
+                related_issue_id: relation.related_issue.id.clone(),
+                relation_type: relation.relation_type.clone(),
+            });
+        let incoming = self
+            .inverse_relations
+            .nodes
+            .iter()
+            .map(|relation| IssueRelationRow {
+                id: relation.id.clone(),
+                issue_id: relation.issue.id.clone(),
+                related_issue_id: self.id.clone(),
+                relation_type: relation.relation_type.clone(),
+            });
+        outgoing.chain(incoming).collect()
+    }
+
+    /// Ids of the issues that must be cached for this node to be usable
+    /// (spec 02 §3): its ancestors and descendants, and both sides of every
+    /// `blocks` relation it takes part in.
+    pub(crate) fn closure_neighbours(&self) -> ClosureNeighbours<'_> {
+        let blockers = self
+            .relations
+            .nodes
+            .iter()
+            .filter(|relation| relation.relation_type == BLOCKS)
+            .map(|relation| relation.related_issue.id.as_str())
+            .chain(
+                self.inverse_relations
+                    .nodes
+                    .iter()
+                    .filter(|relation| relation.relation_type == BLOCKS)
+                    .map(|relation| relation.issue.id.as_str()),
+            );
+        ClosureNeighbours {
+            parent: self.parent.as_ref().map(|parent| parent.id.as_str()),
+            children: self
+                .children
+                .nodes
+                .iter()
+                .map(|child| child.id.as_str())
+                .collect(),
+            blockers: blockers.collect(),
+        }
+    }
+
+    /// Linear's priority as the `0..=4` integer of the data model.
+    fn priority(&self) -> Result<i32> {
+        let integral = self.priority.fract() == 0.0;
+        if integral && (0.0..=4.0).contains(&self.priority) {
+            return Ok(self.priority as i32);
+        }
+        Err(self.invalid(format!(
+            "priority {} is outside Linear's 0..=4",
+            self.priority
+        )))
+    }
+
+    /// Linear's `TimelessDate` as the `YYYY-MM-DD` of the data model.
+    fn due_date(&self) -> Result<Option<NaiveDate>> {
+        let Some(value) = self.due_date.as_deref() else {
+            return Ok(None);
+        };
+        NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| self.invalid(format!("dueDate {value:?} is not YYYY-MM-DD")))
+    }
+
+    /// `state.type` checked against the six values of the data model.
+    fn validated_state_type(&self) -> Result<&str> {
+        let value = self.state.state_type.as_str();
+        if serde_json::from_value::<StateType>(serde_json::Value::String(value.to_owned())).is_err()
+        {
+            return Err(self.invalid(format!("unknown workflow state type {value:?}")));
+        }
+        Ok(value)
+    }
+
+    fn invalid(&self, message: String) -> Error {
+        Error::InvalidIssue {
+            identifier: self.identifier.clone(),
+            message,
+        }
+    }
+}
+
+/// The ids `docs/spec/02-linear-sync.md` §3 asks to fetch around an issue.
+pub(crate) struct ClosureNeighbours<'a> {
+    /// The parent, when the issue has one.
+    pub(crate) parent: Option<&'a str>,
+    /// The direct children.
+    pub(crate) children: Vec<&'a str>,
+    /// Both sides of every `blocks` relation the issue takes part in.
+    pub(crate) blockers: Vec<&'a str>,
+}

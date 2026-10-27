@@ -17,6 +17,7 @@ timezone = "Europe/Madrid"
 database = "~/.local/share/autosched/autosched.db"   # env AUTOSCHED_DB overrides
 
 [linear]
+base_url = "https://api.linear.app/graphql"
 api_key_env = "LINEAR_API_KEY"
 hard_deadline_label = "Hard Deadline"
 review_state_names = ["In Review", "Review", "To be tested", "QA"]
@@ -39,6 +40,7 @@ trailing_pad_minutes = 5
 name = "laptop"
 ssh = "remys@laptop.local"     # passed to the `ssh` binary
 path = "~/.local/share/autosched/work-reports"
+ssh_args = ["-p", "2222"]      # extra args for ssh, e.g. ["-p", "2222"]
 
 [replication]
 enabled = false
@@ -60,6 +62,7 @@ fn parses_the_spec_example() {
         config.paths.database,
         "~/.local/share/autosched/autosched.db"
     );
+    assert_eq!(config.linear.base_url, "https://api.linear.app/graphql");
     assert_eq!(config.linear.api_key_env, "LINEAR_API_KEY");
     assert_eq!(config.linear.hard_deadline_label, "Hard Deadline");
     assert_eq!(
@@ -85,6 +88,7 @@ fn parses_the_spec_example() {
         config.worklog.remote[0].path,
         "~/.local/share/autosched/work-reports"
     );
+    assert_eq!(config.worklog.remote[0].ssh_args, vec!["-p", "2222"]);
     assert!(!config.replication.enabled);
     assert_eq!(
         config.replication.endpoint,
@@ -107,6 +111,7 @@ fn empty_toml_gives_the_spec_defaults() {
         default.paths.database,
         "~/.local/share/autosched/autosched.db"
     );
+    assert_eq!(default.linear.base_url, "https://api.linear.app/graphql");
     assert_eq!(default.linear.hard_deadline_label, "Hard Deadline");
     assert_eq!(
         default.linear.review_state_names,
@@ -228,4 +233,14 @@ fn graph_config_takes_the_fields_core_needs() {
     assert_eq!(graph.review_state_names, vec!["QA".to_owned()]);
     assert!(graph.is_review_state("qa"), "case-insensitive, per spec 03");
     assert!(graph.is_hard_deadline_label("urgent"));
+}
+
+#[test]
+fn remote_ssh_args_default_to_empty() {
+    let config = Config::from_toml_str(
+        "[[worklog.remote]]\nname = \"laptop\"\nssh = \"remys@laptop.local\"\npath = \"~/wr\"\n",
+    )
+    .expect("remote entry without ssh_args");
+    assert_eq!(config.worklog.remote.len(), 1);
+    assert!(config.worklog.remote[0].ssh_args.is_empty());
 }

@@ -1,0 +1,32 @@
+{
+  "data": null,
+  "errors": [
+    {
+      "message": "Entity not found",
+      "path": [
+        "i0"
+      ],
+      "extensions": {
+        "code": "NOT_FOUND"
+      }
+    },
+    {
+      "message": "Entity not found",
+      "path": [
+        "i1"
+      ],
+      "extensions": {
+        "code": "NOT_FOUND"
+      }
+    },
+    {
+      "message": "Entity not found",
+      "path": [
+        "i2"
+      ],
+      "extensions": {
+        "code": "NOT_FOUND"
+      }
+    }
+  ]
+}

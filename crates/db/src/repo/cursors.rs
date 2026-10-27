@@ -14,10 +14,23 @@ pub async fn get<C>(db: &C, source: &str) -> Result<Option<String>>
 where
     C: ConnectionTrait,
 {
+    Ok(get_with_updated_at(db, source)
+        .await?
+        .map(|(position, _)| position))
+}
+
+/// Cursor position of a source plus the instant it was written, if it has one.
+///
+/// Ingestion uses the timestamp to tell an appended file from one that was
+/// regenerated from scratch (docs/spec/05-work-reports.md §5).
+pub async fn get_with_updated_at<C>(db: &C, source: &str) -> Result<Option<(String, DateTimeUtc)>>
+where
+    C: ConnectionTrait,
+{
     Ok(entity::ingest_cursor::Entity::find_by_id(source.to_owned())
         .one(db)
         .await?
-        .map(|model| model.position))
+        .map(|model| (model.position, model.updated_at)))
 }
 
 /// Set (upsert) the cursor position of a source.
