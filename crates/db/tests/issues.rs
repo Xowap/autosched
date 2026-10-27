@@ -162,7 +162,7 @@ async fn load_issue_graph_converts_the_cache_to_core_types() {
         .await
         .expect("graph");
 
-    assert_eq!(graph.len(), 3);
+    assert_eq!(graph.nodes().count(), 3);
     assert_eq!(graph.config(), &config());
     assert_eq!(
         graph.children_of("id-1"),
