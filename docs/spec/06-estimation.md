@@ -59,8 +59,9 @@ similar work maps to similar text regardless of wording/language:
 ```
 
 Stored in `estimate_aspect` (one row per aspect key, including `size_hint`
-and `uncertainty`), keyed by `content_hash = sha256(title + description +
-labels + children titles)`; re-extract only when the hash changes. Invalid
+and `uncertainty`), keyed by `content_hash = sha256(every prompt input: title,
+description, labels, team key, project, parent title, children titles, Linear
+estimate)` (plus chat model + prompt version, §0); re-extract only when the hash changes. Invalid
 JSON → one retry with the error appended, then skip the issue (logged).
 
 ## 2. Embeddings
