@@ -125,6 +125,7 @@ meeting_fraction = 0.5
 [worklog]
 idle_gap_minutes = 20
 trailing_pad_minutes = 5
+exclude_directories = ["~/offworld-nexus/autosched"]   # sessions under these dirs are not work on tickets
 [[worklog.remote]]             # zero or more
 name = "laptop"
 ssh = "remys@laptop.local"     # passed to the `ssh` binary

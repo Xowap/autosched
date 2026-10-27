@@ -171,6 +171,9 @@ pub fn merge_by_ticket(intervals: &[WorkInterval]) -> BTreeMap<String, Vec<(Date
 pub fn worked_hours(intervals, mode: Attribution /* Full | Split */) -> HashMap<String, f64>;
 ```
 
+0. Ignore every event of a session whose `directory` is under one of
+   `[worklog] exclude_directories` (e.g. the Autosched repo itself: agents
+   working on Autosched mention tickets without working on them).
 1. Ignore markers below `min_confidence` or whose ticket is not in
    `known_tickets` (the app always passes the identifiers of the `issue`
    table). Ignore **all** markers of a message that carries more than
