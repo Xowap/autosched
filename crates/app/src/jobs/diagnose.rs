@@ -111,7 +111,6 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use anyhow::Context as _;
 
     #[test]
     fn a_missing_or_refused_key_points_at_the_settings() {
@@ -129,8 +128,8 @@ mod tests {
 
     #[test]
     fn an_ssh_failure_names_the_destination_settings() {
-        let error = anyhow::anyhow!("ssh: exit status 255")
-            .context("ingest the work reports of laptop");
+        let error =
+            anyhow::anyhow!("ssh: exit status 255").context("ingest the work reports of laptop");
         assert!(diagnose(&error).unwrap().message().contains("Work reports"));
     }
 
@@ -144,8 +143,8 @@ mod tests {
     fn the_root_cause_is_what_matches() {
         // The context is the outermost message and says nothing useful; the
         // cause carries the status.
-        let error = anyhow::anyhow!("403 Forbidden from the bucket")
-            .context("the WAL shipper failed");
+        let error =
+            anyhow::anyhow!("403 Forbidden from the bucket").context("the WAL shipper failed");
         assert!(diagnose(&error).is_some());
     }
 

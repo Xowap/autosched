@@ -21,11 +21,11 @@ use autosched_db::repo::logs::{self, Level, NewEntry};
 use sea_orm::DatabaseConnection;
 use tokio::sync::mpsc;
 use tracing::field::{Field, Visit};
-use tracing::{Event, Id, Subscriber};
-use tracing_core::Level as TracingLevel;
+use tracing::span::Attributes;
+use tracing::{Event, Id, Level as TracingLevel, Metadata, Subscriber};
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// Target prefix of this application's crates (`autosched_app`,
 /// `autosched_db`, `autosched_linear`, …).
@@ -49,18 +49,21 @@ pub struct SqliteLogs {
 
 impl SqliteLogs {
     /// The layer and the writer that drains it.
-    pub fn new(clock: Arc<dyn Clock>) -> (Arc<Self>, LogWriter) {
+    ///
+    /// The layer goes to the `tracing` subscriber (which owns it); the writer
+    /// is spawned on the runtime.
+    pub fn new(clock: Arc<dyn Clock>) -> (Self, LogWriter) {
         let (entries, receiver) = mpsc::unbounded_channel();
-        let layer = Arc::new(Self {
+        let layer = Self {
             clock,
             entries,
             runs: Mutex::new(HashMap::new()),
-        });
+        };
         (layer, LogWriter { receiver })
     }
 
     /// Whether an event is one this layer stores: ours, `INFO` and above.
-    fn is_ours(metadata: &tracing::Metadata<'_>) -> bool {
+    fn is_ours(metadata: &Metadata<'_>) -> bool {
         let target = metadata.target();
         let ours = target == OURS
             || target
@@ -78,7 +81,10 @@ impl SqliteLogs {
     }
 
     /// The `job_run_id` of the innermost live span, when there is one.
-    fn current_run(&self, ctx: &Context<'_, impl Subscriber + for<'a> LookupSpan<'a>>) -> Option<i32> {
+    fn current_run(
+        &self,
+        ctx: &Context<'_, impl Subscriber + for<'a> LookupSpan<'a>>,
+    ) -> Option<i32> {
         let id = ctx.current_span().id()?.clone();
         let runs = self.runs.lock().expect("the runs lock is not poisoned");
         runs.get(&id).copied()
@@ -89,29 +95,19 @@ impl<S> Layer<S> for SqliteLogs
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: &Context<'_, S>) -> bool {
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
         Self::is_ours(metadata)
     }
 
-    fn max_level_hint(&self) -> Option<tracing_core::LevelFilter> {
+    fn max_level_hint(&self) -> Option<LevelFilter> {
         // The layer stores `INFO`+ of our crates; `tracing_subscriber` uses
         // this to skip building the events it cannot want.
-        Some(tracing_core::LevelFilter::INFO)
+        Some(LevelFilter::INFO)
     }
 
-    fn on_new_span(
-        &self,
-        attrs: &tracing::span::Attributes<'_>,
-        id: &Id,
-        _ctx: Context<'_, S>,
-    ) {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _ctx: Context<'_, S>) {
         // Only the spans of the runner carry a run id; the rest never match.
-        if attrs
-            .metadata()
-            .fields()
-            .field("job_run_id")
-            .is_none()
-        {
+        if attrs.metadata().fields().field("job_run_id").is_none() {
             return;
         }
         let mut visitor = RunIdVisitor { job_run_id: None };
@@ -339,7 +335,9 @@ mod tests {
         .await;
 
         assert_eq!(stored.len(), 2);
-        let inside = logs::list(&db, &LogFilter::new().job_run_id(7)).await.unwrap();
+        let inside = logs::list(&db, &LogFilter::new().job_run_id(7))
+            .await
+            .unwrap();
         assert_eq!(inside.len(), 1);
         assert_eq!(inside[0].message, "shipping failed");
         let outside = logs::list(&db, &LogFilter::new().search("outside"))

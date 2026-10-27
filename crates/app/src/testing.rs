@@ -65,6 +65,10 @@ pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle
 /// process, and the live `--demo` app starts without one (its store is its own).
 /// The fake connections report the demo account's own viewer and workspace, so
 /// a Test connection leaves the seeded database alone.
+///
+/// The background jobs are attached to fakes too — a local Linear endpoint, the
+/// offline estimator, an in-memory bucket — and to a timer only a test
+/// releases, so nothing here reaches a network or runs behind a test's back.
 pub fn demo_services() -> Services {
     let runtime = runtime::start().expect("start the tokio runtime");
     let database = runtime.block_on(async {
@@ -101,7 +105,43 @@ pub fn services(
     secrets: Arc<dyn autosched_db::secrets::Secrets>,
     connections: Arc<dyn crate::connections::Connections>,
 ) -> Services {
-    Services::new(runtime, database, clock, settings, secrets, connections)
+    let process = crate::services::Process::with_jobs(
+        None,
+        home(),
+        data_dir(),
+        Arc::new(crate::jobs::FakeJobClients::new(
+            // A Linear account whose endpoint answers nothing: no test may
+            // reach a real service, and a job never runs unless a test
+            // releases the timer.
+            "http://127.0.0.1:9/graphql",
+            Arc::new(crate::jobs::FakeBackup::new(
+                std::path::PathBuf::from("/nonexistent/autosched.db"),
+                Arc::clone(&clock) as Arc<dyn autosched_core::clock::Clock>,
+            )),
+        )),
+        Arc::new(crate::jobs::ManualTimer::new()),
+    );
+    Services::new(
+        runtime,
+        database,
+        clock,
+        settings,
+        secrets,
+        connections,
+        process,
+    )
+}
+
+/// The home directory a test process reports: `/tmp`, so `~` expansion of the
+/// settings never reaches the user's files.
+fn home() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+
+/// The data directory of a test: the work reports live under a directory of
+/// their own, never under the user's.
+fn data_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("autosched-tests")
 }
 
 /// The services of a database on the demo clock, with the standard test

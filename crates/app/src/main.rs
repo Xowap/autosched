@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use autosched_app::connections::LiveConnections;
+use autosched_app::jobs::SqliteLogs;
 use autosched_app::secrets::KeyringSecrets;
+use autosched_app::services::Process;
 use autosched_app::{app_view, demo, runtime, services::Services, window};
 use autosched_core::clock::{Clock, FixedClock, SystemClock};
 use autosched_db::paths::default_database_path;
@@ -26,8 +28,11 @@ use autosched_db::secrets::{FileSecrets, MemorySecrets, Secrets};
 use autosched_db::settings::Settings;
 use clap::Parser;
 use gpui_kit::AppContext as _;
+use sea_orm::DatabaseConnection;
 use tokio::runtime::Handle;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// Freezes "now" for the whole process (spec 09, `--demo`).
 const NOW_ENV: &str = "AUTOSCHED_NOW";
@@ -35,6 +40,10 @@ const NOW_ENV: &str = "AUTOSCHED_NOW";
 /// The user's home directory: the default database path and the `~` expansion
 /// of the excluded directories need it.
 const HOME_ENV: &str = "HOME";
+
+/// The XDG data directory (`docs/spec/05-work-reports.md` §1: the work reports
+/// live under `$XDG_DATA_HOME/autosched/work-reports`).
+const DATA_HOME_ENV: &str = "XDG_DATA_HOME";
 
 /// Names the file of the test keyring (`docs/spec/10-e2e.md`): the app then
 /// stores its secrets there instead of in the user's keyring.
@@ -80,8 +89,6 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    init_tracing()?;
-
     let args = Args::parse();
     let handle = runtime::start().context("failed to start the tokio runtime")?;
     let home = home_dir()?;
@@ -118,6 +125,12 @@ fn run() -> Result<()> {
         (settings, database, clock_from_env()?, Some(path), None)
     };
 
+    // Logging needs the database (the Activity page's log viewer, spec 12 §3),
+    // so it starts once the database is open.
+    init_tracing(&handle, &database, Arc::clone(&clock))?;
+
+    let process = Process::live(path.clone(), home.clone(), data_dir(&home)?);
+    let reopen = process.reopen();
     let services = Services::new(
         handle,
         database,
@@ -125,8 +138,8 @@ fn run() -> Result<()> {
         settings,
         secrets,
         Arc::new(LiveConnections),
-    )
-    .with_database_path(path.as_deref());
+        process,
+    );
 
     gpui_kit::application()
         // The full Lucide catalog: the default bundle misses icons the pages
@@ -155,7 +168,51 @@ fn run() -> Result<()> {
             cx.activate(true);
         });
 
+    // A restore replaced the database file (spec 12 §2: "restores to a new
+    // file and reopens"): start again on it.
+    if reopen.is_requested() {
+        if args.demo {
+            tracing::warn!("--demo cannot reopen a restored database: it seeds a fresh one");
+        } else {
+            let path = path.context("a restored database has a path")?;
+            return reopen_process(&path);
+        }
+    }
+
     Ok(())
+}
+
+/// Replace this process with a fresh one on the restored database.
+///
+/// The database is reopened by starting the application again on it — the same
+/// binary, the same `--db`, the same display — which is what "reopens" means
+/// for a process that owns its connection pool.
+#[cfg(unix)]
+fn reopen_process(path: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let executable = std::env::current_exe().context("the path of this executable")?;
+    let error = std::process::Command::new(executable)
+        .arg("--db")
+        .arg(path)
+        .exec();
+    Err(anyhow::Error::from(error).context("cannot start again on the restored database"))
+}
+
+/// Windows and wasm have no `exec`: a restore there needs a manual restart.
+#[cfg(not(unix))]
+fn reopen_process(path: &Path) -> Result<()> {
+    bail!("restored {}; start Autosched again", path.display())
+}
+
+/// The XDG data directory the work reports live under.
+fn data_dir(home: &Path) -> Result<PathBuf> {
+    match env_value(DATA_HOME_ENV)? {
+        Some(value) if !value.trim().is_empty() => {
+            Ok(autosched_db::paths::expand_path(value.trim(), home))
+        }
+        _ => Ok(home.join(".local/share")),
+    }
 }
 
 /// Open the SQLite database at `path`, creating it and migrating when needed.
@@ -257,15 +314,31 @@ fn env_value(name: &str) -> Result<Option<String>> {
     }
 }
 
-/// Log to stderr, filtered by `AUTOSCHED_LOG` (default [`DEFAULT_LOG`]).
-fn init_tracing() -> Result<()> {
+/// Log to stderr, filtered by `AUTOSCHED_LOG` (default [`DEFAULT_LOG`]), and
+/// the app's own `INFO`+ events into the database
+/// (`docs/spec/12-application.md` §3: the Activity page's log viewer).
+///
+/// The database writes happen on the tokio runtime: the layer only formats the
+/// event and hands it on, so logging never blocks the thread that emitted it.
+fn init_tracing(
+    handle: &Handle,
+    database: &DatabaseConnection,
+    clock: Arc<dyn Clock>,
+) -> Result<()> {
     let filter = match env_value(LOG_ENV)? {
         Some(directives) => EnvFilter::try_new(directives)
             .with_context(|| format!("{LOG_ENV} is not a valid tracing filter"))?,
         None => EnvFilter::new(DEFAULT_LOG),
     };
 
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let (logs, writer) = SqliteLogs::new(clock);
+    handle.spawn(writer.run(database.clone()));
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(logs)
+        .init();
     Ok(())
 }
 

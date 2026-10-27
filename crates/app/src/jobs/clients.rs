@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use autosched_core::clock::Clock;
-use autosched_estimate::{AspectExtractor, Embedder, FakeEmbedder, FakeExtractor};
+use autosched_estimate::{AspectExtractor, Embedder};
 use autosched_linear::LinearClient;
 use sea_orm::DatabaseConnection;
 
@@ -114,6 +114,9 @@ impl JobClients for LiveJobClients {
         )))
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+use autosched_estimate::{FakeEmbedder, FakeExtractor};
 
 /// A test double (only compiled for tests and the screenshot runs).
 ///

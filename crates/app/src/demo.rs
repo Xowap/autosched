@@ -24,7 +24,7 @@ use autosched_core::worklog::{
 };
 use autosched_db::Settings;
 use autosched_db::repo::{
-    accounts, buckets, discards, estimates, issues, placements, relations, settings, worklog,
+    accounts, buckets, discards, estimates, issues, placements, relations, worklog,
 };
 use autosched_db::row::{EstimateRow, IssueRelationRow, IssueRow};
 use autosched_db::settings::DEFAULT_LINEAR_BASE_URL;
@@ -844,10 +844,6 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
     let recomputed =
         autosched_worklog::recompute_intervals(db, IntervalTuning::default(), now).await?;
 
-    // The workspace belongs to `USER`; record it the way a sync records the
-    // detected viewer, so `triage` / `schedule` find "me" on a fresh config.
-    settings::set(db, autosched_linear::VIEWER_KEY, &viewer()).await?;
-
     Ok(Summary {
         issues: rows.len(),
         relations: relation_rows.len(),
@@ -1271,14 +1267,13 @@ mod tests {
                 .len(),
             summary.work_intervals
         );
+        // The viewer is on the account row (spec 13: "mine" is per account),
+        // which is where the pages read it from.
         assert_eq!(
-            autosched_db::repo::settings::get::<autosched_linear::Viewer>(
-                &db,
-                autosched_linear::VIEWER_KEY
-            )
-            .await
-            .expect("viewer"),
-            Some(viewer())
+            autosched_db::repo::accounts::viewers(&db)
+                .await
+                .expect("viewers"),
+            vec![USER.to_owned()]
         );
     }
 

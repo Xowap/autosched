@@ -116,10 +116,8 @@ impl StatusSnapshot {
     /// Whether any of `ids` is running — what disables *Sync now*
     /// (spec 12 §1).
     pub fn any_running<'a>(&self, ids: impl IntoIterator<Item = &'a JobId>) -> bool {
-        ids.into_iter().any(|id| {
-            self.get(*id)
-                .is_some_and(|row| row.state.is_running())
-        })
+        ids.into_iter()
+            .any(|id| self.get(*id).is_some_and(|row| row.state.is_running()))
     }
 }
 
@@ -186,19 +184,14 @@ mod tests {
 
     #[test]
     fn a_snapshot_answers_what_the_chrome_asks() {
-        let running = JobState::Running {
-            since: Utc::now(),
-        };
+        let running = JobState::Running { since: Utc::now() };
         let snapshot = StatusSnapshot::new(vec![
             row(JobId::LinearSync { account_id: 1 }, running),
             row(JobId::WorkReports, JobState::Idle { last_ok_at: None }),
         ]);
 
         assert!(snapshot.any_running([&JobId::LinearSync { account_id: 1 }]));
-        assert!(snapshot.any_running([
-            &JobId::LinearSync { account_id: 1 },
-            &JobId::WorkReports,
-        ]));
+        assert!(snapshot.any_running([&JobId::LinearSync { account_id: 1 }, &JobId::WorkReports,]));
         assert!(
             !snapshot.any_running([&JobId::WorkReports]),
             "Reports is idle"
@@ -207,7 +200,10 @@ mod tests {
             !snapshot.any_running([&JobId::Backup]),
             "a job the runner does not know cannot be running"
         );
-        assert_eq!(snapshot.get(JobId::WorkReports).map(JobStatus::label), Some("job"));
+        assert_eq!(
+            snapshot.get(JobId::WorkReports).map(JobStatus::label),
+            Some("job")
+        );
         assert!(!snapshot.is_empty());
         assert!(StatusSnapshot::default().is_empty());
     }

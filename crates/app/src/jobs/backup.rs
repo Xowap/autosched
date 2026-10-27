@@ -16,8 +16,8 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use autosched_core::clock::Clock;
 use autosched_db::settings::Backup as BackupSettings;
-use autosched_replicate::ship::ReplicationConfig;
-use autosched_replicate::{Replicator, RestoreReport, Status, layout};
+use autosched_replicate::ReplicationConfig;
+use autosched_replicate::{Replicator, RestoreReport, Status, generation_of, generations_prefix};
 use object_store::ObjectStore as _;
 use sea_orm::DatabaseConnection;
 use tokio::sync::watch;
@@ -27,7 +27,7 @@ use tokio::sync::watch;
 ///
 /// Resolved once per configuration so a run does not read the keyring again,
 /// and compared to decide whether the shipper has to be restarted.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct BackupSpec {
     settings: BackupSettings,
     access_key: String,
@@ -163,17 +163,20 @@ impl Backup for LiveBackup {
     }
 
     async fn ship_now(&self) -> Result<Status> {
+        // The handle is taken out for the cycle so the lock is not held across
+        // the await (a `std::sync::Mutex` is not an async lock).
         let handle = self
             .running
             .lock()
-            .expect("the shipper lock is not poisoned");
-        let handle = handle
-            .as_ref()
+            .expect("the shipper lock is not poisoned")
+            .take()
             .ok_or_else(|| anyhow!("the WAL shipper is not running"))?;
-        handle
-            .ship_now()
-            .await
-            .map_err(|error| anyhow!("a shipping cycle failed: {error}"))
+        let shipped = handle.ship_now().await;
+        *self
+            .running
+            .lock()
+            .expect("the shipper lock is not poisoned") = Some(handle);
+        shipped.map_err(|error| anyhow!("a shipping cycle failed: {error}"))
     }
 
     async fn stop(&self) {
@@ -190,7 +193,7 @@ impl Backup for LiveBackup {
     async fn generations(&self) -> Result<Vec<String>> {
         use futures::TryStreamExt as _;
 
-        let prefix = object_store::path::Path::from(layout::generations_prefix(&self.prefix));
+        let prefix = object_store::path::Path::from(generations_prefix(&self.prefix));
         let objects: Vec<_> = self
             .store
             .list(Some(&prefix))
@@ -200,9 +203,7 @@ impl Backup for LiveBackup {
 
         let mut generations: Vec<String> = objects
             .iter()
-            .filter_map(|object| {
-                layout::generation_of(object.location.path().as_ref()).map(str::to_owned)
-            })
+            .filter_map(|object| generation_of(object.location.as_ref()).map(str::to_owned))
             .collect();
         generations.sort();
         generations.dedup();
@@ -303,7 +304,10 @@ impl FakeBackup {
 
     /// Whether the shipper was started.
     pub fn is_started(&self) -> bool {
-        *self.started.lock().expect("the started lock is not poisoned")
+        *self
+            .started
+            .lock()
+            .expect("the started lock is not poisoned")
     }
 }
 
@@ -311,7 +315,10 @@ impl FakeBackup {
 #[async_trait]
 impl Backup for FakeBackup {
     async fn start(&self) -> Result<watch::Receiver<Status>> {
-        *self.started.lock().expect("the started lock is not poisoned") = true;
+        *self
+            .started
+            .lock()
+            .expect("the started lock is not poisoned") = true;
         Ok(self.status.subscribe())
     }
 
@@ -324,7 +331,10 @@ impl Backup for FakeBackup {
     }
 
     async fn stop(&self) {
-        *self.started.lock().expect("the started lock is not poisoned") = false;
+        *self
+            .started
+            .lock()
+            .expect("the started lock is not poisoned") = false;
     }
 
     async fn generations(&self) -> Result<Vec<String>> {

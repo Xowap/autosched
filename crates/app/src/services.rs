@@ -12,7 +12,7 @@
 //! [`DataChanged`] and every subscribed view reloads.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -26,6 +26,8 @@ use autosched_db::Settings;
 use autosched_db::secrets::Secrets;
 
 use crate::connections::Connections;
+use crate::jobs::runner::{JobDeps, JobRunner, ReopenRequest};
+use crate::jobs::{JobClients, Timer};
 
 /// What changed in the database, so views know whether to reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +99,74 @@ impl std::fmt::Debug for SettingsStore {
     }
 }
 
+/// What only the composition root knows about this process: where its files
+/// are, which clients its background jobs talk to and where they wait.
+///
+/// It is built once, in `main.rs` (or by a test's composition root), and
+/// injected — the rest of the application never reads an environment variable
+/// and never builds a concrete client.
+pub struct Process {
+    /// The file the database was opened from; `None` for an in-memory
+    /// database (the tests). About reports it (spec 12 §2) and the WAL
+    /// shipper needs it (spec 07).
+    database_path: Option<PathBuf>,
+    /// The user's home directory: `~` in the settings is expanded against it.
+    home: PathBuf,
+    /// The XDG data directory; the work reports live under it (spec 05 §1).
+    data_dir: PathBuf,
+    /// The clients the background jobs run against.
+    clients: Arc<dyn JobClients>,
+    /// Where the runner waits between two wake-ups.
+    timer: Arc<dyn Timer>,
+    /// Whether the process should reopen its database (a restore).
+    reopen: Arc<ReopenRequest>,
+}
+
+impl Process {
+    /// The process of the running application: the real clients and the real
+    /// timer.
+    pub fn live(database_path: Option<PathBuf>, home: PathBuf, data_dir: PathBuf) -> Self {
+        Self {
+            database_path,
+            home,
+            data_dir,
+            clients: Arc::new(crate::jobs::LiveJobClients),
+            timer: Arc::new(crate::jobs::SystemTimer),
+            reopen: Arc::new(ReopenRequest::new()),
+        }
+    }
+
+    /// A process whose jobs reach local fakes instead of the network (the
+    /// tests and the screenshot runs).
+    pub fn with_jobs(
+        database_path: Option<PathBuf>,
+        home: PathBuf,
+        data_dir: PathBuf,
+        clients: Arc<dyn JobClients>,
+        timer: Arc<dyn Timer>,
+    ) -> Self {
+        Self {
+            database_path,
+            home,
+            data_dir,
+            clients,
+            timer,
+            reopen: Arc::new(ReopenRequest::new()),
+        }
+    }
+
+    /// The file the database was opened from.
+    pub fn database_path(&self) -> Option<&Path> {
+        self.database_path.as_deref()
+    }
+
+    /// The flag that says the process should reopen its database and start
+    /// again (spec 12 §2: a restore "reopens").
+    pub fn reopen(&self) -> Arc<ReopenRequest> {
+        Arc::clone(&self.reopen)
+    }
+}
+
 /// Everything a view needs from the application, injected by its parent.
 #[derive(Clone)]
 pub struct Services {
@@ -106,15 +176,19 @@ pub struct Services {
     settings: Arc<SettingsStore>,
     secrets: Arc<dyn Secrets>,
     connections: Arc<dyn Connections>,
+    jobs: Arc<JobRunner>,
     /// The file the database was opened from; `None` for an in-memory
     /// database (the tests). About reports it (spec 12 §2).
-    database_path: Option<std::path::PathBuf>,
+    database_path: Option<PathBuf>,
     events: broadcast::Sender<DataChanged>,
 }
 
 impl Services {
     /// Build the services from an already running tokio runtime and the
     /// implementations the composition root chose.
+    ///
+    /// The background jobs of spec 12 §5 start here, on the runtime, with the
+    /// clients, the timer and the paths the process carries.
     pub fn new(
         runtime: Handle,
         database: DatabaseConnection,
@@ -122,30 +196,49 @@ impl Services {
         settings: Settings,
         secrets: Arc<dyn Secrets>,
         connections: Arc<dyn Connections>,
+        process: Process,
     ) -> Self {
         let (events, _receiver) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let settings_store = Arc::new(SettingsStore::new(settings));
+
+        let jobs = crate::jobs::runner::start(
+            JobDeps {
+                database: database.clone(),
+                database_path: process.database_path.clone(),
+                home: process.home.clone(),
+                data_dir: process.data_dir.clone(),
+                settings: Arc::clone(&settings_store),
+                secrets: Arc::clone(&secrets),
+                clock: Arc::clone(&clock),
+                changes: events.clone(),
+                clients: process.clients,
+                timer: process.timer,
+                reopen: Arc::clone(&process.reopen),
+            },
+            &runtime,
+        );
+
         Self {
             runtime,
             database,
             clock,
-            settings: Arc::new(SettingsStore::new(settings)),
+            settings: settings_store,
             secrets,
             connections,
-            database_path: None,
+            jobs,
+            database_path: process.database_path,
             events,
         }
-    }
-
-    /// Record where the database was opened from (the composition root knows;
-    /// nothing else does).
-    pub fn with_database_path(mut self, path: Option<&Path>) -> Self {
-        self.database_path = path.map(Path::to_path_buf);
-        self
     }
 
     /// The file the database was opened from, when it is a file.
     pub fn database_path(&self) -> Option<&Path> {
         self.database_path.as_deref()
+    }
+
+    /// The background jobs of spec 12 §5.
+    pub fn jobs(&self) -> &Arc<JobRunner> {
+        &self.jobs
     }
 
     /// The open database connection.
@@ -230,6 +323,19 @@ mod tests {
         ));
         let runtime = runtime::start().expect("a tokio runtime");
         let database = runtime.block_on(autosched_db::testing::memory_db());
+        let process = Process::with_jobs(
+            None,
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+            Arc::new(crate::jobs::FakeJobClients::new(
+                "http://127.0.0.1:9/graphql",
+                Arc::new(crate::jobs::FakeBackup::new(
+                    std::env::temp_dir().join("autosched-services-test.db"),
+                    Arc::clone(&clock) as Arc<dyn Clock>,
+                )),
+            )),
+            Arc::new(crate::jobs::ManualTimer::new()),
+        );
         Services::new(
             runtime,
             database,
@@ -237,6 +343,7 @@ mod tests {
             Settings::default(),
             Arc::new(MemorySecrets::new()),
             Arc::new(FakeConnections::default()),
+            process,
         )
     }
 
