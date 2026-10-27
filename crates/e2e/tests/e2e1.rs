@@ -6,9 +6,10 @@
 //! over a real `sshd`), the **real** work-report plugin writing the JSONL of
 //! spec 05 §1, the **real** `autosched` binary ingesting it through the work
 //! reports of spec 05 §5, the real Work log page, and the real Everhour export
-//! posting to `FakeEverhour` — the only faked things in the whole run are the
-//! three SaaS endpoints (Linear GraphQL, inference, Everhour REST), each a
-//! local HTTP server the real client code talks to through its normal settings.
+//! posting to two `FakeEverhour` accounts — the only faked things in the whole
+//! run are the three SaaS endpoints (Linear GraphQL, inference, Everhour REST),
+//! each a local HTTP server the real client code talks to through its normal
+//! settings.
 //!
 //! The scenario runs in two passes over the same database, which is what makes
 //! it honest about time: the conversations happen **now**, and
@@ -18,8 +19,8 @@
 //!
 //! ```text
 //! conversations (real opencode + plugin, two machines)
-//!   → Sync now → ingestion → Work log page (KFF-310, KFF-300)
-//!   → Export to Everhour… → preview → Export 1 day → FakeEverhour
+//!   → Sync now → ingestion → Work log page (KFF-310, KFF-300, GAZ-120)
+//!   → Export to Everhour… → preview → Export 1 day → both FakeEverhour accounts
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -49,6 +50,14 @@ const JOB: Duration = Duration::from_secs(180);
 /// The API key the fake endpoints accept.
 const LINEAR_KEY: &str = "linear-test-key";
 
+/// The ticket only the **second** Everhour account holds (`docs/spec/13-multi-account.md`:
+/// a ticket is exported only to the accounts whose task it is).
+const KFF_300: &str = "KFF-300";
+
+/// The ticket **no** account holds: its time is reported as dropped, never
+/// posted (`docs/spec/11-everhour-export.md` §3 step 3).
+const GAZ_120: &str = "GAZ-120";
+
 /// This machine's report directory name (spec 05 §1).
 const MACHINE: &str = "zbook";
 
@@ -65,6 +74,7 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     let linear = FakeLinear::start()?;
     let llm = FakeLlm::start()?;
     let everhour = FakeEverhour::start()?;
+    let second = FakeEverhour::start()?;
 
     let mut scenario = Scenario::new("e2e1")?;
     let sshd = Sshd::start(scenario.dir())?;
@@ -116,10 +126,12 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
         }),
     )?;
 
-    // The Everhour side of step 6: `KFF-310` is a Linear task of the account
-    // (`li:<issue id>`, spec 11 §2), `KFF-300` is not.
+    // The Everhour side of step 6: `KFF-310` is a Linear task of the first
+    // account (`li:<issue id>`, spec 11 §2) and `KFF-300` is one of the second,
+    // which the first does not hold; `GAZ-120` is in neither.
     let kff_task =
         everhour.add_linear_task("KFF-310", "KFF-310 · l'export CSV sort un fichier vide");
+    let second_task = second.add_linear_task(KFF_300, "KFF-300 · Kerfufoo : moteur de recherche");
 
     // ------------------------------------------------- step 3 (conversations)
     // Each run: the model asks for `git switch -c <branch>`, the real opencode
@@ -129,6 +141,8 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     local.run("Implement KFF-310, the CSV export regression")?;
     llm.push_shell_call("git switch -c feature/kff-300-search");
     remote.run("Fix KFF-300, the internal search engine")?;
+    llm.push_shell_call("git switch -c feature/gaz-120-sepa");
+    local.run("Implement GAZ-120, the SEPA payment gateway")?;
 
     // The two machines really wrote their own reports.
     let local_events = local.events()?;
@@ -140,9 +154,11 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
         "the local run captured no KFF-310 marker"
     );
     assert!(
-        remote_events
-            .iter()
-            .any(|event| event["ticket"] == "KFF-300"),
+        local_events.iter().any(|event| event["ticket"] == GAZ_120),
+        "the local run captured no {GAZ_120} marker"
+    );
+    assert!(
+        remote_events.iter().any(|event| event["ticket"] == KFF_300),
         "the remote run captured no KFF-300 marker"
     );
     assert!(
@@ -244,13 +260,15 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
         name.starts_with("KFF-300 ")
     })?;
     ui.click("push button", &remote_row.name)?;
+    // The detail pane is only in the screenshot once it is there: the click is
+    // asynchronous, so the wait comes first.
+    wait_for_session(&ui, REMOTE, STEP)?;
     scenario.screenshot(&app, 4, "worklog-detail", app.window())?;
-    wait_for_any(&ui, REMOTE, STEP)?;
     let local_row = ui.wait_for_name("push button", "the KFF-310 ticket row", STEP, |name| {
         name.starts_with("KFF-310 ")
     })?;
     ui.click("push button", &local_row.name)?;
-    wait_for_any(&ui, MACHINE, STEP)?;
+    wait_for_session(&ui, MACHINE, STEP)?;
 
     // The ingestion is in the database, from both machines (spec 05 §5, §6).
     let database = scenario.database()?;
@@ -280,6 +298,10 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     // The export of last week's time: the app starts inside the week after the
     // work, which is where the "Last week" range of the preview lands (spec 11
     // §3b) and where the day of the work is no longer the current one.
+    //
+    // The second Everhour account (spec 13) is created here, just before the
+    // pass it takes part in: it holds `KFF-300`, which the first one does not.
+    scenario.use_everhour("Second Everhour", &second.base_url(), &second.api_key())?;
     scenario.set_now(&after_week(work_day)?.to_rfc3339());
     let mut app = scenario.launch(&[])?;
     let ui = scenario.ui();
@@ -292,23 +314,30 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
         "the preview is not shown: {preview:?}"
     );
 
-    // The day of the work: "Will export", with both tickets' minutes.
+    // The day of the work: "Will export", with the minutes of the tickets each
+    // account holds, and the ticket no account holds reported as dropped.
+    let day_label = autosched_app::text::day_label(work_day);
     let day_row = ui.wait_for_name("list item", "the day to export", STEP, |name| {
-        name.contains("Will export")
+        name.starts_with(&day_label) && name.contains("Will export")
     })?;
-    // `KFF-300` exists in no Everhour task: it is reported as dropped, never
-    // posted (spec 11 §3 step 3).
-    assert!(
-        day_row.name.contains("not in Everhour: KFF-300"),
-        "the ticket no account holds is not reported: {day_row:?}"
-    );
     assert!(
         day_row.name.contains("KFF-310"),
         "the day does not list KFF-310: {day_row:?}"
     );
+    assert!(
+        day_row.name.contains(KFF_300),
+        "the day does not list {KFF_300}: {day_row:?}"
+    );
+    assert!(
+        day_row
+            .name
+            .contains(&format!("not in Everhour: {GAZ_120}")),
+        "the ticket no account holds is not reported: {day_row:?}"
+    );
     // The day the scenario pre-filled is skipped.
+    let filled_label = autosched_app::text::day_label(filled_day);
     let filled_row = ui.wait_for_name("list item", "the pre-filled day", STEP, |name| {
-        name.contains("Already in Everhour")
+        name.starts_with(&filled_label) && name.contains("Already in Everhour")
     })?;
     assert!(
         !filled_row.name.contains("Will export"),
@@ -329,10 +358,10 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     ui.click("push button", &apply.name)?;
     wait_for_idle(&scenario, &JobId::EverhourExport.key(), JOB)?;
 
-    // What Everhour received is exactly what the plan said: the task of the
-    // Linear issue, on the day of the work, with the comment of spec 11 §2.
+    // Each account received exactly what it holds, on the day of the work,
+    // with the comment of spec 11 §2 — and nothing else (spec 13).
     let posts = everhour.posts();
-    assert_eq!(posts.len(), 1, "the export posted {posts:#?}");
+    assert_eq!(posts.len(), 1, "the first account received {posts:#?}");
     assert_eq!(posts[0]["task"], kff_task);
     assert_eq!(posts[0]["date"], work_day.to_string());
     assert_eq!(posts[0]["comment"], "autosched: KFF-310");
@@ -341,14 +370,30 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
         (60..=3600).contains(&minutes) && minutes % 60 == 0,
         "posted {minutes} seconds, which is not whole minutes of a short run"
     );
-    // No account received anything for `KFF-300`.
+    let second_posts = second.posts();
+    assert_eq!(
+        second_posts.len(),
+        1,
+        "the second account received {second_posts:#?}"
+    );
+    assert_eq!(second_posts[0]["task"], second_task);
+    assert_eq!(second_posts[0]["date"], work_day.to_string());
+    assert_eq!(second_posts[0]["comment"], "autosched: KFF-300");
     assert!(
         everhour
             .times()
             .iter()
             .all(|record| record.task == kff_task),
-        "something else was posted: {:?}",
+        "the first account holds something else: {:?}",
         everhour.times()
+    );
+    assert!(
+        second
+            .times()
+            .iter()
+            .all(|record| record.task == second_task),
+        "the second account holds something else: {:?}",
+        second.times()
     );
 
     // Reopening the preview shows nothing to do: the day is no longer empty
@@ -363,11 +408,10 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     ui.wait_for("frame", autosched_app::export::TITLE, STEP)?;
     let preview_window = app.window_titled(autosched_app::export::TITLE, STEP)?;
     let exported_row = ui.wait_for_name("list item", "the day of the work", STEP, |name| {
-        name.contains("not in Everhour: KFF-300")
+        name.starts_with(&day_label) && name.contains("Already in Everhour")
     })?;
     assert!(
-        exported_row.name.contains("Already in Everhour")
-            && !exported_row.name.contains("Will export"),
+        !exported_row.name.contains("Will export") && !exported_row.name.contains("KFF-310"),
         "the reopened preview still offers the day of the work: {exported_row:?}"
     );
     assert!(
@@ -545,33 +589,30 @@ fn has_any(ui: &autosched_e2e::ui::UiDriver, needle: &str) -> Result<bool> {
     Ok(ui.nodes()?.iter().any(|node| node.name.contains(needle)))
 }
 
-/// Wait until any node of the tree names `needle`, and return it.
-fn wait_for_any(
+/// Wait until the ticket detail lists a session of `machine`: the row that
+/// names the machine and the session id (`docs/spec/14-work-log.md` Ticket
+/// detail).
+///
+/// The row is a **`list item`**, and that is the point of the lookup: a node
+/// the app gives only an `aria_label` is a `GenericContainer`, which
+/// `docs/spec/10-e2e.md` records as invisible to this driver and to a screen
+/// reader, so finding it here is what proves the Work log's session rows are
+/// reachable and named.
+fn wait_for_session(
     ui: &autosched_e2e::ui::UiDriver,
-    needle: &str,
+    machine: &str,
     timeout: Duration,
-) -> Result<autosched_e2e::ui::Node> {
+) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(node) = ui
-            .nodes()?
-            .into_iter()
-            .find(|node| node.name.contains(needle))
-        {
-            return Ok(node);
+        let found = ui.nodes()?.into_iter().any(|node| {
+            node.role == "list item" && node.name.contains(machine) && node.name.contains("ses_")
+        });
+        if found {
+            return Ok(());
         }
         if Instant::now() >= deadline {
-            let mut seen: Vec<String> = ui
-                .nodes()?
-                .into_iter()
-                .map(|node| format!("{}:{:?}", node.role, node.name))
-                .collect();
-            seen.sort();
-            seen.dedup();
-            seen.truncate(200);
-            bail!(
-                "no node of the window names {needle:?} after {timeout:?}; the tree has {seen:#?}"
-            );
+            bail!("the ticket detail lists no session of {machine} after {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(200));
     }

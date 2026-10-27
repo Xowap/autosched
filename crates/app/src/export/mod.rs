@@ -28,7 +28,7 @@ mod model;
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
-use autosched_everhour::{Choices, DayStatus, DropReason, ExportPlan, PlanDay};
+use autosched_everhour::{Choices, DayStatus, DropReason, Dropped, ExportPlan, PlanDay};
 use chrono::NaiveDate;
 use chrono_tz::Tz;
 use gpui_kit::base::{Disableable as _, TestSupportExt as _};
@@ -749,20 +749,6 @@ impl ExportWindow {
             .dropped
             .iter()
             .map(|dropped| {
-                let text = match dropped.reason {
-                    DropReason::NotInEverhour => {
-                        format!(
-                            "not in Everhour: {} ({})",
-                            dropped.ticket,
-                            format_minutes(dropped.minutes)
-                        )
-                    }
-                    DropReason::SeveralAccounts => format!(
-                        "in several Everhour accounts: {} ({})",
-                        dropped.ticket,
-                        format_minutes(dropped.minutes)
-                    ),
-                };
                 let mut row = h_flex().items_center().gap(rems(space::GROUP_GAP)).child(
                     div()
                         .flex_none()
@@ -770,7 +756,7 @@ impl ExportWindow {
                         .truncate()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(SharedString::from(text)),
+                        .child(SharedString::from(dropped_line(dropped))),
                 );
                 // A ticket that several accounts hold is exported where the
                 // user ticks it, and nowhere by default (spec 13).
@@ -811,18 +797,7 @@ impl ExportWindow {
         let dropped_text = day
             .dropped
             .iter()
-            .map(|dropped| match dropped.reason {
-                DropReason::NotInEverhour => format!(
-                    "not in Everhour: {} ({})",
-                    dropped.ticket,
-                    format_minutes(dropped.minutes)
-                ),
-                DropReason::SeveralAccounts => format!(
-                    "in several Everhour accounts: {} ({})",
-                    dropped.ticket,
-                    format_minutes(dropped.minutes)
-                ),
-            })
+            .map(dropped_line)
             .collect::<Vec<_>>()
             .join(", ");
         let mut accessible = format!(
@@ -1137,6 +1112,21 @@ fn status_text(day: &PlanDay) -> String {
         }
     }
     parts.join(" · ")
+}
+
+/// One dropped ticket, as the preview writes it — in the day's card and in its
+/// accessible name, so a screen reader hears the same line (spec 11 §3 step 3,
+/// spec 13).
+fn dropped_line(dropped: &Dropped) -> String {
+    let what = match dropped.reason {
+        DropReason::NotInEverhour => "not in Everhour",
+        DropReason::SeveralAccounts => "in several Everhour accounts",
+    };
+    format!(
+        "{what}: {} ({})",
+        dropped.ticket,
+        format_minutes(dropped.minutes)
+    )
 }
 
 /// `1h45m`: the same shape the Work log and the report lines use (spec 05 §6).

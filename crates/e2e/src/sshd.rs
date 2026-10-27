@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::prereq;
-
 /// How long the daemon may take to accept a connection.
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -37,7 +35,6 @@ pub struct Sshd {
 impl Sshd {
     /// Start a daemon whose keys, configuration and logs live under `parent`.
     pub fn start(parent: &Path) -> Result<Self> {
-        prereq::require(&prereq::conversations())?;
         let dir = parent.join("sshd");
         // The fixture owns this directory: a previous run's keys would make
         // `ssh-keygen` refuse to write new ones, and they are worthless anyway.

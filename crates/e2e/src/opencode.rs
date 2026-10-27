@@ -101,19 +101,20 @@ impl OpenCode {
     }
 
     /// Run `prompt` through the real binary, in its repository, and wait for
-    /// it to finish. The transcript is kept beside the fixture.
+    /// it to finish. The transcript (stdout) and the diagnostics (stderr, where
+    /// the plugin's `console.error` lines land) are kept beside the fixture.
     ///
     /// A run that fails is a failure of the scenario: the exit status and the
     /// tail of the log are part of the error.
     pub fn run(&self, prompt: &str) -> Result<()> {
-        prereq::require(&prereq::conversations())?;
         let index = self.runs.get() + 1;
         self.runs.set(index);
         let out_path = self.dir.join(format!("run-{index}.out"));
         let err_path = self.dir.join(format!("run-{index}.err"));
         let out = std::fs::File::create(&out_path)
             .with_context(|| format!("creating {}", out_path.display()))?;
-        let err = out.try_clone().context("cloning the run log")?;
+        let err = std::fs::File::create(&err_path)
+            .with_context(|| format!("creating {}", err_path.display()))?;
 
         let mut command = Command::new("opencode");
         command
