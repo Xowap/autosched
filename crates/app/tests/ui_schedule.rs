@@ -10,14 +10,12 @@
 
 #![cfg(feature = "test-support")]
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use autosched_app::app_view::{AppView, MAIN_TABS_ID, MainTab};
+use autosched_app::app_view::AppView;
 use autosched_app::demo;
 use autosched_app::runtime;
 use autosched_app::services::{DataChanged, Services};
-use autosched_app::testing::{open_app, open_demo_app};
+use autosched_app::shell::Page;
+use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::BUCKETS_VIEW_ID;
 use autosched_app::views::schedule::{
     EXPLAIN_ID, LOADING_ID, PARAMS_SETTING, Param, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID,
@@ -27,8 +25,9 @@ use autosched_core::clock::FixedClock;
 use autosched_core::schedule::{StrategyParams, StrategyPreset};
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, Window};
 use sea_orm::DatabaseConnection;
+use std::sync::Arc;
 
 /// A suggestion row (spec 08: `("suggestion", rank)`).
 fn row(rank: usize) -> (&'static str, usize) {
@@ -64,43 +63,11 @@ fn row_identifier(window: &Window, rank: usize) -> String {
         .to_owned()
 }
 
-/// Wait for a UI condition, pumping frames and the real clock.
-///
-/// The views load their data on the app's own tokio runtime — a real thread the
-/// deterministic test clock cannot wait for — so the budget is real time.
-fn wait_for_ui(
-    cx: &mut TestAppContext,
-    handle: AnyWindowHandle,
-    what: &str,
-    mut ready: impl FnMut(&mut Window, &mut App) -> bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let done = cx
-            .update_window(handle, |_, window, cx| {
-                window.render_frame(cx);
-                ready(window, cx)
-            })
-            .expect("the window stays open");
-        if done {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the UI never reached: {what}");
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 /// Show the Scheduling tab of an open shell.
 fn show_schedule(handle: AnyWindowHandle, cx: &mut TestAppContext) {
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window
-            .within(MAIN_TABS_ID)
-            .click(MainTab::Schedule.index(), cx);
-        window.render_frame(cx);
-    })
-    .expect("window update");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window update");
+    click_page(handle, Page::Schedule, cx);
 
     wait_for_ui(cx, handle, "the suggestion list", |window, _| {
         window.try_find(SCHEDULE_VIEW_ID).is_some()
@@ -288,7 +255,7 @@ fn show_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
 
     // The button's event reaches the shell as an effect, and the shell answers
     // it by switching tabs and selecting the sequence in the tree.
-    wait_for_ui(cx, handle, "the Work buckets tab", |window, _| {
+    wait_for_ui(cx, handle, "the Work buckets page", |window, _| {
         window.try_find(BUCKETS_VIEW_ID).is_some()
     });
 
@@ -447,14 +414,9 @@ fn an_empty_schedule_explains_why(cx: &mut TestAppContext) {
 
     let (handle, _app_view) = open_app(services, cx);
 
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window
-            .within(MAIN_TABS_ID)
-            .click(MainTab::Schedule.index(), cx);
-        window.render_frame(cx);
-    })
-    .expect("window update");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window update");
+    click_page(handle, Page::Schedule, cx);
 
     wait_for_ui(cx, handle, "the empty state", |window, _| {
         window.try_find(LOADING_ID).is_none() && window.try_find("schedule-empty").is_some()

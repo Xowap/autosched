@@ -1,0 +1,24 @@
+//! The window chrome of `docs/spec/12-application.md` §1: the sidebar
+//! destinations ([`Page`], [`NavItem`]), the title bar and the shell that hosts
+//! the current page ([`crate::app_view::AppView`]).
+//!
+//! The shell is built so the pieces later tasks add are small additions:
+//!
+//! - a **destination** (T15's Activity, T21's Work log, T18's Export) is one
+//!   more [`Page`] variant with its label, key, view id, shortcut and action,
+//!   and its view in [`crate::views`];
+//! - a **status row** (T15) goes into the `Sidebar::footer` of the shell;
+//! - a **title-bar action** (T15's *Sync now*, T18's *Export…*, T19's
+//!   *Settings*) is one more child of the shell's title bar, which lays its
+//!   children out with `justify_between`;
+//! - a **page-level action** is one more [`PageHeader::action`] in the page's
+//!   own header.
+
+mod nav;
+mod page;
+
+pub(crate) use nav::NavItem;
+pub use nav::{count_id, nav_id};
+pub use page::{
+    KEY_CONTEXT, LAST_PAGE_KEY, Page, PageHeader, ShowBuckets, ShowSchedule, ShowTriage,
+};

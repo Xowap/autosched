@@ -2,7 +2,7 @@
 //! visual review").
 //!
 //! The binary `src/bin/autosched_shots.rs` only parses arguments; everything
-//! that decides *what* is rendered lives here, so the tab tasks extend the
+//! that decides *what* is rendered lives here, so the page tasks extend the
 //! scenario list next to the shell they render.
 //!
 //! A screenshot uses the same `AppView` and the same window options as the live
@@ -27,38 +27,39 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, MouseButton, Window, point,
 };
 
-use crate::app_view::{AppView, MainTab};
+use crate::app_view::AppView;
 use crate::data::{Dataset, RowId};
 use crate::demo;
 use crate::services::Services;
+use crate::shell::{Page, nav_id};
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
 use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
 
-/// What a scenario waits for before it is driven: whether the tab already
+/// What a scenario waits for before it is driven: whether the page already
 /// shows what `drive` acts on.
 type Ready = fn(&mut Window, &mut App, &Entity<AppView>) -> bool;
 
 /// Undoes the [`Scenario::setup`] it came from.
 type Undo = Box<dyn FnOnce(&Services)>;
 
-/// One screenshot: the tab it shows, what it needs staged, and what it does to
-/// that tab before the capture.
+/// One screenshot: the page it shows, what it needs staged, and what it does to
+/// that page before the capture.
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario {
     name: &'static str,
-    /// The tab the shot is about. The run shows it before waiting for `ready`,
+    /// The page the shot is about. The run shows it before waiting for `ready`,
     /// so `drive` only acts on what is already on screen.
-    tab: MainTab,
+    page: Page,
     /// Writes the dataset the shot needs, and returns how to undo it: the
     /// scenarios of a run share one demo database, so a shot that stages data
     /// puts it back for the ones that follow.
     setup: Option<fn(&Services) -> Undo>,
-    /// Whether the tab already shows what `drive` acts on. Leaving this `None`
+    /// Whether the page already shows what `drive` acts on. Leaving this `None`
     /// means it is ready as soon as it is shown.
     ready: Option<Ready>,
-    /// What the scenario does to the tab, once it is ready.
+    /// What the scenario does to the page, once it is ready.
     drive: fn(&mut Window, &mut App, &Entity<AppView>),
 }
 
@@ -69,25 +70,39 @@ impl Scenario {
     }
 }
 
-/// A scenario whose shot is its tab exactly as it opens needs no interaction.
+/// A scenario whose shot is its page exactly as it opens needs no interaction.
 fn nothing(_: &mut Window, _: &mut App, _: &Entity<AppView>) {}
 
 /// Every scenario, in output order.
 ///
-/// T01 renders one scenario per tab while the tab views are empty shells; the
-/// tab tasks add the interaction scenarios of their own tab beside them.
+/// T01 rendered one scenario per page while the page views were empty shells;
+/// the page tasks added the interaction scenarios of their own page beside them,
+/// and T20 added the shell itself.
 pub fn scenarios() -> &'static [Scenario] {
     static SCENARIOS: &[Scenario] = &[
+        // The shell of spec 12 §1 around the page it opens on: the title bar,
+        // the sidebar with the Triage count, and the page header. The pointer
+        // rests on another destination, so the selected and the hovered item
+        // are both visible in one frame.
+        Scenario {
+            name: "shell",
+            page: Page::Triage,
+            setup: None,
+            ready: Some(triage_loaded),
+            drive: |window, cx, _| {
+                window.hover(nav_id(Page::Buckets), cx);
+            },
+        },
         Scenario {
             name: "triage",
-            tab: MainTab::Triage,
+            page: Page::Triage,
             setup: None,
             ready: Some(triage_loaded),
             drive: nothing,
         },
         Scenario {
             name: "triage-assign-open",
-            tab: MainTab::Triage,
+            page: Page::Triage,
             setup: None,
             ready: Some(triage_loaded),
             drive: |window, cx, _| {
@@ -98,7 +113,7 @@ pub fn scenarios() -> &'static [Scenario] {
         // details pane (spec 08: the flattened sequence, the `Hard` badge).
         Scenario {
             name: "triage-nested",
-            tab: MainTab::Triage,
+            page: Page::Triage,
             setup: Some(unplace_food_home),
             ready: Some(triage_loaded),
             drive: |window, cx, _| {
@@ -109,14 +124,14 @@ pub fn scenarios() -> &'static [Scenario] {
         // (spec 09 §Screenshots).
         Scenario {
             name: "buckets",
-            tab: MainTab::Buckets,
+            page: Page::Buckets,
             setup: None,
             ready: Some(buckets_loaded),
             drive: nothing,
         },
         Scenario {
             name: "buckets-drag-over",
-            tab: MainTab::Buckets,
+            page: Page::Buckets,
             // Holding a drag for the capture ends with a drop when the run
             // releases the pointer; the placements go back afterwards.
             setup: Some(keep_placements),
@@ -127,35 +142,35 @@ pub fn scenarios() -> &'static [Scenario] {
         // where the row lands in the queue (spec 08 §Work buckets).
         Scenario {
             name: "buckets-reorder",
-            tab: MainTab::Buckets,
+            page: Page::Buckets,
             setup: Some(keep_placements),
             ready: Some(buckets_loaded),
             drive: show_buckets_reorder,
         },
         Scenario {
             name: "buckets-inspector-bucket",
-            tab: MainTab::Buckets,
+            page: Page::Buckets,
             setup: None,
             ready: Some(buckets_loaded),
             drive: |window, cx, app_view| select_bucket(window, cx, app_view, "Clients"),
         },
         Scenario {
             name: "buckets-inspector-sequence",
-            tab: MainTab::Buckets,
+            page: Page::Buckets,
             setup: None,
             ready: Some(buckets_loaded),
             drive: |window, cx, app_view| select_sequence(window, cx, app_view, "KFF-300"),
         },
         Scenario {
             name: "schedule",
-            tab: MainTab::Schedule,
+            page: Page::Schedule,
             setup: None,
             ready: Some(schedule_loaded),
             drive: nothing,
         },
         Scenario {
             name: "schedule-explain",
-            tab: MainTab::Schedule,
+            page: Page::Schedule,
             setup: None,
             ready: Some(schedule_loaded),
             drive: |window, cx, _| {
@@ -164,7 +179,7 @@ pub fn scenarios() -> &'static [Scenario] {
         },
         Scenario {
             name: "schedule-tune",
-            tab: MainTab::Schedule,
+            page: Page::Schedule,
             setup: None,
             ready: Some(schedule_loaded),
             drive: |window, cx, _| {
@@ -173,15 +188,15 @@ pub fn scenarios() -> &'static [Scenario] {
         },
         Scenario {
             name: "schedule-working-now",
-            tab: MainTab::Schedule,
+            page: Page::Schedule,
             setup: Some(work_just_ended),
             ready: Some(|window, _, _| window.try_find(WORKING_NOW_ID).is_some()),
             drive: nothing,
         },
-        // Everything placed: the tab's empty state (spec 09).
+        // Everything placed: the page's empty state (spec 09).
         Scenario {
             name: "empty-triage",
-            tab: MainTab::Triage,
+            page: Page::Triage,
             setup: Some(place_every_sequence),
             ready: Some(|window, _, _| window.try_find(EMPTY_ID).is_some()),
             drive: nothing,
@@ -190,14 +205,14 @@ pub fn scenarios() -> &'static [Scenario] {
     SCENARIOS
 }
 
-// ----- the tabs -----------------------------------------------------------
+// ----- the pages ----------------------------------------------------------
 
-/// Show `tab` and settle the layout.
+/// Show `page` and settle the layout.
 ///
 /// The second frame draws a layout the first frame only produced, so the
 /// capture never contains a half-measured bar.
-fn show_tab(tab: MainTab, window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
-    app_view.update(cx, |view, cx| view.select_tab(tab, cx));
+fn show_page(page: Page, window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
+    app_view.update(cx, |view, cx| view.select_page(page, cx));
     window.render_frame(cx);
     window.render_frame(cx);
 }
@@ -210,7 +225,7 @@ const FIRST_TRIAGE: &str = "FAH-60";
 /// hard deadline (`docs/spec/09` §Demo dataset).
 const NESTED_TRIAGE: &str = "FAH-50";
 
-/// Whether the Triage tab shows its rows. Every scenario's window opens after
+/// Whether the Triage page shows its rows. Every scenario's window opens after
 /// its setup ran, so the first load already carries the rows it drives.
 fn triage_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
     window.try_find(row_id(FIRST_TRIAGE)).is_some()
@@ -339,7 +354,7 @@ fn bucket_id(cx: &mut App, app_view: &Entity<AppView>, name: &str) -> i32 {
 /// explanation shows the deadline math next to the weight breakdown.
 const EXPLAINED_RANK: usize = 7;
 
-/// Whether the Scheduling tab shows its suggestion list.
+/// Whether the Scheduling page shows its suggestion list.
 fn schedule_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
     window.try_find(LOADING_ID).is_none() && window.try_find(("suggestion", 1usize)).is_some()
 }
@@ -520,16 +535,16 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
             })
             .with_context(|| format!("cannot open the window of {}", scenario.name()))?;
 
-        // The shell renders only the active tab (spec 08 §Shell), so the run
-        // shows the scenario's tab before waiting for what it drives.
+        // The shell renders only the active page, so the run shows the
+        // scenario's page before waiting for what it drives.
         cx.update_window(handle, |_, window, cx| {
-            show_tab(scenario.tab, window, cx, &app_view);
+            show_page(scenario.page, window, cx, &app_view);
         })
-        .with_context(|| format!("cannot show the tab of {}", scenario.name()))?;
+        .with_context(|| format!("cannot show the page of {}", scenario.name()))?;
 
         // The views load from the database on their own task and this context
         // runs a task only when it is pumped, so the scenario waits for its
-        // tab to show what it drives before driving it.
+        // page to show what it drives before driving it.
         if let Some(ready) = scenario.ready {
             pump_until(
                 &mut cx,

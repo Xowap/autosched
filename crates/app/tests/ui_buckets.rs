@@ -13,12 +13,13 @@
 
 use std::time::Duration;
 
-use autosched_app::app_view::{AppView, MainTab};
+use autosched_app::app_view::AppView;
 use autosched_app::data::RowId;
 use autosched_app::demo;
 use autosched_app::runtime;
 use autosched_app::services::{DataChanged, Services};
-use autosched_app::testing::open_demo_app;
+use autosched_app::shell::Page;
+use autosched_app::testing::{click_page, open_demo_app};
 use autosched_app::views::buckets::{
     BUCKET_DELETE_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, NEW_BUCKET_ID, RETRY_ID, SEQ_TO_TRIAGE_ID,
     TREE_ID, bucket_row_id, quarter_point, sequence_row_id,
@@ -40,7 +41,7 @@ async fn open_buckets(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVi
     let (handle, app_view) = open_demo_app(cx);
     cx.executor().allow_parking();
     cx.update_window(handle, |_, window, cx| {
-        app_view.update(cx, |view, cx| view.select_tab(MainTab::Buckets, cx));
+        app_view.update(cx, |view, cx| view.select_page(Page::Buckets, cx));
         window.render_frame(cx);
     })
     .expect("window update");
@@ -174,21 +175,6 @@ fn selected_bucket(cx: &TestAppContext, app_view: &Entity<AppView>) -> Option<i3
     cx.update(|cx| app_view.read(cx).buckets_view().read(cx).selected_bucket())
 }
 
-/// Show `tab` and settle its layout.
-fn show_tab(
-    cx: &mut TestAppContext,
-    handle: AnyWindowHandle,
-    app_view: &Entity<AppView>,
-    tab: MainTab,
-) {
-    cx.update_window(handle, |_, window, cx| {
-        app_view.update(cx, |view, cx| view.select_tab(tab, cx));
-        window.render_frame(cx);
-        window.render_frame(cx);
-    })
-    .expect("window update");
-}
-
 /// The identifiers the Scheduling tab shows, in order.
 fn scheduled_list(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
     cx.update_window(handle, |_, window, cx| {
@@ -244,7 +230,7 @@ fn show_schedule_until_current(
     handle: AnyWindowHandle,
     app_view: &Entity<AppView>,
 ) -> Vec<String> {
-    show_tab(cx, handle, app_view, MainTab::Schedule);
+    click_page(handle, Page::Schedule, cx);
     let expected = expected_schedule(cx, app_view);
     wait_until(cx, |cx| scheduled_list(cx, handle) == expected);
     expected
@@ -967,7 +953,7 @@ async fn a_load_that_fails_says_so_and_can_be_retried(cx: &mut TestAppContext) {
     };
 
     cx.update_window(handle, |_, window, cx| {
-        app_view.update(cx, |view, cx| view.select_tab(MainTab::Buckets, cx));
+        app_view.update(cx, |view, cx| view.select_page(Page::Buckets, cx));
         window.render_frame(cx);
     })
     .expect("window update");
@@ -1068,7 +1054,7 @@ async fn an_alt_move_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAp
 
     // `Alt+↓` moves the selected row one place down, inside its own bucket
     // (spec 08 §Work buckets).
-    show_tab(cx, handle, &app_view, MainTab::Buckets);
+    click_page(handle, Page::Buckets, cx);
     cx.update_window(handle, |_, window, cx| {
         window.click(bucket_row_id(primagaz), cx);
         window.press("alt-down", cx);
@@ -1114,7 +1100,7 @@ async fn a_dragged_row_reorders_the_queue_and_the_scheduling_order(cx: &mut Test
 
     // Drag Food@Home on the *upper* quarter of Primagaz: it lands before it
     // (spec 08 §Work buckets).
-    show_tab(cx, handle, &app_view, MainTab::Buckets);
+    click_page(handle, Page::Buckets, cx);
     cx.update_window(handle, |_, window, cx| {
         let from = window.find(bucket_row_id(food_at_home)).bounds().center();
         let to = quarter_point(window.find(bucket_row_id(primagaz)).bounds(), false);

@@ -7,12 +7,12 @@
 
 #![cfg(feature = "test-support")]
 
-use autosched_app::app_view::{MAIN_TABS_ID, MainTab};
 use autosched_app::data;
 use autosched_app::demo;
 use autosched_app::runtime;
-use autosched_app::testing::open_demo_app;
-use autosched_app::views::{BUCKETS_VIEW_ID, SCHEDULE_VIEW_ID, TRIAGE_VIEW_ID};
+use autosched_app::shell::{Page, PageHeader, nav_id};
+use autosched_app::testing::{click_page, open_demo_app};
+use autosched_app::views::TRIAGE_VIEW_ID;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -27,24 +27,39 @@ fn the_demo_app_opens_on_the_seeded_dataset(cx: &mut TestAppContext) {
             window.try_find(TRIAGE_VIEW_ID).is_some(),
             "the shell starts on triage"
         );
-        assert_eq!(
-            window
-                .within(MAIN_TABS_ID)
-                .find(MainTab::Triage.index())
-                .selected(),
-            Some(true)
-        );
-
-        for (tab, view_id) in [
-            (MainTab::Buckets, BUCKETS_VIEW_ID),
-            (MainTab::Schedule, SCHEDULE_VIEW_ID),
-        ] {
-            window.within(MAIN_TABS_ID).click(tab.index(), cx);
-            window.render_frame(cx);
-            assert!(window.try_find(view_id).is_some(), "{view_id} renders");
+        for page in Page::ALL {
+            assert!(
+                window.try_find(nav_id(page)).is_some(),
+                "the sidebar lists {}",
+                page.label()
+            );
         }
+
+        assert_eq!(
+            window.find(PageHeader::id(Page::Triage)).label(),
+            Some(Page::Triage.label()),
+            "the page header names the page"
+        );
     })
     .expect("window update");
+
+    for page in [Page::Buckets, Page::Schedule] {
+        click_page(handle, page, cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(page.view_id()).is_some(),
+                "{} renders",
+                page.label()
+            );
+            assert_eq!(
+                window.find(PageHeader::id(page)).label(),
+                Some(page.label()),
+                "the page header names the page"
+            );
+        })
+        .expect("window update");
+    }
 
     // The services the views received describe the demo dataset: the frozen
     // demo instant, the demo user and the seeded rows.

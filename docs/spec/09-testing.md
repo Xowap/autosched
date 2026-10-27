@@ -50,10 +50,13 @@ for a working example), at 1280×800, scale 1 and 2, light and dark, into:
 target/shots/<scenario>-<theme>.png
 ```
 
-Scenarios: `triage`, `triage-assign-open`, `buckets`, `buckets-drag-over`,
-`buckets-inspector-bucket`, `schedule`, `schedule-explain`, `empty-triage`.
+Scenarios: `shell` (the window chrome of spec 12 §1: title bar, sidebar,
+page header with a destination hovered), `triage`, `triage-assign-open`,
+`triage-nested`, `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`,
+`buckets-inspector-sequence`, `schedule`, `schedule-explain`, `schedule-tune`,
+`schedule-working-now`, `empty-triage`.
 Each scenario is a function `fn(&mut Window, &mut App, &Entity<AppView>)`
-that drives the view (select tab, select row, open popover) before capture.
+that drives the view (select page, select row, open popover) before capture.
 The reviewer agent reads these PNGs (it has vision) and compares them to the
 spec and design guides.
 
