@@ -111,6 +111,22 @@ pub fn test_id(name: &str) -> ElementId {
     (ElementId::from("settings-test"), name.to_owned()).into()
 }
 
+/// Element id of the **Back up now** button of the Backup section
+/// (`docs/spec/12-application.md` §2).
+pub const BACKUP_NOW_ID: &str = "settings-backup-now";
+
+/// Element id of the **Restore…** button of the Backup section.
+pub const RESTORE_ID: &str = "settings-restore";
+
+/// Element id of the row of generation `generation` in the Restore… dialog.
+pub fn restore_generation_id(generation: &str) -> ElementId {
+    (
+        ElementId::from("settings-restore-generation"),
+        generation.to_owned(),
+    )
+        .into()
+}
+
 /// Element id of the "Add remote machine" button.
 pub const ADD_REMOTE_ID: &str = "settings-add-remote";
 
@@ -462,6 +478,7 @@ impl SettingsWindow {
             _subscriptions: Vec::new(),
         };
         state.load(window, cx);
+        state.follow_backup(window, cx);
         state
     }
 

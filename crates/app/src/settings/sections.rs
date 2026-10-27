@@ -36,10 +36,10 @@ use autosched_db::settings::Section;
 use crate::settings::field::{Field, FieldKind};
 use crate::settings::section::{SettingsSection, label_of};
 use crate::settings::window::{
-    ADD_REMOTE_ID, About, AccountKind, AccountRef, FORM_ID, KEYRING_NOTICE_ID, NAV_ID,
-    OPEN_DATA_FOLDER_ID, SETTINGS_WINDOW_ID, SettingsWindow, Status, StatusKey, account_button_id,
-    account_card_id, account_input_id, account_key, add_id, one_line, remote_key, remove_remote_id,
-    test_id, test_remote_id,
+    ADD_REMOTE_ID, About, AccountKind, AccountRef, BACKUP_NOW_ID, FORM_ID, KEYRING_NOTICE_ID,
+    NAV_ID, OPEN_DATA_FOLDER_ID, RESTORE_ID, SETTINGS_WINDOW_ID, SettingsWindow, Status, StatusKey,
+    account_button_id, account_card_id, account_input_id, account_key, add_id, one_line,
+    remote_key, remove_remote_id, test_id, test_remote_id,
 };
 
 /// Element id of the Work hours preview line (spec 12 §2: "live preview").
@@ -391,12 +391,14 @@ impl SettingsWindow {
             }))
     }
 
-    /// The Test button of a section, when it has one.
+    /// The actions of a section: its **Test** button, and the two backup
+    /// actions of spec 12 §2 when the backup is on.
     fn render_section_actions(
         &self,
         section: Section,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let backup_off = section == Section::Backup && !self.draft.backup.enabled;
         h_flex()
             .gap_2()
             .when(section == Section::Estimation, |this| {
@@ -416,6 +418,28 @@ impl SettingsWindow {
                         .label("Test connection")
                         .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
                             view.test_backup(window, cx);
+                        })),
+                )
+            })
+            // **Back up now** and **Restore…** need a configured shipper: with
+            // the backup off there is nothing to ship from and nothing to
+            // restore into, so the actions are not drawn (AGENTS.md, "No fake
+            // UI": a control that cannot work does not exist).
+            .when(section == Section::Backup && !backup_off, |this| {
+                this.child(
+                    Button::new(BACKUP_NOW_ID)
+                        .outline()
+                        .label("Back up now")
+                        .on_click(cx.listener(|view: &mut SettingsWindow, _, _, cx| {
+                            view.back_up_now(cx);
+                        })),
+                )
+                .child(
+                    Button::new(RESTORE_ID)
+                        .outline()
+                        .label("Restore…")
+                        .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
+                            view.open_restore(window, cx);
                         })),
                 )
             })
