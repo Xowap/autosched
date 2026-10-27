@@ -82,7 +82,6 @@ impl ActivityData {
     /// jobs of the filter.
     pub async fn load(
         db: &DatabaseConnection,
-        settings: &Settings,
         runs_filter: &RunFilter,
         logs_filter: &LogFilter,
         selected_run: Option<i32>,
@@ -108,7 +107,7 @@ impl ActivityData {
             runs,
             logs,
             health: health(db, database_path).await?,
-            jobs: jobs(db, settings).await?,
+            jobs: jobs(db).await?,
             run_logs,
         })
     }
@@ -121,8 +120,7 @@ impl ActivityData {
 
 /// Every job Activity can filter on: the background jobs the runner runs,
 /// plus the manual ones that have runs, labelled like the status panel does.
-async fn jobs(db: &DatabaseConnection, settings: &Settings) -> Result<Vec<(String, String)>> {
-    let _ = settings;
+async fn jobs(db: &DatabaseConnection) -> Result<Vec<(String, String)>> {
     let accounts = repo::accounts::linear(db)
         .await
         .context("reading the Linear accounts")?;

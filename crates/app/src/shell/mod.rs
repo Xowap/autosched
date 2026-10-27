@@ -25,4 +25,6 @@ pub use page::{
     KEY_CONTEXT, LAST_PAGE_KEY, OpenSettings, Page, PageHeader, ShowActivity, ShowBuckets,
     ShowSchedule, ShowTriage,
 };
-pub use status::{STATUS_PANEL_ID, StatusAction, ago, state_text, status_panel, status_row_id};
+pub use status::{
+    DotColor, STATUS_PANEL_ID, StatusAction, ago, dot, state_text, status_panel, status_row_id,
+};

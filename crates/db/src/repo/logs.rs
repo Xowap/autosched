@@ -43,11 +43,6 @@ impl Level {
         }
     }
 
-    /// The level a stored name is, or `None` for anything else.
-    pub fn from_key(key: &str) -> Option<Level> {
-        Self::ALL.into_iter().find(|level| level.key() == key)
-    }
-
     /// The levels at or above this one — what a "minimum level" filter keeps.
     pub fn at_least(self) -> Vec<&'static str> {
         Self::ALL

@@ -132,6 +132,40 @@ pub fn services(
     )
 }
 
+/// The services of a database that lives in a **file**, with `clients` as the
+/// background jobs' port.
+///
+/// The Backup actions of `docs/spec/12-application.md` §2 need a WAL shipper,
+/// and a shipper needs the database's file (spec 07): the in-memory database
+/// [`services`] builds has nothing to ship, so its backup can never be
+/// configured and the two actions would not exist.
+pub fn file_services(
+    runtime: tokio::runtime::Handle,
+    database: sea_orm::DatabaseConnection,
+    database_path: std::path::PathBuf,
+    clock: Arc<FixedClock>,
+    settings: Settings,
+    secrets: Arc<dyn autosched_db::secrets::Secrets>,
+    clients: Arc<dyn crate::jobs::JobClients>,
+) -> Services {
+    let process = crate::services::Process::with_jobs(
+        Some(database_path),
+        home(),
+        data_dir(),
+        clients,
+        Arc::new(crate::jobs::ManualTimer::new()),
+    );
+    Services::new(
+        runtime,
+        database,
+        clock,
+        settings,
+        secrets,
+        Arc::new(crate::connections::FakeConnections::default()),
+        process,
+    )
+}
+
 /// The home directory a test process reports: `/tmp`, so `~` expansion of the
 /// settings never reaches the user's files.
 fn home() -> std::path::PathBuf {

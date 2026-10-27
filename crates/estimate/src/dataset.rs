@@ -558,4 +558,51 @@ mod tests {
         edited.title = "Another title".to_owned();
         assert_ne!(key, edited.extraction_key("deepseek/deepseek-v4.1-flash"));
     }
+
+    #[test]
+    fn every_prompt_input_is_part_of_the_extraction_key() {
+        // Spec 06 §1: the hash covers every input of the prompt, so no prompt
+        // input can change what the model sees without invalidating the cache.
+        let cached = cached_issues(&[issue_row("p", "KFF-1")]).expect("cached");
+        let content = &cached[0].content;
+        let key = content.extraction_key("model");
+
+        let mut edits: Vec<(&str, IssueContent)> = Vec::new();
+        let mut team = content.clone();
+        team.team_key = "GAZ".to_owned();
+        edits.push(("team key", team));
+        let mut project = content.clone();
+        project.project_name = Some("Primagaz".to_owned());
+        edits.push(("project", project));
+        let mut parent = content.clone();
+        parent.parent_title = Some("A parent".to_owned());
+        edits.push(("parent title", parent));
+        let mut labels = content.clone();
+        labels.labels = vec!["Hard Deadline".to_owned()];
+        edits.push(("labels", labels));
+        let mut children = content.clone();
+        children.children_titles = vec!["A child".to_owned()];
+        edits.push(("children titles", children));
+        let mut linear_estimate = content.clone();
+        linear_estimate.linear_estimate = None;
+        edits.push(("Linear estimate", linear_estimate));
+        let mut description = content.clone();
+        description.description = Some("a description".to_owned());
+        edits.push(("description", description));
+
+        for (what, edited) in edits {
+            assert_ne!(
+                key,
+                edited.extraction_key("model"),
+                "the {what} reaches the prompt, so it must reach the key"
+            );
+        }
+
+        // The identifiers are not in the list §1 prescribes for the hash: they
+        // name the issue to the storage, they do not describe the work.
+        let mut renamed = content.clone();
+        renamed.issue_id = "other-uuid".to_owned();
+        renamed.identifier = "KFF-2".to_owned();
+        assert_eq!(key, renamed.extraction_key("model"));
+    }
 }

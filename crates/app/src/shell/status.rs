@@ -74,6 +74,9 @@ pub fn status_panel(
         .test_support()
         .flex()
         .flex_col()
+        // The panel fills the sidebar footer: a row is then as wide as the
+        // sidebar, so its label truncates instead of running past it.
+        .w_full()
         .gap_0p5()
         .px_2()
         .pb_2()
@@ -108,7 +111,7 @@ fn status_row(
         .cursor_pointer()
         .hover(|style| style.bg(cx.theme().list_hover))
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(dot(state, cx))
+        .child(state_dot(state, cx))
         .child(
             div()
                 .flex_1()
@@ -126,24 +129,51 @@ fn status_row(
         )
 }
 
-/// The dot of a row: working (a spinner), successful, failing, or neutral.
-fn dot(state: &JobState, cx: &App) -> impl IntoElement {
-    match state {
-        JobState::Running { .. } => div()
+/// The dot of a row: a spinner while it runs, a coloured dot otherwise.
+///
+/// Colour is never the only signal — every caller puts the state in words next
+/// to it (Design Guides §Accessibility).
+pub fn dot(working: bool, colour: DotColor, cx: &App) -> impl IntoElement {
+    match working {
+        true => div()
             .flex_none()
             .child(Spinner::new().xsmall().color(cx.theme().primary))
             .into_any_element(),
-        _ => div()
+        false => div()
             .flex_none()
             .size_2()
             .rounded_full()
-            .bg(match state {
-                JobState::Failing { .. } => cx.theme().danger,
-                JobState::NotConfigured { .. } => cx.theme().muted_foreground,
-                _ => cx.theme().success,
+            .bg(match colour {
+                DotColor::Ok => cx.theme().success,
+                DotColor::Error => cx.theme().danger,
+                DotColor::Neutral => cx.theme().muted_foreground,
             })
             .into_any_element(),
     }
+}
+
+/// What the colour of a [`dot`] means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotColor {
+    /// Succeeded.
+    Ok,
+    /// Failed.
+    Error,
+    /// Nothing to report yet (`not configured`, never run).
+    Neutral,
+}
+
+/// The dot of a status-panel row.
+fn state_dot(state: &JobState, cx: &App) -> impl IntoElement {
+    dot(
+        state.is_running(),
+        match state {
+            JobState::Failing { .. } => DotColor::Error,
+            JobState::NotConfigured { .. } => DotColor::Neutral,
+            _ => DotColor::Ok,
+        },
+        cx,
+    )
 }
 
 /// The trailing text of a row: when it last succeeded, what it is doing, or

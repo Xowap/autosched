@@ -39,21 +39,6 @@ impl JobId {
         }
     }
 
-    /// The job a stored name is, or `None` for a name no job answers to (a run
-    /// of a job a later version removed).
-    pub fn from_key(key: &str) -> Option<JobId> {
-        match key {
-            "work-reports" => Some(JobId::WorkReports),
-            "estimates" => Some(JobId::Estimates),
-            "backup" => Some(JobId::Backup),
-            "restore" => Some(JobId::Restore),
-            other => other
-                .strip_prefix("linear-sync:")
-                .and_then(|id| id.parse().ok())
-                .map(|account_id| JobId::LinearSync { account_id }),
-        }
-    }
-
     /// Whether the status panel carries a row for this job (spec 12 §1: one
     /// row per background job).
     pub fn has_status_row(self) -> bool {
@@ -126,7 +111,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_job_round_trips_through_its_key() {
+    fn the_key_of_a_job_is_stable_and_names_its_account() {
+        assert_eq!(JobId::LinearSync { account_id: 2 }.key(), "linear-sync:2");
+        assert_eq!(JobId::WorkReports.key(), "work-reports");
+        assert_eq!(JobId::Estimates.key(), "estimates");
+        assert_eq!(JobId::Backup.key(), "backup");
+        assert_eq!(JobId::Restore.key(), "restore");
+    }
+
+    #[test]
+    fn every_job_labels_itself_with_and_without_an_account_name() {
         for id in [
             JobId::LinearSync { account_id: 1 },
             JobId::LinearSync { account_id: 42 },
@@ -135,12 +129,17 @@ mod tests {
             JobId::Backup,
             JobId::Restore,
         ] {
-            assert_eq!(JobId::from_key(&id.key()), Some(id));
             assert!(!id.label(None).is_empty());
             assert!(!id.label(Some("work")).is_empty());
         }
-        assert_eq!(JobId::from_key("nonsense"), None);
-        assert_eq!(JobId::from_key("linear-sync:x"), None);
+        assert_eq!(
+            JobId::LinearSync { account_id: 7 }.label(Some("Primagaz")),
+            "Linear · Primagaz"
+        );
+        assert_eq!(
+            JobId::LinearSync { account_id: 7 }.label(None),
+            "Linear · account 7"
+        );
     }
 
     #[test]

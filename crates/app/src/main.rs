@@ -92,12 +92,16 @@ fn run() -> Result<()> {
     let args = Args::parse();
     let handle = runtime::start().context("failed to start the tokio runtime")?;
     let home = home_dir()?;
+    if args.demo && env_value(TEST_KEYRING_ENV)?.is_some() {
+        tracing::warn!("--demo ignores {TEST_KEYRING_ENV}: it uses a throwaway secret store");
+    }
     let secrets = secrets(&home, args.demo)?;
 
     // The demo database lives in a temporary directory that must outlive the
     // window loop, so the guard is kept here (and dropped at the end of the
-    // process).
-    let (settings, database, clock, path, _demo_directory) = if args.demo {
+    // process). The demo's work reports live *inside* that directory: a demo
+    // reads (and writes) nothing of the machine it runs on.
+    let (settings, database, clock, path, data_dir, _demo_directory) = if args.demo {
         if args.db.is_some() {
             tracing::warn!("--demo ignores --db and AUTOSCHED_DB: it seeds a fresh database");
         }
@@ -114,6 +118,7 @@ fn run() -> Result<()> {
             database,
             clock_from(Some(now.as_str()))?,
             None,
+            directory.path().to_path_buf(),
             Some(directory),
         )
     } else {
@@ -122,14 +127,21 @@ fn run() -> Result<()> {
         let settings = handle
             .block_on(async { load_settings(&database).await })
             .context("cannot read the settings")?;
-        (settings, database, clock_from_env()?, Some(path), None)
+        (
+            settings,
+            database,
+            clock_from_env()?,
+            Some(path),
+            data_dir(&home)?,
+            None,
+        )
     };
 
     // Logging needs the database (the Activity page's log viewer, spec 12 §3),
     // so it starts once the database is open.
     init_tracing(&handle, &database, Arc::clone(&clock))?;
 
-    let process = Process::live(path.clone(), home.clone(), data_dir(&home)?);
+    let process = Process::live(path.clone(), home.clone(), data_dir);
     let reopen = process.reopen();
     let services = Services::new(
         handle,
@@ -246,19 +258,20 @@ fn database_path(args: &Args, home: &Path) -> PathBuf {
 /// The secret store of this process.
 ///
 /// `AUTOSCHED_TEST_KEYRING` (spec 10) names a file-backed store, so the e2e
-/// harness and a live check never touch the user's keyring. `--demo` runs on a
-/// throwaway store for the same reason: a demo must not read (or write) a real
-/// secret.
+/// harness and a live check never touch the user's keyring. `--demo` comes
+/// first and wins over it: a demo runs on a throwaway store, so it can read no
+/// real secret — and so no job of it is configured from a key that is not the
+/// demo's own (`docs/spec/09-testing.md`: the demo dataset is "no network").
 fn secrets(home: &Path, demo: bool) -> Result<Arc<dyn Secrets>> {
+    if demo {
+        return Ok(Arc::new(MemorySecrets::new()));
+    }
     if let Some(path) = env_value(TEST_KEYRING_ENV)? {
         let path = autosched_db::paths::expand_path(&path, home);
         let store = FileSecrets::open(&path)
             .with_context(|| format!("cannot open the test keyring at {}", path.display()))?;
         tracing::warn!(path = %path.display(), "using the test keyring");
         return Ok(Arc::new(store));
-    }
-    if demo {
-        return Ok(Arc::new(MemorySecrets::new()));
     }
     Ok(Arc::new(KeyringSecrets::new()))
 }

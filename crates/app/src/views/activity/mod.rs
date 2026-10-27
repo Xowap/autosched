@@ -36,7 +36,7 @@ use gpui_kit::{
 };
 
 use crate::services::Services;
-use crate::shell::{Page, PageHeader};
+use crate::shell::{self, DotColor, Page, PageHeader};
 
 use model::{ActivityData, Health, LOG_LIMIT, RUN_LIMIT};
 
@@ -214,7 +214,6 @@ impl ActivityView {
         self.load = self.load.wrapping_add(1);
         let load = self.load;
         let database = self.services.database().clone();
-        let settings = self.services.settings();
         let runs = self.runs.filter();
         let mut logs = LogFilter::new().min_level(self.min_level).limit(LOG_LIMIT);
         if !self.search.trim().is_empty() {
@@ -226,15 +225,7 @@ impl ActivityView {
             .database_path()
             .map(std::path::Path::to_path_buf);
         let receiver = self.services.spawn(async move {
-            ActivityData::load(
-                &database,
-                &settings,
-                &runs,
-                &logs,
-                selected,
-                path.as_deref(),
-            )
-            .await
+            ActivityData::load(&database, &runs, &logs, selected, path.as_deref()).await
         });
         cx.spawn(async move |this, cx| {
             let result = match receiver.await {
@@ -268,10 +259,27 @@ impl ActivityView {
     }
 
     /// Reload on every change: this page reports on all of them.
+    ///
+    /// The data changes ([`DataChanged`]) and the runs ([`JobEvent`]) both
+    /// change what the page shows: a run that finished — successfully or not —
+    /// is a row, its log lines and, on failure, the error chain. A failed run
+    /// announces no `DataChanged` (it changed nothing in the database), so
+    /// following the runs too is what keeps the page current while the user
+    /// watches it.
     fn watch_changes(&self, cx: &mut Context<Self>) {
-        let mut events = self.services.subscribe();
+        let mut changes = self.services.subscribe();
+        let mut runs = self.services.jobs().subscribe();
         cx.spawn(async move |this, cx| {
-            while events.recv().await.is_ok() {
+            loop {
+                // Both receivers are cancel safe, so the one that is not ready
+                // keeps its place.
+                let alive = tokio::select! {
+                    change = changes.recv() => received(change),
+                    run = runs.recv() => received(run),
+                };
+                if !alive {
+                    break;
+                }
                 if this.update(cx, |view, cx| view.reload(cx)).is_err() {
                     break;
                 }
@@ -299,7 +307,6 @@ impl ActivityView {
             }
             None => String::new(),
         };
-        let _ = cx;
         PageHeader::new(Page::Activity).trailing(
             div()
                 .text_xs()
@@ -380,8 +387,9 @@ impl ActivityView {
     /// The four health cards of spec 12 §3.
     fn render_health(&self, health: &Health, cx: &App) -> impl IntoElement {
         let tz = model::timezone(&self.services.settings());
+        let now = self.services.now();
         let linear = match health.last_sync {
-            Some(at) => format!("last sync {}", clock_time(at, tz)),
+            Some(at) => format!("last sync {}", clock_time(at, now, tz)),
             None if health.has_account => "never synced".to_owned(),
             None => "no account connected".to_owned(),
         };
@@ -395,7 +403,7 @@ impl ActivityView {
             0 => "no machine has reported yet".to_owned(),
             1 => format!(
                 "1 machine · last {}",
-                clock_time(health.machines[0].last, tz)
+                clock_time(health.machines[0].last, now, tz)
             ),
             count => format!("{count} machines"),
         };
@@ -540,6 +548,7 @@ impl ActivityView {
     fn run_row(&self, run: &JobRunRow, data: &ActivityData, cx: &Context<Self>) -> AnyElement {
         let selected = self.selected == Some(run.id);
         let tz = model::timezone(&self.services.settings());
+        let now = self.services.now();
         let label = data
             .jobs
             .iter()
@@ -568,7 +577,7 @@ impl ActivityView {
             .when(selected, |row| row.bg(cx.theme().list_active))
             .hover(|row| row.bg(cx.theme().list_hover))
             .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
-            .child(status_dot(&run.status, cx))
+            .child(run_dot(&run.status, cx))
             .child(
                 div()
                     .w_24()
@@ -591,7 +600,7 @@ impl ActivityView {
                     .flex_none()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(clock_time(run.started_at, tz))),
+                    .child(SharedString::from(clock_time(run.started_at, now, tz))),
             )
             .child(
                 div()
@@ -625,6 +634,8 @@ impl ActivityView {
     /// The details of the selected run: its summary, its error chain, the hint
     /// of spec 12 §4 and the log lines it emitted.
     fn render_detail(&self, data: &ActivityData, cx: &Context<Self>) -> AnyElement {
+        let tz = model::timezone(&self.services.settings());
+        let now = self.services.now();
         let Some(selected) = self.selected else {
             return div()
                 .flex_none()
@@ -646,7 +657,15 @@ impl ActivityView {
                 div()
                     .text_sm()
                     .font_medium()
-                    .child(SharedString::from(format!("Run {} · {}", run.id, run.job))),
+                    .child(SharedString::from(format!(
+                        "Run {} · {}",
+                        run.id,
+                        data.jobs
+                            .iter()
+                            .find(|(key, _)| *key == run.job)
+                            .map(|(_, label)| label.clone())
+                            .unwrap_or_else(|| run.job.clone()),
+                    ))),
             )
             .child(
                 div()
@@ -656,7 +675,7 @@ impl ActivityView {
                         "{} · {} · {}{}",
                         run.trigger,
                         run.status,
-                        clock_time(run.started_at, model::timezone(&self.services.settings())),
+                        clock_time(run.started_at, now, tz),
                         run.duration()
                             .map(|duration| format!(" · {}", duration_text(duration)))
                             .unwrap_or_default(),
@@ -723,6 +742,7 @@ impl ActivityView {
 
     /// The log viewer of spec 12 §3, with its level filter and search.
     fn render_logs(&self, data: &ActivityData, cx: &Context<Self>) -> impl IntoElement {
+        let tz = model::timezone(&self.services.settings());
         let levels: Vec<AnyElement> = Level::ALL
             .into_iter()
             .map(|level| {
@@ -757,10 +777,7 @@ impl ActivityView {
                             .w_16()
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from(clock_time_fine(
-                                line.ts,
-                                model::timezone(&self.services.settings()),
-                            ))),
+                            .child(SharedString::from(clock_time_fine(line.ts, tz))),
                     )
                     .child(
                         div()
@@ -882,23 +899,13 @@ fn h_wrap(children: Vec<AnyElement>) -> impl IntoElement {
     div().flex().flex_wrap().gap_1().children(children)
 }
 
-/// The status dot of a run.
-fn status_dot(status: &str, cx: &App) -> AnyElement {
-    match status {
-        autosched_db::repo::jobs::RUNNING => div()
-            .flex_none()
-            .child(Spinner::new().xsmall().color(cx.theme().primary))
-            .into_any_element(),
-        _ => div()
-            .flex_none()
-            .size_2()
-            .rounded_full()
-            .bg(match status {
-                autosched_db::repo::jobs::ERROR => cx.theme().danger,
-                _ => cx.theme().success,
-            })
-            .into_any_element(),
-    }
+/// The status dot of a run: a spinner while it runs, red when it failed.
+fn run_dot(status: &str, cx: &App) -> AnyElement {
+    let colour = match status {
+        autosched_db::repo::jobs::ERROR => DotColor::Error,
+        _ => DotColor::Ok,
+    };
+    shell::dot(status == autosched_db::repo::jobs::RUNNING, colour, cx).into_any_element()
 }
 
 /// A job filter chip.
@@ -945,10 +952,23 @@ fn level_chip(
         .into_any_element()
 }
 
+/// Whether a broadcast receiver is still alive: a lagging one missed values
+/// but must still reload, a closed one is the end of its sender.
+fn received<T>(result: Result<T, tokio::sync::broadcast::error::RecvError>) -> bool {
+    match result {
+        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
+    }
+}
+
 /// `09:12` in the settings' time zone, with the day when it is not today's.
-pub fn clock_time(at: DateTime<Utc>, tz: Tz) -> String {
+///
+/// `now` is the application's clock: whether a timestamp is today's is a
+/// question about the clock the app runs on, not about the wall clock of the
+/// machine (`--demo` freezes it, and the page must show the same times then).
+pub fn clock_time(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> String {
     let local = at.with_timezone(&tz);
-    let today = Utc::now().with_timezone(&tz).date_naive();
+    let today = now.with_timezone(&tz).date_naive();
     match local.date_naive() == today {
         true => local.format("%H:%M").to_string(),
         false => local.format("%d %b %H:%M").to_string(),

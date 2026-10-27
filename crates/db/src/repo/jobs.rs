@@ -180,7 +180,7 @@ pub async fn latest_ok(db: &impl ConnectionTrait, job: &str) -> Result<Option<Jo
 }
 
 /// Every run still marked `running`.
-pub async fn running(db: &impl ConnectionTrait) -> Result<Vec<JobRunRow>> {
+async fn running(db: &impl ConnectionTrait) -> Result<Vec<JobRunRow>> {
     Ok(entity::job_run::Entity::find()
         .filter(entity::job_run::Column::Status.eq(RUNNING))
         .order_by_asc(entity::job_run::Column::Id)

@@ -37,7 +37,7 @@ pub const TEXT_ASPECTS: [&str; 5] = [
 /// It is part of the extraction cache key: bump it whenever the system prompt,
 /// the aspect keys or the parsing rules change, so every issue is re-extracted
 /// with the new prompt.
-pub const PROMPT_VERSION: &str = "aspects-v1";
+pub const PROMPT_VERSION: &str = "aspects-v2";
 
 /// How much of an issue description is handed to the model (spec 06 §1).
 pub const DESCRIPTION_LIMIT: usize = 6000;
@@ -424,25 +424,38 @@ impl IssueContent {
         hex::encode(hasher.finalize())
     }
 
-    /// `sha256(title + description + labels + children titles)` of spec 06 §1.
+    /// `sha256` of **every input of the prompt** (spec 06 §1): title,
+    /// description, labels, team key, project, parent title, children titles
+    /// and the Linear estimate.
     ///
-    /// The four parts are joined by newlines, with the description truncated
-    /// the way the model receives it (spec 06 §1) and the children limited to
-    /// the 30 titles that reach the prompt; the labels and the children keep
-    /// the order of the cache. It is the issue-content half of
-    /// [`Self::extraction_key`].
+    /// The parts are joined by newlines, with the description truncated and the
+    /// children limited the way the model receives them (spec 06 §1); the
+    /// labels and the children keep the order of the cache. A value the prompt
+    /// would omit contributes nothing, so a missing parent title and an empty
+    /// one hash the same. It is the issue-content half of
+    /// [`Self::extraction_key`]: anything the model can see that changes makes
+    /// the key change, and nothing else does.
     pub fn content_hash(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(self.title.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(self.description_excerpt().as_bytes());
-        hasher.update(b"\n");
-        hasher.update(self.labels.join(",").as_bytes());
-        hasher.update(b"\n");
-        for title in self.children_titles.iter().take(CHILDREN_LIMIT) {
-            hasher.update(title.as_bytes());
+        let mut part = |text: &str| {
+            hasher.update(text.as_bytes());
             hasher.update(b"\n");
+        };
+        part(&self.title);
+        part(&self.description_excerpt());
+        part(&self.labels.join(","));
+        part(&self.team_key);
+        part(self.project_name.as_deref().unwrap_or_default());
+        part(self.parent_title.as_deref().unwrap_or_default());
+        for title in self.children_titles.iter().take(CHILDREN_LIMIT) {
+            part(title);
         }
+        part(
+            &self
+                .linear_estimate
+                .map(|points| points.to_string())
+                .unwrap_or_default(),
+        );
         hex::encode(hasher.finalize())
     }
 
@@ -665,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn content_hash_covers_title_description_labels_and_children() {
+    fn content_hash_covers_every_prompt_input() {
         let content = IssueContent {
             issue_id: "id".to_owned(),
             identifier: "KFF-1".to_owned(),
@@ -681,31 +694,33 @@ mod tests {
         let hash = content.content_hash();
         assert_eq!(hash.len(), 64, "sha256 hex");
 
-        let mut other = content.clone();
-        other.title = "Fix the import".to_owned();
-        assert_ne!(other.content_hash(), hash);
+        // Spec 06 §1: every input of the prompt. The four parts of the old
+        // hash, plus the team, the project, the parent and the Linear points.
+        let mut edited: Vec<IssueContent> = Vec::new();
+        let mut change = |edit: fn(&mut IssueContent)| {
+            let mut other = content.clone();
+            edit(&mut other);
+            edited.push(other);
+        };
+        change(|other| other.title = "Fix the import".to_owned());
+        change(|other| other.description = None);
+        change(|other| other.labels = vec!["bug".to_owned()]);
+        change(|other| other.children_titles.push("Part two".to_owned()));
+        change(|other| other.team_key = "GAZ".to_owned());
+        change(|other| other.project_name = None);
+        change(|other| other.parent_title = Some("Parent".to_owned()));
+        change(|other| other.linear_estimate = None);
 
-        other = content.clone();
-        other.description = None;
-        assert_ne!(other.content_hash(), hash);
+        for other in &edited {
+            assert_ne!(other.content_hash(), hash, "{other:?}");
+        }
 
-        other = content.clone();
-        other.labels = vec!["bug".to_owned()];
-        assert_ne!(other.content_hash(), hash);
-
-        other = content.clone();
-        other.children_titles.push("Part two".to_owned());
-        assert_ne!(other.content_hash(), hash);
-
-        // Fields outside the spec 06 §1 hash — the issue id, the project, the
-        // parent and the Linear points — do not change it: the key is exactly
-        // the four parts §1 prescribes.
-        other = content.clone();
-        other.issue_id = "other".to_owned();
-        other.project_name = None;
-        other.parent_title = Some("Parent".to_owned());
-        other.linear_estimate = None;
-        assert_eq!(other.content_hash(), hash);
+        // The identifiers are not part of the list §1 prescribes: they name the
+        // issue to the storage, they do not describe the work.
+        let mut renamed = content.clone();
+        renamed.issue_id = "other".to_owned();
+        renamed.identifier = "KFF-2".to_owned();
+        assert_eq!(renamed.content_hash(), hash);
     }
 
     #[test]

@@ -120,8 +120,9 @@ Full visibility on what the app did and why.
 A `JobRunner` (in `crates/app`, tokio side) owns the periodic jobs (Linear
 sync every 5 min, work-report ingestion every 2 min, estimation after each
 sync that changed issues, replication continuously), records each run in
-`job_run`, publishes status through a `watch` channel per job that the
-status panel renders, and `DataChanged` events that pages reload on. Manual
+`job_run`, publishes the status of the whole job set on one `watch` channel
+that the status panel renders (one row per job), and `DataChanged` events that
+pages reload on. Manual
 triggers (Sync now, Back up now, Test buttons) go through the same runner so
 they appear in Activity too. Jobs whose settings are incomplete report
 "not configured" instead of running.

@@ -187,8 +187,8 @@ pub async fn sync(
 /// historical backfill for tickets that are not mine (spec 02 §5, 06 §7).
 ///
 /// Identifiers Linear cannot return are recorded in
-/// [`UNKNOWN_IDENTIFIERS_KEY`] and not retried for seven days.
-/// This does not touch `linear.last_sync`: it is not a sync pass.
+/// [`unknown_identifiers_key`] and not retried for seven days.
+/// This does not touch the account's `last_sync`: it is not a sync pass.
 pub async fn fetch_by_identifiers(
     db: &DatabaseConnection,
     client: &LinearClient,
@@ -272,7 +272,7 @@ async fn cached_ids(db: &DatabaseConnection) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// `linear.unknown_identifiers`: identifier → when it was recorded.
+/// One account's `unknown_identifiers`: identifier → when it was recorded.
 async fn unknown_identifiers(
     db: &DatabaseConnection,
     account_id: i32,

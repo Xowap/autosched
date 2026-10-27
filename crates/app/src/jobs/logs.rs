@@ -34,8 +34,8 @@ const OURS: &str = "autosched";
 /// How many lines one drain writes at once.
 const BATCH: usize = 256;
 
-/// How many lines the Activity page can show (spec 12 §3).
-pub const KEEP: u64 = logs::KEEP;
+/// How many log lines the Activity page can show (spec 12 §3).
+const KEEP: u64 = logs::KEEP;
 
 /// The `tracing` layer that writes the app's events to `log_entry`.
 pub struct SqliteLogs {

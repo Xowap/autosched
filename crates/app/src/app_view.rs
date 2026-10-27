@@ -7,9 +7,10 @@
 //! once and kept alive across navigation, so a page keeps its selection, scroll
 //! position and component state while the user moves between pages.
 //!
-//! The status panel, the title-bar actions and the Activity page of spec 12 §1
-//! are not drawn yet: they describe Linear sync, ingestion and replication state
-//! that no code can produce, and nothing may appear in the UI unless it works.
+//! It also draws what the background jobs report: the status panel of
+//! spec 12 §1 in the sidebar footer, **Sync now** in the title bar (disabled
+//! while the jobs it starts are running), and a notification for every failed
+//! run — whose **Details** opens that run in the Activity page.
 
 use gpui_kit::base::{Disableable as _, TestSupportExt as _};
 use gpui_kit::component::StyledExt as _;
@@ -200,7 +201,12 @@ impl AppView {
                 };
                 if view
                     .update(cx, |view, cx| {
-                        view.unacknowledged += 1;
+                        // A failure the user is looking at, on Activity, is
+                        // acknowledged by that: the badge counts the ones that
+                        // are not (spec 12 §1).
+                        if view.page != Page::Activity {
+                            view.unacknowledged += 1;
+                        }
                         cx.notify();
                     })
                     .is_err()
