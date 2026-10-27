@@ -14,9 +14,17 @@
 //!   Settings window (`crate::settings`);
 //! - a **page-level action** is one more [`PageHeader::action`] in the page's
 //!   own header.
+//!
+//! The pages also share two layout pieces: [`space`] is the one spacing scale
+//! every page and the Settings window draw their padding, gaps and row heights
+//! from (spec 08 §Layout & balance), and [`panes`] is the resizable pane
+//! helper every multi-pane page (and the Settings window) mounts its splits
+//! with.
 
 mod nav;
 mod page;
+pub mod panes;
+pub mod space;
 mod status;
 
 pub(crate) use nav::NavItem;

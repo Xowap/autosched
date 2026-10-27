@@ -31,8 +31,9 @@ use gpui_kit::{
 };
 
 use crate::data::RowId;
+use crate::shell::space;
 use crate::views::buckets::model::{BucketModel, DropTarget, TreeRow};
-use crate::views::buckets::{BucketsView, EMPTY_ID, ROW_HEIGHT, TREE_ID, row_element_id};
+use crate::views::buckets::{BucketsView, EMPTY_ID, TREE_ID, row_element_id};
 
 /// Bucket id of the implicit root's row. Bucket ids are SQLite row ids, so `0`
 /// cannot collide with a bucket (spec 08 §Work buckets).
@@ -127,10 +128,10 @@ pub(super) fn render_tree(
 ) -> AnyElement {
     let rows = model.rows(&view.expanded);
     let empty = model.is_empty();
-    // Every row is `ROW_HEIGHT` rem tall and does not shrink, so the space
-    // below the last one is the "tree background" (spec 08 §Work buckets) and
-    // a long tree scrolls instead of squashing its rows.
-    let rows_height = window.rem_size() * ROW_HEIGHT * rows.len() as f32;
+    // Every row is `space::TREE_ROW` rem tall and does not shrink, so the
+    // space below the last one is the "tree background" (spec 08 §Work
+    // buckets) and a long tree scrolls instead of squashing its rows.
+    let rows_height = window.rem_size() * space::TREE_ROW * rows.len() as f32;
 
     div()
         .id(TREE_ID)
@@ -169,20 +170,26 @@ pub(super) fn render_tree(
         .children(rows.iter().map(|row| render_row(view, model, row, cx)))
         .when(empty, |this| {
             this.child(
-                div().id(EMPTY_ID).test_support().py_8().px_4().child(
-                    Empty::new().header(
-                        EmptyHeader::new()
-                            .media(
-                                EmptyMedia::new()
-                                    .with_variant(EmptyMediaVariant::Icon)
-                                    .child(Icon::new(IconName::Folder)),
-                            )
-                            .title(EmptyTitle::new().child("No buckets yet"))
-                            .description(
-                                EmptyDescription::new().child("New bucket creates the first one."),
-                            ),
+                div()
+                    .id(EMPTY_ID)
+                    .test_support()
+                    .py(rems(space::PAGE_PAD))
+                    .px(rems(space::ROW_PAD_X))
+                    .child(
+                        Empty::new().header(
+                            EmptyHeader::new()
+                                .media(
+                                    EmptyMedia::new()
+                                        .with_variant(EmptyMediaVariant::Icon)
+                                        .child(Icon::new(IconName::Folder)),
+                                )
+                                .title(EmptyTitle::new().child("No buckets yet"))
+                                .description(
+                                    EmptyDescription::new()
+                                        .child("New bucket creates the first one."),
+                                ),
+                        ),
                     ),
-                ),
             )
         })
         .into_any_element()
@@ -215,11 +222,11 @@ fn render_row(
         .aria_selected(selected)
         .when(row.expandable, |this| this.aria_expanded(row.expanded))
         .py_0()
-        .h(rems(ROW_HEIGHT))
+        .h(rems(space::TREE_ROW))
         // A row keeps its height: a long tree scrolls, it does not squash its
         // rows into the viewport (Design Guides §Density tiers).
         .flex_none()
-        .px_2()
+        .px(rems(space::ROW_PAD_X))
         .child(content)
         .on_click(cx.listener(move |this, _, window, cx| {
             this.focus_tree(window, cx);

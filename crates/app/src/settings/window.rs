@@ -36,6 +36,7 @@ use sea_orm::DatabaseConnection;
 use crate::services::{DataChanged, Services};
 use crate::settings::field::{Field, FieldKind};
 use crate::settings::section::{LAST_SECTION_KEY, SettingsSection};
+use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 
 /// Element id of the window's root (spec 12 §2).
 pub const SETTINGS_WINDOW_ID: &str = "settings-window";
@@ -53,10 +54,19 @@ const MIN_SIZE: (f32, f32) = (720., 520.);
 
 /// The window options of the Settings window.
 pub fn options() -> WindowOptions {
+    options_at(DEFAULT_SIZE)
+}
+
+/// The window options of a Settings window `width` × `height` logical pixels.
+///
+/// The screenshot driver renders the form at the sizes it has to survive
+/// (spec 08 §Layout & balance), so the size is a parameter of the one
+/// definition of the window.
+pub fn options_at((width, height): (f32, f32)) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.), px(0.)),
-            size: size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)),
+            size: size(px(width), px(height)),
         })),
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         app_id: Some("autosched".to_owned()),
@@ -70,6 +80,18 @@ pub fn options() -> WindowOptions {
 
 /// Element id of the left list of sections.
 pub const NAV_ID: &str = "settings-nav";
+
+/// The two panes of the window (spec 08 §Layout & balance).
+///
+/// The form is the window's primary pane: it takes what is left of the window
+/// and is where the user works. The list of sections keeps the width its labels
+/// need and stays put when the window grows.
+pub fn settings_panes() -> Vec<Pane> {
+    vec![
+        Pane::new("sections", 12.).min(10.).max(18.).keep(),
+        Pane::new("form", Opening::Rest).min(26.).max(70.),
+    ]
+}
 
 /// Element id of the scrolling form of the active section.
 pub const FORM_ID: &str = "settings-form";
@@ -437,6 +459,9 @@ pub struct SettingsWindow {
     /// The default-strategy control (spec 04 §Strategies).
     pub(super) strategy: Option<Entity<SelectState<SearchableVec<&'static str>>>>,
     pub(super) form_scroll: ScrollHandle,
+    /// The sections and form panes, with the widths the user left behind
+    /// (spec 08 §Layout & balance).
+    pub(crate) panes: Panes,
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
@@ -454,6 +479,7 @@ impl SettingsWindow {
         let stored = services.settings();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let panes = Panes::new(&services, Screen::Settings, settings_panes(), cx);
 
         let mut state = Self {
             focus_handle,
@@ -475,8 +501,18 @@ impl SettingsWindow {
             cache: None,
             strategy: None,
             form_scroll: ScrollHandle::new(),
+            panes,
             _subscriptions: Vec::new(),
         };
+        // The panes' widths are a preference, not data: the window draws its
+        // declared layout until they arrive.
+        panes::load(
+            &state.services,
+            Screen::Settings,
+            window.window_handle(),
+            cx,
+            |view: &mut Self| &mut view.panes,
+        );
         state.load(window, cx);
         state.follow_backup(window, cx);
         state

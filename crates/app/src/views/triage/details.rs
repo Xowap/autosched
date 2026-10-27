@@ -18,9 +18,10 @@ use gpui_kit::{
 use super::TriageView;
 use super::list::{due_badge, priority_icon, priority_label};
 use super::model::{Member, Sequence, TriageData};
+use crate::shell::space;
 
 /// Element id of the scrolling details pane.
-const DETAILS_ID: &str = "triage-details";
+pub const DETAILS_ID: &str = "triage-details";
 
 /// Element id of the flattened sequence.
 const MEMBERS_ID: &str = "triage-sequence";
@@ -67,14 +68,23 @@ impl TriageView {
         };
 
         v_flex()
-            .id(DETAILS_ID)
-            .role(Role::Region)
-            .test_support()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
-            .child(content)
+            // The identity stays on the content, not on the scrolling wrapper:
+            // a scrollable wrapper hides the identity of the element it wraps
+            // (Design Guides §Layout patterns), which is what the UI tests and
+            // the screenshot driver find the pane by.
+            .child(
+                v_flex()
+                    .id(DETAILS_ID)
+                    .role(Role::Region)
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .child(content),
+            )
     }
 
     /// Everything the tab knows about one sequence, in reading order.
@@ -87,17 +97,16 @@ impl TriageView {
             // A measure wide enough for a code sample, narrow enough to read:
             // the pane can be stretched across the window, the text cannot.
             .max_w(rems(52.))
-            .gap_4()
-            .px_5()
-            .py_4()
+            .gap(rems(space::SECTION_GAP))
+            .p(rems(space::PANE_PAD))
             .child(
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .gap_2()
+                    .gap(rems(space::GROUP_GAP))
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap(rems(space::GROUP_GAP))
                             .items_center()
                             .child(
                                 Link::new(link_id(&row.root_id))
@@ -178,7 +187,7 @@ impl TriageView {
         v_flex()
             .w_full()
             .min_w_0()
-            .gap_2()
+            .gap(rems(space::BLOCK_GAP))
             .child(section_title("Description", cx))
             .child(body)
             .into_any_element()
@@ -189,7 +198,7 @@ impl TriageView {
         v_flex()
             .w_full()
             .min_w_0()
-            .gap_2()
+            .gap(rems(space::BLOCK_GAP))
             .child(section_title("Sequence", cx))
             .child(
                 v_flex()
