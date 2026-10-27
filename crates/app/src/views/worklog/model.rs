@@ -213,13 +213,15 @@ impl From<&MarkerReport> for IgnoredSignal {
     }
 }
 
-/// The hours of one ISO week of the range.
+/// The time of one ISO week of the range.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WeekTotals {
     /// ISO year and week (`W43`).
     pub week: (i32, u32),
     /// Hours attributed in the week.
     pub hours: f64,
+    /// Wall-clock hours its days cover ([`WorklogDay::wall_hours`], summed).
+    pub wall_hours: f64,
     /// Days of the week that carry work.
     pub days: usize,
 }
@@ -623,9 +625,11 @@ fn week_totals(days: &[WorklogDay]) -> Vec<WeekTotals> {
         let total = weeks.entry(week).or_insert(WeekTotals {
             week,
             hours: 0.0,
+            wall_hours: 0.0,
             days: 0,
         });
         total.hours += day.hours;
+        total.wall_hours += day.wall_hours;
         if day.has_work() {
             total.days += 1;
         }
@@ -980,6 +984,11 @@ mod tests {
             day.wall_hours
         );
         assert!((data.wall_hours - 3.0).abs() < 1e-6);
+        assert!(
+            (data.weeks[0].wall_hours - 3.0).abs() < 1e-6,
+            "the week's wall clock is the sum of its days': {:?}",
+            data.weeks
+        );
         assert!(
             data.wall_hours < data.hours,
             "the range's wall clock is what says the total is a sum of shares"

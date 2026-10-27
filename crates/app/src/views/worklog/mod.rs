@@ -632,7 +632,7 @@ impl WorklogView {
                         div()
                             .text_sm()
                             .font_medium()
-                            .child(SharedString::from(hours_text(week.hours))),
+                            .child(SharedString::from(time_text(week.hours, week.wall_hours))),
                     )
                     .child(
                         div()
