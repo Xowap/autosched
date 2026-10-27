@@ -64,7 +64,7 @@ Spec 05 §5 (upsert keeps highest confidence) and §6 rule 0 (excluded directori
 ## Phase 3 — the application (specs 08, 12, 13, 14)
 
 ### T12 — Triage page — status: done — deps T10
-### T13 — Work buckets page — status: wip — deps T10
+### T13 — Work buckets page — status: done — deps T10
 ### T14 — Scheduling page — status: wip — deps T10, T03
 (Specs 08 + their tests/screenshots, as briefed. They are built as tab views; T20 moves them into the sidebar shell.)
 
