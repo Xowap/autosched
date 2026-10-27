@@ -968,11 +968,7 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
     .await?;
     accounts::set_everhour_user(db, everhour.id, EVERHOUR_USER_ID, EVERHOUR_USER_NAME).await?;
 
-    let rows: Vec<IssueRow> = workspace()
-        .iter()
-        .enumerate()
-        .map(|(index, fixture)| issue_row(index, fixture, account.id, now))
-        .collect::<Result<_>>()?;
+    let rows = issue_rows(account.id)?;
     issues::upsert_many(db, &rows).await?;
 
     let relation_rows: Vec<IssueRelationRow> = blockers()
@@ -1068,6 +1064,22 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
         job_runs,
         log_lines,
     })
+}
+
+/// The `issue` rows of the demo workspace, as [`seed`] writes them, for
+/// `account_id` and the demo's fixed "now".
+///
+/// The table of [`workspace`] is the single source of the fixture: the seeder
+/// writes these rows, and the e2e `FakeLinear` server (`docs/spec/10-e2e.md`)
+/// serves the same workspace over GraphQL instead of holding a second copy of
+/// it. The order is the order of [`workspace`].
+pub fn issue_rows(account_id: i32) -> Result<Vec<IssueRow>> {
+    let now = self::now();
+    workspace()
+        .iter()
+        .enumerate()
+        .map(|(index, fixture)| issue_row(index, fixture, account_id, now))
+        .collect()
 }
 
 /// One `issue` row of a fixture (`docs/spec/01-data-model.md`); `index` is the

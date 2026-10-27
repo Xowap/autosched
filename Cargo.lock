@@ -825,6 +825,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "autosched-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "autosched-app",
+ "autosched-db",
+ "autosched-estimate",
+ "autosched-everhour",
+ "autosched-linear",
+ "chrono",
+ "futures",
+ "object_store",
+ "reqwest",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "wiremock",
+ "x11rb",
+]
+
+[[package]]
 name = "autosched-estimate"
 version = "0.1.0"
 dependencies = [

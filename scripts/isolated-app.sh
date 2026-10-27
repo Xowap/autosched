@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Run and drive the real Autosched window on a private, invisible X display
 # (Xvfb), so automated checks never touch the user's desktop, pointer or
-# keyboard. GPUI renders through Vulkan (llvmpipe) on X11.
+# keyboard. GPUI renders through Vulkan (llvmpipe) on X11. The display, the
+# D-Bus session and the AT-SPI bus are private to `$STATE_DIR` (see
+# `scripts/lib/private-session.sh`), so the user's session, its accessibility
+# bus and its runtime directory are never contacted.
 #
 #   scripts/isolated-app.sh start [-- <autosched args>]   # default args: --demo
 #   scripts/isolated-app.sh shot <file.png>                # screenshot of the window
@@ -9,7 +12,7 @@
 #   scripts/isolated-app.sh drag <x1> <y1> <x2> <y2>
 #   scripts/isolated-app.sh type <text>
 #   scripts/isolated-app.sh key <keysym...>                # e.g. key ctrl+1  Return  Down
-#   scripts/isolated-app.sh env                            # prints DISPLAY/DBUS for pyatspi etc.
+#   scripts/isolated-app.sh env                            # prints DISPLAY/DBUS/AT-SPI for pyatspi etc.
 #   scripts/isolated-app.sh stop
 #
 # State lives in $STATE_DIR (default /tmp/opencode/isolated-app). One instance
@@ -17,13 +20,13 @@
 set -euo pipefail
 STATE_DIR="${STATE_DIR:-/tmp/opencode/isolated-app}"
 BIN="${AUTOSCHED_BIN:-target/debug/autosched}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib/private-session.sh
+source "$HERE/lib/private-session.sh"
 mkdir -p "$STATE_DIR"
 
 load() {
-  [[ -f "$STATE_DIR/env" ]] || { echo "not started (run: $0 start)" >&2; exit 1; }
-  # shellcheck disable=SC1091
-  source "$STATE_DIR/env"
-  export DISPLAY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
+  session_load "$STATE_DIR"
 }
 
 window_id() {
@@ -40,26 +43,27 @@ case "${1:-}" in
     shift; [[ "${1:-}" == "--" ]] && shift
     args=("$@"); [[ ${#args[@]} -eq 0 ]] && args=(--demo)
     [[ -x "$BIN" ]] || { echo "binary $BIN not built (cargo build -p autosched-app)" >&2; exit 1; }
-    "$0" stop >/dev/null 2>&1 || true
-    for n in $(seq 90 140); do [[ -e /tmp/.X11-unix/X$n ]] || { disp=":$n"; break; }; done
-    Xvfb "$disp" -screen 0 1440x900x24 -nolisten tcp >"$STATE_DIR/xvfb.log" 2>&1 &
-    echo $! > "$STATE_DIR/xvfb.pid"
-    for _ in $(seq 1 50); do [[ -e "/tmp/.X11-unix/X${disp#:}" ]] && break; sleep 0.1; done
-    # Private runtime dir + private session bus: nothing (AT-SPI sockets,
-    # portals, keyring, Wayland) of the user's session is shared or touched.
-    runtime="$STATE_DIR/runtime"; mkdir -p "$runtime"; chmod 700 "$runtime"
-    priv="$(env -i PATH="$PATH" HOME="$HOME" XDG_RUNTIME_DIR="$runtime" DISPLAY="$disp" dbus-launch --sh-syntax)"
-    bus_addr="$(sed -n "s/^DBUS_SESSION_BUS_ADDRESS='\(.*\)';$/\1/p" <<<"$priv")"
-    bus_pid="$(sed -n "s/^DBUS_SESSION_BUS_PID=\([0-9]*\);$/\1/p" <<<"$priv")"
-    echo "$bus_pid" > "$STATE_DIR/dbus.pid"
-    printf 'DISPLAY=%q\nDBUS_SESSION_BUS_ADDRESS=%q\nXDG_RUNTIME_DIR=%q\n' "$disp" "$bus_addr" "$runtime" > "$STATE_DIR/env"
-    # limited.sh needs the user's own systemd bus to create the capped scope;
-    # the private environment is applied to the app only, inside the scope.
-    "$(dirname "$0")/limited.sh" env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SESSION_MANAGER \
-      XDG_SESSION_TYPE=x11 DISPLAY="$disp" XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
+    session_start "$STATE_DIR" >/dev/null
+    # The session's values are read here, not sourced into this shell:
+    # `limited.sh` reaches the *user's* systemd manager through its own session
+    # bus and runtime directory, so exporting the private ones first would make
+    # it fail to create the scope. The app itself gets the private environment
+    # as arguments, inside the scope.
+    disp=""; bus=""; runtime=""; a11y=""
+    while IFS='=' read -r key value; do
+      case "$key" in
+        DISPLAY) disp="$value" ;;
+        DBUS_SESSION_BUS_ADDRESS) bus="$value" ;;
+        XDG_RUNTIME_DIR) runtime="$value" ;;
+        AT_SPI_BUS_ADDRESS) a11y="$value" ;;
+      esac
+    done < <("$HERE/lib/private-session.sh" values "$STATE_DIR")
+    export DISPLAY="$disp"
+    "$HERE/limited.sh" env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SESSION_MANAGER \
+      XDG_SESSION_TYPE=x11 DISPLAY="$disp" XDG_RUNTIME_DIR="$runtime" \
+      DBUS_SESSION_BUS_ADDRESS="$bus" AT_SPI_BUS_ADDRESS="$a11y" \
       "$BIN" "${args[@]}" >"$STATE_DIR/app.log" 2>&1 &
     echo $! > "$STATE_DIR/app.pid"
-    load
     wid="$(window_id)"
     xdotool windowmove "$wid" 0 0 windowsize "$wid" 1280 800 >/dev/null 2>&1 || true
     sleep 1
@@ -87,21 +91,10 @@ case "${1:-}" in
     load; wid="$(window_id)"; shift; xdotool windowfocus --sync "$wid" key --delay 50 "$@"
     ;;
   env)
-    load; echo "export DISPLAY=$DISPLAY DBUS_SESSION_BUS_ADDRESS='$DBUS_SESSION_BUS_ADDRESS'"
+    load; session_export
     ;;
   stop)
-    # Kill only the processes this script started (recorded PIDs), plus anything
-    # still attached to our private bus/runtime dir — never by name.
-    for f in app xvfb dbus; do
-      [[ -f "$STATE_DIR/$f.pid" ]] && kill "$(cat "$STATE_DIR/$f.pid")" 2>/dev/null || true
-      rm -f "$STATE_DIR/$f.pid"
-    done
-    if [[ -d "$STATE_DIR/runtime" ]]; then
-      for pid in $(grep -l "XDG_RUNTIME_DIR=$STATE_DIR/runtime" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); do
-        kill "$pid" 2>/dev/null || true
-      done
-    fi
-    rm -f "$STATE_DIR/env"; echo stopped
+    session_stop "$STATE_DIR"
     ;;
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  *) sed -n '2,21p' "$0"; exit 2 ;;
 esac
