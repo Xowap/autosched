@@ -169,7 +169,7 @@ impl AppView {
     ///
     /// The buckets view grows its own selection API in T13; until then the
     /// request is kept on the shell, which is the only owner both tabs share.
-    pub fn show_sequence_in_buckets(&mut self, sequence_root_id: &str, cx: &mut Context<Self>) {
+    fn show_sequence_in_buckets(&mut self, sequence_root_id: &str, cx: &mut Context<Self>) {
         self.pending_bucket_sequence = Some(sequence_root_id.to_owned());
         self.select_tab(MainTab::Buckets, cx);
     }

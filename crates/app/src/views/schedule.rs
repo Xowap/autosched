@@ -48,6 +48,9 @@ pub const STRATEGY_ID: &str = "strategy";
 /// Element id of the Tune toggle (spec 08).
 pub const TUNE_ID: &str = "tune";
 
+/// Element id of the Tune panel the toggle reveals.
+pub const TUNE_PANEL_ID: &str = "tune-panel";
+
 /// Element id of the explanation panel (spec 08).
 pub const EXPLAIN_ID: &str = "schedule-explain";
 
@@ -96,10 +99,14 @@ struct Row {
 
 /// The suggestion the explanation panel describes.
 ///
-/// The list is rebuilt on every recompute, so the selection is kept by domain
-/// identity — the head issue and its sequence — rather than by position.
+/// The list is rebuilt on every recompute, so the selection carries domain
+/// identity — the head issue and its sequence — next to the rank that makes it
+/// one row: a ticket can be suggested several times, and selecting a
+/// continuation must not highlight (or explain) the first slice of the same
+/// ticket.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection {
+    rank: usize,
     issue_id: String,
     sequence_root_id: String,
 }
@@ -108,6 +115,7 @@ impl Selection {
     /// The selection of a row.
     fn of(row: &Row) -> Self {
         Self {
+            rank: row.suggestion.rank,
             issue_id: row.suggestion.issue_id.clone(),
             sequence_root_id: row.suggestion.sequence_root_id.clone(),
         }
@@ -115,7 +123,8 @@ impl Selection {
 
     /// Whether `row` still shows this selection.
     fn matches(&self, row: &Row) -> bool {
-        self.issue_id == row.suggestion.issue_id
+        self.rank == row.suggestion.rank
+            && self.issue_id == row.suggestion.issue_id
             && self.sequence_root_id == row.suggestion.sequence_root_id
     }
 }
@@ -252,11 +261,6 @@ impl ScheduleView {
         view.observe_changes(window, cx);
         view.load_now(None, window, cx);
         view
-    }
-
-    /// The services the tab runs on.
-    pub fn services(&self) -> &Services {
-        &self.services
     }
 
     // ----- selection -----------------------------------------------------
@@ -1135,10 +1139,13 @@ mod tests {
         );
         assert_eq!(rows[0].tags, [ReasonTag::Priority("Urgent")]);
 
-        // The selection follows the ticket, not the position.
+        // The selection identifies one row: the continuation of the same
+        // ticket is neither highlighted nor explained with it.
         let selected = Selection::of(&rows[0]);
-        assert!(selected.matches(&rows[2]), "the same ticket keeps it");
-        assert!(!selected.matches(&rows[1]), "another ticket does not");
+        assert!(selected.matches(&rows[0]), "the row keeps its selection");
+        assert!(!selected.matches(&rows[2]), "a continuation is its own row");
+        assert!(!selected.matches(&rows[1]), "another ticket does not match");
+        assert!(Selection::of(&rows[2]).matches(&rows[2]));
     }
 
     #[test]

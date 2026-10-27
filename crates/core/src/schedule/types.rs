@@ -160,7 +160,8 @@ pub struct DeadlineMath {
 /// round the suggestion was emitted from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BucketWeight {
-    /// The bucket's own weight, as the user set it (`0` kills the bucket).
+    /// The bucket's own weight, as the user set it. It is never `0`: a killed
+    /// bucket and its subtree are dropped before the simulation.
     pub user_weight: u32,
     /// The weight the round ordered the bucket by:
     /// `user_weight · max(1, max_descendant_U)^(β · ρ)`.

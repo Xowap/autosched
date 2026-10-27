@@ -13,17 +13,16 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use autosched_app::app_view::{self, AppView, MAIN_TABS_ID, MainTab};
+use autosched_app::app_view::{AppView, MAIN_TABS_ID, MainTab};
 use autosched_app::demo;
 use autosched_app::runtime;
 use autosched_app::services::{DataChanged, Services};
-use autosched_app::testing::open_demo_app;
+use autosched_app::testing::{open_app, open_demo_app};
 use autosched_app::views::BUCKETS_VIEW_ID;
 use autosched_app::views::schedule::{
     EXPLAIN_ID, LOADING_ID, PARAMS_SETTING, Param, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID,
-    SHOW_IN_BUCKETS_ID, STRATEGY_ID, TUNE_ID, WORKING_NOW_ID,
+    SHOW_IN_BUCKETS_ID, STRATEGY_ID, TUNE_ID, TUNE_PANEL_ID, WORKING_NOW_ID,
 };
-use autosched_app::window;
 use autosched_core::clock::FixedClock;
 use autosched_core::schedule::{StrategyParams, StrategyPreset};
 use autosched_db::repo;
@@ -197,12 +196,12 @@ fn tuning_a_parameter_switches_to_custom_and_persists_it(cx: &mut TestAppContext
 
         // The Tune panel is a disclosure: closed, it shows no controls.
         assert!(
-            !window.find("tune-panel").visible(),
+            !window.find(TUNE_PANEL_ID).visible(),
             "the Tune panel starts collapsed"
         );
         window.click(TUNE_ID, cx);
         window.render_frame(cx);
-        assert!(window.find("tune-panel").visible());
+        assert!(window.find(TUNE_PANEL_ID).visible());
 
         // Step α through its number input: 1.0 → 1.2.
         window.click(Param::Alpha.number_id(), cx);
@@ -420,7 +419,6 @@ fn a_recent_interval_shows_the_working_now_banner(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn an_empty_schedule_explains_why(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let runtime = runtime::start().expect("a tokio runtime");
     let database = runtime.block_on(async {
         let database = autosched_db::testing::memory_db().await;
@@ -444,18 +442,9 @@ fn an_empty_schedule_explains_why(cx: &mut TestAppContext) {
         Arc::new(demo::config()),
     );
 
-    cx.update(gpui_kit::init);
-    cx.update(app_view::bind_keys);
-    let handle = cx
-        .update(|cx| {
-            gpui_kit::open_window(window::options(), cx, |window, cx| {
-                window.set_window_title(window::TITLE);
-                cx.new(|cx| AppView::new(services, window, cx))
-            })
-        })
-        .expect("the shell opens");
+    let (handle, _app_view) = open_app(services, cx);
 
-    cx.update_window(handle.0, |_, window, cx| {
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window
             .within(MAIN_TABS_ID)
@@ -464,11 +453,11 @@ fn an_empty_schedule_explains_why(cx: &mut TestAppContext) {
     })
     .expect("window update");
 
-    wait_for_ui(cx, handle.0, "the empty state", |window, _| {
+    wait_for_ui(cx, handle, "the empty state", |window, _| {
         window.try_find(LOADING_ID).is_none() && window.try_find("schedule-empty").is_some()
     });
 
-    cx.update_window(handle.0, |_, window, _| {
+    cx.update_window(handle, |_, window, _| {
         let empty = window.find("schedule-empty");
         assert!(empty.visible());
         assert!(

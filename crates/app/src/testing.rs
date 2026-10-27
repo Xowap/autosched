@@ -24,11 +24,18 @@ use crate::window;
 /// at the demo instant, so a test can assert both what the UI shows and what
 /// the views would persist.
 pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    open_app(demo_services(), cx)
+}
+
+/// Open the production shell on `services`, in a test window.
+///
+/// This is the whole ceremony of the shell's composition root, so a test that
+/// needs its own dataset only builds the services.
+pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     // Every view loads on the app's own tokio runtime: results arrive on
     // another thread, which the deterministic test scheduler must allow.
     cx.executor().allow_parking();
 
-    let services = demo_services();
     cx.update(gpui_kit::init);
     cx.update(app_view::bind_keys);
 
@@ -38,7 +45,7 @@ pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVie
             cx.new(|cx| AppView::new(services, window, cx))
         })
     })
-    .expect("open the shell window on the demo dataset")
+    .expect("open the shell window")
 }
 
 /// The services of a seeded demo database, as `main.rs` builds them for

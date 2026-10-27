@@ -237,7 +237,7 @@ impl ScheduleView {
         });
 
         div()
-            .id("tune-panel")
+            .id(super::TUNE_PANEL_ID)
             .test_support()
             .h_flex()
             .flex_wrap()

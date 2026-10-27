@@ -1057,6 +1057,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_idle_placement_is_the_reason_of_an_empty_schedule() {
+        let db = autosched_db::testing::memory_db().await;
+        demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
+        let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
+
+        // The only placement left is a finished ticket: its sequence has no
+        // actionable leaf and is idle (spec 03).
+        let completed = repo::issues::get_by_identifier(&db, "KFF-290")
+            .await
+            .expect("the issue row")
+            .expect("the cached issue");
+        for placement in repo::placements::list(&db).await.expect("placements") {
+            repo::placements::remove(&db, &placement.issue_id)
+                .await
+                .expect("remove");
+        }
+        repo::placements::append(&db, &completed.id, None, demo::now())
+            .await
+            .expect("place");
+
+        assert_eq!(
+            unschedulable_reason(&db, &graph).await.expect("a reason"),
+            Unschedulable::AllIdle
+        );
+    }
+
+    #[tokio::test]
     async fn the_tree_and_the_tab_agree_about_what_is_placed() {
         let params = StrategyParams::default();
         let (db, _, _) = demo_tree(&params).await;
