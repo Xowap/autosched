@@ -8,6 +8,6 @@ cargo fmt --all --check
 cargo clippy "${pkgs[@]}" --all-targets -- -D warnings
 cargo test "${pkgs[@]}"
 if [[ -d plugins/work-report && -f plugins/work-report/package.json ]]; then
-  (cd plugins/work-report && bun install --frozen-lockfile >/dev/null 2>&1 || bun install >/dev/null; bun test)
+  (cd plugins/work-report && bun install --frozen-lockfile >/dev/null 2>&1 || bun install >/dev/null; bun run typecheck && bun test)
 fi
 echo "check.sh: all gates passed"
