@@ -1,0 +1,106 @@
+# Estimation (`autosched-estimate`)
+
+Predict the total effort (hours) of each open issue from its content and the
+history of past tickets whose real worked time is known from work intervals.
+
+```mermaid
+flowchart LR
+  I[issue content] -->|LLM, JSON| A[normalized aspects]
+  A -->|embeddings| E[vectors per aspect]
+  E --> F[features: PCA per aspect + numeric]
+  W[work intervals: Split hours] --> Y[labels ln hours]
+  F & Y --> M[model: GBM / kNN / prior]
+  M --> P[estimate hours + p10/p90]
+```
+
+## 1. Aspect extraction (LLM)
+
+OpenRouter chat completions `POST https://openrouter.ai/api/v1/chat/completions`,
+model `config.openrouter.chat_model` (default `deepseek/deepseek-v4.1-flash`),
+`temperature: 0`, `response_format: { "type": "json_object" }`.
+
+Input: title, description (truncate 6000 chars), labels, team key, project,
+parent title, children titles (≤ 30), Linear estimate if any. The prompt asks
+for **normalized, English, implementation-agnostic** descriptions so that
+similar work maps to similar text regardless of wording/language:
+
+```json
+{
+  "outcome":         "One sentence: the concrete deliverable when done.",
+  "work_type":       "one of feature|bugfix|research|devops|refactor|design|content|admin|meeting|support|planning, then a short justification",
+  "technical_scope": "Systems, layers, technologies touched (e.g. 'Django REST API, PostgreSQL migration, SvelteKit form').",
+  "complexity":      "Unknowns, risks, external dependencies, number of distinct steps.",
+  "domain":          "Business / client context in generic terms.",
+  "size_hint":       "XS|S|M|L|XL",
+  "uncertainty":     "low|medium|high"
+}
+```
+
+Stored in `estimate_aspect` (one row per aspect key, including `size_hint`
+and `uncertainty`), keyed by `content_hash = sha256(title + description +
+labels + children titles)`; re-extract only when the hash changes. Invalid
+JSON → one retry with the error appended, then skip the issue (logged).
+
+## 2. Embeddings
+
+`POST https://openrouter.ai/api/v1/embeddings` with
+`config.openrouter.embedding_model` (default `qwen/qwen3-embedding-8b`),
+batched (≤ 64 inputs/request). Embed the 5 text aspects separately. L2-normalize
+and store as f32 LE blobs in `embedding`. Re-embed when `content_hash` or model
+changes.
+
+Both HTTP clients take a `base_url` and are tested with `wiremock`. A
+`FakeEmbedder` (deterministic hash → vector) and `FakeExtractor` exist behind
+traits `Embedder` / `AspectExtractor` for tests and `--offline` dev runs.
+Concurrency ≤ 4 requests, retry 429/5xx with backoff.
+
+## 3. Training data
+
+Label = `ln(worked_hours_split)` for issues that are **completed** and have
+`worked_hours_split ≥ 0.25`. Worked hours of an issue include intervals on the
+issue itself only (not children); a parent whose children carry the work is
+simply not a label (its own intervals may be small). Non-mine issues are
+allowed in the training set (they come from the backfill).
+
+## 4. Features
+
+- Per text aspect: PCA (fit on training embeddings, `k = min(8, n−1)`
+  components; implement via `nalgebra` SVD or power iteration — no BLAS
+  dependency) → 5×k dims.
+- Numeric: `ln(1 + description chars)`, number of children, priority one-hot
+  (5), Linear estimate (value, plus missing flag), `size_hint` ordinal 0..4,
+  `uncertainty` ordinal 0..2, has due date, label count.
+
+## 5. Models (trait `Regressor { fit, predict -> (mean_ln, p10_ln, p90_ln) }`)
+
+| Method | Used when | Notes |
+| --- | --- | --- |
+| `prior` | `n < 10` | XS 0.5h, S 1.5h, M 4h, L 10h, XL 24h; p10 = ÷2.5, p90 = ×2.5 |
+| `knn` | `n ≥ 10` | cosine similarity on the concatenation of the 5 normalized aspect embeddings; k = min(7, n); similarity-weighted mean of ln hours; p10/p90 = weighted quantiles of neighbours |
+| `gbm` | `n ≥ 40` | gradient-boosted trees, pure Rust (`perpetual` crate preferred, else `gbdt`); p10/p90 from out-of-fold residual quantiles |
+
+Model selection: 5-fold CV MAE on ln-hours; pick the best of the eligible
+methods (ties → simpler). Persist in `model_artifact` (serde + bincode/JSON),
+mark active, store `metrics_json` (`mae_ln`, `median_ape`, `n`, per method).
+`estimate.hours = exp(mean_ln)`. If the issue has an explicit Linear estimate
+and the model is `prior`, use `prior` scaled by the points mapping
+(1→1h, 2→2h, 3→4h, 5→8h, 8→16h) instead.
+
+## 6. CLI and app jobs
+
+- `autosched estimate run [--limit N] [--offline] [--dry-run]` = extract →
+  embed → train → predict. `--dry-run` prints how many LLM/embedding calls it
+  would make.
+- `autosched estimate eval` prints CV metrics per method.
+- `autosched estimate show KFF-129` prints aspects, estimate, nearest neighbours.
+- The app runs `estimate run` for new/changed issues in the background after
+  each Linear sync (only if an OpenRouter key is configured).
+
+## 7. Full historical backfill
+
+`autosched backfill [--remote <name>…]`:
+1. Work-report backfill on each machine (05 §4) and ingest.
+2. Collect every ticket identifier appearing in confident markers; fetch the
+   missing ones from Linear by identifier (`issue(id: "KFF-129")` accepts
+   identifiers) even when not mine.
+3. `estimate run` over all of them, train, report metrics.

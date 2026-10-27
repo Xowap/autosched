@@ -1,0 +1,16 @@
+[package]
+name = "autosched-migration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sea-orm-migration.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+

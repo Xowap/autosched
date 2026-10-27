@@ -1,0 +1,75 @@
+# Autosched — task board
+
+Status legend: `todo` · `wip` · `review` · `done`. The orchestrator updates
+statuses; workers only read this file. Each task cites the specs it must
+satisfy; acceptance criteria (AC) are checked by the reviewer.
+
+## Phase 0 — foundation (orchestrator)
+
+| ID | Task | Status |
+| --- | --- | --- |
+| T00 | Workspace skeleton, agent config, skills, specs, `scripts/check.sh` | done |
+
+## Phase 1 — independent foundations (parallel)
+
+### T01 — App shell + headless screenshot harness — `crates/app` — status: todo
+Specs: 00 (runtime model), 08 §Shell, 09 §Screenshots. Skills: gpui-kit, gpui-kit-design-guides, autosched-rust-patterns, autosched-ui-verification.
+- `autosched` binary: clap CLI skeleton (no subcommand ⇒ UI; `--db`, `--demo` flags parsed, may be no-ops for now), tokio runtime on its own thread, `Services` global (db optional for now), `Clock` from `AUTOSCHED_NOW`.
+- `AppView` root: TitleBar, TabBar `main-tabs` with Triage / Work buckets / Scheduling (placeholder views with empty states), status bar `status-bar`, `secondary-1/2/3` shortcuts, wrapped in `Root`.
+- `autosched-shots` bin (feature `test-support`) rendering `AppView` scenarios `triage`, `buckets`, `schedule` in light+dark to `target/shots/*.png` via headless GPU rendering (see `.reference/gpui-kit/crates/kit/tests/rendering.rs`).
+- One UI integration test `crates/app/tests/ui_shell.rs`: clicking each tab shows its view (by ElementId).
+- `[profile.dev.package]` opt-levels per GPUI Kit installation docs in root Cargo.toml.
+- AC: `cargo run -p autosched-app` opens a window; shots produced and non-blank; UI test green; clippy clean.
+
+### T02 — Core: issue graph, sequences, heads, triage, work hours, clock — `crates/core` — status: todo
+Specs: 03 (all), 04 §Work hours. AC: all tests listed in 03 + work-hours tests in 04 exist and pass; `IssueGraph`, `WorkSequence`, `head`, `heads_in_order`, `triage`, `remaining_hours`, `sequence_deadlines`, `available_focus_hours`, `Clock`/`FixedClock`/`SystemClock` public and documented.
+
+### T03 — Core: hierarchical surplus round robin scheduler — `crates/core/src/schedule/` — status: todo
+Specs: 04 (all). Uses its own input types (`SchedNode`, `SeqInfo`, …); work-hours function from T02 may not exist yet — define `trait FocusHours { fn available(&self, deadline: NaiveDate) -> f64 }` input so tests can inject values; T02's function will implement it later. AC: every test in 04 §Required tests incl. proptest; presets; `Suggestion.reasons` human readable.
+
+### T04 — Core: work-interval derivation — `crates/core/src/worklog.rs` — status: todo
+Specs: 05 §1 (event shape, as Rust types with serde), §6. AC: all §6 tests; report-line formatter; serde round-trip of the JSONL contract.
+
+### T05 — DB: migrations, entities, repositories, config — `crates/migration`, `crates/db` — status: todo
+Specs: 01, 00 §Configuration, skill autosched-rust-patterns. AC: initial migration creates every table of 01 with indexes/constraints; `connect(path)` applies pragmas + migrations; `testing::memory_db()`; repos: issues upsert/load graph, buckets CRUD + move (with cycle prevention) + reorder, placements, discards (+undo), work events insert-ignore + intervals replace, settings get/set JSON, ingest cursors, estimates/aspects/embeddings/model artifacts basic CRUD; `Config` loader with defaults; tests for each repo.
+
+### T06 — OpenCode work-report plugin + history backfill — `plugins/work-report` — status: todo
+Specs: 05 §1–§4. TypeScript + bun. AC: JSON schema; `detector.ts` with ≥ 25 table tests; V2 plugin capturing prompts/assistant messages/tools/skills into JSONL; `backfill.ts` working **read-only** on a copy of `~/.local/share/opencode/opencode.db` (run it with `--out /tmp/opencode/wr-test` and paste its summary); `bun test` green; README with install instructions.
+
+## Phase 2 — integrations (after their deps)
+
+### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: todo — deps T05
+Specs: 07. AC: all tests of 07 §Tests with InMemory store; `autosched restore` CLI wired; shipper task API `Replicator::start(db_path, store, cfg) -> handle` with status watch channel.
+
+### T08 — Linear sync — `crates/linear` — status: todo — deps T05
+Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of ancestors/children/blockers, rate-limit backoff, fetch by identifiers); `autosched sync [--full]` CLI.
+
+### T09 — Work-report ingestion + report CLI — `crates/worklog` — status: todo — deps T04, T05
+Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `autosched worklog ingest|report|backfill` CLI.
+
+### T10 — Demo seed + app data wiring — `crates/app` (`dev seed`, `--demo`, `testing::open_demo_app`) — status: todo — deps T01, T02, T05
+Specs: 09 §Demo dataset. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
+
+### T11 — Estimation pipeline — `crates/estimate` — status: todo — deps T05, T09
+Specs: 06. AC: wiremock tests for chat + embeddings; Fake extractor/embedder; PCA; prior/knn/gbm with CV selection; `autosched estimate run|eval|show` CLI (`--offline` uses fakes); tests on a synthetic dataset where size correlates with text.
+
+## Phase 3 — UI tabs (after T10)
+
+### T12 — Triage tab — status: todo — deps T10
+Specs: 08 §Triage, 03 §Triage. AC: features of the spec; UI tests: assign from triage, discard + undo, keyboard nav; shots `triage`, `triage-assign-open`, `empty-triage`.
+
+### T13 — Work buckets tab — status: todo — deps T10
+Specs: 08 §Work buckets. AC: tree, DnD (into, before/after, root, cycle refused), inspector with name/weight editing, context menu; UI tests for DnD + weight; shots `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`.
+
+### T14 — Scheduling tab — status: todo — deps T10, T03
+Specs: 08 §Scheduling, 04. Also implements `db → SchedNode` assembly (`crates/app/src/schedule_input.rs` or in `db`). AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
+
+### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
+Specs: 00 runtime model, 08 §Shell. AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
+
+## Phase 4 — real data
+
+### T16 — Full backfill, plugin installer, end-to-end on real data — status: todo — deps all
+Specs: 05 §3 install, 06 §7. AC: `autosched plugin install`, `autosched backfill`; documented run on the user's real history (requires credentials — orchestrator coordinates).
+
+### T17 — README & user docs — status: todo

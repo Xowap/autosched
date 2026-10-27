@@ -1,0 +1,8 @@
+/target
+/.reference
+*.db
+*.db-wal
+*.db-shm
+node_modules/
+/plugins/*/dist
+.DS_Store

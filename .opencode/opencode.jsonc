@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Cheap workers for this project; the orchestrator session picks its own model.
+  "instructions": ["AGENTS.md"],
+  "permissions": [
+    { "action": "edit", "resource": ".reference/**", "effect": "deny" },
+    { "action": "shell", "resource": "git push*", "effect": "deny" },
+    { "action": "shell", "resource": "git reset --hard*", "effect": "deny" },
+    { "action": "shell", "resource": "git rebase*", "effect": "deny" },
+    { "action": "edit", "resource": "~/.local/share/opencode/**", "effect": "deny" }
+  ]
+}

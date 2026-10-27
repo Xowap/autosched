@@ -1,0 +1,176 @@
+# Work reports: OpenCode plugin, history backfill, ingestion, intervals
+
+Goal: know **when** each ticket was worked on, from OpenCode conversations on
+any machine. Output example:
+
+```
+KFF-129: worked on from [2026-10-20 09:12, 2026-10-20 11:40], [2026-10-21 14:03, 2026-10-21 15:10]  (3h35m)
+```
+
+## 1. Event format (JSONL, shared contract)
+
+One JSON object per line, UTF-8, `\n` terminated. Files live under
+`$XDG_DATA_HOME/autosched/work-reports/<machine>/` (default
+`~/.local/share/autosched/work-reports/<machine>/`):
+live events in `live/<YYYY-MM-DD>.jsonl`, backfill in `backfill/<YYYY-MM-DD>.jsonl`.
+`<machine>` = `os.hostname()` unless overridden by plugin option `machine`.
+
+```jsonc
+// common fields
+{ "v": 1, "id": "<sha1 hex>", "kind": "activity" | "marker" | "end",
+  "ts": "2026-10-20T09:12:03.120Z", "machine": "zbook",
+  "session_id": "ses_…", "parent_session_id": "ses_…" | null,
+  "directory": "/home/remys/dev/foo" }
+// activity: one per user message and one per assistant message
+{ …, "kind": "activity", "role": "user" | "assistant", "message_id": "…" }
+// marker: work on `ticket` starts in this session at `ts`
+{ …, "kind": "marker", "ticket": "KFF-129", "source": "linear_tool" | "user_intent" | "linear_url"
+     | "skill" | "git_branch" | "commit" | "user_mention", "confidence": 0.9,
+  "evidence": "short excerpt ≤ 200 chars", "message_id": "…" }
+// end: explicit end of work in a session (session archived/deleted)
+{ …, "kind": "end" }
+```
+
+`id = sha1(session_id + "|" + (message_id ?? "") + "|" + kind + "|" + (ticket ?? "") + "|" + (role ?? ""))`
+so live capture and backfill of the same message produce the **same id**
+(ingestion dedupes on `machine:id`). A JSON Schema lives at
+`plugins/work-report/schema/work-event.schema.json`; Rust and TS tests both
+validate fixtures against it.
+
+## 2. Marker detection (TypeScript, `plugins/work-report/src/detector.ts`)
+
+One shared, pure module used by both the live plugin and the backfill script.
+
+```ts
+interface MessageInput {
+  role: "user" | "assistant"; text: string;
+  tools: { name: string; input: unknown }[];   // assistant tool calls
+  skills: string[];                             // skills activated in this turn
+}
+detect(msg: MessageInput, opts: DetectorOptions): Marker[]   // { ticket, source, confidence, evidence }
+```
+
+Ticket regex: `\b([A-Z][A-Z0-9]{1,9})-(\d{1,6})\b`, case-insensitive for
+branch names (`feature/kff-129-…` → `KFF-129`). Reject a deny-list
+(`UTF-8`, `SHA-1`, `SHA-256`, `ISO-8601`, `HTTP-2`, `X-11`, `CVE-*`, `RFC-*`,
+…) and, if `opts.teamKeys` is non-empty, any key not in it.
+
+| Signal | source | confidence |
+| --- | --- | --- |
+| Tool call whose name contains `linear` and `issue` (e.g. `linear_get_issue`, `tools.linear.get_issue` inside code mode `execute` code text) with a ticket in its input | `linear_tool` | 0.9 |
+| Skill `model-w-feature` (or any skill in `opts.featureSkills`) activated with a ticket in the user text | `skill` | 0.9 |
+| Shell tool command creating/switching to a branch containing a ticket (`git checkout -b`, `git switch -c`, `git switch`, `git checkout`, `git worktree add`) | `git_branch` | 0.85 |
+| User text contains a Linear issue URL `linear.app/<ws>/issue/<KEY-N>` | `linear_url` | 0.8 |
+| User text has a ticket within 40 chars of an intent word (`implement`, `work on`, `fix`, `start`, `continue`, `let's do`, `tackle`, `Linear ID`, `ticket`, `issue`, French/Spanish: `travailler sur`, `implémente`, `trabajar en`, `implementa`) **or** the user text is ≤ 80 chars and contains exactly one ticket | `user_intent` | 0.8 |
+| Assistant shell command `git commit` whose message contains a ticket (`Linear ID: X`, `[X]`, `X:`) | `commit` | 0.7 |
+| Any other ticket in user text | `user_mention` | 0.4 |
+
+Rules: assistant *text* never creates markers. If a message yields several
+tickets ≥ threshold, emit all of them (work on several things at once is
+allowed). Emit markers with confidence ≥ `opts.threshold` (default 0.6); the
+`user_mention` ones are emitted too (they are cheap and allow later
+re-thresholding) but ignored by default at interval computation.
+
+Unit tests (`bun test`) with ≥ 25 table-driven cases, including real-looking
+examples: `"Implement FAH-84"`, `"Perform a git commit. - **Linear ID**: FAH-84"`,
+`"https://linear.app/with-madrid/issue/KFF-129/seminal"`, a `git switch -c
+feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
+`"as discussed in LOG-12 we should…"` (mention only).
+
+## 3. Live plugin (`plugins/work-report`, OpenCode **V2** plugin API)
+
+- Package with `package.json` (`"type": "module"`, export `.` → `src/index.ts`,
+  dependency `@opencode/plugin`). Uses `Plugin.define({ id: "autosched.work-report", setup })`.
+  Read the V2 docs: https://opencode.ai/v2/docs/build/plugins/server/ and the
+  installed type definitions in `node_modules/@opencode/plugin` /
+  `@opencode/client` (`SessionToolCalled`, `SessionTextEnded`, …).
+- Capture:
+  - user prompts via `ctx.session.hook("prompt", …)` (text + selected skills) —
+    never mutate the prompt;
+  - assistant messages via `ctx.event.subscribe` on `session.text.ended`,
+    `session.tool.called` (tool name from the matching
+    `session.tool.input.started` event), `session.skill.activated`,
+    `session.created` (to learn `parentID`), `session.archived` /
+    `session.deleted` (→ `end`);
+  - one `activity` per user prompt and one per assistant message id (first time seen).
+- Writing: append lines with `fs.appendFile` to today's file (create dirs).
+  Never throw out of hooks: catch, log via `console.error` with the
+  `[autosched]` prefix, continue. Must add < 5 ms per event (no network).
+- Options: `machine`, `dir`, `threshold`, `teamKeys`, `featureSkills`.
+- Install: `autosched plugin install [--remote <name>]` copies the plugin to
+  `~/.config/opencode/plugins/autosched-work-report/` (and runs `bun install`
+  there) on the local or remote machine. Verify against the V2 docs whether a
+  global plugins directory auto-loads; if not, the installer adds the absolute
+  path to the `plugins` array of `~/.config/opencode/opencode.json` preserving
+  all other content (JSONC-aware: if the file has comments, refuse and print
+  the line to add).
+
+## 4. History backfill (`plugins/work-report/src/backfill.ts`, run with `bun`)
+
+`bun run backfill.ts [--db ~/.local/share/opencode/opencode.db] [--out <dir>] [--since <iso>]`
+
+- Opens the OpenCode DB **read-only** (`bun:sqlite`, `?mode=ro`; first copy the
+  `.db`, `-wal`, `-shm` to a temp dir to avoid interfering with the running
+  service).
+- Preferred source (OpenCode V2): `session_v2` (id, parent_id, directory,
+  time_created, time_archived) and `session_message` (`type` ∈ `user` /
+  `assistant`, `data` JSON: user `{ text, … }`; assistant `{ agent, model,
+  content: [{ type: "text", text } | { type: "tool", name, input?, … }] }` —
+  inspect real rows to confirm the shape before coding), `time_created` in ms.
+- Fallback for DBs without `session_v2`: legacy `session` / `message` / `part`
+  tables (`message.data.role`, `part.data.type` = `text` / `tool`).
+- Feeds every message through `detect()` and writes the same JSONL events into
+  `backfill/` (one file per day of `ts`), overwriting backfill files it
+  regenerates (idempotent).
+- Prints a summary: sessions, messages, markers by source, top 20 tickets.
+- `autosched worklog backfill [--remote <name>]` runs this script locally or
+  via ssh, then ingests.
+
+## 5. Ingestion (`autosched-worklog`)
+
+- Local: walk `work-reports/**.jsonl`; for each file keep a byte-offset cursor in
+  `ingest_cursor` (`position` JSON `{ "<relpath>": offset }`); read only
+  complete lines past the offset. Backfill files that are rewritten (size
+  smaller than cursor, or mtime changed) are re-read from 0 (dedupe protects).
+- Remote (per `[[worklog.remote]]`): use the system `ssh` binary with
+  `-o BatchMode=yes -o ConnectTimeout=10`:
+  1. `ssh <host> "cd <path> && find . -name '*.jsonl' -printf '%P\t%s\t%T@\n'"`
+  2. for each file grown past its cursor: `ssh <host> "tail -c +<offset+1> <path>/<file>"`.
+  Remote failures are logged and surfaced in the UI status bar, never fatal.
+- Invalid lines are counted and skipped (`warn!` with file:line).
+- Insert into `work_event` with `INSERT … ON CONFLICT(id) DO NOTHING`, then
+  recompute `work_interval` and publish `DataChanged::Work`.
+- Schedule: every 2 minutes in the app; `autosched worklog ingest` CLI.
+
+## 6. Interval derivation (`autosched-core::worklog`, pure)
+
+```rust
+pub struct IntervalParams { pub idle_gap: Duration /*20m*/, pub trailing_pad: Duration /*5m*/,
+                            pub min_confidence: f64 /*0.6*/, pub known_tickets: Option<HashSet<String>> }
+pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInterval>;
+pub fn merge_by_ticket(intervals: &[WorkInterval]) -> BTreeMap<String, Vec<(DateTime<Utc>, DateTime<Utc>)>>;
+pub fn worked_hours(intervals, mode: Attribution /* Full | Split */) -> HashMap<String, f64>;
+```
+
+1. Ignore markers below `min_confidence` or whose ticket is not in `known_tickets` (when provided).
+2. Per session, sort by `ts`. The **active tickets** at time `t` = tickets of
+   the markers in the latest marker *batch* (same message) at or before `t`.
+   A session with no marker yet inherits its parent's active tickets as of
+   the child's first event (recursively).
+3. Each `activity` (and each marker) at `t` is attributed to the active tickets.
+4. For each (session, ticket), group attributed timestamps into runs where
+   consecutive gaps ≤ `idle_gap`; run → interval `[first, last + trailing_pad]`.
+   When the active ticket set changes, the previous run ends at the switch
+   instant (no pad past it). `end` events close all runs at their `ts`.
+5. `merge_by_ticket` unions overlapping/adjacent intervals across sessions and machines.
+6. `worked_hours(Full)` = union duration per ticket. `Split` divides any
+   instant where k tickets are simultaneously active by k (used for
+   estimation training labels).
+
+Required tests: single session single ticket; idle gap splits; ticket switch;
+two concurrent sessions on different tickets (both full, split halves);
+child session inheritance; low-confidence markers ignored; end event;
+cross-machine union; output formatting of the report line.
+
+`autosched worklog report [--since 2026-10-01] [--ticket KFF-129]` prints one
+line per ticket in the format at the top, sorted by most recent activity.

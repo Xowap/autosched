@@ -1,0 +1,76 @@
+---
+name: autosched-rust-patterns
+description: Autosched's Rust architecture patterns — crate boundaries, the tokio<->GPUI Services bridge, DataChanged notifications, sea-orm 2 entity/migration/repository conventions, the Clock, config loading, CLI subcommands and test helpers. Load before touching any crate other than pure algorithm code.
+---
+
+# Autosched Rust patterns
+
+## Crate boundaries
+`core` (pure) ← `db` ← {`linear`, `worklog`, `estimate`, `replicate`} ← `app`.
+Library crates expose async functions taking `&DatabaseConnection` (or a
+small struct holding it). They never spawn their own runtime.
+
+## Clock
+`autosched_core::clock::Clock` trait `{ fn now(&self) -> DateTime<Utc> }` with
+`SystemClock` and `FixedClock`. The app builds one from env
+`AUTOSCHED_NOW` (RFC3339) when set. Never call `Utc::now()` in logic code.
+
+## tokio ↔ GPUI bridge (`crates/app/src/services.rs`)
+```rust
+pub struct Services { rt: tokio::runtime::Handle, pub db: DatabaseConnection,
+                      pub clock: Arc<dyn Clock>, pub config: Arc<Config>,
+                      pub events: tokio::sync::broadcast::Sender<DataChanged> }
+impl gpui_kit::Global for Services {}
+impl Services {
+    pub fn spawn<F, T>(&self, fut: F) -> futures::channel::oneshot::Receiver<T>
+    where F: Future<Output = T> + Send + 'static, T: Send + 'static {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.rt.spawn(async move { let _ = tx.send(fut.await); });
+        rx
+    }
+}
+```
+The runtime lives on a dedicated std thread started in `main` before GPUI.
+UI usage:
+```rust
+let db = cx.global::<Services>().db.clone();
+let rx = cx.global::<Services>().spawn(async move { repo::triage(&db).await });
+cx.spawn(async move |this, cx| {
+    let result = rx.await?;              // never block; await the oneshot
+    this.update(cx, |view, cx| { view.apply(result); cx.notify(); })
+}).detach();
+```
+A GPUI task forwards `events` (broadcast receiver read on tokio, re-sent
+through a `futures::channel::mpsc`) to views, which reload on the relevant
+`DataChanged { Issues | Buckets | Work | Estimates | Replication | Sync }`.
+
+## sea-orm 2.x
+- Check the real API in `~/.cargo/registry/src/*/sea-orm-2.*/` and
+  `sea-orm-migration-2.*` (e.g. `examples/` and `src/`). sea-orm 2 differs
+  from 0.12/1.x in places; never rely on memory alone.
+- Entities: one module per table under `crates/db/src/entity/`, derive
+  `DeriveEntityModel`; keep column names identical to `docs/spec/01-data-model.md`.
+- Migrations: `crates/migration/src/mYYYYMMDD_NNNNNN_<name>.rs`, schema built
+  with the `sea_query` builders (or `manager.get_connection().execute_unprepared`
+  for SQLite-specific DDL like CHECK constraints); add to `Migrator::migrations()`.
+- Repositories: `crates/db/src/repo/<area>.rs` free async functions returning
+  `Result<_, DbErr>` or domain types from `autosched-core`. Conversions
+  `Model -> core type` live in `db`.
+- Transactions for multi-row writes (`db.transaction(|txn| Box::pin(async move { … }))`).
+- Tests: `autosched_db::testing::memory_db().await` (migrated `sqlite::memory:`).
+
+## Config
+`autosched_db::config::Config` (serde, TOML) loaded from `AUTOSCHED_CONFIG`
+or `~/.config/autosched/config.toml`; missing file = defaults; `~` expanded.
+Secrets resolved from the env var names in config at use time.
+
+## CLI (`crates/app/src/cli.rs`, clap derive)
+No subcommand ⇒ launch UI. Subcommands: `sync [--full]`, `worklog ingest|report|backfill`,
+`estimate run|eval|show`, `restore`, `plugin install`, `backfill`, `dev seed`.
+Global flags: `--db <path>`, `--demo`. CLI output is plain text, one fact per
+line, so agents can assert on it.
+
+## HTTP clients
+`reqwest` with rustls, a `base_url` field for tests, `wiremock` in tests,
+retries with exponential backoff on 429/5xx, `tracing` spans per request
+(never log secrets or full prompts at info level).

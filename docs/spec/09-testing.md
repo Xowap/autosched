@@ -1,0 +1,65 @@
+# Testing & verification harness
+
+Agents (and humans) must be able to verify everything **without** Linear,
+OpenRouter or S3 credentials.
+
+## Levels
+
+| Level | Where | Command |
+| --- | --- | --- |
+| Pure unit + property tests | `autosched-core` | `cargo test -p autosched-core` |
+| DB / repositories / migrations | `autosched-db` (in-memory SQLite) | `cargo test -p autosched-db` |
+| HTTP clients | `linear`, `estimate` with `wiremock` | `cargo test -p autosched-linear -p autosched-estimate` |
+| Replication | `replicate` with `object_store` InMemory | `cargo test -p autosched-replicate` |
+| Plugin | `plugins/work-report` | `cd plugins/work-report && bun test` |
+| UI integration (headless) | `crates/app/tests/ui_*.rs`, `gpui-kit` `test-support` | `cargo test -p autosched-app --features test-support` |
+| Screenshots (headless GPU render) | `autosched-shots` binary | `cargo run -p autosched-app --features test-support --bin autosched-shots -- --out target/shots` |
+| Live app | real window | `cargo run -p autosched-app -- --demo` + computer-use MCP screenshot |
+
+`scripts/check.sh` runs: `cargo fmt --check`, `cargo clippy --workspace
+--all-targets -- -D warnings`, `cargo test --workspace`, plugin `bun test`.
+
+## Demo dataset (`autosched dev seed`)
+
+`autosched dev seed --db <path> [--seed 42]` creates a deterministic,
+realistic dataset (no network):
+
+- me = `user-me`; ~45 issues across teams `KFF`, `GAZ`, `FAH`, `LOG`, `REMY`
+  with realistic titles; 4 nested sequences (depth up to 3), 2 blocker
+  relations (one active, one resolved), states incl. "In Review", 1 hard
+  deadline in 3 days, 2 soft deadlines, 1 overdue soft deadline.
+- Buckets: `Clients` (w 20) › `Primagaz` (w 10), `Food@Home` (w 10);
+  `Internal` (w 10) › `Kerfufoo` (w 15); `Someday` (w 0). ~8 issues left in
+  triage, 2 discarded.
+- Work events over the last 21 days on 2 machines producing intervals,
+  estimates for most open issues.
+- `--demo` flag of the app = seed a fresh temp DB and open it, with a fixed
+  "now" (`AUTOSCHED_NOW=2026-10-27T10:00:00+01:00` env var honoured
+  everywhere `now` is read, through a `Clock` in `Services`).
+
+## Screenshots for visual review
+
+`autosched-shots` renders the real `AppView` (the same root view the binary
+uses) over the demo dataset with `HeadlessAppContext` +
+`Window::render_to_image` (see `.reference/gpui-kit/crates/kit/tests/rendering.rs`
+for a working example), at 1280×800, scale 1 and 2, light and dark, into:
+
+```
+target/shots/<scenario>-<theme>.png
+```
+
+Scenarios: `triage`, `triage-assign-open`, `buckets`, `buckets-drag-over`,
+`buckets-inspector-bucket`, `schedule`, `schedule-explain`, `empty-triage`.
+Each scenario is a function `fn(&mut Window, &mut App, &Entity<AppView>)`
+that drives the view (select tab, select row, open popover) before capture.
+The reviewer agent reads these PNGs (it has vision) and compares them to the
+spec and design guides.
+
+## UI integration tests
+
+Use `#[gpui_kit::test]`, open the production `AppView` over an in-memory
+seeded DB, `window.render_frame(cx)`, then `click`/`press`/`drag_to` by the
+element IDs of 08 and assert both snapshots and DB state. Required flows:
+assign from triage, discard + undo, create bucket + set weight, drag sequence
+into bucket, drag bucket into own child is refused, strategy switch changes
+the suggestion order.
