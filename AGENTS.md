@@ -29,6 +29,44 @@ area you touch. The task board is `docs/plan.md`.
 - Keep `cargo clippy --workspace --all-targets -- -D warnings` and
   `cargo fmt --check` clean.
 
+## Engineering principles (enforced in review)
+
+1. **IoC / DI, no global state.** Dependencies (DB connection, clock, HTTP
+   clients, config, object store, remote shell, filesystem roots) are passed
+   in explicitly — constructor parameters or function arguments, typed by a
+   trait when there is more than one implementation (real + fake). No
+   `static`/`lazy_static`/`OnceCell` singletons, no GPUI `Global` for app
+   services, no `std::env::var` outside the composition root
+   (`crates/app/src/main.rs` / CLI entry). The composition root is the only
+   place that builds concrete implementations and wires them together.
+2. **Clear boundaries.** Each crate/module has one responsibility and a small
+   public API; internals stay private (`pub(crate)`). Name the GoF pattern
+   when one is genuinely in use (Strategy for scheduling presets / regressors,
+   Adapter for Linear/OpenRouter/S3 clients, Repository for DB access,
+   Observer for `DataChanged`, Command for UI mutations with undo…) — do not
+   introduce patterns for their own sake.
+3. **No duplication.** Before writing a type or helper, search the workspace
+   (`grep -rn`) for an existing one; reuse or factor it into the right crate
+   instead of re-implementing it.
+4. **Fail fast, fail loudly.** No defensive fallbacks that hide bugs: no
+   `unwrap_or_default()` on data that must exist, no silent `continue` on
+   malformed input that should be an error, no "default to something
+   plausible" when a value is missing. Propagate errors with context
+   (`?`, `thiserror`, `anyhow::Context`). Tolerance is allowed only where the
+   spec explicitly asks for it (e.g. skipping invalid JSONL lines with a
+   counted warning) — and then it is tested.
+5. **Expand, then contract.** Every task goes through two phases done by two
+   different agents.
+   - *Expand = build phase* (`autosched-builder`): explore the problem and the
+     APIs, make it work end to end, cover the spec's cases with tests. Breadth
+     and working code first; do not polish.
+   - *Contract = review phase* (`autosched-reviewer`): verify against the
+     spec, then **edit the code** to shrink it — delete speculative options,
+     unreachable edge cases, defensive fallbacks, dead parameters and
+     duplicated helpers; move code to the right boundary; factor it with the
+     existing codebase; enforce principles 1–4. Tests must stay green; the
+     final diff is the smallest one that meets the spec.
+
 ## Commands
 
 ```bash

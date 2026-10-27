@@ -77,8 +77,10 @@ Dependency direction: `core` ← everybody. `db` ← `linear`, `worklog`,
 
 ### Runtime model
 
-- `app` starts a **tokio multi-thread runtime on a dedicated thread** and keeps
-  its `Handle` in a GPUI `Global` (`Services`). All DB/network work runs on
+- `app` starts a **tokio multi-thread runtime on a dedicated thread**; its
+  `Handle` lives in `Services` (a cheap `Clone` struct built in `main.rs`,
+  the composition root, and **injected** into `AppView::new` and from there
+  into each child view — no GPUI `Global`, no global state). All DB/network work runs on
   tokio. UI code calls it via `services.spawn(fut)` which returns a
   `futures::channel::oneshot::Receiver`, awaited inside `cx.spawn(...)`, then
   updates entities with `this.update(cx, ...)`. Never block the GPUI main

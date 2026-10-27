@@ -25,7 +25,15 @@ Never edit files in `/home/remys/offworld-nexus/autosched` (main checkout).
 3. For UI tasks load the skills `gpui-kit`, `gpui-kit-design-guides`,
    `autosched-ui-verification`. For DB tasks load `autosched-rust-patterns`.
 
-## 2. Implement
+## 2. Implement (builders = the *expand* phase)
+
+You are the expand phase: explore the problem and the real APIs, get it
+working end to end, cover every spec case with tests. Favour breadth and
+working code; a reviewer will contract (trim, factor, re-architect) after
+you. Still respect the non-negotiables of `AGENTS.md` §Engineering
+principles from the start: dependencies injected (no global state, no env
+reads outside the composition root), fail fast (no hiding errors behind
+defaults), reuse existing types (grep before you write).
 
 - Small vertical steps; compile often with `cargo check -p <crate>`.
 - Write the tests the spec requires **as you go**, not at the end.
@@ -69,7 +77,26 @@ Commit: <hash or none>
 - none | bullets
 ```
 
-## 5. Review report (reviewer agents — exactly this structure)
+## 5. Review = the *contract* phase (reviewer agents)
+
+1. Verify the task against its acceptance criteria and specs (gates, diff,
+   behaviour probes, UI tests + screenshots for UI tasks).
+2. Contract by editing the code (see `AGENTS.md` principles 1–5):
+   - **DI / IoC**: hunt globals (`static`, `OnceCell`, `lazy_static`, GPUI
+     `Global` holding services, `std::env::var` outside `crates/app/src/main.rs`),
+     hidden constructors of concrete dependencies inside libraries.
+   - **Boundaries**: logic in the right crate (pure logic → `core`), minimal
+     `pub` API, module docs naming the GoF patterns really in use.
+   - **Duplication**: `grep -rn` the workspace for every new type/helper;
+     merge duplicates (e.g. two `Deadline` types) into one place.
+   - **Fail fast**: remove defensive fallbacks, silent skips and plausible
+     defaults that the spec does not require; errors propagate with context.
+   - **Trim**: speculative options, unreachable branches, dead params, tests
+     of scaffolding.
+   Re-run the gates; commit `<TASK-ID> contract: <summary>`.
+3. Report. `CHANGES_REQUESTED` only for what is too big for a contraction.
+
+## 6. Review report (exactly this structure)
 
 ```
 ## Review report — <TASK-ID>
@@ -78,6 +105,11 @@ Verdict: APPROVE | CHANGES_REQUESTED
 - fmt / clippy / tests: results
 ### Acceptance criteria
 - [x]/[ ] each criterion from the plan, with evidence
+### Contraction performed
+- commit hash; bullets: what was deleted / merged / moved / re-injected (with files)
+- net diff size of the task before → after (`git diff --shortstat`)
+### Architecture
+- boundaries & public API; GoF patterns identified; DI check (any global state left?)
 ### Visual review (UI tasks)
 - per screenshot: what is shown, what deviates from spec/design guides
 ### Required changes (ordered by severity)
