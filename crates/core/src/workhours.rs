@@ -7,6 +7,8 @@
 use chrono::{DateTime, Datelike, MappedLocalTime, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 use chrono_tz::{Europe, Tz};
 
+use crate::util::hours;
+
 /// The user's working week: which days, which window, and how much of the
 /// window is eaten by meetings.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,12 +50,6 @@ impl WorkSchedule {
     pub fn is_workday(&self, day: Weekday) -> bool {
         self.days.contains(&day)
     }
-
-    /// Focus hours available from `now` until the end of `deadline`; see
-    /// [`available_focus_hours`].
-    pub fn focus_hours_until(&self, now: DateTime<Utc>, deadline: NaiveDate) -> f64 {
-        available_focus_hours(now, deadline, self)
-    }
 }
 
 /// The focus hours available between `now` and `deadline` at `end`, in the
@@ -84,8 +80,11 @@ pub fn available_focus_hours(
     }
 
     let mut raw_hours = 0.0;
-    let mut day = local_now.date_naive();
-    while day <= deadline {
+    let days = local_now
+        .date_naive()
+        .iter_days()
+        .take_while(|day| *day <= deadline);
+    for day in days {
         if schedule.is_workday(day.weekday())
             && let (Some(start), Some(end)) = (
                 local_datetime(&schedule.tz, day, schedule.start),
@@ -95,12 +94,8 @@ pub fn available_focus_hours(
             let from = start.max(local_now);
             let to = end.min(deadline_end);
             if to > from {
-                raw_hours += (to - from).num_milliseconds() as f64 / 3_600_000.0;
+                raw_hours += hours(to - from);
             }
-        }
-        match day.succ_opt() {
-            Some(next) => day = next,
-            None => break,
         }
     }
 
@@ -270,16 +265,6 @@ mod tests {
                 &schedule
             ),
             0.0
-        );
-    }
-
-    #[test]
-    fn focus_hours_until_matches_the_free_function() {
-        let schedule = office_hours();
-        let instant = now("2026-10-21T13:00:00+02:00");
-        assert_eq!(
-            schedule.focus_hours_until(instant, date(2026, 10, 22)),
-            available_focus_hours(instant, date(2026, 10, 22), &schedule)
         );
     }
 

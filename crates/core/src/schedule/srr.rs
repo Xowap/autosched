@@ -33,8 +33,9 @@
 
 use crate::schedule::explain::{self, ReasonContext};
 use crate::schedule::params::StrategyParams;
-use crate::schedule::types::{Deadline, FocusHours, HeadInfo, SchedNode, Suggestion};
+use crate::schedule::types::{FocusHours, HeadInfo, SchedNode, Suggestion};
 use crate::schedule::weights;
+use crate::sequence::Deadline;
 
 /// Tolerance below which a remaining duration counts as exhausted.
 const EPS: f64 = 1e-9;
@@ -95,13 +96,20 @@ pub(crate) fn run(
     let mut sim = Sim::new(root, params, focus);
     sim.init_surplus();
 
-    let mut guard: u64 = 0;
-    let guard_limit = (params.max_suggestions as u64)
+    // The simulation normally stops on `max_suggestions`, on the horizon, or
+    // when nothing is active: a visit charges a positive quantum and every
+    // packet it credits back is positive, so the surplus counters always
+    // drain. A hand-edited `StrategyParams` (NaN quantum, …) can freeze that
+    // accounting and turn visits into no-ops; the step budget turns that
+    // livelock into a truncated suggestion list.
+    let step_budget = (params.max_suggestions as u64)
         .saturating_mul(4096)
         .saturating_add(1_000_000);
     let root = sim.root;
-    while !sim.should_stop() && sim.node_active(root) && guard < guard_limit {
-        guard += 1;
+    for _ in 0..step_budget {
+        if sim.should_stop() || !sim.node_active(root) {
+            break;
+        }
         sim.visit(root);
     }
     sim.suggestions
@@ -388,8 +396,9 @@ impl<'a> Sim<'a> {
         };
         let slice = head_remaining.min(self.params.max_slice_hours).max(0.0);
         if slice <= EPS {
-            // Degenerate configuration (non-positive max slice): consume the
-            // head so the simulation terminates instead of spinning.
+            // Only a non-positive `max_slice_hours` (a hand-edited custom
+            // parameter) can get here: consume the head so the simulation
+            // terminates instead of visiting it forever.
             self.advance_head(c);
             return 0.0;
         }

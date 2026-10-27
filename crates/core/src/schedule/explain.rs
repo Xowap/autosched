@@ -5,8 +5,9 @@
 //! meant to be shown as reason tags in the Scheduling tab.
 
 use crate::schedule::params::StrategyParams;
-use crate::schedule::types::{Deadline, FocusHours};
+use crate::schedule::types::FocusHours;
 use crate::schedule::weights;
+use crate::sequence::Deadline;
 
 /// Everything needed to explain one emitted packet.
 pub(crate) struct ReasonContext<'a> {

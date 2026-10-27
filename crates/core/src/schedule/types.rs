@@ -1,15 +1,19 @@
 //! Input and output types of the scheduling algorithm (spec 04).
 //!
-//! These are deliberately self-contained: the scheduler does not depend on
-//! `autosched-core::sequence` / `workhours` / `clock` (those are built in
-//! parallel by other tasks). The integration layer (task T14) converts the
-//! database into a [`SchedNode`] tree and provides an implementation of the
-//! [`FocusHours`] trait, typically backed by `available_focus_hours`.
+//! The vocabulary is shared with the other core modules: a sequence deadline
+//! is [`crate::sequence::Deadline`] and the working week is
+//! [`crate::workhours::WorkSchedule`]. The scheduler never reads the clock: it
+//! consumes a [`FocusHours`] provider, whose production implementation is the
+//! [`ScheduleFocusHours`] adapter over
+//! [`crate::workhours::available_focus_hours`] (and [`FixedFocusHours`] for
+//! tests and synthetic horizons).
 
 use std::collections::BTreeMap;
 
-use chrono::{NaiveDate, NaiveTime, Weekday};
-use chrono_tz::Tz;
+use chrono::{DateTime, NaiveDate, Utc};
+
+use crate::sequence::Deadline;
+use crate::workhours::{WorkSchedule, available_focus_hours};
 
 /// A node of the hierarchical scheduling tree.
 ///
@@ -66,34 +70,6 @@ pub struct HeadInfo {
     pub remaining_hours: f64,
 }
 
-/// A deadline of a sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deadline {
-    /// Calendar date of the deadline.
-    pub date: NaiveDate,
-    /// `true` when the deadline carries the hard-deadline label.
-    pub hard: bool,
-}
-
-/// Work hours configuration used to compute available focus hours.
-///
-/// The scheduler never uses this type directly (it consumes a [`FocusHours`]
-/// implementation instead); it is the shape the integration layer builds from
-/// user configuration and passes to `available_focus_hours`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WorkSchedule {
-    /// Timezone the working days/windows are expressed in.
-    pub tz: Tz,
-    /// Working weekdays.
-    pub days: Vec<Weekday>,
-    /// Start of the daily working window.
-    pub start: NaiveTime,
-    /// End of the daily working window.
-    pub end: NaiveTime,
-    /// Fraction of the window lost to meetings, in `[0, 1]`.
-    pub meeting_fraction: f64,
-}
-
 /// Supplies the focus hours available before a deadline date.
 ///
 /// `now` is implicit: an implementation knows the current time and returns
@@ -105,10 +81,36 @@ pub trait FocusHours {
     fn available_focus_hours(&self, deadline: NaiveDate) -> f64;
 }
 
+/// Adapter from a [`WorkSchedule`] and a fixed instant to [`FocusHours`]
+/// (GoF *Adapter*).
+///
+/// This is the production provider: it delegates to
+/// [`available_focus_hours`], so the scheduler agrees exactly with the
+/// work-hours computation of `docs/spec/04`. `now` is supplied by the caller
+/// (typically `Clock::now()`), never read here.
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduleFocusHours<'a> {
+    now: DateTime<Utc>,
+    schedule: &'a WorkSchedule,
+}
+
+impl<'a> ScheduleFocusHours<'a> {
+    /// Focus hours counted from `now` under `schedule`.
+    pub fn new(now: DateTime<Utc>, schedule: &'a WorkSchedule) -> Self {
+        Self { now, schedule }
+    }
+}
+
+impl FocusHours for ScheduleFocusHours<'_> {
+    fn available_focus_hours(&self, deadline: NaiveDate) -> f64 {
+        available_focus_hours(self.now, deadline, self.schedule)
+    }
+}
+
 /// A deterministic [`FocusHours`] implementation backed by a fixed map.
 ///
-/// Mainly used by tests (and by callers that want to inject a synthetic
-/// horizon). Unlisted dates fall back to the configured default.
+/// Used by tests and by callers that want to inject a synthetic horizon.
+/// Unlisted dates fall back to the configured default.
 #[derive(Debug, Clone, Default)]
 pub struct FixedFocusHours {
     hours: BTreeMap<NaiveDate, f64>,
@@ -166,4 +168,49 @@ pub struct Suggestion {
     pub initial_surplus: f64,
     /// Human-readable explanations (deadline, overlooked, priority, …).
     pub reasons: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+    }
+
+    fn now(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .expect("valid rfc3339 timestamp")
+            .with_timezone(&Utc)
+    }
+
+    fn office_hours() -> WorkSchedule {
+        WorkSchedule {
+            meeting_fraction: 0.0,
+            ..WorkSchedule::default()
+        }
+    }
+
+    #[test]
+    fn schedule_focus_hours_delegates_to_available_focus_hours() {
+        let schedule = office_hours();
+        let instant = now("2026-10-21T13:00:00+02:00");
+        let focus = ScheduleFocusHours::new(instant, &schedule);
+        // Wednesday 13:00 CEST → 18:00 = 5h.
+        assert_eq!(focus.available_focus_hours(date(2026, 10, 21)), 5.0);
+        assert_eq!(
+            focus.available_focus_hours(date(2026, 10, 22)),
+            available_focus_hours(instant, date(2026, 10, 22), &schedule)
+        );
+        // A past deadline has no focus hours left.
+        assert_eq!(focus.available_focus_hours(date(2026, 10, 20)), 0.0);
+    }
+
+    #[test]
+    fn schedule_focus_hours_applies_the_meeting_fraction() {
+        let schedule = WorkSchedule::default();
+        let focus = ScheduleFocusHours::new(now("2026-10-21T07:00:00+02:00"), &schedule);
+        // Whole 9h window, half of it in meetings.
+        assert_eq!(focus.available_focus_hours(date(2026, 10, 21)), 4.5);
+    }
 }

@@ -22,10 +22,12 @@ use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
+use crate::util::hours;
+
 /// Version carried by every event line; the spec contract is `v: 1`.
 pub const WORK_EVENT_VERSION: u32 = 1;
 
-/// `kind` discriminator of a [`WorkEvent`] (`awspec 05 §1`).
+/// `kind` discriminator of a [`WorkEvent`] (spec 05 §1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -221,19 +223,20 @@ impl SessionAcc {
     }
 }
 
-fn marker_is_valid(e: &WorkEvent, p: &IntervalParams) -> bool {
-    let Some(ticket) = e.ticket.as_deref() else {
-        return false;
-    };
+/// The ticket of a marker that counts: confidence at or above
+/// `p.min_confidence`, and in `p.known_tickets` when that is set. `None` for
+/// every marker the ingestion rules drop.
+fn valid_marker_ticket<'a>(e: &'a WorkEvent, p: &IntervalParams) -> Option<&'a str> {
+    let ticket = e.ticket.as_deref()?;
     if e.confidence.unwrap_or(0.0) < p.min_confidence {
-        return false;
+        return None;
     }
     if let Some(known) = &p.known_tickets
         && !known.contains(ticket)
     {
-        return false;
+        return None;
     }
-    true
+    Some(ticket)
 }
 
 /// Active tickets of `key` at `t`: the tickets of the latest marker batch at or
@@ -292,8 +295,10 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
             EventKind::Activity => acc.activities.push(e.ts),
             EventKind::End => acc.ends.push(e.ts),
             EventKind::Marker => {
-                if marker_is_valid(e, p) {
+                if let Some(ticket) = valid_marker_ticket(e, p) {
                     acc.markers.push(e.ts);
+                    // Markers of the same message form one batch (markers
+                    // without a message id are their own batch).
                     let batch_key = e
                         .message_id
                         .clone()
@@ -305,9 +310,7 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
                     if e.ts < batch.ts {
                         batch.ts = e.ts;
                     }
-                    if let Some(ticket) = &e.ticket {
-                        batch.tickets.insert(ticket.clone());
-                    }
+                    batch.tickets.insert(ticket.to_string());
                 }
             }
         }
@@ -463,11 +466,8 @@ pub fn worked_hours(intervals: &[WorkInterval], mode: Attribution) -> HashMap<St
     match mode {
         Attribution::Full => {
             for (ticket, ivs) in &merged {
-                let secs: f64 = ivs
-                    .iter()
-                    .map(|(s, e)| (*e - *s).num_milliseconds() as f64 / 1000.0)
-                    .sum();
-                out.insert(ticket.clone(), secs / 3600.0);
+                let duration: f64 = ivs.iter().map(|(s, e)| hours(*e - *s)).sum();
+                out.insert(ticket.clone(), duration);
             }
         }
         Attribution::Split => {
@@ -490,10 +490,9 @@ pub fn worked_hours(intervals: &[WorkInterval], mode: Attribution) -> HashMap<St
                 if active.is_empty() {
                     continue;
                 }
-                let div = active.len() as f64;
-                let hours = (b1 - b0).num_milliseconds() as f64 / 1000.0 / 3600.0 / div;
+                let share = hours(b1 - b0) / active.len() as f64;
                 for ticket in active {
-                    *out.entry(ticket.clone()).or_insert(0.0) += hours;
+                    *out.entry(ticket.clone()).or_insert(0.0) += share;
                 }
             }
         }
@@ -793,6 +792,9 @@ mod tests {
 
     #[test]
     fn child_session_inherits_parent() {
+        // The child has no marker of its own and inherits KFF-129.
+        let mut child = activity("zbook", "child", "2026-10-20T10:00:00Z", Role::User, "c1");
+        child.parent_session_id = Some("parent".to_string());
         let events = vec![
             activity("zbook", "parent", "2026-10-20T09:00:00Z", Role::User, "p1"),
             marker(
@@ -805,13 +807,8 @@ mod tests {
                 0.8,
                 "p1",
             ),
-            // child has no marker of its own, inherits KFF-129 from parent
-            activity("zbook", "child", "2026-10-20T10:00:00Z", Role::User, "c1"),
+            child,
         ];
-        let mut child = activity("zbook", "child", "2026-10-20T10:00:00Z", Role::User, "c1");
-        child.parent_session_id = Some("parent".to_string());
-        let mut events = events;
-        events[2] = child;
         let out = derive_intervals(&events, &IntervalParams::default());
         let child_iv = out
             .iter()

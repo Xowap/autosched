@@ -202,24 +202,9 @@ impl IssueGraph {
         self.nodes.get(id)
     }
 
-    /// `true` if the issue is cached.
-    pub fn contains(&self, id: &str) -> bool {
-        self.nodes.contains_key(id)
-    }
-
     /// All cached nodes, in no particular order.
     pub fn nodes(&self) -> impl Iterator<Item = &IssueNode> {
         self.nodes.values()
-    }
-
-    /// Number of cached nodes.
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// `true` if no node is cached.
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 
     /// The non-canceled children of `id`, sorted. Empty for unknown ids.
@@ -267,11 +252,6 @@ impl IssueGraph {
     /// Done-ish = closed or in review.
     pub fn is_done_ish(&self, id: &str) -> bool {
         self.is_closed(id) || self.is_in_review(id)
-    }
-
-    /// `true` if the issue was marked as mine at sync time.
-    pub fn is_mine(&self, id: &str) -> bool {
-        self.nodes.get(id).is_some_and(|node| node.is_mine)
     }
 
     /// `true` if `id` is the topmost mine ancestor of itself, i.e. its parent

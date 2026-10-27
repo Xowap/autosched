@@ -1,6 +1,12 @@
 //! Strategy parameters and presets (spec 04 §Strategies).
+//!
+//! The presets are a *Strategy* (GoF): [`StrategyPreset::params`] is the single
+//! place a policy is defined, [`StrategyPreset::detect`] maps a parameter set
+//! back to its preset (or "Custom" when it matches none).
 
 use serde::{Deserialize, Serialize};
+
+use crate::sequence::DEFAULT_ESTIMATE_HOURS;
 
 /// Tunable parameters of the hierarchical surplus round robin scheduler.
 ///
@@ -101,7 +107,7 @@ impl StrategyPreset {
             quantum_hours: 2.0,
             max_suggestions: 25,
             horizon_hours: 40.0,
-            default_estimate_hours: 2.0,
+            default_estimate_hours: DEFAULT_ESTIMATE_HOURS,
         };
         match self {
             StrategyPreset::Balanced => common,
