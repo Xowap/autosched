@@ -53,7 +53,7 @@ Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of 
 ### T09 — Work-report ingestion + report CLI — `crates/worklog` — status: todo — deps T04, T05
 Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `ssh_args`; `max_tickets_per_message` rule in core (05 §6.1); library entry points for ingest / report / backfill (CLI wiring in T10).
 
-### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: todo — deps T01, T05, T07, T08, T09
+### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: wip (split: T10a now = seed, composition root, DB, `triage`/`place`/`schedule`/`dev seed` CLI, SchedNode assembly, `--demo`; T10b after T07–T09 = `sync`, `worklog *`, `restore` CLI) — deps T01, T05 (T10b: T07, T08, T09)
 Specs: 09 §Demo dataset, 00 §Configuration, rust-patterns §CLI. Composition root: read `AUTOSCHED_CONFIG`/`AUTOSCHED_DB`/`AUTOSCHED_NOW`/secret env vars in main.rs, open the DB, build clients, inject. Wire CLI subcommands `sync`, `worklog ingest|report|backfill`, `restore`, `triage`, `place`, `schedule`, `dev seed`. Implements the `db → SchedNode` assembly (placements + buckets + sequences + estimates + intervals → `SchedNode`, in `autosched-db` or a small app module) used by both the `schedule` CLI and T14. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
 
 ### T11 — Estimation pipeline — `crates/estimate` — status: todo — deps T05, T09
