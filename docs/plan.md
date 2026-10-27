@@ -44,7 +44,7 @@ Spec 05 §2 (revised) + `docs/research/work-start-patterns.md` §7. AC: rules R1
 
 ## Phase 2 — integrations (after their deps)
 
-### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: todo — deps T05
+### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: done — deps T05
 Specs: 07. AC: all tests of 07 §Tests with InMemory store; library `restore(...)` entry point (CLI wiring in T10); shipper task API `Replicator::start(db_path, store, cfg) -> handle` with status watch channel.
 
 ### T08 — Linear sync — `crates/linear` — status: done — deps T05

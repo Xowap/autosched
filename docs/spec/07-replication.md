@@ -57,8 +57,11 @@ match the WAL header and the cumulative checksum chain verifies.
 
 1. Resolve the generation (`latest.json` unless given).
 2. Download + decompress the snapshot to `<to>.restoring`.
-3. Download WAL objects in `seq` order. For each, parse frames (validate
-   checksums against that object's header), and **apply committed
+3. Download WAL objects in `seq` order. Each object holds the WAL header and
+   the frames written since the previous object; the checksum chain
+   continues from the previous object of the same WAL run (the header pins
+   salts/page size; a new header after a checkpoint restarts the chain). A
+   missing or broken object fails the restore loudly. For each, parse frames, and **apply committed
    transactions**: write each frame's page at offset `(pgno − 1) × page_size`
    into the file; after a commit frame, truncate/extend the file to
    `db_size × page_size`. Stop at the first invalid object.
