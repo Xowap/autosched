@@ -6,7 +6,6 @@
 //! left against what the sequence still needs), the initial surplus from
 //! history and the scheduler's own reason sentences.
 
-use autosched_core::schedule::Suggestion;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, button::Button, h_flex, link::Link, tag::Tag, v_flex,
 };
@@ -167,7 +166,7 @@ impl ScheduleView {
                                 "{} at {}, in {}",
                                 hours(suggestion.slice_hours),
                                 start(suggestion.cumulative_hours),
-                                self.bucket_path_of(suggestion),
+                                super::bucket_path(suggestion),
                             )),
                     ),
             )
@@ -283,14 +282,6 @@ impl ScheduleView {
             );
 
         panel.into_any_element()
-    }
-
-    /// The bucket breadcrumb of a suggestion, with the implicit root named.
-    fn bucket_path_of(&self, suggestion: &Suggestion) -> String {
-        match suggestion.bucket_path.is_empty() {
-            true => "Root".to_owned(),
-            false => suggestion.bucket_path.join(" / "),
-        }
     }
 }
 

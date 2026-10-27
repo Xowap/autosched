@@ -19,13 +19,13 @@ use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::BUCKETS_VIEW_ID;
 use autosched_app::views::schedule::{
     EXPLAIN_ID, LOADING_ID, PARAMS_SETTING, Param, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID,
-    SHOW_IN_BUCKETS_ID, STRATEGY_ID, TUNE_ID, TUNE_PANEL_ID, WORKING_NOW_ID,
+    SHOW_IN_BUCKETS_ID, STRATEGY_ID, TOP_PICKS_ID, TUNE_ID, TUNE_PANEL_ID, WORKING_NOW_ID, pick_id,
 };
 use autosched_core::clock::FixedClock;
 use autosched_core::schedule::{StrategyParams, StrategyPreset};
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, Window};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Role, TestAppContext, Window};
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
 
@@ -98,6 +98,198 @@ fn stored_params(database: &DatabaseConnection) -> StrategyParams {
         ))
         .expect("a readable setting")
         .expect("the parameters were persisted")
+}
+
+/// The cards of the top-picks column, by their accessible names, in reading
+/// order, with whether each is the card of the strategy on screen.
+fn pick_cards(window: &mut Window) -> Vec<(String, bool)> {
+    window
+        .within(TOP_PICKS_ID)
+        .find_all_by_role(Role::ListItem)
+        .into_iter()
+        .map(|card| {
+            (
+                card.label()
+                    .expect("a card carries its text as an accessible name")
+                    .to_string(),
+                card.selected().unwrap_or(false),
+            )
+        })
+        .collect()
+}
+
+/// Make the ticket the queue leads with need most of the suggestion horizon, so
+/// the strategies stop agreeing: the presets that weigh the size of a head (or
+/// its history) suggest another ticket first, and the Scheduling tab shows more
+/// than one card.
+fn stage_a_heavy_queue_head(
+    handle: AnyWindowHandle,
+    cx: &mut TestAppContext,
+    app_view: &Entity<AppView>,
+) {
+    let database = database(cx, app_view);
+    let runtime = runtime::start().expect("a tokio runtime");
+    runtime
+        .block_on(async {
+            let issue = repo::issues::get_by_identifier(&database, "LOG-22")
+                .await?
+                .expect("the demo dataset caches LOG-22");
+            let mut estimate = repo::estimates::get_estimate(&database, &issue.id)
+                .await?
+                .expect("the demo dataset estimates LOG-22");
+            estimate.hours = 40.0;
+            repo::estimates::upsert_estimate(&database, &estimate).await
+        })
+        .expect("the estimate is written");
+
+    let services = cx.read_entity(app_view, |view, _| view.services().clone());
+    services.notify(DataChanged::Estimates);
+    wait_for_ui(cx, handle, "the recomputed picks", |window, _| {
+        window.try_find(pick_id("GAZ-103")).is_some()
+    });
+}
+
+#[gpui_kit::test]
+fn the_top_picks_group_the_strategies_that_agree(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_schedule(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // On the demo dataset every preset suggests the same ticket first: one
+        // card, naming all of them, and it is the card of the strategy on
+        // screen, Balanced.
+        let cards = pick_cards(window);
+        assert_eq!(cards.len(), 1, "the strategies agree: {cards:?}");
+        let (label, highlighted) = &cards[0];
+        assert!(
+            label.contains(
+                "first for Balanced · Deadline first · Overlooked first · Priority first · Quick wins"
+            ),
+            "the card names the strategies that agree: {label:?}"
+        );
+        assert!(label.contains("LOG-22"), "the card shows the ticket");
+        assert!(highlighted, "the current strategy's card is highlighted");
+        assert_eq!(
+            label_of(window, TOP_PICKS_ID),
+            "Top pick per strategy",
+            "the column names itself"
+        );
+
+        // Clicking it selects the row of that ticket, without changing the
+        // strategy: the ticket is already in the list.
+        window.click(pick_id("LOG-22"), cx);
+        window.render_frame(cx);
+        assert_eq!(label_of(window, EXPLAIN_ID), "Explanation of LOG-22");
+        assert!(
+            window.find(row(1)).selected().unwrap_or(false),
+            "the row of the card's ticket is selected"
+        );
+        assert!(value_is(window, STRATEGY_ID, "Balanced"));
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+fn a_card_of_another_strategy_selects_its_ticket_and_switches(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_schedule(cx);
+    stage_a_heavy_queue_head(handle, cx, &app_view);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        let cards = pick_cards(window);
+        assert_eq!(cards.len(), 2, "four presets agree, Quick wins does not");
+        let (first, first_highlighted) = &cards[0];
+        let (second, second_highlighted) = &cards[1];
+        assert!(first.contains("Balanced · Deadline first"), "{first:?}");
+        assert!(first.contains("LOG-22"), "{first:?}");
+        assert_eq!(
+            second,
+            "GAZ-103 — Écran de contrôle des factures, first for Quick wins"
+        );
+        assert!(first_highlighted, "the current strategy's card leads");
+        assert!(!second_highlighted, "another strategy's card is not");
+
+        // Quick wins' ticket is not in the list Balanced shows, so clicking its
+        // card switches the strategy and selects the row it brings in.
+        window.click(pick_id("GAZ-103"), cx);
+    })
+    .expect("window update");
+
+    cx.executor().advance_clock(RECOMPUTE_DEBOUNCE);
+    wait_for_ui(cx, handle, "the switched strategy", |window, _| {
+        value_is(window, STRATEGY_ID, "Quick wins") && window.try_find(EXPLAIN_ID).is_some()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            label_of(window, EXPLAIN_ID),
+            "Explanation of GAZ-103",
+            "the row the card brought in is selected"
+        );
+        let cards = pick_cards(window);
+        assert!(
+            cards
+                .iter()
+                .any(|(label, highlighted)| label.contains("Quick wins") && *highlighted),
+            "the highlight follows the switched strategy: {cards:?}"
+        );
+        assert!(
+            window.find(row(1)).selected().unwrap_or(false),
+            "the rank-1 row of the switched list is selected"
+        );
+    })
+    .expect("window update");
+
+    assert_eq!(
+        stored_params(&database(cx, &app_view)),
+        StrategyPreset::QuickWins.params(),
+        "the card switched the strategy, and it is persisted"
+    );
+}
+
+#[gpui_kit::test]
+fn the_highlight_follows_the_strategy_control(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_schedule(cx);
+    stage_a_heavy_queue_head(handle, cx, &_app_view);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            pick_cards(window)[1].0.contains("Quick wins"),
+            "Quick wins is not the strategy on screen"
+        );
+
+        // The fifth preset of spec 04 §Strategies through the control itself.
+        window.within(STRATEGY_ID).click("input", cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+
+    cx.executor().advance_clock(RECOMPUTE_DEBOUNCE);
+    wait_for_ui(cx, handle, "the recomputed picks", |window, _| {
+        value_is(window, STRATEGY_ID, "Quick wins")
+            && pick_cards(window)
+                .iter()
+                .any(|(label, highlighted)| label.contains("first for Quick wins") && *highlighted)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cards = pick_cards(window);
+        assert_eq!(cards.len(), 2);
+        assert!(
+            !cards[0].1,
+            "the card of the strategy that was on screen is no longer highlighted"
+        );
+    })
+    .expect("window update");
 }
 
 #[gpui_kit::test]
@@ -191,10 +383,37 @@ fn tuning_a_parameter_switches_to_custom_and_persists_it(cx: &mut TestAppContext
         "a tuned copy matches no preset"
     );
 
-    // The recompute behind the debounce finished without an error.
-    wait_for_ui(cx, handle, "the recomputed list", |window, _| {
-        window.try_find(LOADING_ID).is_none() && window.try_find(row(1)).is_some()
-    });
+    // The recompute behind the debounce decides the cards, and the tuned
+    // parameters are a strategy of their own among them: no preset speaks for
+    // them, so they join the card that holds the ticket they lead with.
+    wait_for_ui(
+        cx,
+        handle,
+        "the picks of the tuned parameters",
+        |window, _| {
+            pick_cards(window)
+                .iter()
+                .any(|(label, _)| label.contains("Custom"))
+        },
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let custom: Vec<_> = pick_cards(window)
+            .into_iter()
+            .filter(|(label, _)| label.contains("Custom"))
+            .collect();
+        assert_eq!(custom.len(), 1, "one card speaks for the tuned parameters");
+        assert!(
+            custom[0].0.contains(
+                "first for Balanced · Deadline first · Overlooked first · Priority first · Quick wins · Custom"
+            ),
+            "the card names every strategy it speaks for: {:?}",
+            custom[0].0
+        );
+        assert!(custom[0].1, "and it is the highlighted one");
+    })
+    .expect("window update");
 }
 
 #[gpui_kit::test]

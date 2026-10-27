@@ -53,8 +53,8 @@ target/shots/<scenario>-<theme>.png
 Scenarios: `shell` (the window chrome of spec 12 §1: title bar, sidebar,
 page header with a destination hovered), `triage`, `triage-assign-open`,
 `triage-nested`, `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`,
-`buckets-inspector-sequence`, `schedule`, `schedule-explain`, `schedule-tune`,
-`schedule-working-now`, `empty-triage`.
+`buckets-inspector-sequence`, `schedule`, `schedule-picks`, `schedule-explain`,
+`schedule-tune`, `schedule-working-now`, `empty-triage`.
 Each scenario is a function `fn(&mut Window, &mut App, &Entity<AppView>)`
 that drives the view (select page, select row, open popover) before capture.
 The reviewer agent reads these PNGs (it has vision) and compares them to the
