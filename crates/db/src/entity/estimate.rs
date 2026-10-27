@@ -13,6 +13,10 @@ pub struct Model {
     pub model_version: String,
     /// `gbm` / `knn` / `prior`.
     pub method: String,
+    /// Extraction key of the content this prediction was computed from: with
+    /// `model_version` it is the prediction cache key (spec 06 §0). Empty for
+    /// rows written before the key existed.
+    pub content_hash: String,
     #[sea_orm(column_type = "Text")]
     pub created_at: DateTimeUtc,
 }

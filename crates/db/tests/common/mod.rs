@@ -107,6 +107,7 @@ pub fn estimate(issue_id: &str, hours: f64) -> EstimateRow {
         p90: hours * 2.0,
         model_version: "v1".to_owned(),
         method: "prior".to_owned(),
+        content_hash: "hash-1".to_owned(),
         created_at: now(),
     }
 }
@@ -125,7 +126,14 @@ pub fn aspect(issue_id: &str, name: &str, text: &str) -> EstimateAspectRow {
 
 /// An `embedding` row built from `f32`s.
 pub fn embedding(issue_id: &str, name: &str, vector: &[f32]) -> EmbeddingRow {
-    EmbeddingRow::from_vector(issue_id, name, "qwen/qwen3-embedding-8b", vector, "hash-1")
+    EmbeddingRow::from_vector(
+        issue_id,
+        name,
+        "qwen/qwen3-embedding-8b",
+        vector,
+        "hash-1",
+        "text-hash-1",
+    )
 }
 
 /// A `model_artifact` row.
