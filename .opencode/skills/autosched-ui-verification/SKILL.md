@@ -41,7 +41,11 @@ with the `read` tool** — you can see images. Check, per scenario:
 2. Design guides: hierarchy, alignment to a spacing scale, no clipped or
    overlapping text, sufficient contrast in both themes, consistent density,
    focus/selection states visible, no default-looking placeholder UI.
-3. Data sanity: numbers plausible (no `NaN`, `inf`, negative hours, raw
+3. No fake UI (AGENTS.md principle 5): every visible control must work when
+   used; no placeholder/disabled "not yet" controls, no hard-coded status
+   text, no mock data. Click/press each visible control in UI tests or the
+   live app to prove it does something real.
+4. Data sanity: numbers plausible (no `NaN`, `inf`, negative hours, raw
    debug output, unformatted dates).
 
 Describe concretely what you see (positions, texts) in your report. If the

@@ -55,15 +55,33 @@ branch names (`feature/kff-129-…` → `KFF-129`). Reject a deny-list
 (`UTF-8`, `SHA-1`, `SHA-256`, `ISO-8601`, `HTTP-2`, `X-11`, `CVE-*`, `RFC-*`,
 …) and, if `opts.teamKeys` is non-empty, any key not in it.
 
+User-text rules are **data-driven**: they come from the analysis of the
+user's real history in `docs/research/work-start-patterns.md` §7 (rules
+R1–R7, suppressions S1–S3), which is normative here. Summary:
+
 | Signal | source | confidence |
 | --- | --- | --- |
-| Tool call whose name contains `linear` and `issue` (e.g. `linear_get_issue`, `tools.linear.get_issue` inside code mode `execute` code text) with a ticket in its input | `linear_tool` | 0.9 |
-| Skill `model-w-feature` (or any skill in `opts.featureSkills`) activated with a ticket in the user text | `skill` | 0.9 |
-| Shell tool command creating/switching to a branch containing a ticket (`git checkout -b`, `git switch -c`, `git switch`, `git checkout`, `git worktree add`) | `git_branch` | 0.85 |
-| User text contains a Linear issue URL `linear.app/<ws>/issue/<KEY-N>` | `linear_url` | 0.8 |
-| User text has a ticket within 40 chars of an intent word (`implement`, `work on`, `fix`, `start`, `continue`, `let's do`, `tackle`, `Linear ID`, `ticket`, `issue`, French/Spanish: `travailler sur`, `implémente`, `trabajar en`, `implementa`) **or** the user text is ≤ 80 chars and contains exactly one ticket | `user_intent` | 0.8 |
-| Assistant shell command `git commit` whose message contains a ticket (`Linear ID: X`, `[X]`, `X:`) | `commit` | 0.7 |
-| Any other ticket in user text | `user_mention` | 0.4 |
+| Assistant tool call on Linear (`linear_*issue*`, code-mode `tools.linear.*`) naming ≤ 2 tickets | `linear_tool` | 0.9 |
+| Skill `model-w-feature` (or `opts.featureSkills`) with a ticket in the user text | `skill` | 0.9 |
+| Assistant shell `git checkout/switch/worktree add` whose **branch argument** carries the ticket | `git_branch` | 0.85 |
+| Assistant `git commit` whose **message** carries the ticket | `commit` | 0.7 |
+| R1 user text with a Linear issue URL, message ≤ 400 chars | `linear_url` | 0.85 |
+| R2 intent verb ≤ 40 chars **before** or ≤ 25 chars after the ticket (verb list from the research: implement, fix, investigate, check, checkout, work on, get going, attack, finish, continue, … EN/FR/ES), ≤ 3 distinct tickets, not a status/question shape | `user_intent` | 0.85 |
+| R3 first message of a session that is a pasted ticket body (heading/fence + Linear URL, ≤ 2 tickets) | `user_intent` | 0.85 |
+| R4 user text naming a branch whose slug carries the ticket | `git_branch` | 0.85 |
+| R5 first message, exactly one ticket, the session title carries it, intent verb present | `user_intent` | 0.7 |
+| R6 ticket in the session title and ≤ 2 tickets in the message | `user_intent` | 0.65 |
+| R7 subagent session: `Linear ID:` / `Ticket identifier:` field, or ticket in the first 130 chars of the first prompt, or in the subagent's title | `skill` / `user_intent` | 0.95 / 0.85 |
+| S1 a message with > 3 distinct confident tickets yields **no** markers | — | — |
+| S2 status/question shapes (`-> done`, `is done`, `status`, `jfyi`, `mark … blocker`, `child of`, …) suppress `user_intent` | — | — |
+| anything else | `user_mention` | 0.4 |
+
+Session titles are available live (`session.created` / `session.renamed`
+events) and in backfill (`session_v2.title`); R5/R6 are evaluated when the
+title becomes known (a late title emits the marker at the message's `ts`).
+The labelled cases in `docs/research/work-start-cases.jsonl` are the
+detector's acceptance test: precision ≥ 95 % and recall ≥ 65 % on the
+top-level cases, ≥ 95 % / 60 % on subagent cases, reported by the test.
 
 Rules: assistant *text* never creates markers. If a message yields several
 tickets ≥ threshold, emit all of them (work on several things at once is
@@ -153,6 +171,9 @@ pub fn merge_by_ticket(intervals: &[WorkInterval]) -> BTreeMap<String, Vec<(Date
 pub fn worked_hours(intervals, mode: Attribution /* Full | Split */) -> HashMap<String, f64>;
 ```
 
+0. Ignore every event of a session whose `directory` is under one of
+   `[worklog] exclude_directories` (e.g. the Autosched repo itself: agents
+   working on Autosched mention tickets without working on them).
 1. Ignore markers below `min_confidence` or whose ticket is not in
    `known_tickets` (the app always passes the identifiers of the `issue`
    table). Ignore **all** markers of a message that carries more than

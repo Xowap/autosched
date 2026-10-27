@@ -55,7 +55,13 @@ area you touch. The task board is `docs/plan.md`.
    (`?`, `thiserror`, `anyhow::Context`). Tolerance is allowed only where the
    spec explicitly asks for it (e.g. skipping invalid JSONL lines with a
    counted warning) — and then it is tested.
-5. **Expand, then contract.** Every task goes through two phases done by two
+5. **No fake UI.** Nothing appears in the UI unless it works: no
+   placeholder buttons, no disabled "coming soon" controls, no hard-coded
+   status texts ("never synced", "off") standing in for real state, no mock
+   data in production views. If a feature is not wired yet, its UI element
+   does not exist yet. Empty states are allowed only when they truthfully
+   describe real data (e.g. triage is actually empty).
+6. **Expand, then contract.** Every task goes through two phases done by two
    different agents.
    - *Expand = build phase* (`autosched-builder`): explore the problem and the
      APIs, make it work end to end, cover the spec's cases with tests. Breadth
@@ -64,7 +70,7 @@ area you touch. The task board is `docs/plan.md`.
      spec, then **edit the code** to shrink it — delete speculative options,
      unreachable edge cases, defensive fallbacks, dead parameters and
      duplicated helpers; move code to the right boundary; factor it with the
-     existing codebase; enforce principles 1–4. Tests must stay green; the
+     existing codebase; enforce principles 1–5. Tests must stay green; the
      final diff is the smallest one that meets the spec.
 
 ## Commands

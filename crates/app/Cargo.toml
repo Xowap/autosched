@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# `cargo run -p autosched-app` opens the app; `autosched-shots` is opt-in.
+default-run = "autosched"
 
 [lints]
 workspace = true
@@ -19,8 +21,6 @@ gpui-kit.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
 futures.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
@@ -28,11 +28,19 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+# The UI integration tests observe the real component tree, which needs the
+# Kit test harness even when the crate's own `test-support` feature is off.
+gpui-kit = { workspace = true, features = ["test-support"] }
 
 [features]
+# Headless GPU screenshot rendering (`autosched-shots`) and the UI tests.
 test-support = ["gpui-kit/test-support"]
 
 [[bin]]
 name = "autosched"
 path = "src/main.rs"
+
+[[bin]]
+name = "autosched-shots"
+path = "src/bin/autosched_shots.rs"
+required-features = ["test-support"]
