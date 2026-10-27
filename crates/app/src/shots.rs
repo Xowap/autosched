@@ -33,7 +33,7 @@ use crate::demo;
 use crate::services::Services;
 use crate::shell::{Page, nav_id};
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
-use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID};
+use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
 
@@ -166,6 +166,15 @@ pub fn scenarios() -> &'static [Scenario] {
             page: Page::Schedule,
             setup: None,
             ready: Some(schedule_loaded),
+            drive: nothing,
+        },
+        // The top-picks column with two cards: the strategies that agree, and
+        // the one that weighs the size of a head differently (spec 08).
+        Scenario {
+            name: "schedule-picks",
+            page: Page::Schedule,
+            setup: Some(heavy_queue_head),
+            ready: Some(|window, _, _| window.try_find(pick_id("GAZ-103")).is_some()),
             drive: nothing,
         },
         Scenario {
@@ -403,6 +412,44 @@ fn place_every_sequence(services: &Services) -> Undo {
     .expect("every sequence is placed");
 
     restore_placements(previous)
+}
+
+/// The ticket the demo queue leads with.
+const HEAVY_QUEUE_HEAD: &str = "LOG-22";
+
+/// What that ticket needs for the strategies to stop agreeing (spec 08: the
+/// presets weigh the size of a head and its history differently, so a head that
+/// fills the horizon is not every strategy's rank 1).
+const HEAVY_QUEUE_HEAD_HOURS: f64 = 40.0;
+
+/// Make the ticket the queue leads with need most of the suggestion horizon, so
+/// the top-picks column shows a card per group of strategies that agree.
+fn heavy_queue_head(services: &Services) -> Undo {
+    let previous = set_estimate_hours(services, HEAVY_QUEUE_HEAD, HEAVY_QUEUE_HEAD_HOURS)
+        .expect("the shot stages the estimate");
+
+    Box::new(move |services: &Services| {
+        set_estimate_hours(services, HEAVY_QUEUE_HEAD, previous)
+            .expect("the shot restores the estimate");
+    })
+}
+
+/// Replace the estimate of `identifier`, returning the hours it held.
+fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Result<f64> {
+    let db = services.database().clone();
+    let identifier = identifier.to_owned();
+    blocking(services, async move {
+        let issue = repo::issues::get_by_identifier(&db, &identifier)
+            .await?
+            .with_context(|| format!("{identifier} is not cached"))?;
+        let mut estimate = repo::estimates::get_estimate(&db, &issue.id)
+            .await?
+            .with_context(|| format!("{identifier} has no estimate"))?;
+        let previous = estimate.hours;
+        estimate.hours = hours;
+        repo::estimates::upsert_estimate(&db, &estimate).await?;
+        Ok(previous)
+    })
 }
 
 /// Add a work interval that ended three minutes before the demo "now", so the

@@ -8,6 +8,7 @@
 //! short debounce (spec 08) instead of leaving a stale order on screen.
 
 mod explain;
+mod picks;
 mod tune;
 
 use std::collections::{HashMap, HashSet};
@@ -27,7 +28,7 @@ use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    base::TestSupportExt as _, div, prelude::FluentBuilder as _,
+    base::TestSupportExt as _, div, prelude::FluentBuilder as _, px,
 };
 use sea_orm::DatabaseConnection;
 
@@ -35,9 +36,11 @@ use crate::data::{self, Scheduling, Unschedulable, WorkingNow};
 use crate::services::{DataChanged, Services};
 use crate::shell::{Page, PageHeader};
 
+pub use picks::{TOP_PICKS_ID, pick_id};
 pub use tune::Param;
 
 use explain::{ReasonTag, hours, start};
+use picks::PickCard;
 use tune::TuneRow;
 
 /// Element id of the view root.
@@ -130,6 +133,12 @@ impl Selection {
     }
 }
 
+/// Whether two suggestions are the same ticket: the same head issue of the same
+/// work sequence, which is what one suggestion row is about (spec 08).
+fn same_ticket(left: &Suggestion, right: &Suggestion) -> bool {
+    left.issue_id == right.issue_id && left.sequence_root_id == right.sequence_root_id
+}
+
 /// Which control the user just used.
 ///
 /// The value is written back to the *other* control only: rewriting the control
@@ -160,6 +169,9 @@ pub struct ScheduleView {
     tune_open: bool,
     /// The suggestion list, in rank order.
     rows: Vec<Row>,
+    /// The cards of the top-picks column: the strategies that agree, grouped
+    /// (spec 08, "Top pick per strategy").
+    picks: Vec<PickCard>,
     /// Linear url per issue id, for "Open in Linear".
     urls: HashMap<String, String>,
     /// The work interval that just ended, for the "Working now" banner.
@@ -168,6 +180,10 @@ pub struct ScheduleView {
     unschedulable: Option<Unschedulable>,
     /// The selected suggestion.
     selected: Option<Selection>,
+    /// The ticket a card click asked for, which the list on screen did not
+    /// hold: the strategy switch it made is what brings its row in, and the
+    /// selection follows it when the recomputed list arrives.
+    pending_pick: Option<Suggestion>,
     /// Whether a load or recompute is in flight.
     loading: bool,
     /// The last load failure, shown instead of a stale list.
@@ -250,10 +266,12 @@ impl ScheduleView {
             tune,
             tune_open: false,
             rows: Vec::new(),
+            picks: Vec::new(),
             urls: HashMap::new(),
             working_now: None,
             unschedulable: None,
             selected: None,
+            pending_pick: None,
             loading: true,
             error: None,
             recompute: None,
@@ -301,6 +319,38 @@ impl ScheduleView {
         if self.selected.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Select the row a top-pick card stands for (spec 08, "Top pick per
+    /// strategy").
+    ///
+    /// The list on screen is the current strategy's; when it holds the ticket,
+    /// clicking the card is a selection like clicking the row. When it does
+    /// not, the strategy switches to the card's first preset — the one that
+    /// makes this ticket its rank 1 — and the row is selected once that
+    /// recompute lands.
+    fn select_pick(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.picks.get(index) else {
+            return;
+        };
+        if let Some(position) = card.row_in(&self.rows) {
+            self.select(position, cx);
+            return;
+        }
+
+        // A card whose strategies are all tuned parameters is the strategy on
+        // screen, and its rank 1 is the first row of the list it was computed
+        // for: it is never the one the list does not hold.
+        let Some(preset) = card.first_preset() else {
+            tracing::error!(
+                ticket = %card.ticket().identifier,
+                "the card of the current strategy holds a ticket that is not in its list"
+            );
+            return;
+        };
+
+        self.pending_pick = Some(card.ticket().clone());
+        self.apply_params(preset.params(), window, cx);
     }
 
     // ----- parameters ----------------------------------------------------
@@ -468,11 +518,24 @@ impl ScheduleView {
                 self.params = params.clone();
                 self.saved = params;
                 self.rows = rows_of(scheduling.suggestions);
+                self.picks = picks::cards(&scheduling.top_picks);
                 self.urls = scheduling.urls;
                 self.working_now = scheduling.working_now;
                 self.unschedulable = scheduling.unschedulable;
                 self.error = None;
                 self.sync_controls(window, cx);
+
+                // A card click switched the strategy for a ticket this reload
+                // was meant to bring in; the selection follows it. A ticket
+                // that is still not there selects nothing, like a selection
+                // whose row went away.
+                if let Some(pending) = self.pending_pick.take() {
+                    self.selected = self
+                        .rows
+                        .iter()
+                        .find(|row| same_ticket(&pending, &row.suggestion))
+                        .map(Selection::of);
+                }
                 if self
                     .selected
                     .as_ref()
@@ -484,10 +547,14 @@ impl ScheduleView {
             Err(error) => {
                 self.error = Some(format!("{error:#}"));
                 self.rows.clear();
+                self.picks.clear();
                 self.urls.clear();
                 self.working_now = None;
                 self.unschedulable = None;
                 self.selected = None;
+                // A card click waits for a list that never arrived: nothing may
+                // select a row of it later, behind the user's back.
+                self.pending_pick = None;
             }
         }
         cx.notify();
@@ -656,10 +723,7 @@ impl ScheduleView {
             .selected
             .as_ref()
             .is_some_and(|selection| selection.matches(row));
-        let bucket = match suggestion.bucket_path.is_empty() {
-            true => SharedString::from("Root"),
-            false => SharedString::from(suggestion.bucket_path.join(" / ")),
-        };
+        let bucket = SharedString::from(bucket_path(suggestion));
         let label = format!(
             "{} {} — {} at +{}, from {}",
             suggestion.identifier,
@@ -911,11 +975,14 @@ impl ScheduleView {
 }
 
 impl Render for ScheduleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = self.render_header(cx);
         let tune = self.render_tune(cx);
         let list = self.render_list(cx);
         let explanation = self.render_explanation(cx);
+        // Spec 08 allows the picks as a column or a strip; they take the column
+        // only while the window affords a third pane (see [`PICKS_COLUMN_FROM`]).
+        let column = window.bounds().size.width >= px(PICKS_COLUMN_FROM) && !self.picks.is_empty();
 
         div()
             .id(SCHEDULE_VIEW_ID)
@@ -941,6 +1008,12 @@ impl Render for ScheduleView {
                     .min_h_0()
                     .h_flex()
                     .items_stretch()
+                    // The top picks summarize every strategy: they are the
+                    // page's answer, so they stand beside the list they
+                    // explain (spec 08: "left of or above the list"). They are
+                    // dropped rather than squeezed in a narrow window, where a
+                    // column would cut the numbers off the suggestion rows.
+                    .when(column, |this| this.child(self.render_picks(cx)))
                     .child(list)
                     .child(
                         div()
@@ -959,6 +1032,16 @@ impl Render for ScheduleView {
 
 /// Key context of the Scheduling tab.
 const KEY_CONTEXT: &str = "Schedule";
+
+/// The window width from which the top picks get their own column beside the
+/// suggestion list.
+///
+/// The column takes a tenth of the window from rows that already spend ~360px
+/// on their rank, identifier and numbers; the sidebar (255px) and the
+/// explanation panel (320px) leave nothing to give back. Below this the rows
+/// would lose more of their titles than the picks are worth, and at the
+/// window's minimum size they would be cut off outright.
+const PICKS_COLUMN_FROM: f32 = 1240.;
 
 /// The items of the strategy control: the presets of `docs/spec/04` §Strategies.
 fn strategy_items() -> Vec<&'static str> {
@@ -1007,6 +1090,14 @@ fn rows_of(suggestions: Vec<Suggestion>) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// The bucket breadcrumb of a suggestion, with the implicit root named.
+fn bucket_path(suggestion: &Suggestion) -> String {
+    match suggestion.bucket_path.is_empty() {
+        true => "Root".to_owned(),
+        false => suggestion.bucket_path.join(" / "),
+    }
 }
 
 /// `3 min ago`, `1 min ago`, `just now`.
