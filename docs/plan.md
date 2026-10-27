@@ -73,6 +73,9 @@ Specs: 08 §Scheduling, 04. First update `schedule/srr.rs` to the revised **visi
 ### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
 Specs: 00 runtime model, 08 §Shell. The status bar and `sync-now` button are introduced here, wired to real job state (they must not exist before). AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
 
+### T18 — Everhour export — status: todo — deps T09, T10b
+Spec 11. New crate `crates/everhour` (Adapter) + `autosched-core::export` allocation + `autosched everhour export` CLI; `[everhour]` config (`base_url`, `api_key_env`). AC: §1 core tests, wiremock client tests, dry-run plan output and `--apply` on a temp DB with a mocked Everhour; manual check of the Linear task-id scheme on the real account documented (orchestrator provides the key).
+
 ## E2E track (spec 10) — happy paths, multi-feature scenarios, real pieces
 
 ### E0 — E2E harness + E2E-1 — status: todo — deps T06, T09
