@@ -131,6 +131,11 @@ impl WorkEvent {
 }
 
 /// Tunables for [`derive_intervals`] (spec 05 §6).
+///
+/// `known_tickets` is always provided, never optional: the app passes the
+/// identifiers of the `issue` table (spec 05 §6 rule 1). An empty set therefore
+/// means "no ticket is known" and drops every marker, it is *not* a wildcard —
+/// no silent fallback.
 #[derive(Debug, Clone)]
 pub struct IntervalParams {
     /// Maximum gap between two attributed instants of the same run (default 20m).
@@ -139,8 +144,13 @@ pub struct IntervalParams {
     pub trailing_pad: Duration,
     /// Markers below this confidence are ignored (default 0.6).
     pub min_confidence: f64,
-    /// When set, markers whose ticket is not in the set are ignored.
-    pub known_tickets: Option<HashSet<String>>,
+    /// Ignore every marker of a message carrying more than this many distinct
+    /// confident tickets: such a message lists tickets, it does not start work
+    /// on them (default 3).
+    pub max_tickets_per_message: usize,
+    /// Identifiers of the cached issues; markers of unknown tickets are
+    /// ignored.
+    pub known_tickets: HashSet<String>,
 }
 
 impl Default for IntervalParams {
@@ -149,7 +159,8 @@ impl Default for IntervalParams {
             idle_gap: Duration::minutes(20),
             trailing_pad: Duration::minutes(5),
             min_confidence: 0.6,
-            known_tickets: None,
+            max_tickets_per_message: 3,
+            known_tickets: HashSet::new(),
         }
     }
 }
@@ -197,7 +208,8 @@ struct SessionAcc {
     parent: Option<String>,
     first_ts: DateTime<Utc>,
     activities: Vec<DateTime<Utc>>,
-    markers: Vec<DateTime<Utc>>,
+    /// `(ts, key of the message batch)` of every accepted marker.
+    markers: Vec<(DateTime<Utc>, String)>,
     ends: Vec<DateTime<Utc>>,
     batch_index: HashMap<String, Batch>,
     batches: Vec<Batch>,
@@ -223,20 +235,14 @@ impl SessionAcc {
     }
 }
 
-/// The ticket of a marker that counts: confidence at or above
-/// `p.min_confidence`, and in `p.known_tickets` when that is set. `None` for
-/// every marker the ingestion rules drop.
-fn valid_marker_ticket<'a>(e: &'a WorkEvent, p: &IntervalParams) -> Option<&'a str> {
+/// The ticket of a *confident* marker: it has a ticket and its confidence is at
+/// or above `p.min_confidence`.
+///
+/// Rule 1 counts these even when the ticket is not in `p.known_tickets`: a
+/// message that lists tickets lists them whether the issue is cached or not.
+fn confident_ticket<'a>(e: &'a WorkEvent, p: &IntervalParams) -> Option<&'a str> {
     let ticket = e.ticket.as_deref()?;
-    if e.confidence.unwrap_or(0.0) < p.min_confidence {
-        return None;
-    }
-    if let Some(known) = &p.known_tickets
-        && !known.contains(ticket)
-    {
-        return None;
-    }
-    Some(ticket)
+    (e.confidence.unwrap_or(0.0) >= p.min_confidence).then_some(ticket)
 }
 
 /// Active tickets of `key` at `t`: the tickets of the latest marker batch at or
@@ -268,7 +274,10 @@ fn active_at(
 
 /// Derive work intervals from raw work-report events (spec 05 §6).
 ///
-/// Markers below `p.min_confidence` (or outside `p.known_tickets`) are ignored.
+/// Markers below `p.min_confidence` (or whose ticket is not in
+/// `p.known_tickets`) are ignored, and so is every marker of a message
+/// carrying more than `p.max_tickets_per_message` distinct confident tickets
+/// (their ticket does not have to be a known one to be counted).
 /// Per session, events are sorted by `ts`; the active tickets at time `t` are
 /// the tickets of the latest marker batch at or before `t` (a batch is a set of
 /// markers sharing one message id). A session with no marker of its own yet
@@ -295,22 +304,30 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
             EventKind::Activity => acc.activities.push(e.ts),
             EventKind::End => acc.ends.push(e.ts),
             EventKind::Marker => {
-                if let Some(ticket) = valid_marker_ticket(e, p) {
-                    acc.markers.push(e.ts);
-                    // Markers of the same message form one batch (markers
-                    // without a message id are their own batch).
-                    let batch_key = e
-                        .message_id
-                        .clone()
-                        .unwrap_or_else(|| format!("\u{0}single\u{0}{}", e.id));
-                    let batch = acc.batch_index.entry(batch_key).or_insert_with(|| Batch {
+                let Some(ticket) = confident_ticket(e, p) else {
+                    continue;
+                };
+                // Markers of the same message form one batch (markers without
+                // a message id are their own batch). Every *confident* ticket
+                // counts towards the message's batch, known to the issue table
+                // or not: a message listing tickets lists them all.
+                let batch_key = e
+                    .message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("\u{0}single\u{0}{}", e.id));
+                let batch = acc
+                    .batch_index
+                    .entry(batch_key.clone())
+                    .or_insert_with(|| Batch {
                         ts: e.ts,
                         tickets: BTreeSet::new(),
                     });
-                    if e.ts < batch.ts {
-                        batch.ts = e.ts;
-                    }
-                    batch.tickets.insert(ticket.to_string());
+                if e.ts < batch.ts {
+                    batch.ts = e.ts;
+                }
+                batch.tickets.insert(ticket.to_string());
+                if p.known_tickets.contains(ticket) {
+                    acc.markers.push((e.ts, batch_key));
                 }
             }
         }
@@ -321,7 +338,30 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
         acc.activities.sort();
         acc.markers.sort();
         acc.ends.sort();
-        let mut raw: Vec<Batch> = acc.batch_index.drain().map(|(_, b)| b).collect();
+        // Rule 1: a message carrying more than `max_tickets_per_message`
+        // distinct confident tickets lists tickets instead of starting work on
+        // them — every marker of that message is ignored.
+        let oversized: BTreeSet<String> = acc
+            .batch_index
+            .iter()
+            .filter(|(_, batch)| batch.tickets.len() > p.max_tickets_per_message)
+            .map(|(key, _)| key.clone())
+            .collect();
+        acc.markers.retain(|(_, key)| !oversized.contains(key));
+        let mut raw: Vec<Batch> = acc
+            .batch_index
+            .drain()
+            .filter(|(key, _)| !oversized.contains(key))
+            .map(|(_, mut batch)| {
+                // Only cached issues can be active tickets; unknown ones were
+                // counted for the limit above and are dropped here.
+                batch
+                    .tickets
+                    .retain(|ticket| p.known_tickets.contains(ticket));
+                batch
+            })
+            .filter(|batch| !batch.tickets.is_empty())
+            .collect();
         raw.sort_by_key(|b| b.ts);
         let mut merged: Vec<Batch> = Vec::new();
         for b in raw {
@@ -380,10 +420,10 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
                     }
                 }
             }
-            for m in &sd.markers {
-                if in_segment(*m) {
+            for (ts_marker, _batch) in &sd.markers {
+                if in_segment(*ts_marker) {
                     for list in points.values_mut() {
-                        list.push(*m);
+                        list.push(*ts_marker);
                     }
                 }
             }
@@ -628,6 +668,14 @@ mod tests {
         }
     }
 
+    /// Default tunables with the given known tickets (spec 05 §6 rule 1).
+    fn params(known: &[&str]) -> IntervalParams {
+        IntervalParams {
+            known_tickets: known.iter().map(|t| t.to_string()).collect(),
+            ..IntervalParams::default()
+        }
+    }
+
     fn iv(ticket: &str, s: &str, e: &str) -> WorkInterval {
         WorkInterval {
             ticket: ticket.to_string(),
@@ -661,7 +709,7 @@ mod tests {
             ),
             activity("zbook", "ses1", "2026-10-20T09:20:00Z", Role::User, "m3"),
         ];
-        let out = derive_intervals(&events, &IntervalParams::default());
+        let out = derive_intervals(&events, &params(&["KFF-129"]));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].ticket, "KFF-129");
         assert_eq!(out[0].start, t("2026-10-20T09:00:00Z"));
@@ -686,7 +734,7 @@ mod tests {
             // 30m gap > 20m idle gap -> new run
             activity("zbook", "ses1", "2026-10-20T09:50:00Z", Role::User, "m2"),
         ];
-        let out = derive_intervals(&events, &IntervalParams::default());
+        let out = derive_intervals(&events, &params(&["KFF-129"]));
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].end, t("2026-10-20T09:05:00Z"));
         assert_eq!(out[1].start, t("2026-10-20T09:50:00Z"));
@@ -727,7 +775,7 @@ mod tests {
                 "m3",
             ),
         ];
-        let out = derive_intervals(&events, &IntervalParams::default());
+        let out = derive_intervals(&events, &params(&["KFF-129", "FAH-84"]));
         let kff = out.iter().find(|i| i.ticket == "KFF-129").unwrap();
         assert_eq!(kff.start, t("2026-10-20T09:00:00Z"));
         assert_eq!(kff.end, t("2026-10-20T09:03:00Z"));
@@ -776,7 +824,7 @@ mod tests {
                 "b2",
             ),
         ];
-        let out = derive_intervals(&events, &IntervalParams::default());
+        let out = derive_intervals(&events, &params(&["KFF-129", "FAH-84"]));
         // KFF-129: [09:00, 09:25]; FAH-84: [09:00, 09:25] — fully concurrent.
         let full = worked_hours(&out, Attribution::Full);
         assert!((full["KFF-129"] - 25.0 / 60.0).abs() < 1e-9);
@@ -809,7 +857,7 @@ mod tests {
             ),
             child,
         ];
-        let out = derive_intervals(&events, &IntervalParams::default());
+        let out = derive_intervals(&events, &params(&["KFF-129"]));
         let child_iv = out
             .iter()
             .find(|i| i.session_id == "child" && i.ticket == "KFF-129")
@@ -840,7 +888,8 @@ mod tests {
                 "m2",
             ),
         ];
-        let out = derive_intervals(&events, &IntervalParams::default());
+        let p = params(&["OLD-7"]);
+        let out = derive_intervals(&events, &p);
         assert!(out.is_empty());
     }
 
@@ -859,11 +908,165 @@ mod tests {
                 "m1",
             ),
         ];
-        let params = IntervalParams {
-            known_tickets: Some(HashSet::from(["FAH-84".to_string()])),
-            ..IntervalParams::default()
-        };
+        let params = params(&["FAH-84"]);
         assert!(derive_intervals(&events, &params).is_empty());
+    }
+
+    #[test]
+    fn oversized_message_is_ignored() {
+        // A message carrying more than three distinct confident tickets lists
+        // tickets instead of starting work on them (spec 05 §6 rule 1), and it
+        // must not change the active tickets either.
+        let many = ["FAH-84", "LOG-12", "GAZ-35", "REMY-4"];
+        let mut events = vec![
+            activity("zbook", "ses1", "2026-10-20T09:00:00Z", Role::User, "m1"),
+            marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:00:00Z",
+                "KFF-129",
+                MarkerSource::UserIntent,
+                0.8,
+                "m1",
+            ),
+            activity("zbook", "ses1", "2026-10-20T09:10:00Z", Role::User, "m2"),
+        ];
+        for ticket in many {
+            events.push(marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:10:00Z",
+                ticket,
+                MarkerSource::UserMention,
+                0.8,
+                "m2",
+            ));
+        }
+
+        let known: Vec<&str> = std::iter::once("KFF-129").chain(many).collect();
+        let out = derive_intervals(&events, &params(&known));
+
+        // KFF-129 keeps its own marker and the 09:10 activity (padded to
+        // 09:15); the four tickets of `m2` produce nothing.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ticket, "KFF-129");
+        assert_eq!(out[0].start, t("2026-10-20T09:00:00Z"));
+        assert_eq!(out[0].end, t("2026-10-20T09:15:00Z"));
+    }
+
+    #[test]
+    fn message_at_the_ticket_limit_still_counts() {
+        // Exactly three distinct *confident* tickets is still work; the two
+        // low-confidence markers of the same message do not count towards the
+        // limit.
+        let mut events = vec![activity(
+            "zbook",
+            "ses1",
+            "2026-10-20T09:00:00Z",
+            Role::User,
+            "m1",
+        )];
+        for ticket in ["KFF-129", "FAH-84", "LOG-12"] {
+            events.push(marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:00:00Z",
+                ticket,
+                MarkerSource::UserIntent,
+                0.8,
+                "m1",
+            ));
+        }
+        for ticket in ["OLD-7", "OLD-8"] {
+            events.push(marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:00:00Z",
+                ticket,
+                MarkerSource::UserMention,
+                0.4,
+                "m1",
+            ));
+        }
+
+        let out = derive_intervals(
+            &events,
+            &params(&["KFF-129", "FAH-84", "LOG-12", "OLD-7", "OLD-8"]),
+        );
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|i| i.end == t("2026-10-20T09:05:00Z")));
+    }
+
+    #[test]
+    fn a_listed_unknown_ticket_still_counts_towards_the_limit() {
+        // "Implement A-1, A-2, A-3 and ZZZ-9" — ZZZ-9 is not in the issue
+        // table, but the message still lists four tickets: none starts work.
+        let mut events = vec![
+            activity("zbook", "ses1", "2026-10-20T09:00:00Z", Role::User, "m1"),
+            activity(
+                "zbook",
+                "ses1",
+                "2026-10-20T09:10:00Z",
+                Role::Assistant,
+                "m2",
+            ),
+        ];
+        for ticket in ["KFF-1", "KFF-2", "KFF-3", "ZZZ-9"] {
+            events.push(marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:00:00Z",
+                ticket,
+                MarkerSource::UserMention,
+                0.8,
+                "m1",
+            ));
+        }
+
+        let out = derive_intervals(&events, &params(&["KFF-1", "KFF-2", "KFF-3"]));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn max_tickets_per_message_is_configurable() {
+        let events = vec![
+            activity("zbook", "ses1", "2026-10-20T09:00:00Z", Role::User, "m1"),
+            marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:00:00Z",
+                "KFF-129",
+                MarkerSource::UserIntent,
+                0.8,
+                "m1",
+            ),
+            marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:00:00Z",
+                "FAH-84",
+                MarkerSource::LinearTool,
+                0.9,
+                "m1",
+            ),
+        ];
+        let known = ["KFF-129", "FAH-84"];
+
+        // Default limit 3: two tickets in one message is work on both.
+        assert_eq!(derive_intervals(&events, &params(&known)).len(), 2);
+
+        let strict = IntervalParams {
+            max_tickets_per_message: 1,
+            ..params(&known)
+        };
+        assert!(derive_intervals(&events, &strict).is_empty());
     }
 
     #[test]
@@ -889,7 +1092,7 @@ mod tests {
             ),
             end("zbook", "ses1", "2026-10-20T09:12:00Z"),
         ];
-        let out = derive_intervals(&events, &IntervalParams::default());
+        let out = derive_intervals(&events, &params(&["KFF-129"]));
         assert_eq!(out.len(), 1);
         // padded end would be 09:15, but the end event closes at 09:12
         assert_eq!(out[0].end, t("2026-10-20T09:12:00Z"));

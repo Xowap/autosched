@@ -39,6 +39,7 @@ trailing_pad_minutes = 5
 name = "laptop"
 ssh = "remys@laptop.local"     # passed to the `ssh` binary
 path = "~/.local/share/autosched/work-reports"
+ssh_args = ["-p", "2222"]      # extra args for ssh, e.g. ["-p", "2222"]
 
 [replication]
 enabled = false
@@ -85,6 +86,7 @@ fn parses_the_spec_example() {
         config.worklog.remote[0].path,
         "~/.local/share/autosched/work-reports"
     );
+    assert_eq!(config.worklog.remote[0].ssh_args, vec!["-p", "2222"]);
     assert!(!config.replication.enabled);
     assert_eq!(
         config.replication.endpoint,
@@ -228,4 +230,14 @@ fn graph_config_takes_the_fields_core_needs() {
     assert_eq!(graph.review_state_names, vec!["QA".to_owned()]);
     assert!(graph.is_review_state("qa"), "case-insensitive, per spec 03");
     assert!(graph.is_hard_deadline_label("urgent"));
+}
+
+#[test]
+fn remote_ssh_args_default_to_empty() {
+    let config = Config::from_toml_str(
+        "[[worklog.remote]]\nname = \"laptop\"\nssh = \"remys@laptop.local\"\npath = \"~/wr\"\n",
+    )
+    .expect("remote entry without ssh_args");
+    assert_eq!(config.worklog.remote.len(), 1);
+    assert!(config.worklog.remote[0].ssh_args.is_empty());
 }

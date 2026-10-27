@@ -12,6 +12,17 @@ use autosched_core::worklog::{
 use chrono::{DateTime, Utc};
 use chrono_tz::UTC;
 
+/// Default tunables with the tickets of the fixture (spec 05 §6 rule 1).
+fn params() -> IntervalParams {
+    IntervalParams {
+        known_tickets: ["KFF-129", "FAH-84", "LOG-12", "OLD-7"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ..IntervalParams::default()
+    }
+}
+
 fn t(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
 }
@@ -44,7 +55,7 @@ fn fixture_derives_expected_intervals() {
         .map(|l| WorkEvent::from_jsonl_line(l).unwrap())
         .collect();
 
-    let intervals = derive_intervals(&events, &IntervalParams::default());
+    let intervals = derive_intervals(&events, &params());
     let merged = merge_by_ticket(&intervals);
 
     // Only the three confident tickets survive; OLD-7 (0.4) is dropped.
@@ -87,7 +98,7 @@ fn fixture_split_lower_than_full_for_overlapping_tickets() {
         .iter()
         .map(|l| WorkEvent::from_jsonl_line(l).unwrap())
         .collect();
-    let intervals = derive_intervals(&events, &IntervalParams::default());
+    let intervals = derive_intervals(&events, &params());
 
     let full = worked_hours(&intervals, Attribution::Full);
     let split = worked_hours(&intervals, Attribution::Split);
@@ -106,7 +117,7 @@ fn fixture_report_line_for_kff_129() {
         .iter()
         .map(|l| WorkEvent::from_jsonl_line(l).unwrap())
         .collect();
-    let merged = merge_by_ticket(&derive_intervals(&events, &IntervalParams::default()));
+    let merged = merge_by_ticket(&derive_intervals(&events, &params()));
 
     let line = format_report_line("KFF-129", &merged["KFF-129"], UTC);
     assert_eq!(
