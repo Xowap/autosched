@@ -53,6 +53,10 @@ const RULES: &[Rule] = &[
         hint: "No API key is stored: add it in Settings.",
     },
     Rule {
+        needles: &["keyring"],
+        hint: "The OS keyring is not reachable: see the notice in Settings and start a Secret Service.",
+    },
+    Rule {
         needles: &["429"],
         hint: "Rate limited by Linear: Autosched backs off (1 s, 2 s, 4 s … up to 60 s) and retries on its next run.",
     },
@@ -148,6 +152,14 @@ mod tests {
             .context("Linear sync of work");
         let hint = diagnose(&error).expect("a hint");
         assert!(hint.message().contains("Rate limited"));
+    }
+
+    #[test]
+    fn a_keyring_that_cannot_be_read_says_so() {
+        let error = anyhow::anyhow!(
+            "reading the secret openrouter/api_key: the OS keyring is not available"
+        );
+        assert!(diagnose(&error).unwrap().message().contains("keyring"));
     }
 
     #[test]
