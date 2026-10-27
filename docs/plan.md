@@ -74,7 +74,7 @@ Spec 04 §Hierarchical SRR (visit order = `position`, the user's queue) + §Plac
 ### T25 — Complete DataChanged publishers + one position space — status: wip — deps T23
 Every bucket mutation (weight, rename, create, delete, move) publishes `DataChanged::Buckets` so Scheduling never shows a stale list (UI test: change a weight on Work buckets → Scheduling list changes). Number buckets and placements of a bucket in one position space in `repo::tree` for every write (`buckets::create`/`move_bucket`/`delete` re-parent, `placements::append`/`place`), plus a migration renumbering existing rows; then delete the tie walk in `data::insertion_position`.
 
-### T24 — Top pick per strategy — status: todo — deps T23
+### T24 — Top pick per strategy — status: wip — deps T23
 Spec 08 §Scheduling "Top pick per strategy" (`top-picks`): rank-1 per preset, agreeing strategies grouped, current one highlighted, click selects the row (switching strategy only if needed). UI test + screenshots.
 
 ### T19 — Settings in SQLite + keyring + Settings window — status: todo — deps T10
