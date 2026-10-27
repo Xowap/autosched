@@ -11,6 +11,8 @@ pub mod cursors;
 pub mod discards;
 pub mod estimates;
 pub mod issues;
+pub mod jobs;
+pub mod logs;
 pub mod placements;
 pub mod relations;
 pub mod settings;

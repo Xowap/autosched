@@ -9,6 +9,7 @@ mod m20261027_000001_initial_schema;
 mod m20261027_000002_estimation_cache_keys;
 mod m20261027_000003_one_position_space;
 mod m20261027_000004_multi_account;
+mod m20261027_000005_job_runs_and_logs;
 
 /// All migrations of the Autosched database, in application order.
 pub struct Migrator;
@@ -21,6 +22,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261027_000002_estimation_cache_keys::Migration),
             Box::new(m20261027_000003_one_position_space::Migration),
             Box::new(m20261027_000004_multi_account::Migration),
+            Box::new(m20261027_000005_job_runs_and_logs::Migration),
         ]
     }
 }
@@ -40,6 +42,7 @@ mod tests {
                 "m20261027_000002_estimation_cache_keys",
                 "m20261027_000003_one_position_space",
                 "m20261027_000004_multi_account",
+                "m20261027_000005_job_runs_and_logs",
             ]
         );
     }
