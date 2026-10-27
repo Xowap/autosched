@@ -76,7 +76,7 @@ Secrets resolved from the env var names in config at use time.
 
 ## CLI (`crates/app/src/cli.rs`, clap derive)
 No subcommand ⇒ launch UI. Subcommands: `sync [--full]`, `worklog ingest|report|backfill`,
-`estimate run|eval|show`, `restore`, `plugin install`, `backfill`, `dev seed`.
+`estimate run|eval|show`, `triage`, `place`, `schedule`, `daemon`, `restore`, `plugin install`, `backfill`, `dev seed`.
 Global flags: `--db <path>`, `--demo`. CLI output is plain text, one fact per
 line, so agents can assert on it.
 
