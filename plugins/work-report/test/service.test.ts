@@ -84,7 +84,7 @@ describe("WorkReportService (live capture)", () => {
     });
 
     const marker = written.find((event) => event.kind === "marker");
-    expect(marker).toMatchObject({ ticket: "FAH-84", source: "user_intent", confidence: 0.8 });
+    expect(marker).toMatchObject({ ticket: "FAH-84", source: "user_intent", confidence: 0.85 });
   });
 
   test("assistant tool calls are buffered and flushed at the step end", async () => {
@@ -267,6 +267,90 @@ describe("WorkReportService (live capture)", () => {
     await service.onPrompt({ sessionID: "ses_child", messageID: "msg_user", text: "Implement FAH-84" });
     const activity = events(dir).find((event) => event.kind === "activity");
     expect(activity).toMatchObject({ parent_session_id: "ses_parent", directory: "/repo" });
+  });
+
+  test("a late session title re-evaluates the prompts of its session", async () => {
+    const { service, dir } = makeService();
+    await service.onEvent(created("ses_1"));
+    // First prompt: the id is not in the session title yet (`session.renamed`
+    // has not fired), so the ticket is only a mention.
+    await service.onPrompt({ sessionID: "ses_1", messageID: "msg_user", text: "LOG-170" });
+    const mention = events(dir).find((event) => event.kind === "marker");
+    expect(mention).toMatchObject({
+      ticket: "LOG-170",
+      source: "user_mention",
+      confidence: 0.4,
+      ts: "2026-10-20T09:12:03.120Z",
+    });
+
+    // OpenCode generates the title a moment later.
+    await service.onEvent({
+      type: "session.renamed",
+      created: T2,
+      data: { sessionID: "ses_1", title: "Fix the LOG-170 return error" },
+    });
+
+    // The title rule is re-evaluated with the message's own `ts` and therefore
+    // the message's id (spec 05 §1): the same id as the mention, now at the R6
+    // confidence. Both lines are written — the id does not include the source or
+    // the confidence, and ingestion keeps the highest-confidence version of an id
+    // (spec 05 §5). The backfill stores only the upgraded one.
+    const markers = events(dir).filter((event) => event.kind === "marker");
+    expect(markers).toHaveLength(2);
+    const id = eventId("marker", { sessionId: "ses_1", messageId: "msg_user", ticket: "LOG-170" });
+    expect(markers[0]).toMatchObject({ id, ts: "2026-10-20T09:12:03.120Z", source: "user_mention", confidence: 0.4 });
+    expect(markers[1]).toMatchObject({ id, ts: "2026-10-20T09:12:03.120Z", source: "user_intent", confidence: 0.65 });
+  });
+
+  test("a title that does not improve a marker does not rewrite it", async () => {
+    const { service, dir } = makeService();
+    await service.onEvent(created("ses_1"));
+    // The prompt already carries the R2 confidence, so the late title has
+    // nothing better to say about it.
+    await service.onPrompt({ sessionID: "ses_1", messageID: "msg_user", text: "yes go ahead and finish LOG-170" });
+    await service.onEvent({
+      type: "session.renamed",
+      created: T2,
+      data: { sessionID: "ses_1", title: "Fix the LOG-170 return error" },
+    });
+
+    const markers = events(dir).filter((event) => event.kind === "marker");
+    expect(markers).toHaveLength(1);
+    expect(markers[0]).toMatchObject({ source: "user_intent", confidence: 0.85 });
+  });
+
+  test("the session title is applied to later prompts of the same session", async () => {
+    const { service, dir } = makeService();
+    await service.onEvent({ ...created("ses_1"), data: { sessionID: "ses_1", title: "KFF-174 re-staging" } });
+    await service.onPrompt({ sessionID: "ses_1", messageID: "msg_user", text: "yes carry on here" });
+
+    const markers = events(dir).filter((event) => event.kind === "marker");
+    // No id in the message: R6 needs a ticket in the message, so nothing fires.
+    expect(markers).toHaveLength(0);
+
+    await service.onPrompt({ sessionID: "ses_1", messageID: "msg_user2", text: "yes go ahead with KFF-174" });
+    const after = events(dir).filter((event) => event.kind === "marker");
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ ticket: "KFF-174", source: "user_intent" });
+  });
+
+  test("a subagent session gets the R7 head rule", async () => {
+    const { service, dir } = makeService();
+    await service.onEvent(created("ses_sub", { parentID: "ses_parent" }));
+    await service.onPrompt({
+      sessionID: "ses_sub",
+      messageID: "msg_user",
+      text: "Fetch and filter the following ticket. **Ticket identifier**: GAZ-202 **Project context**: …",
+    });
+
+    const markers = events(dir).filter((event) => event.kind === "marker");
+    expect(markers).toHaveLength(1);
+    expect(markers[0]).toMatchObject({
+      ticket: "GAZ-202",
+      source: "skill",
+      confidence: 0.95,
+      parent_session_id: "ses_parent",
+    });
   });
 
   test("an unknown session is resolved through the injected lookup", async () => {

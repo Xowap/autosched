@@ -39,7 +39,7 @@ Specs: 05 §1–§4. TypeScript + bun. AC: JSON schema; `detector.ts` with ≥ 2
 ### C1 — Contract `autosched-core` (T02+T03+T04 merged without a contract phase) — status: done
 Reviewer-only task on the whole `crates/core`. Must include: one `Deadline` type (`sequence::Deadline`, schedule reuses it), one `WorkSchedule` (`workhours`), `struct ScheduleFocusHours { now, schedule }` implementing `schedule::FocusHours` via `workhours::available_focus_hours`; consistent naming across modules; DI check (`SystemClock` is the only wall-clock reader); delete defensive code and speculative API.
 
-### T06b — Data-driven marker rules — `plugins/work-report` — status: todo
+### T06b — Data-driven marker rules — `plugins/work-report` — status: done
 Spec 05 §2 (revised) + `docs/research/work-start-patterns.md` §7. AC: rules R1–R7, S1–S3; session titles captured live (`session.renamed`) and in backfill; `work-start-cases.jsonl` acceptance test with the precision/recall thresholds printed; backfill re-run summary vs previous (marker counts by source).
 
 ## Phase 2 — integrations (after their deps)
