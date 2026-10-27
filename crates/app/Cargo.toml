@@ -21,8 +21,6 @@ gpui-kit.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
 futures.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
@@ -30,7 +28,6 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 # The UI integration tests observe the real component tree, which needs the
 # Kit test harness even when the crate's own `test-support` feature is off.
 gpui-kit = { workspace = true, features = ["test-support"] }

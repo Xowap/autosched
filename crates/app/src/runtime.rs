@@ -2,9 +2,8 @@
 //!
 //! GPUI runs on the main thread and must never block, so all database, network
 //! and file work runs on a multi-thread tokio runtime living on its own thread
-//! (spec 00, "Runtime model"). `Services` carries only the thread's `Handle`.
-
-use std::sync::OnceLock;
+//! (spec 00, "Runtime model"). The composition root starts it once and passes
+//! the `Handle` into `Services`; there is no process-wide runtime.
 
 use anyhow::{Context as _, Result};
 use tokio::runtime::Handle;
@@ -12,8 +11,7 @@ use tokio::runtime::Handle;
 /// Start a fresh multi-thread runtime on a dedicated thread.
 ///
 /// The thread parks forever on a pending future, which keeps the runtime (and
-/// every task spawned on it) alive for the lifetime of the process. Dropping
-/// the returned handle does not stop the runtime.
+/// every task spawned on it) alive for the lifetime of the process.
 pub fn start() -> Result<Handle> {
     let (sender, receiver) = std::sync::mpsc::channel();
 
@@ -45,21 +43,6 @@ pub fn start() -> Result<Handle> {
         .context("failed to build the autosched tokio runtime")
 }
 
-static SHARED: OnceLock<Handle> = OnceLock::new();
-
-/// The process-wide runtime handle, started on first use.
-///
-/// The application calls this once during startup; the headless screenshots
-/// binary and the tests reach it through their own `Services` setup.
-pub fn shared() -> Result<Handle> {
-    if let Some(handle) = SHARED.get() {
-        return Ok(handle.clone());
-    }
-
-    let handle = start()?;
-    Ok(SHARED.get_or_init(|| handle).clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,20 +59,8 @@ mod tests {
 
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(10)),
-            Ok(42_u32),
+            Ok(42),
             "the spawned task must run on the dedicated runtime thread"
-        );
-    }
-
-    #[test]
-    fn the_shared_runtime_is_one_runtime() {
-        let first = shared().expect("first shared handle");
-        let second = shared().expect("second shared handle");
-
-        assert_eq!(
-            first.id(),
-            second.id(),
-            "every caller must get the same shared runtime"
         );
     }
 }

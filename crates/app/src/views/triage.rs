@@ -6,6 +6,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, base::TestSupportExt as _,
 };
 
+use crate::services::Services;
+
 use super::placeholder;
 
 /// Element id of the view root.
@@ -13,13 +15,17 @@ pub const TRIAGE_VIEW_ID: &str = "triage-view";
 
 /// The Triage tab.
 pub struct TriageView {
+    /// Injected by the shell (spec 00, "Runtime model"); the triage list reads
+    /// the database and the work intervals from here once they exist.
+    _services: Services,
     focus_handle: FocusHandle,
 }
 
 impl TriageView {
     /// Build the view; data loading arrives with the triage list.
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, cx: &mut Context<Self>) -> Self {
         Self {
+            _services: services,
             focus_handle: cx.focus_handle(),
         }
     }

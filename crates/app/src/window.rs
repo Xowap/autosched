@@ -1,7 +1,8 @@
 //! The Autosched window: bounds, minimum size and the custom title bar.
 //!
 //! The window is the frame for the shell; everything inside it comes from
-//! [`crate::app_view::AppView`].
+//! [`crate::app_view::AppView`]. The headless screenshots binary opens the same
+//! window, so rendered pixels and the live app describe one layout.
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
@@ -10,34 +11,22 @@ use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, 
 pub const TITLE: &str = "Autosched";
 
 /// Default window size (spec 08, "Shell").
-pub const DEFAULT_WIDTH: f32 = 1280.;
-/// Default window size (spec 08, "Shell").
-pub const DEFAULT_HEIGHT: f32 = 800.;
+const DEFAULT_SIZE: (f32, f32) = (1280., 800.);
 
 /// Smallest size the shell still works at (spec 08, "Shell").
-pub const MIN_WIDTH: f32 = 960.;
-/// Smallest size the shell still works at (spec 08, "Shell").
-pub const MIN_HEIGHT: f32 = 600.;
+const MIN_SIZE: (f32, f32) = (960., 600.);
 
 /// The production window options.
-pub fn options() -> WindowOptions {
-    options_with_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
-}
-
-/// The production window options at an explicit size.
-///
-/// The headless screenshots binary opens the same window at the same size, so
-/// rendered pixels and the live app describe one layout.
 ///
 /// Window bounds are physical window geometry, which the design scale keeps in
 /// `px`: the value describes the OS window, not application spacing.
-pub fn options_with_size(width: f32, height: f32) -> WindowOptions {
+pub fn options() -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.), px(0.)),
-            size: size(px(width), px(height)),
+            size: size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)),
         })),
-        window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
+        window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         app_id: Some("autosched".to_owned()),
         titlebar: Some(TitlebarOptions {
             title: Some(TITLE.into()),

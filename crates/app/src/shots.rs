@@ -8,7 +8,9 @@
 //! A screenshot uses the same `AppView` and the same window options as the live
 //! binary, captured through GPUI's offscreen WGPU renderer. The headless test
 //! platform fixes its window scale factor at 2.0 and exposes no way to change
-//! it, so each PNG covers the 1280×800 window at 2560×1600 device pixels.
+//! it (spec 09 asks for scale 1 and 2; a scale-1 window would paint a 1280×800
+//! scene into the corner of a 2560×1600 image), so each PNG covers the
+//! 1280×800 window at 2560×1600 device pixels.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,12 +21,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Window};
 
 use crate::app_view::{AppView, MainTab};
-use crate::clock;
 use crate::services::Services;
 use crate::window;
-
-/// Logical size of the captured window (spec 09: 1280×800).
-pub const WINDOW_SIZE: (f32, f32) = (window::DEFAULT_WIDTH, window::DEFAULT_HEIGHT);
 
 /// One screenshot: a name, and the function that drives the shell into the
 /// state to capture.
@@ -80,42 +78,34 @@ pub struct Options {
     pub out: PathBuf,
     /// Scenario names to render; empty means every scenario.
     pub scenarios: Vec<String>,
-    /// Themes to render; empty means light and dark.
+    /// Themes to render, in output order.
     pub themes: Vec<ThemeMode>,
 }
 
 /// Render every selected scenario in every selected theme, printing one line
 /// per file.
-pub fn run(options: &Options) -> Result<()> {
+///
+/// The services come from the caller (the `autosched-shots` binary, which is
+/// its own composition root), exactly as the live binary receives them.
+pub fn run(services: Services, options: &Options) -> Result<()> {
     let selected = select_scenarios(&options.scenarios)?;
-    let themes = if options.themes.is_empty() {
-        vec![ThemeMode::Light, ThemeMode::Dark]
-    } else {
-        options.themes.clone()
-    };
 
     std::fs::create_dir_all(&options.out)
         .with_context(|| format!("cannot create {}", options.out.display()))?;
 
-    let services = Services::without_database(clock::clock_from_env()?)?;
     let mut cx = headless_context();
-    cx.update(|cx| cx.set_global(services));
 
     let (handle, app_view) = cx
         .update(|cx| {
-            gpui_kit::open_window(
-                window::options_with_size(WINDOW_SIZE.0, WINDOW_SIZE.1),
-                cx,
-                |window, cx| {
-                    window.set_window_title(window::TITLE);
-                    cx.new(|cx| AppView::new(window, cx))
-                },
-            )
+            gpui_kit::open_window(window::options(), cx, |window, cx| {
+                window.set_window_title(window::TITLE);
+                cx.new(|cx| AppView::new(services.clone(), window, cx))
+            })
         })
         .context("cannot open the headless window")?;
 
-    for theme in themes {
-        cx.update(|cx| Theme::change(theme, None, cx));
+    for theme in &options.themes {
+        cx.update(|cx| Theme::change(*theme, None, cx));
 
         for scenario in &selected {
             cx.update_window(handle, |_, window, cx| {
@@ -129,7 +119,7 @@ pub fn run(options: &Options) -> Result<()> {
             let (width, height) = image.dimensions();
             let path = options
                 .out
-                .join(format!("{}-{}.png", scenario.name(), theme_name(theme)));
+                .join(format!("{}-{}.png", scenario.name(), theme_name(*theme)));
             image
                 .save(&path)
                 .with_context(|| format!("cannot write {}", path.display()))?;

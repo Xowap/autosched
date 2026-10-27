@@ -6,6 +6,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, base::TestSupportExt as _,
 };
 
+use crate::services::Services;
+
 use super::placeholder;
 
 /// Element id of the view root.
@@ -13,13 +15,17 @@ pub const BUCKETS_VIEW_ID: &str = "buckets-view";
 
 /// The Work buckets tab.
 pub struct BucketsView {
+    /// Injected by the shell (spec 00, "Runtime model"); the tree reads the
+    /// buckets, placements and work intervals from here once they exist.
+    _services: Services,
     focus_handle: FocusHandle,
 }
 
 impl BucketsView {
     /// Build the view; the tree arrives with the bucket repository.
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, cx: &mut Context<Self>) -> Self {
         Self {
+            _services: services,
             focus_handle: cx.focus_handle(),
         }
     }

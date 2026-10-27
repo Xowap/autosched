@@ -1,9 +1,14 @@
-//! Application-wide services shared through a GPUI global.
+//! The services the whole app runs on (spec 00, "Runtime model").
 //!
 //! `Services` is the single seam between the GPUI thread and everything that
-//! must not run on it: the tokio runtime handle, the (optional) database
-//! connection, the clock, and the change-notification channel that views
-//! subscribe to (spec 00, "Runtime model").
+//! must not run on it: the tokio runtime handle, the (not yet open) database,
+//! the clock, and the change-notification channel. The composition root
+//! (`main.rs`) builds it and injects it — into `AppView::new` and from there
+//! into every child view — so views carry no global state and no `Global`
+//! registry.
+//!
+//! The change channel is an *Observer*: background jobs announce a
+//! [`DataChanged`] and every subscribed view reloads.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -14,7 +19,7 @@ use sea_orm::DatabaseConnection;
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 
-use crate::clock::Clock;
+use autosched_core::clock::Clock;
 
 /// What changed in the database, so views know whether to reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,10 +41,11 @@ pub enum DataChanged {
 /// How many change notifications a slow view may fall behind by.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
-/// The services every view reads from `cx.global::<Services>()`.
+/// Everything a view needs from the application, injected by its parent.
 ///
 /// The database stays `None` until the persistence layer exists; views must
 /// handle that case with an empty state rather than assuming data.
+#[derive(Clone)]
 pub struct Services {
     runtime: Handle,
     database: Option<DatabaseConnection>,
@@ -61,20 +67,6 @@ impl Services {
             clock,
             events,
         }
-    }
-
-    /// Build services with no database, on the process-wide runtime.
-    ///
-    /// This is the state the app, the headless screenshots and the UI tests
-    /// start from: persistence arrives with `connect(...)` in the database
-    /// crate, and every view must render a useful empty state until then.
-    pub fn without_database(clock: Arc<dyn Clock>) -> anyhow::Result<Self> {
-        Ok(Self::new(crate::runtime::shared()?, None, clock))
-    }
-
-    /// The tokio runtime every blocking job runs on.
-    pub fn runtime(&self) -> &Handle {
-        &self.runtime
     }
 
     /// The database connection, once the persistence layer is wired up.
@@ -122,13 +114,11 @@ impl Services {
     }
 }
 
-impl gpui_kit::Global for Services {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::FixedClock;
     use crate::runtime;
+    use autosched_core::clock::FixedClock;
     use chrono::TimeZone as _;
 
     fn fixed_services() -> Services {
@@ -137,7 +127,7 @@ mod tests {
                 .single()
                 .expect("a valid instant"),
         ));
-        let runtime = runtime::shared().expect("shared runtime");
+        let runtime = runtime::start().expect("a tokio runtime");
         Services::new(runtime, None, clock)
     }
 
@@ -175,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn now_comes_from_the_clock() {
+    fn now_comes_from_the_injected_clock() {
         let services = fixed_services();
         assert_eq!(
             services.now(),
@@ -183,11 +173,5 @@ mod tests {
                 .single()
                 .expect("a valid instant")
         );
-    }
-
-    #[test]
-    fn the_database_is_absent_until_wired_up() {
-        let services = fixed_services();
-        assert!(services.database().is_none());
     }
 }

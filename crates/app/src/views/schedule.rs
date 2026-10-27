@@ -6,6 +6,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, base::TestSupportExt as _,
 };
 
+use crate::services::Services;
+
 use super::placeholder;
 
 /// Element id of the view root.
@@ -13,13 +15,17 @@ pub const SCHEDULE_VIEW_ID: &str = "schedule-view";
 
 /// The Scheduling tab.
 pub struct ScheduleView {
+    /// Injected by the shell (spec 00, "Runtime model"); the suggestion list
+    /// reads the buckets, deadlines and work hours from here once they exist.
+    _services: Services,
     focus_handle: FocusHandle,
 }
 
 impl ScheduleView {
     /// Build the view; suggestions arrive with the scheduler.
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, cx: &mut Context<Self>) -> Self {
         Self {
+            _services: services,
             focus_handle: cx.focus_handle(),
         }
     }

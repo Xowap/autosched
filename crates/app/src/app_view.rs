@@ -22,6 +22,7 @@ use gpui_kit::{
     Window, base::TestSupportExt as _, div,
 };
 
+use crate::services::Services;
 use crate::views::{BucketsView, ScheduleView, TriageView};
 
 gpui_kit::actions!(autosched, [ShowTriage, ShowBuckets, ShowSchedule]);
@@ -85,26 +86,26 @@ impl MainTab {
 /// The shortcuts are spelled `secondary-1/2/3` (⌘1 on macOS, Ctrl 1 elsewhere).
 /// GPUI resolves that alias against the host platform rather than at parse
 /// time, so the bindings go through `KeyBinding::load`; a binding that cannot
-/// be resolved is logged and skipped instead of taking the app down.
+/// be resolved is a bug in the static definitions below and panics.
 pub fn bind_keys(cx: &mut App) {
-    let Ok(context) = KeyBindingContextPredicate::parse(KEY_CONTEXT) else {
-        tracing::error!("key context {KEY_CONTEXT:?} is not valid; skipping the tab shortcuts");
-        return;
-    };
-    let context = Some(Rc::new(context));
+    let context = Some(Rc::new(
+        KeyBindingContextPredicate::parse(KEY_CONTEXT)
+            .expect("the shell's key context is a valid predicate"),
+    ));
 
-    let bindings: [(&str, Box<dyn Action>); 3] = [
-        ("secondary-1", Box::new(ShowTriage)),
-        ("secondary-2", Box::new(ShowBuckets)),
-        ("secondary-3", Box::new(ShowSchedule)),
-    ];
-
-    for (keystrokes, action) in bindings {
-        match KeyBinding::load(keystrokes, action, context.clone(), false, None, cx) {
-            Ok(binding) => cx.bind_keys([binding]),
-            Err(error) => tracing::warn!("skipping key binding {keystrokes}: {error}"),
-        }
+    let mut bindings = Vec::with_capacity(3);
+    for (keystrokes, action) in [
+        ("secondary-1", Box::new(ShowTriage) as Box<dyn Action>),
+        ("secondary-2", Box::new(ShowBuckets) as Box<dyn Action>),
+        ("secondary-3", Box::new(ShowSchedule) as Box<dyn Action>),
+    ] {
+        bindings.push(
+            KeyBinding::load(keystrokes, action, context.clone(), false, None, cx)
+                .expect("the shell's tab shortcuts are valid keystrokes"),
+        );
     }
+
+    cx.bind_keys(bindings);
 }
 
 /// The application root view rendered inside the window's `Root`.
@@ -116,20 +117,23 @@ pub struct AppView {
     /// Zero until the database and a Linear sync exist; a zero count renders
     /// no badge.
     triage_count: usize,
+    /// The services injected by the composition root (spec 00, "Runtime
+    /// model"): the shell keeps them and hands a clone to every tab view.
+    services: Services,
     triage_view: Entity<TriageView>,
     buckets_view: Entity<BucketsView>,
     schedule_view: Entity<ScheduleView>,
 }
 
 impl AppView {
-    /// Build the shell and its tab views.
+    /// Build the shell and its tab views on the given services.
     ///
     /// The app body takes focus so the tab shortcuts work immediately; views
     /// move focus inside themselves when they need it.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let triage_view = cx.new(TriageView::new);
-        let buckets_view = cx.new(BucketsView::new);
-        let schedule_view = cx.new(ScheduleView::new);
+    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let triage_view = cx.new(|cx| TriageView::new(services.clone(), cx));
+        let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), cx));
+        let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), cx));
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -138,10 +142,16 @@ impl AppView {
             focus_handle,
             active_tab: MainTab::Triage,
             triage_count: 0,
+            services,
             triage_view,
             buckets_view,
             schedule_view,
         }
+    }
+
+    /// The services this shell and its views run on.
+    pub fn services(&self) -> &Services {
+        &self.services
     }
 
     /// The tab currently shown.

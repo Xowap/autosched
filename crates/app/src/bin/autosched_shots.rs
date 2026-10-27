@@ -8,9 +8,12 @@
 //! See [`autosched_app::shots`] for the scenarios and the capture itself.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use autosched_app::shots::{self, Options};
+use autosched_app::{runtime, services::Services};
+use autosched_core::clock::SystemClock;
 use clap::Parser;
 use gpui_kit::component::ThemeMode;
 
@@ -55,9 +58,17 @@ fn run() -> Result<()> {
         _ => vec![ThemeMode::Light, ThemeMode::Dark],
     };
 
-    shots::run(&Options {
-        out: args.out,
-        scenarios: args.scenario,
-        themes,
-    })
+    // This binary is its own composition root: it builds the runtime and the
+    // services the shell screenshots run on.
+    let runtime = runtime::start().context("failed to start the tokio runtime")?;
+    let services = Services::new(runtime, None, Arc::new(SystemClock));
+
+    shots::run(
+        services,
+        &Options {
+            out: args.out,
+            scenarios: args.scenario,
+            themes,
+        },
+    )
 }

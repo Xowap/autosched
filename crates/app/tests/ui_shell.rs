@@ -4,29 +4,43 @@
 //! cargo test -p autosched-app --test ui_shell
 //! ```
 //!
-//! The tests drive the production `AppView` in a headless window and assert
-//! what the shell shows.
+//! The tests drive the production `AppView` in a headless window, on the
+//! services they build themselves, and assert what the shell shows.
+
+use std::sync::Arc;
 
 use autosched_app::app_view::{self, AppView, MAIN_TABS_ID, MainTab, STATUS_BAR_ID, SYNC_NOW_ID};
 use autosched_app::services::Services;
 use autosched_app::views::{BUCKETS_VIEW_ID, SCHEDULE_VIEW_ID, TRIAGE_VIEW_ID};
-use autosched_app::{clock, window};
+use autosched_app::{runtime, window};
+use autosched_core::clock::FixedClock;
+use chrono::{DateTime, TimeZone as _, Utc};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
-/// Open the production shell exactly the way the binary does.
+/// The instant the shell's injected clock is frozen at.
+fn fixed_now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 10, 27, 9, 0, 0)
+        .single()
+        .expect("a valid instant")
+}
+
+/// Open the production shell exactly the way the binary does: this test is the
+/// composition root and injects its own services.
 fn open_shell(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
-    let services = Services::without_database(clock::clock_from(None).expect("system clock"))
-        .expect("services without a database");
+    let services = Services::new(
+        runtime::start().expect("a tokio runtime"),
+        None,
+        Arc::new(FixedClock::new(fixed_now())),
+    );
 
     cx.update(gpui_kit::init);
-    cx.update(|cx| cx.set_global(services));
     cx.update(app_view::bind_keys);
 
     cx.update(|cx| {
         gpui_kit::open_window(window::options(), cx, |window, cx| {
             window.set_window_title(window::TITLE);
-            cx.new(|cx| AppView::new(window, cx))
+            cx.new(|cx| AppView::new(services, window, cx))
         })
     })
     .expect("open the shell window")
@@ -34,7 +48,7 @@ fn open_shell(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
 
 #[gpui_kit::test]
 fn the_shell_starts_on_triage_with_its_status_bar(cx: &mut TestAppContext) {
-    let (handle, _app_view) = open_shell(cx);
+    let (handle, app_view) = open_shell(cx);
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -67,6 +81,12 @@ fn the_shell_starts_on_triage_with_its_status_bar(cx: &mut TestAppContext) {
         );
     })
     .expect("window update");
+
+    assert_eq!(
+        cx.read_entity(&app_view, |view, _| view.services().now()),
+        fixed_now(),
+        "the shell runs on the services the composition root injected"
+    );
 }
 
 #[gpui_kit::test]
