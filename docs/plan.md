@@ -36,6 +36,9 @@ Specs: 01, 00 §Configuration, skill autosched-rust-patterns. AC: initial migrat
 ### T06 — OpenCode work-report plugin + history backfill — `plugins/work-report` — status: todo
 Specs: 05 §1–§4. TypeScript + bun. AC: JSON schema; `detector.ts` with ≥ 25 table tests; V2 plugin capturing prompts/assistant messages/tools/skills into JSONL; `backfill.ts` working **read-only** on a copy of `~/.local/share/opencode/opencode.db` (run it with `--out /tmp/opencode/wr-test` and paste its summary); `bun test` green; README with install instructions.
 
+### C1 — Contract `autosched-core` (T02+T03+T04 merged without a contract phase) — status: wip
+Reviewer-only task on the whole `crates/core`. Must include: one `Deadline` type (`sequence::Deadline`, schedule reuses it), one `WorkSchedule` (`workhours`), `struct ScheduleFocusHours { now, schedule }` implementing `schedule::FocusHours` via `workhours::available_focus_hours`; consistent naming across modules; DI check (`SystemClock` is the only wall-clock reader); delete defensive code and speculative API.
+
 ## Phase 2 — integrations (after their deps)
 
 ### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: todo — deps T05
@@ -62,7 +65,7 @@ Specs: 08 §Triage, 03 §Triage. AC: features of the spec; UI tests: assign from
 Specs: 08 §Work buckets. AC: tree, DnD (into, before/after, root, cycle refused), inspector with name/weight editing, context menu; UI tests for DnD + weight; shots `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`.
 
 ### T14 — Scheduling tab — status: todo — deps T10, T03
-Specs: 08 §Scheduling, 04. Also implements `db → SchedNode` assembly (`crates/app/src/schedule_input.rs` or in `db`). **Unify duplicated core types first**: `schedule::Deadline` → reuse `sequence::Deadline`; delete `schedule::WorkSchedule` in favour of `workhours::WorkSchedule`; add `struct ScheduleFocusHours { now, schedule }` implementing `schedule::FocusHours` via `workhours::available_focus_hours`. AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
+Specs: 08 §Scheduling, 04. Also implements `db → SchedNode` assembly (`crates/app/src/schedule_input.rs` or in `db`). AC: strategy select + tune panel + explanation; UI test: switching strategy changes order; shots `schedule`, `schedule-explain`.
 
 ### T15 — Background jobs, status bar, notifications — status: todo — deps T07, T08, T09, T11
 Specs: 00 runtime model, 08 §Shell. AC: periodic sync/ingest/estimate/replication jobs with `DataChanged` → view reloads; status bar texts; error notifications; restore-on-first-start prompt.
