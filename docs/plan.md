@@ -92,6 +92,7 @@ User feedback on the real app:
 5. Resizable panes "work moderately well": make dragging smooth and reliable (hit area, min sizes, no jumps, persisted sizes restored exactly) on every page.
 6. Ticket lists are cut at the end: the last rows of Triage / bucket / scheduling lists must be reachable (scroll containers with `min_h_0`, no clipping by the status panel/footer).
 7. "Locate in buckets": from an issue (Triage details, Scheduling, Work log), an action that switches to Work buckets, expands every ancestor bucket of the ticket's placement (or the whole tree), scrolls to and selects the ticket row.
+8. Show the Linear project's name of an issue when it has one (`issue.project_name`, already synced): on its rows (Triage, buckets, Scheduling — e.g. a muted tag next to the team key) and in the details/inspector. Demo data gets a few issues with projects.
 UI tests for each item, shots light/dark, live check via scripts/isolated-app.sh.
 
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
