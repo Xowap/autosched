@@ -95,7 +95,7 @@ Spec 12 §1 now, with only what works today (no fake UI): replace the tab bar by
 ### T21 — Work log page — status: done — deps T15, T10c
 Spec 14, including the shared day-timeline component (reused by T18).
 
-### T22 — Multi-account sync & attribution — status: wip — deps T19
+### T22 — Multi-account sync & attribution — status: done — deps T19
 Spec 13: per-account Linear sync jobs, identifier resolution with ambiguity, account tags in issue rows.
 
 ### T18 — Everhour export — status: todo — deps T15, T21, T22
