@@ -59,8 +59,9 @@ similar work maps to similar text regardless of wording/language:
 ```
 
 Stored in `estimate_aspect` (one row per aspect key, including `size_hint`
-and `uncertainty`), keyed by `content_hash = sha256(title + description +
-labels + children titles)`; re-extract only when the hash changes. Invalid
+and `uncertainty`), keyed by `content_hash = sha256(every prompt input: title,
+description, labels, team key, project, parent title, children titles, Linear
+estimate)` (plus chat model + prompt version, §0); re-extract only when the hash changes. Invalid
 JSON → one retry with the error appended, then skip the issue (logged).
 
 ## 2. Embeddings
@@ -106,21 +107,22 @@ methods (ties → simpler). Persist in `model_artifact` (serde + bincode/JSON),
 mark active, store `metrics_json` (`mae_ln`, `median_ape`, `n`, per method).
 `estimate.hours = exp(mean_ln)`. If the issue has an explicit Linear estimate
 and the model is `prior`, use `prior` scaled by the points mapping
-(1→1h, 2→2h, 3→4h, 5→8h, 8→16h) instead.
+(1→1h, 2→2h, 3→4h, 5→8h, 8→16h; other values interpolated geometrically
+between anchors and clamped outside) instead.
 
-## 6. CLI and app jobs
+## 6. App jobs
 
-- `autosched estimate run [--limit N] [--offline] [--dry-run]` = extract →
-  embed → train → predict. `--dry-run` prints how many LLM/embedding calls it
-  would make.
-- `autosched estimate eval` prints CV metrics per method.
-- `autosched estimate show KFF-129` prints aspects, estimate, nearest neighbours.
-- The app runs `estimate run` for new/changed issues in the background after
-  each Linear sync (only if an OpenRouter key is configured).
+- Estimation runs as a background job (spec 12 §5) for new/changed issues
+  after each Linear sync, when an OpenRouter key is configured. Its run
+  summary (calls made vs cache hits, model metrics) is in Activity; the
+  Estimation settings section shows cache stats and a **Dry run** button
+  that reports how many calls a run would make.
+- Each issue's estimate (hours, p10–p90, method) and, on demand, its aspects
+  and nearest neighbours are shown in the issue details (Triage / Buckets).
 
 ## 7. Full historical backfill
 
-`autosched backfill [--remote <name>…]`:
+**Import history** (Settings › Work reports) then **Train on history** (Settings › Estimation):
 1. Work-report backfill on each machine (05 §4) and ingest.
 2. Collect every ticket identifier appearing in confident markers; fetch the
    missing ones from Linear by identifier (`issue(id: "KFF-129")` accepts

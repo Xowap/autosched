@@ -788,6 +788,9 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
         .iter()
         .filter_map(|fixture| fixture.estimate_hours.map(|hours| (fixture, hours)))
         .map(|(fixture, hours)| EstimateRow {
+            // The demo predictions are stand-ins: no extraction key, so the
+            // pipeline recomputes them on its first run (spec 06 §0).
+            content_hash: String::new(),
             issue_id: issue_id(fixture.identifier),
             hours,
             p10: hours * 0.6,

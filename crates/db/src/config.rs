@@ -73,12 +73,20 @@ pub struct LinearConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OpenRouterConfig {
+    /// Base URL of the OpenRouter API (`https://openrouter.ai/api/v1` in
+    /// production); the estimation pipeline appends `/chat/completions` and
+    /// `/embeddings` to it, so tests can point it at a local mock server.
+    pub base_url: String,
     /// Name of the environment variable holding the OpenRouter API key.
     pub api_key_env: String,
     /// Chat model used for aspect extraction.
     pub chat_model: String,
     /// Embedding model.
     pub embedding_model: String,
+    /// Hard cap on the paid calls (chat + embeddings) of one estimation run
+    /// (spec 06 §0). A run that would need more stops with an error instead of
+    /// spending the calls.
+    pub max_calls_per_run: usize,
 }
 
 /// `[work_hours]`.
@@ -103,6 +111,11 @@ pub struct WorklogConfig {
     pub idle_gap_minutes: i64,
     /// Padding added after the last event of a run.
     pub trailing_pad_minutes: i64,
+    /// Directories whose sessions are not work on a ticket, `~` expanded at
+    /// the composition root (spec 05 §6 rule 0): a session running in one of
+    /// these trees or under it is ignored at interval derivation.
+    /// `~/offworld-nexus/autosched` unless configured otherwise.
+    pub exclude_directories: Vec<String>,
     /// Machines whose work reports are pulled over ssh.
     pub remote: Vec<RemoteWorklogConfig>,
 }
@@ -175,9 +188,11 @@ impl Default for LinearConfig {
 impl Default for OpenRouterConfig {
     fn default() -> Self {
         Self {
+            base_url: "https://openrouter.ai/api/v1".to_owned(),
             api_key_env: "OPENROUTER_API_KEY".to_owned(),
             chat_model: "deepseek/deepseek-v4.1-flash".to_owned(),
             embedding_model: "qwen/qwen3-embedding-8b".to_owned(),
+            max_calls_per_run: 500,
         }
     }
 }
@@ -201,6 +216,10 @@ impl Default for WorklogConfig {
         Self {
             idle_gap_minutes: 20,
             trailing_pad_minutes: 5,
+            // The Autosched repository itself (docs/spec/00-overview.md
+            // §Configuration): agents working on Autosched mention tickets
+            // without working on them (spec 05 §6 rule 0).
+            exclude_directories: vec!["~/offworld-nexus/autosched".to_owned()],
             remote: Vec::new(),
         }
     }

@@ -10,7 +10,7 @@ It is a Rust application built with **GPUI** through **GPUI Kit**
 continuously replicated to a **DigitalOcean Spaces (S3)** bucket by WAL
 shipping.
 
-## The three tabs
+## The three main pages (spec 08), inside the full application (spec 12)
 
 | Tab | Purpose |
 | --- | --- |
@@ -50,7 +50,7 @@ flowchart LR
   WL --> DB
   ES --> DB
   DB --> CORE[autosched-core<br/>pure algorithms]
-  CORE --> UI[autosched-app<br/>GPUI Kit UI + CLI]
+  CORE --> UI[autosched-app<br/>GPUI Kit desktop app]
   DB --> REP[autosched-replicate] --> S3[(DO Spaces)]
 ```
 
@@ -66,7 +66,7 @@ crates/
   worklog/     autosched-worklog   # work-report ingestion (local + ssh) and interval derivation glue
   estimate/    autosched-estimate  # aspect extraction, embeddings, regression model
   replicate/   autosched-replicate # WAL shipping to S3 + restore
-  app/         autosched-app       # binary `autosched`: GPUI UI + clap CLI subcommands
+  app/         autosched-app       # binary `autosched`: the GPUI Kit desktop application (no CLI)
 plugins/
   work-report/                     # OpenCode V2 plugin (TypeScript, bun) + backfill script
 docs/spec/                         # these specs (source of truth)
@@ -93,60 +93,24 @@ Dependency direction: `core` ← everybody. `db` ← `linear`, `worklog`,
 
 ### Configuration
 
-`~/.config/autosched/config.toml` (path overridable with `AUTOSCHED_CONFIG`),
-secrets may come from env vars instead. All keys optional except where noted.
+All configuration is stored in SQLite and edited in the **Settings window**
+(spec 12 §2); secrets (API keys) are stored in the OS keyring. There is no
+config file and no CLI. Settings sections and their defaults:
 
-```toml
-[user]
-linear_user_id = ""            # auto-detected via `viewer` query when empty
-timezone = "Europe/Madrid"
+| Section | Fields (defaults) |
+| --- | --- |
+| Linear accounts (spec 13) | per account: name, API key (keyring), `base_url` (`https://api.linear.app/graphql`, test override only), enabled |
+| General | timezone (`Europe/Madrid`) |
+| Scheduling | hard deadline label (`Hard Deadline`), review state names (`In Review`, `Review`, `To be tested`, `QA`), default strategy (Balanced) |
+| Estimation | OpenRouter API key (keyring), `base_url` (`https://openrouter.ai/api/v1`), chat model (`deepseek/deepseek-v4.1-flash`), embedding model (`qwen/qwen3-embedding-8b`), max calls per run (500) |
+| Work hours | days (Mon–Fri), start (09:00), end (18:00), meeting fraction (0.5) |
+| Work reports | machine name (hostname), idle gap (20 min), trailing pad (5 min), excluded directories (`~/offworld-nexus/autosched`), remote machines (name, ssh destination, reports path `~/.local/share/autosched/work-reports`, ssh args) |
+| Backup | enabled (false), endpoint (`https://ams3.digitaloceanspaces.com`), region (`ams3`), bucket, prefix (`autosched`), access key + secret (keyring) |
+| Everhour accounts (spec 13) | per account: name, API key (keyring), `base_url` (`https://api.everhour.com`), enabled; day boundary (04:00) |
 
-[paths]
-database = "~/.local/share/autosched/autosched.db"   # env AUTOSCHED_DB overrides
-
-[linear]
-base_url = "https://api.linear.app/graphql"
-api_key_env = "LINEAR_API_KEY"
-hard_deadline_label = "Hard Deadline"
-review_state_names = ["In Review", "Review", "To be tested", "QA"]
-
-[openrouter]
-base_url = "https://openrouter.ai/api/v1"
-api_key_env = "OPENROUTER_API_KEY"
-chat_model = "deepseek/deepseek-v4.1-flash"
-embedding_model = "qwen/qwen3-embedding-8b"
-max_calls_per_run = 500        # hard cap on paid calls per estimation run
-
-[work_hours]                   # used by urgency computation
-days = ["mon", "tue", "wed", "thu", "fri"]
-start = "09:00"
-end = "18:00"
-meeting_fraction = 0.5
-
-[worklog]
-idle_gap_minutes = 20
-trailing_pad_minutes = 5
-exclude_directories = ["~/offworld-nexus/autosched"]   # sessions under these dirs are not work on tickets
-[[worklog.remote]]             # zero or more
-name = "laptop"
-ssh = "remys@laptop.local"     # passed to the `ssh` binary
-path = "~/.local/share/autosched/work-reports"
-ssh_args = []                  # extra args for ssh, e.g. ["-p", "2222"]
-
-[everhour]
-base_url = "https://api.everhour.com"
-api_key_env = "EVERHOUR_API_KEY"
-day_boundary = "04:00"         # local time at which a work day ends
-
-[replication]
-enabled = false
-endpoint = "https://ams3.digitaloceanspaces.com"
-region = "ams3"
-bucket = ""
-prefix = "autosched"
-access_key_env = "DO_SPACES_KEY"
-secret_key_env = "DO_SPACES_SECRET"
-```
+The database path defaults to `~/.local/share/autosched/autosched.db`; the
+developer flag `--db <path>` opens another one (and `AUTOSCHED_NOW` fixes the
+clock for tests/demo). These, and the keyring, are read only in `main.rs`.
 
 ### Non-goals
 

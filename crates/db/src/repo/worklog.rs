@@ -1,16 +1,19 @@
 //! `work_event` / `work_interval` repository.
 //!
-//! Work events are append-only and idempotent: ingestion may re-read a file,
-//! so [`insert_events`] ignores rows whose id `<machine>:<event_id>` already
-//! exists. Intervals are derived and fully recomputable, so
-//! [`replace_intervals`] wipes and rewrites them in one transaction
-//! (docs/spec/05-work-reports.md §5).
+//! Work events are idempotent: ingestion may re-read a file, so
+//! [`insert_events`] keeps one row per id `<machine>:<event_id>` and only
+//! rewrites it when the incoming confidence is higher than the stored one
+//! (spec 05 §5 — a marker first seen as a low-confidence mention is upgraded
+//! once the session title is known). Intervals are derived and fully
+//! recomputable, so [`replace_intervals`] wipes and rewrites them in one
+//! transaction (docs/spec/05-work-reports.md §5).
 //!
 //! Both repos speak the `autosched-core` types of the JSONL contract
 //! ([`WorkEvent`], [`WorkInterval`]); this module only maps them to columns.
 
 use sea_orm::entity::prelude::*;
-use sea_orm::{DatabaseConnection, QueryOrder, Set, TransactionTrait, TryInsertResult};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait as _, OnConflict};
+use sea_orm::{DatabaseConnection, QueryOrder, Set, TransactionTrait};
 
 use autosched_core::worklog::{EventKind, MarkerSource, Role, WorkEvent, WorkInterval};
 
@@ -23,24 +26,52 @@ const EVENT_BATCH: usize = 50;
 /// Intervals have 7 columns.
 const INTERVAL_BATCH: usize = 100;
 
-/// Insert work events, ignoring the ones already stored. Returns the number
-/// of rows actually inserted.
+/// Insert work events, ignoring the ones already stored.
+///
+/// A second event with the same id `<machine>:<event_id>` **upgrades** the
+/// stored row when its confidence is higher (spec 05 §5): the same marker can
+/// arrive first as a low-confidence mention and later, once the session title
+/// is known, as a real one — the highest confidence wins. Everything else
+/// about an event is a function of its id (spec 05 §1), so an upgrade rewrites
+/// the whole row.
+///
+/// Returns the number of rows written: rows inserted plus rows whose
+/// confidence was upgraded (a re-read of a file writes nothing).
 pub async fn insert_events(db: &DatabaseConnection, events: &[WorkEvent]) -> Result<usize> {
-    let mut inserted = 0;
+    let mut written = 0;
     for chunk in events.chunks(EVENT_BATCH) {
         let models: Vec<entity::work_event::ActiveModel> = chunk
             .iter()
             .map(event_active_model)
             .collect::<Result<_>>()?;
-        let result = entity::work_event::Entity::insert_many(models)
-            .on_conflict_do_nothing_on([entity::work_event::Column::Id])
+        let written_rows = entity::work_event::Entity::insert_many(models)
+            .on_conflict(confidence_upgrade())
             .exec_without_returning(db)
             .await?;
-        if let TryInsertResult::Inserted(rows) = result {
-            inserted += rows as usize;
-        }
+        written += written_rows as usize;
     }
-    Ok(inserted)
+    Ok(written)
+}
+
+/// `ON CONFLICT(id) DO UPDATE SET … WHERE excluded.confidence >
+/// work_event.confidence` (spec 05 §5).
+///
+/// The action `WHERE` keeps an already-stored, more confident event: events
+/// with an equal or lower confidence change nothing at all.
+fn confidence_upgrade() -> OnConflict {
+    use entity::work_event::Column;
+    use sea_orm::Iterable as _;
+
+    let mut conflict = OnConflict::column(Column::Id);
+    // Every other column is a copy of the incoming event (spec 05 §1), so an
+    // upgrade rewrites the whole row. The list comes from the entity, not from
+    // a hand-written copy of it: a new column cannot be forgotten here.
+    conflict.update_columns(Column::iter().filter(|column| !matches!(column, Column::Id)));
+    conflict.action_and_where(
+        Expr::col((entity::work_event::Entity, Column::Confidence))
+            .lt(Expr::col((Alias::new("excluded"), Column::Confidence))),
+    );
+    conflict
 }
 
 /// Every stored event, oldest first.

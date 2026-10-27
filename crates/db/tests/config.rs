@@ -23,7 +23,9 @@ hard_deadline_label = "Hard Deadline"
 review_state_names = ["In Review", "Review", "To be tested", "QA"]
 
 [openrouter]
+base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
+max_calls_per_run = 500
 chat_model = "deepseek/deepseek-v4.1-flash"
 embedding_model = "qwen/qwen3-embedding-8b"
 
@@ -36,6 +38,7 @@ meeting_fraction = 0.5
 [worklog]
 idle_gap_minutes = 20
 trailing_pad_minutes = 5
+exclude_directories = ["~/offworld-nexus/autosched", "~/dev/scratch"]   # sessions under these dirs are not work on tickets
 [[worklog.remote]]             # zero or more
 name = "laptop"
 ssh = "remys@laptop.local"     # passed to the `ssh` binary
@@ -69,9 +72,11 @@ fn parses_the_spec_example() {
         config.linear.review_state_names,
         vec!["In Review", "Review", "To be tested", "QA"]
     );
+    assert_eq!(config.openrouter.base_url, "https://openrouter.ai/api/v1");
     assert_eq!(config.openrouter.api_key_env, "OPENROUTER_API_KEY");
     assert_eq!(config.openrouter.chat_model, "deepseek/deepseek-v4.1-flash");
     assert_eq!(config.openrouter.embedding_model, "qwen/qwen3-embedding-8b");
+    assert_eq!(config.openrouter.max_calls_per_run, 500);
     assert_eq!(
         config.work_hours.days,
         vec!["mon", "tue", "wed", "thu", "fri"]
@@ -81,6 +86,10 @@ fn parses_the_spec_example() {
     assert_eq!(config.work_hours.meeting_fraction, 0.5);
     assert_eq!(config.worklog.idle_gap_minutes, 20);
     assert_eq!(config.worklog.trailing_pad_minutes, 5);
+    assert_eq!(
+        config.worklog.exclude_directories,
+        vec!["~/offworld-nexus/autosched", "~/dev/scratch"]
+    );
     assert_eq!(config.worklog.remote.len(), 1);
     assert_eq!(config.worklog.remote[0].name, "laptop");
     assert_eq!(config.worklog.remote[0].ssh, "remys@laptop.local");
@@ -121,6 +130,8 @@ fn empty_toml_gives_the_spec_defaults() {
         default.openrouter.embedding_model,
         "qwen/qwen3-embedding-8b"
     );
+    assert_eq!(default.openrouter.base_url, "https://openrouter.ai/api/v1");
+    assert_eq!(default.openrouter.max_calls_per_run, 500);
     assert_eq!(
         default.work_hours.days,
         vec!["mon", "tue", "wed", "thu", "fri"]
@@ -128,6 +139,11 @@ fn empty_toml_gives_the_spec_defaults() {
     assert_eq!(default.work_hours.meeting_fraction, 0.5);
     assert_eq!(default.worklog.idle_gap_minutes, 20);
     assert_eq!(default.worklog.trailing_pad_minutes, 5);
+    assert_eq!(
+        default.worklog.exclude_directories,
+        vec!["~/offworld-nexus/autosched"],
+        "the Autosched checkout is excluded by default (spec 00 §Configuration)"
+    );
     assert!(default.worklog.remote.is_empty());
     assert!(!default.replication.enabled);
     assert_eq!(default.replication.region, "ams3");

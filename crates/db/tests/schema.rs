@@ -146,9 +146,12 @@ async fn issue_columns_match_the_spec() {
             "model",
             "dim",
             "vector",
-            "content_hash"
+            "content_hash",
+            "text_hash"
         ]
     );
+    // `content_hash` was added by m20261027_000002, so SQLite appends it
+    // after the columns of the initial schema.
     assert_eq!(
         column_names(&db, "estimate").await,
         vec![
@@ -158,7 +161,8 @@ async fn issue_columns_match_the_spec() {
             "p90",
             "model_version",
             "method",
-            "created_at"
+            "created_at",
+            "content_hash"
         ]
     );
     assert_eq!(
@@ -212,6 +216,7 @@ async fn creates_the_indexes_of_the_spec() {
         indexes,
         vec![
             "idx_bucket_parent_id",
+            "idx_embedding_text_hash_model",
             "idx_issue_parent_id",
             "idx_issue_relation_related_issue_id",
             "idx_placement_bucket_id",

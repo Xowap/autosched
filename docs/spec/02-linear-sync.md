@@ -1,5 +1,8 @@
 # Linear sync (`autosched-linear`)
 
+Runs **per Linear account** (spec 13): each account has its own client,
+API key (keyring), viewer, cursor and unknown-identifier list.
+
 Read-only. GraphQL endpoint `https://api.linear.app/graphql`, header
 `Authorization: <LINEAR_API_KEY>` (personal API keys are sent without
 `Bearer`). HTTP via `reqwest` (rustls). Pagination with `first: 100` +
@@ -34,7 +37,7 @@ children { nodes { id } }`.
 
 - `setting["linear.last_sync"]` = max `updatedAt` seen. Incremental runs query
   `updatedAt > last_sync - 5 minutes` (overlap for clock skew).
-- A full resync (`autosched sync --full`) ignores the cursor.
+- A full resync (Settings › Linear › account › **Full resync**) ignores the cursor.
 - Upsert by `id` in a single transaction per page.
 - After sync, publish `DataChanged::Issues`.
 
@@ -43,5 +46,5 @@ children { nodes { id } }`.
 - `LinearClient` is a trait-free struct wrapping a `base_url`, so tests point
   it at a local mock server (`wiremock` crate) serving recorded fixtures from
   `crates/linear/tests/fixtures/*.json`.
-- `autosched sync` CLI subcommand runs one sync and prints counts
-  (`synced N issues, M relations`).
+- Sync runs as a background job (spec 12 §5) per account; its summary
+  (`synced N issues, M relations`) is recorded in Activity.
