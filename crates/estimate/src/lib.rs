@@ -33,6 +33,23 @@
 //!
 //! Repositories (*Repository* pattern) do all the SQL, through `autosched-db`:
 //! `estimate_aspect`, `embedding`, `estimate` and `model_artifact`.
+//!
+//! # Caches and budget (spec 06 §0)
+//!
+//! Every step is keyed, so a re-run pays only for what changed:
+//!
+//! | Step | Key |
+//! | --- | --- |
+//! | Extraction | [`IssueContent::extraction_key`]: content + chat model + [`PROMPT_VERSION`] |
+//! | Embedding | [`text_hash`] (the aspect text) + embedding model — identical texts are embedded once, across issues and after edits that left the text alone |
+//! | Model | [`model_version`]: the training set (identifiers, labels, embedding hashes) + [`FEATURE_VERSION`] — an unchanged model is not retrained |
+//! | Prediction | `(content_hash, model_version)`, stored on the `estimate` row |
+//!
+//! [`RunOptions::max_calls`] (`[openrouter] max_calls_per_run`, default
+//! [`DEFAULT_MAX_CALLS`]) is a hard cap: a plan that needs more stops the run
+//! before the first call. [`RunOptions::dry_run`] reports the calls and the
+//! input tokens (chars/4) a run would need, and every [`RunReport`] says what
+//! was called and what came from the cache.
 
 mod aspects;
 mod dataset;
@@ -48,17 +65,20 @@ mod run;
 mod show;
 
 pub use aspects::{
-    ASPECT_KEYS, Aspects, CHILDREN_LIMIT, DESCRIPTION_LIMIT, IssueContent, SizeHint, TEXT_ASPECTS,
-    Uncertainty,
+    ASPECT_KEYS, Aspects, CHILDREN_LIMIT, DESCRIPTION_LIMIT, IssueContent, PROMPT_VERSION,
+    SizeHint, TEXT_ASPECTS, Uncertainty,
 };
-pub use embedder::{EmbedFuture, Embedder, FakeEmbedder, MAX_EMBED_BATCH, OpenRouterEmbedder};
+pub use embedder::{
+    EmbedFuture, Embedder, FAKE_EMBEDDER_DIM, FakeEmbedder, MAX_EMBED_BATCH, OpenRouterEmbedder,
+    text_hash,
+};
 pub use error::{Error, Result};
 pub use eval::{EvalReport, FOLDS, MethodMetrics, eval};
 pub use extractor::{
     AspectExtractor, ExtractFuture, FAKE_EXTRACTOR_MODEL, FakeExtractor, OpenRouterExtractor,
 };
-pub use model::{ActiveModel, active};
+pub use model::{ActiveModel, FEATURE_VERSION, active, model_version};
 pub use openrouter::{ChatMessage, OpenRouterClient};
 pub use regressor::Method;
-pub use run::{ExtractionFailure, RunOptions, RunReport, run};
+pub use run::{DEFAULT_MAX_CALLS, ExtractionFailure, RunOptions, RunReport, run};
 pub use show::{NEIGHBOURS, Neighbour, ShowReport, show};

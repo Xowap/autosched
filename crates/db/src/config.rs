@@ -83,6 +83,10 @@ pub struct OpenRouterConfig {
     pub chat_model: String,
     /// Embedding model.
     pub embedding_model: String,
+    /// Hard cap on the paid calls (chat + embeddings) of one estimation run
+    /// (spec 06 §0). A run that would need more stops with an error instead of
+    /// spending the calls.
+    pub max_calls_per_run: usize,
 }
 
 /// `[work_hours]`.
@@ -183,6 +187,7 @@ impl Default for OpenRouterConfig {
             api_key_env: "OPENROUTER_API_KEY".to_owned(),
             chat_model: "deepseek/deepseek-v4.1-flash".to_owned(),
             embedding_model: "qwen/qwen3-embedding-8b".to_owned(),
+            max_calls_per_run: 500,
         }
     }
 }

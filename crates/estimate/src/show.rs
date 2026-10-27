@@ -1,5 +1,5 @@
-//! `autosched estimate show KFF-129`: the aspects, the estimate and the
-//! nearest neighbours of one issue (`docs/spec/06-estimation.md` §6).
+//! The aspects, the estimate and the nearest neighbours of one issue, for the
+//! issue details of Triage / Work buckets (`docs/spec/06-estimation.md` §6).
 
 use std::collections::HashMap;
 
@@ -9,6 +9,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::aspects::{ASPECT_KEYS, TEXT_ASPECTS};
 use crate::dataset;
+use crate::embedder::text_hash;
 use crate::error::{Error, Result};
 use crate::regressor::cosine;
 
@@ -33,9 +34,10 @@ pub struct Neighbour {
 pub struct ShowReport {
     /// e.g. `KFF-129`.
     pub identifier: String,
-    /// Hash of the current issue content.
-    pub content_hash: String,
-    /// Whether the stored aspects were extracted from that content.
+    /// The extraction cache key of the current content, chat model and prompt
+    /// (spec 06 §0).
+    pub extraction_key: String,
+    /// Whether the stored aspects were extracted for that key.
     pub aspects_current: bool,
     /// The stored `(aspect, text)` rows, in spec 06 §1 order.
     pub aspects: Vec<(String, String)>,
@@ -49,14 +51,15 @@ pub struct ShowReport {
 ///
 /// The neighbours are the cosine neighbours of the issue's concatenated
 /// normalized aspect embeddings among the other issues that carry the same
-/// five embeddings of `embedding_model` — the space the `knn` of spec 06 §5
+/// five vectors for `embedding_model` — the space the `knn` of spec 06 §5
 /// predicts in.
 ///
 /// Fails when the identifier is unknown, or when the issue has no complete
-/// set of current aspect embeddings (run `estimate run` first).
+/// set of vectors current for its aspect texts (run `estimate run` first).
 pub async fn show(
     db: &DatabaseConnection,
     identifier: &str,
+    chat_model: &str,
     embedding_model: &str,
 ) -> Result<ShowReport> {
     let cached = dataset::all_cached_issues(db).await?;
@@ -64,12 +67,12 @@ pub async fn show(
         .iter()
         .find(|issue| issue.content.identifier == identifier)
         .ok_or_else(|| Error::Model(format!("unknown issue {identifier}")))?;
-    let content_hash = issue.content.content_hash();
+    let extraction_key = issue.content.extraction_key(chat_model);
 
     let (aspect_rows, embedding_rows) = dataset::grouped_rows(db).await?;
     let rows = aspect_rows.get(&issue.content.issue_id);
     let aspects_current = rows.is_some_and(|rows| {
-        rows.len() == ASPECT_KEYS.len() && rows.iter().all(|row| row.content_hash == content_hash)
+        rows.len() == ASPECT_KEYS.len() && rows.iter().all(|row| row.content_hash == extraction_key)
     });
     let aspects = ordered_aspects(rows.map(Vec::as_slice).unwrap_or(&[]));
 
@@ -83,12 +86,13 @@ pub async fn show(
 
     let target = concatenated(
         embedding_rows.get(&issue.content.issue_id),
-        &content_hash,
+        &aspects,
         embedding_model,
     )?
     .ok_or_else(|| {
         Error::Model(format!(
-            "{identifier} has no complete {embedding_model} embeddings; run `autosched estimate run`"
+            "{identifier} has no complete {embedding_model} vectors for its aspect texts; \
+             run the estimation job first"
         ))
     })?;
 
@@ -97,10 +101,11 @@ pub async fn show(
         if other.content.issue_id == issue.content.issue_id {
             continue;
         }
-        let other_hash = other.content.content_hash();
+        let other_rows = aspect_rows.get(&other.content.issue_id);
+        let other_aspects = ordered_aspects(other_rows.map(Vec::as_slice).unwrap_or(&[]));
         let Some(candidate) = concatenated(
             embedding_rows.get(&other.content.issue_id),
-            &other_hash,
+            &other_aspects,
             embedding_model,
         )?
         else {
@@ -123,7 +128,7 @@ pub async fn show(
 
     Ok(ShowReport {
         identifier: issue.content.identifier.clone(),
-        content_hash,
+        extraction_key,
         aspects_current,
         aspects,
         estimate,
@@ -144,10 +149,10 @@ fn ordered_aspects(rows: &[EstimateAspectRow]) -> Vec<(String, String)> {
 }
 
 /// The concatenated aspect embeddings of one issue, when all five text
-/// aspects carry a current vector for `embedding_model`.
+/// aspects carry a vector for the text of `aspects` (spec 06 §0).
 fn concatenated(
     rows: Option<&Vec<EmbeddingRow>>,
-    content_hash: &str,
+    aspects: &[(String, String)],
     embedding_model: &str,
 ) -> Result<Option<Vec<f32>>> {
     let Some(rows) = rows else {
@@ -155,8 +160,16 @@ fn concatenated(
     };
     let mut vectors: Vec<f32> = Vec::new();
     for aspect in TEXT_ASPECTS {
+        let Some(text) = aspects
+            .iter()
+            .find(|(key, _)| key == aspect)
+            .map(|(_, text)| text)
+        else {
+            return Ok(None);
+        };
+        let hash = text_hash(text);
         let Some(row) = rows.iter().find(|row| {
-            row.aspect == aspect && row.model == embedding_model && row.content_hash == content_hash
+            row.aspect == aspect && row.model == embedding_model && row.text_hash == hash
         }) else {
             return Ok(None);
         };

@@ -4,11 +4,25 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use sha2::{Digest, Sha256};
+
 use crate::error::{Error, Result};
 use crate::openrouter::OpenRouterClient;
 
 /// Inputs one embeddings request may carry (spec 06 §2).
 pub const MAX_EMBED_BATCH: usize = 64;
+
+/// The embedding cache key of spec 06 §0: `sha256(aspect text)`, stored in
+/// `embedding.text_hash` next to the model.
+///
+/// Vectors are looked up by the text, not by the issue: the same aspect text
+/// (across issues, or after an edit that left that aspect alone) is embedded
+/// once.
+pub fn text_hash(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 /// Boxed future returned by [`Embedder::embed`]; the trait stays object-safe
 /// so the pipeline can take a `&dyn Embedder`.
@@ -18,7 +32,7 @@ pub type EmbedFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<Vec<f32>>>> + 
 ///
 /// Adapter (GoF): the pipeline depends on this port, the composition root
 /// injects [`OpenRouterEmbedder`] (or [`FakeEmbedder`] for tests and
-/// `--offline` runs). The model name is part of the port because the stored
+/// offline runs). The model name is part of the port because the stored
 /// `embedding` rows record which model produced them.
 ///
 /// Implementations return one unit vector per input, in input order. Callers
@@ -76,7 +90,7 @@ impl Embedder for OpenRouterEmbedder {
 /// The model name stored by [`FakeEmbedder`].
 pub const FAKE_EMBEDDER_DIM: usize = 64;
 
-/// A deterministic, offline embedder (spec 06 §2: tests and `--offline` dev
+/// A deterministic, offline embedder (spec 06 §2: tests and offline dev
 /// runs).
 ///
 /// Every text is hashed word by word into a fixed-size bag of words (feature

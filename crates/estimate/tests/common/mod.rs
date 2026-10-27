@@ -372,6 +372,25 @@ pub async fn fake_aspects(content: &IssueContent) -> Aspects {
         .expect("the fake extractor never fails")
 }
 
+/// The content of a cached issue row as the pipeline reads it.
+///
+/// The corpus has no parents and no sub-issues, so the resolved titles of the
+/// pipeline do not add anything.
+pub fn content_of(row: &IssueRow) -> IssueContent {
+    IssueContent {
+        issue_id: row.id.clone(),
+        identifier: row.identifier.clone(),
+        title: row.title.clone(),
+        description: row.description.clone(),
+        labels: serde_json::from_str(&row.labels_json).expect("labels"),
+        team_key: row.team_key.clone(),
+        project_name: row.project_name.clone(),
+        parent_title: None,
+        children_titles: Vec::new(),
+        linear_estimate: row.linear_estimate,
+    }
+}
+
 /// The stored hours of the synthetic corpus, by identifier.
 pub fn hours_map(corpus: &Synthetic) -> std::collections::HashMap<String, f64> {
     corpus.hours.iter().cloned().collect()

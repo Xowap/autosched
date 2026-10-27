@@ -98,6 +98,20 @@ pub enum Error {
         message: String,
     },
 
+    /// The run would need more paid calls than `max_calls_per_run` allows
+    /// (spec 06 §0): nothing is spent, the plan is reported instead.
+    #[error(
+        "this run would make {planned} paid calls, more than the {max} allowed by \
+         [openrouter] max_calls_per_run; raise the cap in the estimation settings, \
+         or process fewer issues at a time"
+    )]
+    Budget {
+        /// Calls the plan needs.
+        planned: usize,
+        /// The configured cap.
+        max: usize,
+    },
+
     /// A feature vector or a training row that cannot be built.
     #[error("{0}")]
     Model(String),

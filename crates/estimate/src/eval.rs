@@ -177,8 +177,8 @@ fn median(sorted: &[f64]) -> f64 {
     }
 }
 
-/// `autosched estimate eval`: cross-validate the methods over the stored
-/// aspects and embeddings (spec 06 §6).
+/// Cross-validate the methods over the stored aspects and embeddings, for the
+/// Settings › Estimation panel and the job summary (spec 06 §5, §6).
 pub async fn eval(db: &DatabaseConnection, embedding_model: &str) -> Result<EvalReport> {
     let issues = complete_issues(db, embedding_model).await?;
     let hours = worked_hours_split(db).await?;

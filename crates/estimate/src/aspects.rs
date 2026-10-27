@@ -32,6 +32,13 @@ pub const TEXT_ASPECTS: [&str; 5] = [
     "domain",
 ];
 
+/// Version of the extraction prompt and of the aspect contract (spec 06 §0).
+///
+/// It is part of the extraction cache key: bump it whenever the system prompt,
+/// the aspect keys or the parsing rules change, so every issue is re-extracted
+/// with the new prompt.
+pub const PROMPT_VERSION: &str = "aspects-v1";
+
 /// How much of an issue description is handed to the model (spec 06 §1).
 pub const DESCRIPTION_LIMIT: usize = 6000;
 
@@ -412,6 +419,23 @@ pub struct IssueContent {
 }
 
 impl IssueContent {
+    /// The extraction cache key of spec 06 §0:
+    /// `sha256(content + chat_model + prompt_version)`.
+    ///
+    /// Anything that can change the aspect texts — the issue content, the
+    /// chat model, the prompt — changes this key, and only then are the
+    /// aspects re-extracted. It is what `estimate_aspect.content_hash` stores.
+    pub fn extraction_key(&self, chat_model: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"autosched/estimate/aspects\n");
+        hasher.update(PROMPT_VERSION.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(chat_model.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(self.content_hash().as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
     /// `sha256(title + description + labels + children titles)` of spec 06 §1.
     ///
     /// The four parts are joined by newlines, with the description truncated

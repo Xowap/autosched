@@ -158,14 +158,23 @@ impl IssueFeatures {
     pub fn numeric(&self) -> NumericInput {
         self.issue.numeric(&self.aspects)
     }
+
+    /// `sha256` of the five embedded aspect texts, in [`TEXT_ASPECTS`] order:
+    /// what `model_version` hashes (spec 06 §0).
+    pub fn aspect_text_hashes(&self) -> [String; TEXT_ASPECTS.len()] {
+        self.aspects
+            .texts()
+            .map(|text| crate::embedder::text_hash(&text))
+    }
 }
 
-/// The issues whose aspects and embeddings are current and complete, ready to
-/// be turned into features.
+/// The issues whose aspect texts and embeddings are complete, ready to be
+/// turned into features.
 ///
 /// An issue is skipped — never guessed at — when it has no aspects yet, when
-/// its aspects or embeddings were produced from another content hash, or when
-/// one of the five aspect embeddings of `embedding_model` is missing.
+/// its seven aspect rows are not one coherent set, or when one of the five
+/// aspect embeddings of `embedding_model` is missing for the text it carries
+/// (spec 06 §0: vectors are keyed by the text, not by the issue).
 pub async fn complete_issues(
     db: &DatabaseConnection,
     embedding_model: &str,
@@ -178,30 +187,21 @@ pub async fn complete_issues(
         let Some(rows) = aspect_rows.get(&issue.content.issue_id) else {
             continue;
         };
-        let hash = issue.content.content_hash();
-        if rows.iter().any(|row| row.content_hash != hash) {
-            continue;
-        }
         // The stored rows are what this crate wrote (seven rows in one
         // transaction), so an inconsistent set is a real corruption and is
-        // reported rather than skipped.
+        // reported rather than skipped. Whether the set is *current* is the
+        // caller's question (`run` re-extracts by extraction key); here only
+        // the texts matter, because that is what the vectors are keyed by.
         let aspects = Aspects::from_rows(&issue.content.identifier, rows)?;
 
         let Some(rows) = embedding_rows.get(&issue.content.issue_id) else {
             continue;
         };
-        let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(TEXT_ASPECTS.len());
-        for aspect in TEXT_ASPECTS {
-            let Some(row) = rows.iter().find(|row| {
-                row.aspect == aspect && row.model == embedding_model && row.content_hash == hash
-            }) else {
-                break;
-            };
-            vectors.push(row.decode()?);
-        }
-        if vectors.len() != TEXT_ASPECTS.len() {
+        let missing = missing_embeddings(&aspects, rows, embedding_model);
+        if !missing.is_empty() {
             continue;
         }
+        let vectors = stored_vectors(&aspects, rows, embedding_model)?;
         let embeddings: AspectEmbeddings = vectors.try_into().map_err(|_| {
             Error::Model("the five aspect embeddings could not be collected".to_owned())
         })?;
@@ -285,60 +285,70 @@ pub async fn grouped_rows(db: &DatabaseConnection) -> Result<GroupedRows> {
     Ok((aspects, embeddings))
 }
 
-/// How many of the five text aspects still need an embedding for
-/// `embedding_model` (spec 06 §2).
+/// One aspect text that still needs a vector (spec 06 §0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingEmbedding {
+    /// `outcome`, `work_type`, … — one of [`TEXT_ASPECTS`].
+    pub aspect: &'static str,
+    /// The text to embed.
+    pub text: String,
+    /// `sha256(text)`: the cache key shared by identical texts.
+    pub text_hash: String,
+}
+
+/// The text aspects of one issue that have no current vector for
+/// `embedding_model`.
 ///
-/// A stored vector counts as current only when it was made from the same
-/// content hash with the same model.
-pub fn missing_embedding_count(
-    content_hash: &str,
-    stored: &[autosched_db::row::EmbeddingRow],
-    embedding_model: &str,
-) -> usize {
-    missing_aspects(content_hash, stored, embedding_model).len()
-}
-
-/// The text aspects that still need an embedding for `embedding_model`.
-pub fn missing_aspects(
-    content_hash: &str,
-    stored: &[autosched_db::row::EmbeddingRow],
-    embedding_model: &str,
-) -> Vec<&'static str> {
-    TEXT_ASPECTS
-        .into_iter()
-        .filter(|aspect| !has_current(stored, aspect, embedding_model, content_hash))
-        .collect()
-}
-
-/// The five text aspects that still need an embedding for `embedding_model`
-/// on one issue, with the text to embed: `(aspect, text, content_hash)`.
+/// A stored vector counts as current when it carries the hash of the aspect's
+/// text (spec 06 §0), so a row that was copied from another issue — or from
+/// an earlier edit that left the text alone — is a cache hit.
 pub fn missing_embeddings(
-    issue: &CachedIssue,
     aspects: &Aspects,
     stored: &[autosched_db::row::EmbeddingRow],
     embedding_model: &str,
-) -> Vec<(&'static str, String, String)> {
-    let hash = issue.content.content_hash();
+) -> Vec<MissingEmbedding> {
     let mut missing = Vec::new();
-    for (index, aspect) in TEXT_ASPECTS.into_iter().enumerate() {
-        if !has_current(stored, aspect, embedding_model, &hash) {
-            missing.push((aspect, aspects.texts()[index].clone(), hash.clone()));
+    for (aspect, text) in TEXT_ASPECTS.iter().zip(aspects.texts()) {
+        let hash = crate::embedder::text_hash(&text);
+        let current = stored.iter().any(|row| {
+            row.aspect == *aspect && row.model == embedding_model && row.text_hash == hash
+        });
+        if !current {
+            missing.push(MissingEmbedding {
+                aspect,
+                text,
+                text_hash: hash,
+            });
         }
     }
     missing
 }
 
-/// Whether `stored` holds a vector of `aspect` made with `embedding_model`
-/// from `content_hash` (spec 06 §2).
-fn has_current(
+/// The five vectors of one issue, in [`TEXT_ASPECTS`] order.
+///
+/// Fails when one of them is missing: callers check
+/// [`missing_embeddings`] first.
+fn stored_vectors(
+    aspects: &Aspects,
     stored: &[autosched_db::row::EmbeddingRow],
-    aspect: &str,
     embedding_model: &str,
-    content_hash: &str,
-) -> bool {
-    stored.iter().any(|row| {
-        row.aspect == aspect && row.model == embedding_model && row.content_hash == content_hash
-    })
+) -> Result<Vec<Vec<f32>>> {
+    let mut vectors = Vec::with_capacity(TEXT_ASPECTS.len());
+    for (aspect, text) in TEXT_ASPECTS.iter().zip(aspects.texts()) {
+        let hash = crate::embedder::text_hash(&text);
+        let row = stored
+            .iter()
+            .find(|row| {
+                row.aspect == *aspect && row.model == embedding_model && row.text_hash == hash
+            })
+            .ok_or_else(|| {
+                Error::Model(format!(
+                    "aspect {aspect:?} has no current vector for {embedding_model}"
+                ))
+            })?;
+        vectors.push(row.decode()?);
+    }
+    Ok(vectors)
 }
 
 #[cfg(test)]
@@ -494,46 +504,69 @@ mod tests {
     }
 
     #[test]
-    fn missing_embeddings_are_found_per_aspect_model_and_hash() {
+    fn missing_embeddings_are_found_per_text_and_model() {
         use autosched_db::row::EmbeddingRow;
-        let cached = cached_issues(&[issue_row("p", "KFF-1")]).expect("cached");
-        let issue = &cached[0];
         let aspects = aspects();
-        let hash = issue.content.content_hash();
         let vector = vec![1.0, 0.0];
+        let hashes = aspects
+            .texts()
+            .map(|text| crate::embedder::text_hash(&text));
 
         let none: Vec<EmbeddingRow> = Vec::new();
-        let missing = missing_embeddings(issue, &aspects, &none, "model");
+        let missing = missing_embeddings(&aspects, &none, "model");
         assert_eq!(missing.len(), 5);
-        assert_eq!(missing[0].0, "outcome");
-        assert_eq!(missing[0].1, "a");
-        assert_eq!(missing[0].2, hash);
+        assert_eq!(missing[0].aspect, "outcome");
+        assert_eq!(missing[0].text, "a");
+        assert_eq!(missing[0].text_hash, hashes[0]);
 
+        // A row whose text hash matches is current, whatever content hash it
+        // carries: it was made from the same text (spec 06 §0).
         let complete: Vec<EmbeddingRow> = TEXT_ASPECTS
             .iter()
-            .map(|aspect| EmbeddingRow::from_vector("p", *aspect, "model", &vector, &hash))
+            .zip(&hashes)
+            .map(|(aspect, hash)| {
+                EmbeddingRow::from_vector("p", *aspect, "model", &vector, "any-content", hash)
+            })
             .collect();
         assert!(
-            missing_embeddings(issue, &aspects, &complete, "model").is_empty(),
+            missing_embeddings(&aspects, &complete, "model").is_empty(),
             "everything is current"
         );
         assert_eq!(
-            missing_embeddings(issue, &aspects, &complete, "other-model").len(),
+            missing_embeddings(&aspects, &complete, "other-model").len(),
             5,
             "another model is another vector"
         );
 
+        // A vector embedded from a different text does not count.
         let stale: Vec<EmbeddingRow> = complete
             .iter()
             .map(|row| {
                 let mut row = row.clone();
-                row.content_hash = "old".to_owned();
+                row.text_hash = "another-text".to_owned();
                 row
             })
             .collect();
-        assert_eq!(
-            missing_embeddings(issue, &aspects, &stale, "model").len(),
-            5
-        );
+        assert_eq!(missing_embeddings(&aspects, &stale, "model").len(), 5);
+
+        // The vectors of a complete issue come back in aspect order.
+        let vectors = stored_vectors(&aspects, &complete, "model").expect("vectors");
+        assert_eq!(vectors.len(), 5);
+        assert_eq!(vectors[0], vector);
+        assert!(stored_vectors(&aspects, &stale, "model").is_err());
+    }
+
+    #[test]
+    fn the_extraction_key_covers_content_model_and_prompt() {
+        let cached = cached_issues(&[issue_row("p", "KFF-1")]).expect("cached");
+        let content = &cached[0].content;
+        let key = content.extraction_key("deepseek/deepseek-v4.1-flash");
+        assert_eq!(key.len(), 64, "sha256 hex");
+        assert_eq!(key, content.extraction_key("deepseek/deepseek-v4.1-flash"));
+        assert_ne!(key, content.extraction_key("other/chat-model"));
+
+        let mut edited = content.clone();
+        edited.title = "Another title".to_owned();
+        assert_ne!(key, edited.extraction_key("deepseek/deepseek-v4.1-flash"));
     }
 }

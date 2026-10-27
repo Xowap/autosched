@@ -6,6 +6,7 @@ use autosched_db::row::ModelArtifactRow;
 use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::aspects::TEXT_ASPECTS;
 use crate::dataset::{IssueFeatures, TrainingExample};
@@ -16,6 +17,50 @@ use crate::regressor::{FittedRegressor, Method, Prediction, Regressor, TrainingR
 
 /// `model_artifact.kind` of the artefacts this crate writes.
 pub const ARTIFACT_KIND: &str = "estimate-model-v1";
+
+/// Version of the feature code (spec 06 §0).
+///
+/// It is part of `model_version`: bump it whenever the features, the PCA, the
+/// regressors or the cross-validation change, so the next run trains again
+/// instead of reusing an artefact that was built by other code.
+pub const FEATURE_VERSION: &str = "features-v1";
+
+/// The `model_version` of spec 06 §0: the hash of the training set — the
+/// identifier, the label and the embedding hashes of every example — plus
+/// [`FEATURE_VERSION`].
+///
+/// The artefact is only reused when this hash is unchanged, so a new work
+/// interval (a new label), a re-extracted issue (new aspect texts) or another
+/// embedding model (other vectors for the same texts) retrains.
+pub fn model_version(examples: &[TrainingExample], embedding_model: &str) -> String {
+    // The examples of `training_examples` are already ordered by identifier;
+    // sorting here keeps the hash stable for any caller.
+    let mut entries: Vec<String> = examples
+        .iter()
+        .map(|example| {
+            format!(
+                "{}|{:.6}|{}",
+                example.issue.identifier(),
+                example.hours,
+                example.issue.aspect_text_hashes().join(",")
+            )
+        })
+        .collect();
+    entries.sort();
+
+    let mut hasher = Sha256::new();
+    hasher.update(FEATURE_VERSION.as_bytes());
+    hasher.update(b"\n");
+    // The vectors, not just the texts: the same text embedded by another
+    // model is another vector (spec 06 §0).
+    hasher.update(embedding_model.as_bytes());
+    for entry in entries {
+        hasher.update(b"\n");
+        hasher.update(entry.as_bytes());
+    }
+    let digest = hex::encode(hasher.finalize());
+    format!("{FEATURE_VERSION}-{}", &digest[..16])
+}
 
 /// The concatenation of the five normalized aspect embeddings: the space the
 /// kNN measures cosine similarity in (spec 06 §5).
@@ -84,16 +129,6 @@ impl FittedModel {
             message: source.to_string(),
         })
     }
-
-    /// The artefact version of a model fitted from `n` examples at `now`.
-    pub fn version(&self, n: usize, now: DateTime<Utc>) -> String {
-        format!(
-            "{}-n{}-{}",
-            self.method().name(),
-            n,
-            now.format("%Y%m%dT%H%M%SZ")
-        )
-    }
 }
 
 /// Fit one PCA per text aspect on `issues` (spec 06 §4).
@@ -147,25 +182,30 @@ pub(crate) fn input_of(
     })
 }
 
-/// An artefact together with the version it is stored under.
+/// An artefact together with the version it is stored under and the
+/// cross-validation that picked it.
 pub struct ActiveModel {
-    /// `model_artifact.version`.
+    /// `model_artifact.version` = the [`model_version`] of its training set.
     pub version: String,
     /// The model itself.
     pub model: FittedModel,
+    /// The metrics stored with the artefact (`metrics_json`).
+    pub metrics: EvalReport,
 }
 
-/// Store `model` as a new artefact and make it the active one; returns its
-/// version (spec 06 §5).
+/// Store `model` under `version` and make it the active artefact (spec 06 §5).
+///
+/// `version` is the [`model_version`] of its training set: a later run with
+/// the same training set finds it and skips the training.
 pub async fn save(
     db: &DatabaseConnection,
     model: &FittedModel,
     metrics: &EvalReport,
+    version: &str,
     now: DateTime<Utc>,
-) -> Result<String> {
-    let version = model.version(metrics.n, now);
+) -> Result<()> {
     let row = ModelArtifactRow {
-        version: version.clone(),
+        version: version.to_owned(),
         kind: ARTIFACT_KIND.to_owned(),
         blob: model.to_blob()?,
         metrics_json: serde_json::to_string(metrics)?,
@@ -176,8 +216,8 @@ pub async fn save(
         is_active: false,
     };
     repo::estimates::save_artifact(db, &row).await?;
-    repo::estimates::set_active_artifact(db, &version).await?;
-    Ok(version)
+    repo::estimates::set_active_artifact(db, version).await?;
+    Ok(())
 }
 
 /// The active artefact, if any.
@@ -192,8 +232,14 @@ pub async fn active(db: &DatabaseConnection) -> Result<Option<ActiveModel>> {
         });
     }
     let model = FittedModel::from_blob(&row.version, &row.blob)?;
+    let metrics: EvalReport =
+        serde_json::from_str(&row.metrics_json).map_err(|source| Error::Artifact {
+            version: row.version.clone(),
+            message: format!("unreadable metrics: {source}"),
+        })?;
     Ok(Some(ActiveModel {
         version: row.version,
         model,
+        metrics,
     }))
 }

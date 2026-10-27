@@ -16,7 +16,7 @@ pub type ExtractFuture<'a> = Pin<Box<dyn Future<Output = Result<Aspects>> + Send
 ///
 /// Adapter (GoF): the pipeline depends on this port, the composition root
 /// injects [`OpenRouterExtractor`] (or [`FakeExtractor`] for tests and
-/// `--offline` runs). The model name is part of the port because the stored
+/// offline runs). The model name is part of the port because the stored
 /// `estimate_aspect` rows record which model produced them.
 pub trait AspectExtractor: Send + Sync {
     /// The chat model the extractor asks (stored with every row).
@@ -94,8 +94,8 @@ impl AspectExtractor for OpenRouterExtractor {
 /// The model name stored by [`FakeExtractor`].
 pub const FAKE_EXTRACTOR_MODEL: &str = "fake/extractor-heuristic";
 
-/// A deterministic, offline extractor (spec 06 §2: tests and `--offline`
-/// dev runs).
+/// A deterministic, offline extractor (spec 06 §2: tests and offline dev
+/// runs).
 ///
 /// It reads the issue text with a handful of keyword rules and fills the
 /// seven aspects with derivations of the words the issue already carries, so
