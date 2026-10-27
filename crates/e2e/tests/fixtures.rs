@@ -10,7 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use autosched_app::demo;
 use autosched_db::repo;
 use autosched_db::row::IssueRow;
@@ -239,68 +239,195 @@ fn fake_everhour_serves_records_and_checks_the_api_key() -> Result<()> {
     assert_eq!(fake.times().len(), 1);
     assert_eq!(fake.times()[0].seconds, 5400);
 
-    // The other endpoints of spec 11 §2 answer over HTTP: the range query, the
-    // task lookup and its search fallback.
-    let records = get_json(
-        &runtime,
-        &format!(
-            "{}/users/42/time?from=2026-10-20&to=2026-10-26",
-            fake.base_url()
-        ),
-        &fake.api_key(),
-    )?;
-    assert_eq!(records.as_array().unwrap().len(), 1);
-    assert_eq!(records[0]["time"], 5400);
-    let empty = get_json(
-        &runtime,
-        &format!(
-            "{}/users/42/time?from=2026-10-01&to=2026-10-05",
-            fake.base_url()
-        ),
-        &fake.api_key(),
-    )?;
-    assert_eq!(empty.as_array().unwrap().len(), 0);
+    // The endpoints of spec 11 §2, all through the real client: the task of a
+    // Linear issue by its id, the search fallback by identifier, the range
+    // query and `POST /time`.
+    let found = runtime
+        .block_on(client.task(&task))
+        .context("looking a task up")?
+        .expect("the task of KFF-310 exists");
+    assert_eq!(found.number.as_deref(), Some("KFF-310"));
+    assert!(
+        runtime.block_on(client.task("li:nope"))?.is_none(),
+        "a task this account does not have is a 404, not an error"
+    );
+    let searched = runtime.block_on(client.search_tasks("KFF-310"))?;
+    assert_eq!(searched.len(), 1);
+    assert_eq!(searched[0].id, task);
 
-    let found = get_json(
-        &runtime,
-        &format!("{}/tasks/{task}", fake.base_url()),
-        &fake.api_key(),
-    )?;
-    assert_eq!(found["number"], "KFF-310");
-    let search = get_json(
-        &runtime,
-        &format!(
-            "{}/tasks/search?query=KFF-310&searchInClosed=true",
-            fake.base_url()
-        ),
-        &fake.api_key(),
-    )?;
-    assert_eq!(search.as_array().unwrap().len(), 1);
+    let records = runtime.block_on(client.time_records(
+        &user.id,
+        NaiveDate::from_ymd_opt(2026, 10, 18).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 10, 22).unwrap(),
+    ))?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].time, 5400);
+    assert_eq!(records[0].date, filled);
+    assert_eq!(records[0].task.as_deref(), Some(task.as_str()));
+    assert!(
+        runtime
+            .block_on(client.time_records(
+                &user.id,
+                NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 10, 5).unwrap(),
+            ))?
+            .is_empty(),
+        "the range is what is asked for"
+    );
+    assert!(
+        runtime
+            .block_on(client.time_records(
+                "7",
+                NaiveDate::from_ymd_opt(2026, 10, 18).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 10, 22).unwrap(),
+            ))
+            .is_err(),
+        "records are read per user: another user id is a scenario bug"
+    );
 
-    // `POST /time` in the shape of the spec, and its state is what a scenario
-    // asserts on after an export.
-    let body = serde_json::json!({
-        "task": task,
-        "date": "2026-10-21",
-        "time": 6300,
-        "user": 42,
-        "comment": "autosched: KFF-310",
-    });
-    let created = post_json(
-        &runtime,
-        &format!("{}/time", fake.base_url()),
-        &fake.api_key(),
-        &body,
-    )?;
-    assert_eq!(created["time"], 6300);
-    assert_eq!(fake.posts(), vec![body]);
-    assert_eq!(fake.times().len(), 2);
+    let posted = runtime.block_on(client.add_time(
+        &user.id,
+        &task,
+        NaiveDate::from_ymd_opt(2026, 10, 21).unwrap(),
+        6300,
+        "autosched: KFF-310",
+    ))?;
+    assert_eq!(posted.time, 6300);
+    assert_eq!(fake.times().len(), 2, "the fake holds what was posted");
+    let bodies = fake.posts();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["task"], task);
+    assert_eq!(bodies[0]["user"], "42");
+    assert_eq!(bodies[0]["date"], "2026-10-21");
+    assert_eq!(bodies[0]["time"], 6300);
+    assert_eq!(bodies[0]["comment"], "autosched: KFF-310");
     // Every call above went over HTTP: the fixture is a server, not a stub.
     assert!(
-        fake.requests() >= 7,
+        fake.requests() >= 6,
         "the fake answered {} calls",
         fake.requests()
     );
+    Ok(())
+}
+
+#[test]
+fn opencode_captures_a_real_run_into_work_reports() -> Result<()> {
+    prereq::require(&prereq::conversations())?;
+    let llm = FakeLlm::start()?;
+    let dir = prereq::artifacts_root().join("fixtures-opencode");
+    // The model answers the run with a tool call, exactly like E2E-1: the real
+    // opencode executes it in its repository, and the real plugin turns the
+    // conversation into work-report events.
+    llm.push_shell_call("git switch -c feature/kff-129-seminal");
+
+    let machine = autosched_e2e::opencode::OpenCode::new(
+        &dir,
+        "local",
+        "demo-machine",
+        &dir.join("reports"),
+        &llm.base_url(),
+    )?;
+    let before = machine.events()?.len();
+    machine.run("Implement KFF-129, the seminal onboarding flow")?;
+
+    // The tool call really ran: the branch is the repository's.
+    let branches = std::process::Command::new("git")
+        .args([
+            "-C",
+            &machine.repo().display().to_string(),
+            "branch",
+            "--list",
+        ])
+        .output()?;
+    assert!(
+        String::from_utf8_lossy(&branches.stdout).contains("feature/kff-129-seminal"),
+        "the run did not create its branch: {}",
+        String::from_utf8_lossy(&branches.stdout)
+    );
+
+    // The plugin wrote the JSONL contract of spec 05 §1 under the machine
+    // directory the fixture configured, with a marker for the prompt and one
+    // for the branch the tool call created.
+    let events = machine.events()?;
+    assert!(events.len() > before, "the run wrote no work-report event");
+    assert!(
+        events.iter().any(|event| event["kind"] == "activity"
+            && event["role"] == "user"
+            && event["machine"] == "demo-machine"),
+        "no user activity: {events:#?}"
+    );
+    assert!(
+        events.iter().any(|event| event["kind"] == "marker"
+            && event["ticket"] == "KFF-129"
+            && event["source"] == "user_intent"),
+        "the prompt did not become a marker: {events:#?}"
+    );
+    assert!(
+        events.iter().any(|event| event["kind"] == "marker"
+            && event["ticket"] == "KFF-129"
+            && event["source"] == "git_branch"),
+        "the tool call did not become a branch marker: {events:#?}"
+    );
+    // The real extractor still gets its aspect contract: the two callers of
+    // the fake are told apart, not mixed up.
+    assert!(llm.chats().iter().all(|chat| chat["stream"] == true));
+    Ok(())
+}
+
+#[test]
+fn sshd_serves_a_real_shell_to_the_real_client() -> Result<()> {
+    prereq::require(&prereq::conversations())?;
+    let dir = prereq::artifacts_root().join("fixtures-sshd");
+    let reports = dir.join("remote-reports");
+    if reports.exists() {
+        std::fs::remove_dir_all(&reports)?;
+    }
+    let sshd = autosched_e2e::sshd::Sshd::start(&dir)?;
+
+    // A probe through the fixture's own ssh, then the same host through the
+    // **real** client of `autosched-worklog`: `ssh_args` of the fixture are
+    // exactly the ones a scenario writes into the settings.
+    assert_eq!(sshd.run("echo remote-ok")?.trim(), "remote-ok");
+
+    std::fs::create_dir_all(reports.join("live"))?;
+    std::fs::write(
+        reports.join("live/2026-10-27.jsonl"),
+        "{\"v\":1,\"id\":\"a\",\"kind\":\"activity\",\"ts\":\"2026-10-27T09:00:00Z\",\
+         \"machine\":\"remote1\",\"session_id\":\"ses_1\",\"parent_session_id\":null,\
+         \"directory\":\"/tmp/repo\",\"role\":\"user\",\"message_id\":\"msg_1\"}\n",
+    )?;
+
+    let remote = autosched_db::settings::RemoteMachine {
+        name: "remote1".to_owned(),
+        ssh: sshd.destination(),
+        path: reports.display().to_string(),
+        ssh_args: sshd.ssh_args(),
+    };
+    let runtime = runtime();
+    let shell = autosched_worklog::SshShell::for_remote(&remote);
+    let listed = runtime
+        .block_on(autosched_worklog::list_reports(&shell, &remote.path))
+        .map_err(|failure| anyhow::anyhow!("listing the remote reports: {failure}"))?;
+    assert_eq!(listed.len(), 1, "the remote listing found {listed:?}");
+    assert_eq!(listed[0].0, "live/2026-10-27.jsonl");
+
+    // And the ingestion path itself: one remote event lands in the database.
+    let db = memory_db(&runtime);
+    let source = runtime.block_on(autosched_worklog::ingest_remote(
+        &db,
+        &shell,
+        &remote,
+        demo::now(),
+    ))?;
+    assert!(
+        source.failures.is_empty(),
+        "failures: {:?}",
+        source.failures
+    );
+    assert_eq!(source.events, 1);
+    let stored = runtime.block_on(repo::worklog::events(&db))?;
+    assert_eq!(stored.len(), 1, "the remote event was not ingested");
+    assert_eq!(stored[0].machine, "remote1");
     Ok(())
 }
 
@@ -351,42 +478,6 @@ fn seaweed_serves_a_real_s3_bucket() -> Result<()> {
         .output()?;
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
     Ok(())
-}
-
-/// A `GET` of the fake APIs, with the account's key header.
-fn get_json(runtime: &tokio::runtime::Runtime, url: &str, key: &str) -> Result<serde_json::Value> {
-    let answer = runtime.block_on(async {
-        reqwest::Client::new()
-            .get(url)
-            .header("X-Api-Key", key)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<serde_json::Value>()
-            .await
-    })?;
-    Ok(answer)
-}
-
-/// A `POST` of the fake APIs, with the account's key header.
-fn post_json(
-    runtime: &tokio::runtime::Runtime,
-    url: &str,
-    key: &str,
-    body: &serde_json::Value,
-) -> Result<serde_json::Value> {
-    let answer = runtime.block_on(async {
-        reqwest::Client::new()
-            .post(url)
-            .header("X-Api-Key", key)
-            .json(body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<serde_json::Value>()
-            .await
-    })?;
-    Ok(answer)
 }
 
 /// The demo workspace as `--demo` seeds it, for a field-by-field comparison

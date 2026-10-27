@@ -21,9 +21,11 @@
 pub mod app;
 pub mod fake;
 pub mod home;
+pub mod opencode;
 pub mod prereq;
 pub mod scenario;
 pub mod seaweed;
 pub mod secrets;
 pub mod session;
+pub mod sshd;
 pub mod ui;

@@ -143,6 +143,100 @@ impl Scenario {
         self.use_linear(&fake.base_url(), LINEAR_KEY)
     }
 
+    /// Create a Linear account named `name` pointing at `base_url` with
+    /// `api_key` in the test keyring, on a database that was not seeded — how
+    /// `docs/spec/10-e2e.md` §E2E-1 step 1 starts ("the app on an empty DB",
+    /// the account added in Settings). Returns the account id.
+    pub fn create_linear_account(&self, name: &str, base_url: &str, api_key: &str) -> Result<i32> {
+        let database = self.database()?;
+        let account = self
+            .runtime
+            .block_on(repo::accounts::create_linear(
+                &database,
+                name,
+                base_url,
+                autosched_app::demo::now(),
+            ))
+            .context("creating the Linear account")?;
+        self.keyring.set(&secret::linear(account.id), api_key)?;
+        Ok(account.id)
+    }
+
+    /// The `XDG_DATA_HOME` of the isolated home: where the work reports of
+    /// this machine live (`docs/spec/05-work-reports.md` §1) and where the app
+    /// reads them from.
+    pub fn home_data_dir(&self) -> PathBuf {
+        self.home.data_home()
+    }
+
+    /// The scenario's artifact directory (`target/e2e/<scenario>/`): the
+    /// screenshots, the app log, and every fixture's own files.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    /// The instant the application process is started at (`AUTOSCHED_NOW`,
+    /// RFC 3339).
+    ///
+    /// A scenario of the work-report path needs it: the conversations happen
+    /// at the real *now*, and the export of `docs/spec/11-everhour-export.md`
+    /// §3 never exports the current day, so the app is started on a later day
+    /// for that part of the scenario.
+    pub fn set_now(&mut self, now: &str) {
+        self.now = now.to_owned();
+    }
+
+    /// Create an Everhour account named `name` pointing at `base_url`, store
+    /// `api_key` for it in the test keyring, and return its id
+    /// (`docs/spec/13-multi-account.md`).
+    pub fn use_everhour(&self, name: &str, base_url: &str, api_key: &str) -> Result<i32> {
+        let database = self.database()?;
+        let account = self
+            .runtime
+            .block_on(repo::accounts::create_everhour(
+                &database,
+                name,
+                base_url,
+                autosched_app::demo::now(),
+            ))
+            .context("creating the Everhour account")?;
+        self.keyring.set(&secret::everhour(account.id), api_key)?;
+        Ok(account.id)
+    }
+
+    /// Point a [`FakeEverhour`](crate::fake::everhour::FakeEverhour) as the
+    /// scenario's Everhour account.
+    pub fn use_fake_everhour(&self, fake: &crate::fake::everhour::FakeEverhour) -> Result<i32> {
+        self.use_everhour("Fake Everhour", &fake.base_url(), &fake.api_key())
+    }
+
+    /// Configure the work reports of `machine` and, when given, the remote
+    /// machine they are also read from (`docs/spec/05-work-reports.md` §5).
+    ///
+    /// The remote machine's `ssh`, `path` and `ssh_args` are written exactly
+    /// as the Settings window would write them, so the ingestion job reads
+    /// them the way it reads a user's.
+    pub fn use_work_reports(
+        &self,
+        machine: &str,
+        remote: Option<autosched_db::settings::RemoteMachine>,
+    ) -> Result<()> {
+        let database = self.database()?;
+        let mut settings = self
+            .runtime
+            .block_on(repo::settings::load_settings(&database))
+            .context("reading the settings")?;
+        settings.work_reports.machine_name = machine.to_owned();
+        settings.work_reports.remote = remote.into_iter().collect();
+        self.runtime
+            .block_on(repo::settings::save_section(
+                &database,
+                autosched_db::settings::Section::WorkReports,
+                &settings,
+            ))
+            .context("writing the work-report settings")
+    }
+
     /// Launch the real `autosched` binary with `--db <scenario database>` plus
     /// `args`, and wait for its window.
     pub fn launch(&self, args: &[&str]) -> Result<App> {
@@ -154,7 +248,7 @@ impl Scenario {
             &self.dir,
             &binary,
             &all,
-            &self.env()?,
+            &self.env(&self.now)?,
             autosched_app::window::TITLE,
         )
     }
@@ -176,7 +270,7 @@ impl Scenario {
     /// The environment of the app process: the private session, the isolated
     /// home, the test keyring, the frozen clock. Nothing of the user's session
     /// is passed through.
-    fn env(&self) -> Result<Vec<(String, String)>> {
+    fn env(&self, now: &str) -> Result<Vec<(String, String)>> {
         let mut env = self.session.env();
         env.extend(
             self.home
@@ -194,7 +288,7 @@ impl Scenario {
             "AUTOSCHED_TEST_KEYRING".to_owned(),
             self.keyring.path().display().to_string(),
         ));
-        env.push(("AUTOSCHED_NOW".to_owned(), self.now.clone()));
+        env.push(("AUTOSCHED_NOW".to_owned(), now.to_owned()));
         Ok(env)
     }
 }

@@ -10,7 +10,9 @@
 # accessibility bus, runtime directory and keyring are never touched.
 #
 #   scripts/e2e.sh                    # every scenario
-#   scripts/e2e.sh smoke              # one test (cargo test filter)
+#   scripts/e2e.sh the_window_shows   # one test (a cargo test *name* filter;
+#                                     # a filter that matches nothing runs no
+#                                     # test at all and still exits 0)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 E2E_TIMEOUT="${E2E_TIMEOUT:-900}"
