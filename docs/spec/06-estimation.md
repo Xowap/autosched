@@ -27,8 +27,8 @@ intermediate step, so a re-run costs nothing unless inputs changed.
 | Predictions | `(issue content_hash, model_version)` — only recomputed when either changes | `estimate` |
 
 Rules: never call the API for something already cached; batch embeddings
-(≤ 64 inputs) and dedupe texts inside a batch; `[openrouter]
-max_calls_per_run` (default 500) caps paid calls per run — exceeding it stops
+(≤ 64 inputs) and dedupe texts inside a batch; `max_calls_per_run` of
+Settings › Estimation (default 500) caps paid calls per run — exceeding it stops
 the run with a clear message (no silent partial skipping); `--dry-run` prints
 exactly how many chat and embedding calls (and input tokens, estimated as
 chars/4) a run would make, and the run report prints calls made vs cache

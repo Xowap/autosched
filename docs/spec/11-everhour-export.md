@@ -12,8 +12,8 @@ or part of the past, **only on days that are empty in Everhour**.
 Input: the merged per-ticket intervals (`merge_by_ticket`, spec 05 §6) over
 the requested range, and the user's timezone.
 
-1. **Split at the day boundary, 04:00 local time** (`[everhour]
-   day_boundary = "04:00"`). Everhour records time per date; work between
+1. **Split at the day boundary, 04:00 local time** (the day boundary of
+   Settings › Everhour, `config.everhour`). Everhour records time per date; work between
    00:00 and 04:00 belongs to the previous date (late-night work stays on the
    day it started). Every interval is cut at 04:00 in `tz`; each piece
    belongs to the date whose 04:00–04:00 window contains it.
@@ -43,9 +43,9 @@ a segment from 23:00 to 01:30 stays on one date; a segment crossing 04:00 → tw
 
 ## 2. Everhour client (`autosched-everhour` crate, Adapter)
 
-REST API `https://api.everhour.com` (`[everhour] base_url` overridable),
-header `X-Api-Key` (secret from env var named by `[everhour] api_key_env`,
-default `EVERHOUR_API_KEY`, read in the composition root), JSON. Rate limit
+REST API `https://api.everhour.com` (each account's `base_url` overrides it,
+like every other endpoint: spec 12 §2), header `X-Api-Key` (the account's API
+key, from the OS keyring under `everhour/<id>`; spec 13), JSON. Rate limit
 ≈ 20 req / 10 s: on 429 wait `Retry-After` seconds.
 
 - `GET /users/me` → user id.
