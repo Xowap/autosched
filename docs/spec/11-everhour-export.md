@@ -1,5 +1,9 @@
 # Everhour export
 
+Several Everhour accounts are supported: everything below applies **per
+Everhour account** (spec 13) — task existence, day emptiness and posting are
+checked against each account separately.
+
 Report past work time (from work intervals, spec 05) into Everhour, for all
 or part of the past, **only on days that are empty in Everhour**.
 

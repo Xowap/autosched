@@ -1,5 +1,8 @@
 # Linear sync (`autosched-linear`)
 
+Runs **per Linear account** (spec 13): each account has its own client,
+API key (keyring), viewer, cursor and unknown-identifier list.
+
 Read-only. GraphQL endpoint `https://api.linear.app/graphql`, header
 `Authorization: <LINEAR_API_KEY>` (personal API keys are sent without
 `Bearer`). HTTP via `reqwest` (rustls). Pagination with `first: 100` +
