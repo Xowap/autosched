@@ -196,7 +196,7 @@ describe("WorkReportService (live capture)", () => {
     await service.onEvent({
       type: "session.skill.activated",
       created: T1,
-      data: { sessionID: "ses_1", id: "model-w-feature", name: "model-w-feature", text: "<skill_content>" },
+      data: { sessionID: "ses_1", id: "model-w-feature", name: "Model W: Feature", text: "<skill_content>" },
     });
     await service.onEvent({
       type: "session.step.ended",
@@ -209,6 +209,30 @@ describe("WorkReportService (live capture)", () => {
     expect(skill).toMatchObject({ ticket: "FAH-84", source: "skill", message_id: "msg_a1", confidence: 0.9 });
     // The prompt itself only produced the user-text marker.
     expect(markers.filter((event) => event.kind === "marker" && event.source === "user_intent")).toHaveLength(1);
+  });
+
+  test("a skill activated by name only still counts", async () => {
+    const { service, dir } = makeService();
+    await service.onEvent(created("ses_1"));
+    await service.onPrompt({ sessionID: "ses_1", messageID: "msg_user", text: "Implement FAH-84" });
+    await service.onEvent({
+      type: "session.step.started",
+      created: T0,
+      data: { sessionID: "ses_1", assistantMessageID: "msg_a1" },
+    });
+    await service.onEvent({
+      type: "session.skill.activated",
+      created: T1,
+      data: { sessionID: "ses_1", name: "model-w-feature" },
+    });
+    await service.onEvent({
+      type: "session.step.ended",
+      created: T2,
+      data: { sessionID: "ses_1", assistantMessageID: "msg_a1" },
+    });
+
+    const skill = events(dir).find((event) => event.kind === "marker" && event.source === "skill");
+    expect(skill).toMatchObject({ ticket: "FAH-84", source: "skill", confidence: 0.9 });
   });
 
   test("a duplicated event stream does not duplicate lines", async () => {

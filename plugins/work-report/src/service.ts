@@ -223,10 +223,12 @@ export class WorkReportService {
           return;
         }
         case EVENTS.skillActivated: {
-          const name = str(data.name) ?? str(data.id);
-          if (name) {
+          // `SkillID` is the stable identifier (`model-w-feature`); `SkillName`
+          // is a display name.
+          const skill = str(data.id) ?? str(data.name);
+          if (skill) {
             const pending = this.pendingSkillList(sessionID);
-            if (pending.length < MAX_PENDING_SKILLS && !pending.includes(name)) pending.push(name);
+            if (pending.length < MAX_PENDING_SKILLS && !pending.includes(skill)) pending.push(skill);
           }
           return;
         }

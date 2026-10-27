@@ -288,6 +288,90 @@ const rows: Row[] = [
     opts: { threshold: 0.9 },
     expect: [],
   },
+
+  // -------------------------------------------------- shell command scoping (R3)
+  {
+    name: "git_branch: a ticket elsewhere in the command is not a branch",
+    msg: assistant("", shell("git checkout main && grep -rn FAH-84 src/")),
+    expect: [],
+  },
+  {
+    name: "git_branch: only the branch argument counts",
+    msg: assistant("", shell("git checkout feature/fah-84 && grep -rn KFF-129 src/")),
+    expect: ["FAH-84:git_branch"],
+  },
+  {
+    name: "commit: a ticket after the commit command is not a commit message",
+    msg: assistant("", shell('git commit -m "cleanup" && echo FAH-84 >> CHANGELOG')),
+    expect: [],
+  },
+  {
+    name: "commit: combined short flags (-am)",
+    msg: assistant("", shell('git commit -am "FAH-84: fix"')),
+    expect: ["FAH-84:commit"],
+  },
+  {
+    name: "commit: --message=value",
+    msg: assistant("", shell('git commit --message="FAH-84: fix"')),
+    expect: ["FAH-84:commit"],
+  },
+  {
+    name: "commit: several -m flags are all message text",
+    msg: assistant("", shell('git commit -m "wip" -m "FAH-84: fix"')),
+    expect: ["FAH-84:commit"],
+  },
+  {
+    name: "commit: -F - heredoc message",
+    msg: assistant("", shell("git commit -F - <<'EOF'\nLinear ID: FAH-84\nSome body\nEOF")),
+    expect: ["FAH-84:commit"],
+  },
+  {
+    name: "commit: -F <file> is not readable, so no marker",
+    msg: assistant("", shell("git commit -F msg.txt")),
+    expect: [],
+  },
+
+  // --------------------------------------------- batch reads are not work (R4)
+  {
+    name: "linear_tool: a batch read of three issues yields no marker",
+    msg: assistant("", [
+      {
+        name: "execute",
+        input: {
+          code: 'const a = await tools["linear"].get_issue({ id: "FAH-84" }); const b = await tools["linear"].get_issue({ id: "LOG-12" }); const c = await tools["linear"].get_issue({ id: "KFF-129" });',
+        },
+      },
+    ]),
+    expect: [],
+  },
+  {
+    name: "linear_tool: exactly two tickets is still work",
+    msg: assistant("", [{ name: "linear_get_issue", input: { ids: ["FAH-84", "LOG-12"] } }]),
+    expect: ["FAH-84:linear_tool", "LOG-12:linear_tool"],
+  },
+  {
+    name: "linear_tool: a batch read does not hide a single-issue call",
+    msg: assistant("", [
+      {
+        name: "execute",
+        input: { code: 'tools["linear"].list_issues({ team: "FAH-84 LOG-12 KFF-129 GAZ-1" })' },
+      },
+      { name: "linear_get_issue", input: { id: "KFF-129" } },
+    ]),
+    expect: ["KFF-129:linear_tool"],
+  },
+
+  // ------------------------------------------------------------- linear url (N1)
+  {
+    name: "linear_url: a look-alike host does not match (text rule only)",
+    msg: user("https://evil-linear.app/with-madrid/issue/FAH-84/seminal"),
+    expect: ["FAH-84:user_intent"],
+  },
+  {
+    name: "linear_url: a prefixed host does not match (text rule only)",
+    msg: user("https://notlinear.app/with-madrid/issue/FAH-84/x"),
+    expect: ["FAH-84:user_intent"],
+  },
 ];
 
 const asExpectation = (markers: Marker[]) => markers.map((marker) => `${marker.ticket}:${marker.source}`).sort();

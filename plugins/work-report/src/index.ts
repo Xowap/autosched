@@ -17,6 +17,8 @@ import { defaultMachine, defaultMachineDir } from "./events.ts";
 import { WorkReportService, type ServiceEvent, WATCHED_EVENTS } from "./service.ts";
 import type { DetectorOptions } from "./types.ts";
 
+export const PLUGIN_ID = "autosched.work-report";
+
 interface PluginConfig {
   machine: string;
   dir: string;
@@ -65,57 +67,105 @@ export function readOptions(options: Readonly<Record<string, unknown>> | undefin
 
 const WATCHED = [...WATCHED_EVENTS] as const;
 
-export default Plugin.define({
-  id: "autosched.work-report",
-  async setup(ctx) {
-    const config = readOptions(ctx.options);
+/** Skill ids selected on a prompt (`PromptInput.SkillAttachment.id`). */
+function promptSkills(prompt: unknown): string[] {
+  const attached = (prompt as { skills?: unknown } | null | undefined)?.skills;
+  if (!Array.isArray(attached)) return [];
+  return attached.flatMap((skill) => {
+    const id = (skill as { id?: unknown } | null | undefined)?.id;
+    return typeof id === "string" && id.length > 0 ? [id] : [];
+  });
+}
 
-    const service = new WorkReportService({
-      dir: config.dir,
-      machine: config.machine,
-      detector: config.detector,
-      fallbackDirectory: ctx.location?.directory ?? "",
-      resolveSession: async (sessionID) => {
-        const info = await ctx.session.get({ sessionID: sessionID as never });
-        return {
-          parentID: (info.parentID as string | undefined) ?? null,
-          directory: info.location?.directory ?? "",
-        };
-      },
-    });
+export interface PromptPayload {
+  sessionID: string;
+  messageID: string;
+  text: string;
+  skills: string[];
+}
 
-    // Capture user prompts without touching them.
-    await ctx.session.hook("prompt", (event) => {
-      const attached = event.prompt.skills;
-      const skills: string[] = Array.isArray(attached)
-        ? attached.flatMap((skill) => (typeof skill?.id === "string" ? [String(skill.id)] : []))
-        : [];
-      void service
-        .onPrompt({
-          sessionID: String(event.sessionID),
-          messageID: String(event.messageID),
-          text: event.prompt.text ?? "",
-          skills,
-        })
-        .catch((error) => console.error("[autosched] work-report prompt hook failed", error));
-    });
+/**
+ * Validate a `session.hook("prompt", …)` payload. Returns `undefined` when
+ * OpenCode handed us something unusable, so the hook can log and return instead
+ * of writing an event with empty identifiers.
+ */
+export function readPromptEvent(event: unknown): PromptPayload | undefined {
+  const record = (event ?? {}) as { sessionID?: unknown; messageID?: unknown; prompt?: unknown };
+  const sessionID = asString(record.sessionID);
+  const messageID = asString(record.messageID);
+  const prompt = record.prompt;
+  if (!sessionID || !messageID || !prompt || typeof prompt !== "object") return undefined;
+  const text = (prompt as { text?: unknown }).text;
+  return {
+    sessionID,
+    messageID,
+    text: typeof text === "string" ? text : "",
+    skills: promptSkills(prompt),
+  };
+}
 
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        for await (const event of ctx.event.subscribe({ types: WATCHED, signal: controller.signal })) {
-          await service.onEvent(event as unknown as ServiceEvent);
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          console.error("[autosched] work-report event stream failed", error);
-        }
+export type Cleanup = () => Promise<void> | void;
+
+/**
+ * Plugin setup. Exported (and dependency-free apart from `ctx`) so the hook
+ * registration, the subscribed event types and the cleanup path can be tested
+ * with a fake context.
+ */
+export async function setup(ctx: Plugin.Context): Promise<Cleanup> {
+  const config = readOptions(ctx.options);
+
+  const service = new WorkReportService({
+    dir: config.dir,
+    machine: config.machine,
+    detector: config.detector,
+    fallbackDirectory: ctx.location?.directory ?? "",
+    resolveSession: async (sessionID) => {
+      const info = await ctx.session.get({ sessionID: sessionID as never });
+      return {
+        parentID: (info.parentID as string | undefined) ?? null,
+        directory: info.location?.directory ?? "",
+      };
+    },
+  });
+
+  // Capture user prompts without touching them. The hook body is fully guarded:
+  // a malformed payload must never surface as an exception to OpenCode.
+  const registration = await ctx.session.hook("prompt", (event) => {
+    try {
+      const payload = readPromptEvent(event);
+      if (!payload) {
+        console.error("[autosched] work-report prompt hook: malformed payload");
+        return;
       }
-    })();
+      void service
+        .onPrompt(payload)
+        .catch((error) => console.error("[autosched] work-report prompt hook failed", error));
+    } catch (error) {
+      console.error("[autosched] work-report prompt hook failed", error);
+    }
+  });
 
-    return () => {
-      controller.abort();
-      service.close();
-    };
-  },
+  const controller = new AbortController();
+  void (async () => {
+    try {
+      for await (const event of ctx.event.subscribe({ types: WATCHED, signal: controller.signal })) {
+        await service.onEvent(event as unknown as ServiceEvent);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        console.error("[autosched] work-report event stream failed", error);
+      }
+    }
+  })();
+
+  return async () => {
+    controller.abort();
+    service.close();
+    await registration.dispose();
+  };
+}
+
+export default Plugin.define({
+  id: PLUGIN_ID,
+  setup,
 });

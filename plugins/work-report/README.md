@@ -111,12 +111,12 @@ user_mention`).
 
 | source | confidence | signal |
 | --- | --- | --- |
-| `linear_tool` | 0.9 | tool whose name mentions `linear` + `issue` (or a code-mode executor calling one) with a ticket in its input |
-| `skill` | 0.9 | a feature skill was activated and the ticket is in the user text of the turn |
-| `git_branch` | 0.85 | shell tool running `git checkout`/`git switch`/`git worktree add` with a ticket |
-| `linear_url` | 0.8 | user text contains `linear.app/<ws>/issue/<KEY-N>` |
+| `linear_tool` | 0.9 | tool whose name mentions `linear` + `issue` (or a code-mode executor calling one) with ≤ 2 distinct tickets in its input — a call naming more issues is a batch *read* and yields nothing |
+| `skill` | 0.9 | a feature skill was activated (`SkillID`, falling back to the skill name) and the ticket is in the user text of the turn |
+| `git_branch` | 0.85 | shell tool running `git checkout`/`git switch`/`git worktree add` with a ticket **in the branch argument** (`git checkout main && grep -rn FAH-84 src/` is a read, not work) |
+| `linear_url` | 0.8 | user text contains `linear.app/<ws>/issue/<KEY-N>` (a leading host boundary keeps `evil-linear.app` from matching) |
 | `user_intent` | 0.8 | ticket within 40 chars of an intent word, or a ≤ 80 char user message with exactly one ticket |
-| `commit` | 0.7 | shell `git commit` whose message contains a ticket |
+| `commit` | 0.7 | shell `git commit` whose **message** contains a ticket — the `-m`/`--message` values (including `-am`, repeated `-m`) or a `-F -` heredoc; `git commit -F <file>` is not opened, and a ticket elsewhere in the command does not count |
 | `user_mention` | 0.4 | any other ticket in user text (always emitted, ignored by interval computation) |
 
 Ticket regex `\b([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})\b` (case-insensitive so

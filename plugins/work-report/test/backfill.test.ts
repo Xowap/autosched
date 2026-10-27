@@ -18,6 +18,7 @@ import {
   type V2Fixture,
 } from "./helpers.ts";
 import { formatSummary, main, runBackfill } from "../src/backfill.ts";
+import { skillIdentifier, v2Message } from "../src/opencode-db.ts";
 import { eventId, formatTs, makeActivity } from "../src/events.ts";
 import type { MarkerEvent, WorkEvent } from "../src/types.ts";
 
@@ -101,7 +102,7 @@ function v2Fixture(): V2Fixture {
               type: "tool",
               id: "c2",
               name: "skill",
-              state: { status: "completed", input: { name: "model-w-feature" } },
+              state: { status: "completed", input: { id: "model-w-feature" } },
             },
           ],
           finish: "tool-calls",
@@ -337,6 +338,7 @@ describe("runBackfill (legacy schema)", () => {
       messages: [
         { id: "m1", session_id: "ses_old", time_created: DAY1, role: "user" },
         { id: "m2", session_id: "ses_old", time_created: DAY1 + 500, role: "assistant" },
+        { id: "m3", session_id: "ses_old", time_created: DAY1 + 900, role: "assistant" },
       ],
       parts: [
         { id: "p1", message_id: "m1", session_id: "ses_old", time_created: DAY1, data: { type: "text", text: "Implement FAH-84" } },
@@ -357,9 +359,17 @@ describe("runBackfill (legacy schema)", () => {
           message_id: "m2",
           session_id: "ses_old",
           time_created: DAY1 + 600,
-          data: { type: "tool", callID: "c2", tool: "skill", state: { input: { name: "model-w-feature" } } },
+          data: { type: "tool", callID: "c2", tool: "skill", state: { input: { id: "model-w-feature" } } },
         },
         { id: "p4", message_id: "m2", session_id: "ses_old", time_created: DAY1 + 700, data: { type: "step-finish" } },
+        // Legacy rows (and a few plugin paths) carry the skill under `name`.
+        {
+          id: "p5",
+          message_id: "m3",
+          session_id: "ses_old",
+          time_created: DAY1 + 900,
+          data: { type: "tool", callID: "c3", tool: "skill", state: { input: { name: "model-w-feature" } } },
+        },
       ],
     };
   }
@@ -373,10 +383,11 @@ describe("runBackfill (legacy schema)", () => {
     const summary = runBackfill({ dbPath, outDir: out, machine: "zbook", detector: {}, tempRoot: root });
     expect(summary.source).toBe("legacy");
     expect(summary.fallbackUsed).toBe(true);
-    expect(summary.messages).toBe(2);
+    expect(summary.messages).toBe(3);
     // One marker per (message, ticket): on m2 the skill activation (0.9) wins
-    // over the git branch signal (0.85) for FAH-84.
-    expect(summary.markersBySource).toEqual({ user_intent: 1, skill: 1 });
+    // over the git branch signal (0.85) for FAH-84. m3 activates the same skill
+    // through the `name` shape instead of `id`.
+    expect(summary.markersBySource).toEqual({ user_intent: 1, skill: 2 });
     expect(summary.skippedSessions).toEqual([]);
 
     const events = readJsonlFiles(out).flatMap((entry) => entry.events);
@@ -431,6 +442,35 @@ describe("runBackfill (legacy schema)", () => {
     expect(events.every((event) => event.session_id === "ses_good")).toBe(true);
     expect(events.some((event) => event.kind === "marker" && event.ticket === "KFF-129")).toBe(true);
     expect(formatSummary(summary)).toContain("skipped:       1 unreadable session(s): ses_bad");
+  });
+});
+
+describe("skill identifiers (review R1)", () => {
+  test("prefers the id, falls back to the name", () => {
+    expect(skillIdentifier({ id: "model-w-feature", name: "Model W: Feature" })).toBe("model-w-feature");
+    expect(skillIdentifier({ name: "model-w-feature" })).toBe("model-w-feature");
+    expect(skillIdentifier({})).toBeUndefined();
+    expect(skillIdentifier(undefined)).toBeUndefined();
+    expect(skillIdentifier({ id: 7, name: "  " })).toBeUndefined();
+  });
+
+  test("a V2 assistant row with the real {id} shape detects the skill", () => {
+    const message = v2Message({
+      session_id: "ses_1",
+      message_id: "msg_a",
+      type: "assistant",
+      ts: DAY1,
+      parent_id: null,
+      directory: DB_DIR,
+      data: JSON.stringify({
+        content: [
+          { type: "tool", id: "c1", name: "skill", state: { status: "completed", input: { id: "model-w-feature" } } },
+          { type: "tool", id: "c2", name: "bash", state: { input: { command: "ls" } } },
+        ],
+      }),
+    });
+    expect(message.skills).toEqual(["model-w-feature"]);
+    expect(message.tools.map((tool) => tool.name)).toEqual(["skill", "bash"]);
   });
 });
 

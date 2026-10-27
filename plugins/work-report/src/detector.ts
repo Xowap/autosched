@@ -25,8 +25,12 @@ import { SOURCE_PRIORITY } from "./types.ts";
  */
 const TICKET_RE = /\b([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})\b/g;
 
-/** `linear.app/<workspace>/issue/<KEY-N>` — the issue URL form. */
-const LINEAR_URL_RE = /linear\.app\/[^\s/]+\/issue\/([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})/gi;
+/**
+ * `linear.app/<workspace>/issue/<KEY-N>` — the issue URL form. The leading
+ * boundary keeps look-alike hosts (`evil-linear.app`) from matching.
+ */
+const LINEAR_URL_RE =
+  /(?:^|[^A-Za-z0-9.-])linear\.app\/[^\s/]+\/issue\/([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})/gi;
 
 /** Default deny list: version-ish and standards-ish words that look like tickets. */
 export const DEFAULT_DENY_LIST: readonly string[] = [
@@ -232,8 +236,69 @@ export function isLinearIssueTool(name: string, input: unknown): boolean {
   return text.includes("linear") && /issue/.test(text);
 }
 
-const GIT_BRANCH_RE = /\bgit\s+(?:checkout|switch|worktree\s+add)\b/;
-const GIT_COMMIT_RE = /\bgit\s+commit\b/;
+/**
+ * Branch argument of `git checkout|switch` or `git worktree add`, up to the
+ * next shell separator — the ticket must be *in the branch argument*
+ * (spec 05 §2), not merely somewhere in the same shell command.
+ */
+const GIT_BRANCH_INVOCATION_RE =
+  /\bgit[ \t]+(?:(?:checkout|switch)[ \t]+([^;&|\n]*)|worktree[ \t]+add[ \t]+([^;&|\n]*))/g;
+
+/** `-m`/`--message` (also combined short flags like `-am`) and `-F`/`--file`. */
+const COMMIT_MESSAGE_FLAG_RE = /(?:^|[ \t])(?:-[A-Za-z]*m|--message)(?:=|[ \t]+)("(?:[^"\\]|\\.)*"|'[^']*'|[^ \t;&|\n]+)/g;
+const COMMIT_FILE_FLAG_RE = /(?:^|[ \t])(?:-F|--file)(?:=|[ \t]+|$)/;
+const HEREDOC_RE = /<<-?[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\r?\n([\s\S]*?)(?:^|\n)[ \t]*\2[ \t]*(?:\r?\n|$)/g;
+
+/** Distinct tickets one tool call may name before it counts as a batch read. */
+export const MAX_TICKETS_PER_TOOL_CALL = 2;
+
+function unquote(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && (trimmed.startsWith('"') || trimmed.startsWith("'"))) {
+    const quote = trimmed.slice(0, 1);
+    if (trimmed.endsWith(quote)) return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+/**
+ * Branch arguments of every `git checkout|switch` / `git worktree add` in a
+ * shell command. Only these regions are scanned for tickets: `git checkout main
+ * && grep -rn FAH-84 src/` is a read of FAH-84, not work on it.
+ */
+export function gitBranchRegions(command: string): string[] {
+  const regions: string[] = [];
+  GIT_BRANCH_INVOCATION_RE.lastIndex = 0;
+  for (const match of command.matchAll(GIT_BRANCH_INVOCATION_RE)) {
+    const args = (match[1] ?? match[2] ?? "").trim();
+    if (args.length > 0) regions.push(args);
+  }
+  return regions;
+}
+
+/**
+ * Commit-message text of a `git commit`: the `-m`/`--message` values plus a
+ * `-F -` heredoc. `git commit -F <file>` reads a file we do not open, so it
+ * contributes nothing — a trailing `&& echo FAH-84 >> CHANGELOG` must not turn
+ * into a commit marker.
+ */
+export function commitMessageRegions(command: string): string[] {
+  if (!/\bgit[ \t]+commit\b/.test(command)) return [];
+  const regions: string[] = [];
+  COMMIT_MESSAGE_FLAG_RE.lastIndex = 0;
+  for (const match of command.matchAll(COMMIT_MESSAGE_FLAG_RE)) {
+    const value = unquote(match[1] ?? "");
+    if (value.length > 0) regions.push(value);
+  }
+  if (COMMIT_FILE_FLAG_RE.test(command)) {
+    HEREDOC_RE.lastIndex = 0;
+    for (const match of command.matchAll(HEREDOC_RE)) {
+      const body = (match[3] ?? "").trim();
+      if (body.length > 0) regions.push(body);
+    }
+  }
+  return regions;
+}
 
 interface Candidate {
   ticket: string;
@@ -307,21 +372,27 @@ export function detect(msg: MessageInput, options: DetectorOptions = {}): Marker
     const inputText = toText(tool.input);
 
     if (isLinearIssueTool(name, tool.input)) {
-      for (const hit of findTickets(inputText, filter)) {
-        push(hit, "linear_tool", excerpt(inputText, hit.index, hit.index + hit.length, maxEvidence));
+      const hits = findTickets(inputText, filter);
+      // A single call naming more than MAX_TICKETS_PER_TOOL_CALL tickets (a
+      // code-mode `execute` batch-reading issues) is a read, not the start of
+      // work, and must not attribute the session to dozens of tickets.
+      if (hits.length <= MAX_TICKETS_PER_TOOL_CALL) {
+        for (const hit of hits) {
+          push(hit, "linear_tool", excerpt(inputText, hit.index, hit.index + hit.length, maxEvidence));
+        }
       }
     }
 
     if (isShellTool(name, shellTools)) {
       const command = extractCommand(tool.input);
-      if (GIT_BRANCH_RE.test(command)) {
-        for (const hit of findTickets(command, filter)) {
-          push(hit, "git_branch", excerpt(command, hit.index, hit.index + hit.length, maxEvidence));
+      for (const region of gitBranchRegions(command)) {
+        for (const hit of findTickets(region, filter)) {
+          push(hit, "git_branch", excerpt(region, hit.index, hit.index + hit.length, maxEvidence));
         }
       }
-      if (GIT_COMMIT_RE.test(command)) {
-        for (const hit of findTickets(command, filter)) {
-          push(hit, "commit", excerpt(command, hit.index, hit.index + hit.length, maxEvidence));
+      for (const region of commitMessageRegions(command)) {
+        for (const hit of findTickets(region, filter)) {
+          push(hit, "commit", excerpt(region, hit.index, hit.index + hit.length, maxEvidence));
         }
       }
     }

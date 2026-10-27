@@ -130,6 +130,20 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
+/**
+ * Skill identifier of a `skill` tool call. OpenCode V2 rows carry
+ * `{"id": "model-w-feature"}`; legacy rows and a few plugin paths use
+ * `{"name": "model-w-feature"}` — prefer the id.
+ */
+export function skillIdentifier(input: unknown): string | undefined {
+  const record = asRecord(input);
+  for (const key of ["id", "name"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  return undefined;
+}
+
 /** Normalise one assistant content part into a `{name, input}` tool call. */
 function v2ToolFromPart(part: Record<string, unknown>): { name: string; input: unknown } | undefined {
   if (part.type !== "tool") return undefined;
@@ -157,9 +171,8 @@ export function v2Message(row: V2Row): MessageRow {
       if (!tool) continue;
       tools.push(tool);
       if (tool.name === "skill") {
-        const input = asRecord(tool.input);
-        const name = typeof input.name === "string" ? input.name : undefined;
-        if (name) skills.push(name);
+        const skill = skillIdentifier(tool.input);
+        if (skill) skills.push(skill);
       }
     }
   }
@@ -304,8 +317,8 @@ export function* readLegacySessionMessages(
       if (name) {
         current.tools.push({ name, input });
         if (name === "skill") {
-          const skillName = asRecord(input).name;
-          if (typeof skillName === "string") current.skills.push(skillName);
+          const skill = skillIdentifier(input);
+          if (skill) current.skills.push(skill);
         }
       }
     }
