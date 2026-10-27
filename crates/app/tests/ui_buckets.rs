@@ -958,8 +958,10 @@ async fn a_load_that_fails_says_so_and_can_be_retried(cx: &mut TestAppContext) {
             &serde_json::to_string(&broken).expect("json"),
         ))
         .expect("the broken week is stored");
-    let mut settings = autosched_db::Settings::default();
-    settings.work_hours = broken;
+    let mut settings = autosched_db::Settings {
+        work_hours: broken,
+        ..Default::default()
+    };
     let (handle, app_view) = {
         let services = autosched_app::testing::services(
             runtime.clone(),
