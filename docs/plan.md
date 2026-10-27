@@ -80,6 +80,9 @@ Spec 08 §Scheduling "Top pick per strategy" (`top-picks`): rank-1 per preset, a
 ### T26 — Layout balance + resizable panes (all pages) — status: done — deps T24, T19
 Spec 08 §Layout & balance. User feedback: "the panels/columns don't feel very balanced visually (the different options are super tight); it would be nice to have them resizable". Audit every page + Settings against the design guides (screenshots at 1280×800 / 1600×1000, light/dark), define one spacing scale in one place (shell module), apply it; resizable panes with persisted sizes everywhere; collapsible top-picks pane; "Working now" banner copy shortened so the title survives. UI tests: drag a handle → size persisted and restored; minimums respected.
 
+### T27 — UI polish backlog — status: todo — deps T21
+Status panel + Activity on the `shell::space` scale; Activity run status as word + dot (not colour only); status rows keyboard-focusable; Tune option columns flexible; Settings Save/Test disabled while running; "Open data folder" hidden for in-memory DBs; ui_backup test scrolls instead of a tall window; scheduling usable at 960 px (raise MIN_SIZE or collapsible explanation pane).
+
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
 Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.
 
@@ -92,7 +95,7 @@ Spec 12 §1 now, with only what works today (no fake UI): replace the tab bar by
 ### T21 — Work log page — status: wip — deps T15, T10c
 Spec 14, including the shared day-timeline component (reused by T18).
 
-### T22 — Multi-account sync & attribution — status: todo — deps T19
+### T22 — Multi-account sync & attribution — status: wip — deps T19
 Spec 13: per-account Linear sync jobs, identifier resolution with ambiguity, account tags in issue rows.
 
 ### T18 — Everhour export — status: todo — deps T15, T21, T22
