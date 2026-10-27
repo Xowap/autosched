@@ -14,11 +14,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Window};
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Window};
 
 use crate::app_view::{AppView, MainTab};
 use crate::services::Services;
@@ -55,11 +56,40 @@ pub fn scenarios() -> &'static [Scenario] {
             drive: |window, cx, app_view| show_tab(MainTab::Buckets, window, cx, app_view),
         },
         Scenario {
+            name: "schedule-explain",
+            drive: show_schedule_explanation,
+        },
+        Scenario {
             name: "schedule",
-            drive: |window, cx, app_view| show_tab(MainTab::Schedule, window, cx, app_view),
+            drive: show_schedule,
         },
     ];
     SCENARIOS
+}
+
+/// The rank of the suggestion `schedule-explain` opens.
+///
+/// On the demo dataset this is the sequence with the hard deadline, so the
+/// explanation shows the deadline math next to the weight breakdown.
+const EXPLAINED_RANK: usize = 7;
+
+/// Show the Scheduling tab with the explanation of one suggestion open.
+fn show_schedule_explanation(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
+    show_tab(MainTab::Schedule, window, cx, app_view);
+    window.click(("suggestion", EXPLAINED_RANK), cx);
+    window.render_frame(cx);
+    window.render_frame(cx);
+}
+
+/// Show the Scheduling tab with nothing selected.
+///
+/// The tab keeps its selection across the scenarios of a run, so the plain
+/// list shot clears it the way a user does.
+fn show_schedule(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
+    show_tab(MainTab::Schedule, window, cx, app_view);
+    window.press("escape", cx);
+    window.render_frame(cx);
+    window.render_frame(cx);
 }
 
 /// Show `tab` and settle the layout.
@@ -105,6 +135,11 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
         })
         .context("cannot open the headless window")?;
 
+    // The views load their data asynchronously, and they load it on the app's
+    // own tokio runtime — a real thread the deterministic test clock cannot
+    // wait for. Settle before capturing so no PNG shows a half-loaded scene.
+    settle(&mut cx, handle)?;
+
     for theme in &options.themes {
         cx.update(|cx| Theme::change(*theme, None, cx));
 
@@ -131,6 +166,28 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
 
     Ok(())
 }
+
+/// Let the views' asynchronous loads arrive before anything is captured.
+///
+/// The database work runs on the app's own tokio runtime — a real thread the
+/// deterministic test clock cannot wait for — so this pumps the scheduler and
+/// renders a frame until the budget runs out.
+fn settle(cx: &mut HeadlessAppContext, handle: AnyWindowHandle) -> Result<()> {
+    let deadline = Instant::now() + SETTLE_BUDGET;
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .context("the headless window closed while settling")?;
+        std::thread::sleep(SETTLE_STEP);
+    }
+    Ok(())
+}
+
+/// How long `settle` gives the loads of the views.
+const SETTLE_BUDGET: Duration = Duration::from_millis(1_500);
+
+/// How long one settle step waits, in real time.
+const SETTLE_STEP: Duration = Duration::from_millis(20);
 
 /// Resolve requested scenario names, failing on a typo instead of silently
 /// rendering something else.

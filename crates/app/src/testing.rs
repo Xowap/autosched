@@ -24,6 +24,10 @@ use crate::window;
 /// at the demo instant, so a test can assert both what the UI shows and what
 /// the views would persist.
 pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    // Every view loads on the app's own tokio runtime: results arrive on
+    // another thread, which the deterministic test scheduler must allow.
+    cx.executor().allow_parking();
+
     let services = demo_services();
     cx.update(gpui_kit::init);
     cx.update(app_view::bind_keys);

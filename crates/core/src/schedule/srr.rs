@@ -2,15 +2,22 @@
 //!
 //! # Algorithm
 //!
-//! The scheduling tree is simulated node by node. Every bucket keeps a
-//! *persistent* round-robin pointer and one surplus counter `SC_c` per child
-//! `c`. A *visit step* of a bucket:
+//! The scheduling tree is simulated node by node. Every bucket keeps one
+//! surplus counter `SC_c` per child `c` and the *visit order of its current
+//! round*. A *visit step* of a bucket:
 //!
-//! 1. picks the next active child `c` after the pointer (cyclic, input order);
+//! 1. picks the next child `c` of the round's visit order (starting a new round
+//!    when the previous one is done: the active children ordered by descending
+//!    current weight, ties by input position and then id);
 //! 2. charges it a quantum `Q_c = quantum_hours · w_c / Σ w_active_siblings`,
 //!    where the weights are recomputed from the current simulation state;
 //! 3. while `SC_c < 0` and `c` is still active, emits one packet from `c` and
 //!    credits the packet size back: `SC_c += packet_hours`.
+//!
+//! The ordering rule is what makes the first suggestion the most deserving
+//! child rather than merely the first one in position: a bucket whose child
+//! carries a nearly infeasible hard deadline is visited — and emits — before
+//! its easier siblings. Within a round every child is visited exactly once.
 //!
 //! Emitting a packet from a child is recursive: a bucket child runs one visit
 //! step of *its own* SRR (which typically — but not always — returns a single
@@ -31,9 +38,13 @@
 //! Everything is pure and deterministic: floating point operations only, no
 //! hashing, and the child order is exactly the order given in the input tree.
 
+use std::cmp::Ordering;
+
 use crate::schedule::explain::{self, ReasonContext};
 use crate::schedule::params::StrategyParams;
-use crate::schedule::types::{FocusHours, HeadInfo, SchedNode, Suggestion};
+use crate::schedule::types::{
+    BucketWeight, DeadlineMath, FocusHours, HeadInfo, SchedNode, Suggestion,
+};
 use crate::schedule::weights;
 use crate::sequence::Deadline;
 
@@ -47,12 +58,16 @@ enum RtNode {
 }
 
 struct RtBucket {
+    id: i64,
     weight: u32,
     children: Vec<usize>,
     /// Surplus counter per child slot (same indices as `children`).
     sc: Vec<f64>,
-    /// Index of the next child to visit.
-    ptr: usize,
+    /// Visit order of the current round (indices into `children`), by
+    /// descending weight at the start of the round.
+    order: Vec<usize>,
+    /// How far into `order` this round has been visited.
+    round: usize,
 }
 
 struct RtSeq {
@@ -69,6 +84,8 @@ struct RtSeq {
     served: f64,
     /// Bucket names from the top-level bucket down to this sequence.
     bucket_path: Vec<String>,
+    /// The buckets of [`Self::bucket_path`], from the top-level bucket down.
+    ancestors: Vec<usize>,
     /// Surplus assigned by the history formula at initialization.
     initial_surplus: f64,
     /// Served hours used for the "overlooked" explanation.
@@ -124,17 +141,19 @@ impl<'a> Sim<'a> {
             SchedNode::Sequence(_) => std::slice::from_ref(root),
         };
         for child in root_input {
-            if let Some(idx) = build_node(child, &[], &mut nodes) {
+            if let Some(idx) = build_node(child, &[], &[], &mut nodes) {
                 children.push(idx);
             }
         }
         let sc = vec![0.0; children.len()];
         let root_idx = nodes.len();
         nodes.push(RtNode::Bucket(RtBucket {
+            id: 0,
             weight: 1,
             children,
             sc,
-            ptr: 0,
+            order: Vec::new(),
+            round: 0,
         }));
         Self {
             params,
@@ -325,28 +344,83 @@ impl<'a> Sim<'a> {
             || self.cumulative >= self.params.horizon_hours
     }
 
-    /// Return the index (into `b`'s children) of the next active child, and
-    /// advance `b`'s round-robin pointer past it.
+    /// Start a new round of bucket `b`: order its active children by
+    /// descending current weight, ties by input position and then id
+    /// (spec 04, "Visit order"). Returns whether any child is left to visit.
+    fn start_round(&mut self, b: usize) -> bool {
+        let mut keyed: Vec<(f64, usize)> = Vec::new();
+        for position in 0..self.child_count(b) {
+            let c = self.child(b, position);
+            if !self.node_active(c) {
+                continue;
+            }
+            keyed.push((self.node_weight(c), position));
+        }
+        keyed.sort_by(|left, right| {
+            // Descending weight; `unwrap_or` keeps a hand-edited NaN parameter
+            // deterministic by falling back to the position order. Only an
+            // exact tie looks the ids up.
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| {
+                    self.tie_id(self.child(b, left.1))
+                        .cmp(&self.tie_id(self.child(b, right.1)))
+                })
+        });
+
+        let order: Vec<usize> = keyed.into_iter().map(|(_, position)| position).collect();
+        let active = !order.is_empty();
+        if let RtNode::Bucket(bucket) = &mut self.nodes[b] {
+            bucket.order = order;
+            bucket.round = 0;
+        }
+        active
+    }
+
+    /// The id a child is ordered by when two siblings share a weight and a
+    /// position: buckets order by their (numeric) id, sequences by their root
+    /// id. The kind keeps the two spaces apart.
+    fn tie_id(&self, c: usize) -> (u8, String) {
+        match &self.nodes[c] {
+            RtNode::Bucket(bucket) => (0, bucket.id.to_string()),
+            RtNode::Seq(seq) => (1, seq.root_id.clone()),
+        }
+    }
+
+    /// Return the index (into `b`'s children) of the child to visit next, and
+    /// advance `b` past it: the next entry of the current round, starting a new
+    /// round when the previous one is done. Children that became inactive
+    /// during the round have left the rotation and are skipped.
     fn next_active_child(&mut self, b: usize) -> Option<usize> {
-        let n = self.child_count(b);
-        if n == 0 {
+        if self.child_count(b) == 0 {
             return None;
         }
-        let start = match &self.nodes[b] {
-            RtNode::Bucket(bk) => bk.ptr % n,
-            RtNode::Seq(_) => 0,
-        };
-        for k in 0..n {
-            let idx = (start + k) % n;
-            let c = self.child(b, idx);
-            if self.node_active(c) {
-                if let RtNode::Bucket(bk) = &mut self.nodes[b] {
-                    bk.ptr = (idx + 1) % n;
+        loop {
+            let (round, len) = match &self.nodes[b] {
+                RtNode::Bucket(bucket) => (bucket.round, bucket.order.len()),
+                RtNode::Seq(_) => return None,
+            };
+            if round >= len {
+                if !self.start_round(b) {
+                    return None;
                 }
-                return Some(idx);
+                continue;
+            }
+            let position = match &self.nodes[b] {
+                RtNode::Bucket(bucket) => bucket.order[round],
+                RtNode::Seq(_) => return None,
+            };
+            if let RtNode::Bucket(bucket) = &mut self.nodes[b] {
+                bucket.round = round + 1;
+            }
+            let c = self.child(b, position);
+            if self.node_active(c) {
+                return Some(position);
             }
         }
-        None
     }
 
     /// One visit step of bucket `b`; returns the hours emitted during it.
@@ -424,6 +498,38 @@ impl<'a> Sim<'a> {
                 RtNode::Bucket(_) => return 0.0,
             };
 
+        // The explanation panel of spec 08 shows what the numbers were when
+        // the packet was emitted: the size factor, the weight of every bucket
+        // on the path, and the deadline math.
+        let size_factor = weights::size_factor(head_remaining, self.params.delta);
+        let bucket_weights: Vec<BucketWeight> = match &self.nodes[c] {
+            RtNode::Seq(s) => s
+                .ancestors
+                .iter()
+                .map(|&bucket| BucketWeight {
+                    user_weight: match &self.nodes[bucket] {
+                        RtNode::Bucket(b) => b.weight,
+                        RtNode::Seq(_) => 0,
+                    },
+                    weight: self.node_weight(bucket),
+                })
+                .collect(),
+            RtNode::Bucket(_) => Vec::new(),
+        };
+        let deadline_math: Vec<DeadlineMath> = match &self.nodes[c] {
+            RtNode::Seq(s) => s
+                .deadlines
+                .iter()
+                .map(|deadline| DeadlineMath {
+                    date: deadline.date,
+                    hard: deadline.hard,
+                    available_focus_hours: self.focus.available_focus_hours(deadline.date).max(0.0),
+                    remaining_hours: remaining,
+                })
+                .collect(),
+            RtNode::Bucket(_) => Vec::new(),
+        };
+
         let reasons = explain::build(&ReasonContext {
             params: self.params,
             focus: self.focus,
@@ -450,11 +556,14 @@ impl<'a> Sim<'a> {
                 RtNode::Bucket(_) => String::new(),
             },
             bucket_path: path,
+            bucket_weights,
             slice_hours: slice,
             cumulative_hours: self.cumulative,
             weight,
             priority_factor: weights::priority_factor(priority),
             urgency,
+            size_factor,
+            deadline_math,
             initial_surplus: surplus,
             reasons,
         });
@@ -473,36 +582,55 @@ impl<'a> Sim<'a> {
 
 /// Recursively build the runtime mirror of a [`SchedNode`], dropping killed
 /// buckets (weight `0`) and sequences that cannot emit anything.
-fn build_node(node: &SchedNode, parent_path: &[String], nodes: &mut Vec<RtNode>) -> Option<usize> {
+///
+/// `parent_path` and `ancestors` describe where the node sits in the tree: the
+/// names and the bucket node indices from the top-level bucket down. A bucket
+/// whose whole subtree is dropped stays in `nodes` as an inactive bucket; it is
+/// never visited, never emits and never appears in a bucket path.
+fn build_node(
+    node: &SchedNode,
+    parent_path: &[String],
+    ancestors: &[usize],
+    nodes: &mut Vec<RtNode>,
+) -> Option<usize> {
     match node {
         SchedNode::Bucket {
+            id,
             name,
             weight,
             children,
-            ..
         } => {
             if *weight == 0 {
                 return None;
             }
             let mut path = parent_path.to_vec();
             path.push(name.clone());
+
+            let index = nodes.len();
+            nodes.push(RtNode::Bucket(RtBucket {
+                id: *id,
+                weight: *weight,
+                children: Vec::new(),
+                sc: Vec::new(),
+                order: Vec::new(),
+                round: 0,
+            }));
+
+            let mut chain = ancestors.to_vec();
+            chain.push(index);
             let mut idxs = Vec::new();
             for child in children {
-                if let Some(idx) = build_node(child, &path, nodes) {
+                if let Some(idx) = build_node(child, &path, &chain, nodes) {
                     idxs.push(idx);
                 }
             }
-            if idxs.is_empty() {
-                return None;
-            }
+
             let sc = vec![0.0; idxs.len()];
-            nodes.push(RtNode::Bucket(RtBucket {
-                weight: *weight,
-                children: idxs,
-                sc,
-                ptr: 0,
-            }));
-            Some(nodes.len() - 1)
+            if let RtNode::Bucket(bucket) = &mut nodes[index] {
+                bucket.children = idxs;
+                bucket.sc = sc;
+            }
+            Some(index)
         }
         SchedNode::Sequence(info) => {
             if info.heads.is_empty() {
@@ -526,6 +654,7 @@ fn build_node(node: &SchedNode, parent_path: &[String], nodes: &mut Vec<RtNode>)
                 remaining: info.remaining_hours,
                 served: info.served_hours_decayed,
                 bucket_path: parent_path.to_vec(),
+                ancestors: ancestors.to_vec(),
                 initial_surplus: 0.0,
                 initial_served: 0.0,
                 initial_fair: 0.0,

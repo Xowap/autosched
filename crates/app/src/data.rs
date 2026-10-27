@@ -16,14 +16,15 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context as _, Result, bail};
 use autosched_core::issue::{GraphConfig, IssueGraph};
 use autosched_core::schedule::{
-    HeadInfo, SchedNode, SeqInfo, StrategyParams, served_hours_decayed,
+    HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams, Suggestion, schedule,
+    served_hours_decayed,
 };
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
 use autosched_core::worklog::{Attribution, WorkInterval, worked_hours};
 use autosched_db::row::{BucketRow, PlacementRow};
 use autosched_db::{Config, repo};
-use chrono::{DateTime, NaiveTime, Utc, Weekday};
+use chrono::{DateTime, Duration, NaiveTime, Utc, Weekday};
 use chrono_tz::Tz;
 use sea_orm::DatabaseConnection;
 
@@ -231,6 +232,193 @@ pub async fn load_sched_tree(
         weight: ROOT_BUCKET_WEIGHT,
         children: assembly.build(None)?,
     })
+}
+
+/// How long after a work interval ended the Scheduling tab still counts it as
+/// the current work (spec 08, "Working now" banner).
+const WORKING_NOW_MINUTES: i64 = 10;
+
+/// Everything the Scheduling tab renders for one set of strategy parameters
+/// (spec 08, "Scheduling tab").
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scheduling {
+    /// The suggestions of `docs/spec/04`, in rank order.
+    pub suggestions: Vec<Suggestion>,
+    /// Linear url per issue id, for "Open in Linear".
+    pub urls: HashMap<String, String>,
+    /// The work interval that just ended, when the user is probably still on
+    /// that ticket (spec 08, "Working now" banner).
+    pub working_now: Option<WorkingNow>,
+    /// Why nothing is schedulable; `None` whenever `suggestions` is not empty.
+    pub unschedulable: Option<Unschedulable>,
+}
+
+/// A work interval that ended less than ten minutes ago.
+///
+/// The derived intervals of `docs/spec/05` close a session after a gap, so an
+/// interval that ended a moment ago means the user is very likely still working
+/// on that ticket.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkingNow {
+    /// Ticket identifier of the interval (e.g. `GAZ-103`).
+    pub ticket: String,
+    /// Title of the ticket, when the cache knows it.
+    pub title: Option<String>,
+    /// Start of the interval.
+    pub start: DateTime<Utc>,
+    /// End of the interval.
+    pub end: DateTime<Utc>,
+}
+
+/// Why the Scheduling tab has nothing to suggest (spec 08, empty state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unschedulable {
+    /// No work sequence is placed in a bucket yet.
+    NothingPlaced,
+    /// Every placed sequence is idle: it has no actionable leaf (`spec 03`).
+    AllIdle,
+    /// Every placed sequence sits in a bucket that is killed (weight `0`) or
+    /// below one.
+    AllKilled,
+    /// Both kinds at once, with their counts.
+    IdleAndKilled {
+        /// Placed sequences without an actionable leaf.
+        idle: usize,
+        /// Placed sequences below a killed bucket.
+        killed: usize,
+    },
+}
+
+/// Load the Scheduling tab: the suggestion list for `params`, plus what the
+/// view shows around it.
+///
+/// `now` is the instant the history decay and the work-hours computation are
+/// measured from; the caller reads it from the injected
+/// [`Clock`](autosched_core::clock::Clock).
+pub async fn scheduling(
+    db: &DatabaseConnection,
+    config: &Config,
+    params: &StrategyParams,
+    now: DateTime<Utc>,
+) -> Result<Scheduling> {
+    let graph = load_issue_graph(db, config).await?;
+    let tree = load_sched_tree(db, &graph, params, now).await?;
+
+    let work_schedule = work_schedule(config)?;
+    let focus = ScheduleFocusHours::new(now, &work_schedule);
+    let suggestions = schedule(&tree, params, &focus);
+
+    let unschedulable = if suggestions.is_empty() {
+        Some(unschedulable_reason(db, &graph).await?)
+    } else {
+        None
+    };
+    let intervals = repo::worklog::intervals(db).await?;
+
+    Ok(Scheduling {
+        suggestions,
+        urls: issue_urls(db).await?,
+        working_now: working_now(&intervals, &graph, now),
+        unschedulable,
+    })
+}
+
+/// Why no sequence is schedulable, for the empty state of spec 08.
+///
+/// Every placement is either idle (no actionable leaf, spec 03) or below a
+/// killed bucket; a placement the scheduler would have suggested is a bug in
+/// the caller (it only asks when the tree came out empty) and is an error.
+async fn unschedulable_reason(
+    db: &DatabaseConnection,
+    graph: &IssueGraph,
+) -> Result<Unschedulable> {
+    let buckets = repo::buckets::list(db).await?;
+    let placements = repo::placements::list(db).await?;
+    if placements.is_empty() {
+        return Ok(Unschedulable::NothingPlaced);
+    }
+
+    let (mut idle, mut killed) = (0usize, 0usize);
+    for placement in &placements {
+        if is_killed(&buckets, placement.bucket_id)? {
+            killed += 1;
+        } else if has_actionable_head(graph, &placement.issue_id) {
+            bail!(
+                "the scheduling tree is empty but {} is schedulable",
+                placement.issue_id
+            );
+        } else {
+            idle += 1;
+        }
+    }
+
+    Ok(if killed == placements.len() {
+        Unschedulable::AllKilled
+    } else if idle == placements.len() {
+        Unschedulable::AllIdle
+    } else {
+        Unschedulable::IdleAndKilled { idle, killed }
+    })
+}
+
+/// Whether `bucket_id` or one of its ancestors is killed (weight `0`).
+///
+/// A bucket the placement points at but that is not loaded is a broken
+/// placement — the tree would silently drop it — so it is an error here.
+fn is_killed(buckets: &[BucketRow], bucket_id: Option<i32>) -> Result<bool> {
+    let mut current = bucket_id;
+    while let Some(id) = current {
+        let bucket = buckets
+            .iter()
+            .find(|bucket| bucket.id == id)
+            .with_context(|| format!("a placement points at bucket {id}, which does not exist"))?;
+        if bucket.weight == 0 {
+            return Ok(true);
+        }
+        current = bucket.parent_id;
+    }
+    Ok(false)
+}
+
+/// Whether the sequence rooted at `root_id` has an actionable leaf the
+/// scheduler could suggest (spec 03).
+fn has_actionable_head(graph: &IssueGraph, root_id: &str) -> bool {
+    sequence::sequence_for_root(graph, root_id).is_some_and(|sequence| {
+        !sequence::heads_in_order(graph, &sequence, &HashSet::new()).is_empty()
+    })
+}
+
+/// Linear url per issue id.
+async fn issue_urls(db: &DatabaseConnection) -> Result<HashMap<String, String>> {
+    Ok(repo::issues::list(db)
+        .await?
+        .into_iter()
+        .map(|issue| (issue.id, issue.url))
+        .collect())
+}
+
+/// The interval that ended less than [`WORKING_NOW_MINUTES`] before `now`.
+///
+/// An interval that is still open has not ended and is not shown.
+fn working_now(
+    intervals: &[WorkInterval],
+    graph: &IssueGraph,
+    now: DateTime<Utc>,
+) -> Option<WorkingNow> {
+    let window = Duration::minutes(WORKING_NOW_MINUTES);
+    intervals
+        .iter()
+        .filter(|interval| interval.end <= now && now - interval.end < window)
+        .max_by_key(|interval| interval.end)
+        .map(|interval| WorkingNow {
+            ticket: interval.ticket.clone(),
+            title: graph
+                .nodes()
+                .find(|node| node.identifier == interval.ticket)
+                .map(|node| node.title.clone()),
+            start: interval.start,
+            end: interval.end,
+        })
 }
 
 /// One child of a bucket: an index into the bucket or the placement list.
@@ -778,6 +966,127 @@ mod tests {
 
         let triage = sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded);
         assert_eq!(triage.len(), 8);
+    }
+
+    /// A work interval over `ticket`, ending `minutes` before the demo instant.
+    fn interval(ticket: &str, minutes: i64) -> WorkInterval {
+        let end = demo::now() - Duration::minutes(minutes);
+        WorkInterval {
+            ticket: ticket.to_owned(),
+            start: end - Duration::minutes(30),
+            end,
+            session_id: format!("ses-{ticket}"),
+            machine: "laptop".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_working_now_banner_needs_a_recent_interval() {
+        let (_, graph, _) = demo_tree(&StrategyParams::default()).await;
+        let now = demo::now();
+
+        let recent = vec![interval("GAZ-103", 3), interval("LOG-22", 40)];
+        let working = working_now(&recent, &graph, now).expect("the recent interval");
+        assert_eq!(working.ticket, "GAZ-103");
+        assert_eq!(
+            working.title.as_deref(),
+            Some("Écran de contrôle des factures"),
+            "the banner names the ticket"
+        );
+        assert_eq!(working.end, now - Duration::minutes(3));
+
+        // Ten minutes is the window's edge: an older interval says nothing.
+        assert!(working_now(&[interval("GAZ-103", 10)], &graph, now).is_none());
+        assert!(working_now(&[interval("GAZ-103", 9)], &graph, now).is_some());
+        // An interval that has not ended is not "ended minutes ago".
+        assert!(working_now(&[interval("GAZ-103", -5)], &graph, now).is_none());
+        assert!(working_now(&[], &graph, now).is_none());
+        // An interval of a ticket the cache does not know has no title.
+        let unknown = working_now(&[interval("NOPE-1", 1)], &graph, now).expect("the interval");
+        assert_eq!(unknown.title, None);
+    }
+
+    #[tokio::test]
+    async fn nothing_placed_is_the_reason_of_an_empty_schedule() {
+        let db = autosched_db::testing::memory_db().await;
+        demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
+        let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
+
+        for placement in repo::placements::list(&db).await.expect("placements") {
+            repo::placements::remove(&db, &placement.issue_id)
+                .await
+                .expect("remove");
+        }
+
+        assert_eq!(
+            unschedulable_reason(&db, &graph).await.expect("a reason"),
+            Unschedulable::NothingPlaced
+        );
+        let params = StrategyParams::default();
+        let scheduling = scheduling(&db, &fresh_config(), &params, demo::now())
+            .await
+            .expect("the tab");
+        assert!(scheduling.suggestions.is_empty());
+        assert_eq!(scheduling.unschedulable, Some(Unschedulable::NothingPlaced));
+    }
+
+    #[tokio::test]
+    async fn a_killed_bucket_is_the_reason_of_an_empty_schedule() {
+        let db = autosched_db::testing::memory_db().await;
+        demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
+        let graph = load_issue_graph(&db, &fresh_config()).await.expect("graph");
+
+        // Move every placement into the killed `Someday` bucket.
+        let someday = repo::buckets::list(&db)
+            .await
+            .expect("buckets")
+            .into_iter()
+            .find(|bucket| bucket.name == "Someday")
+            .expect("the demo dataset has a killed bucket");
+        assert_eq!(someday.weight, 0);
+        for placement in repo::placements::list(&db).await.expect("placements") {
+            repo::placements::append(&db, &placement.issue_id, Some(someday.id), demo::now())
+                .await
+                .expect("place");
+        }
+
+        assert_eq!(
+            unschedulable_reason(&db, &graph).await.expect("a reason"),
+            Unschedulable::AllKilled
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tree_and_the_tab_agree_about_what_is_placed() {
+        let params = StrategyParams::default();
+        let (db, _, _) = demo_tree(&params).await;
+        let scheduling = scheduling(&db, &fresh_config(), &params, demo::now())
+            .await
+            .expect("the tab");
+
+        assert_eq!(scheduling.suggestions.len(), 14, "the demo suggestions");
+        assert!(
+            scheduling.unschedulable.is_none(),
+            "a list with suggestions needs no reason"
+        );
+        assert!(
+            scheduling
+                .urls
+                .contains_key(&scheduling.suggestions[0].issue_id),
+            "every suggested ticket has its Linear url"
+        );
+
+        let first = &scheduling.suggestions[0];
+        assert_eq!(first.identifier, "LOG-22");
+        assert_eq!(first.bucket_path, Vec::<String>::new());
+        assert!(first.bucket_weights.is_empty());
+        assert!(
+            first
+                .deadline_math
+                .iter()
+                .all(|deadline| deadline.available_focus_hours == 0.0),
+            "the overdue soft deadline has no focus hours left"
+        );
     }
 
     #[tokio::test]

@@ -1,45 +1,1154 @@
-//! The Scheduling tab: ordered work suggestions and their explanation.
+//! The Scheduling tab: the ordered work suggestions of `docs/spec/04` and the
+//! explanation of the selected one (spec 08, "Scheduling tab").
 //!
-//! The suggestion list arrives in T14; until then the panel is empty, because
-//! nothing real can be drawn in it yet.
+//! The tab owns the strategy parameters (`setting["schedule.params"]`: the
+//! preset the user picked or the copy they tuned), the strategy control, the
+//! Tune panel and the suggestion list. Scheduling is pure and fast, so a
+//! parameter edit is persisted immediately and recomputes the list after a
+//! short debounce (spec 08) instead of leaving a stale order on screen.
 
-use gpui_kit::component::v_flex;
-use gpui_kit::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Window, base::TestSupportExt as _,
+mod explain;
+mod tune;
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use autosched_core::schedule::{StrategyParams, StrategyPreset, Suggestion};
+use autosched_db::repo;
+use chrono::{DateTime, Utc};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, IndexPath, StyledExt as _, WindowExt as _, alert::Alert,
+    button::Button, button::ButtonVariants as _, input::InputEvent, notification::Notification,
+    scroll::ScrollableElement as _, searchable_list::SearchableVec, select::Select,
+    select::SelectEvent, select::SelectState, slider::SliderEvent,
 };
+use gpui_kit::{
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    base::TestSupportExt as _, div, prelude::FluentBuilder as _,
+};
+use sea_orm::DatabaseConnection;
 
-use crate::services::Services;
+use crate::data::{self, Scheduling, Unschedulable, WorkingNow};
+use crate::services::{DataChanged, Services};
+
+pub use tune::Param;
+
+use explain::{ReasonTag, hours, start};
+use tune::TuneRow;
 
 /// Element id of the view root.
 pub const SCHEDULE_VIEW_ID: &str = "schedule-view";
 
-/// The Scheduling tab.
-pub struct ScheduleView {
-    /// Injected by the shell (spec 00, "Runtime model"); the view reads its
-    /// buckets, deadlines and work hours from here once they exist.
-    _services: Services,
-    focus_handle: FocusHandle,
+/// Element id of the strategy select (spec 08).
+pub const STRATEGY_ID: &str = "strategy";
+
+/// Element id of the Tune toggle (spec 08).
+pub const TUNE_ID: &str = "tune";
+
+/// Element id of the explanation panel (spec 08).
+pub const EXPLAIN_ID: &str = "schedule-explain";
+
+/// Element id of the "Show in buckets" button (spec 08).
+pub const SHOW_IN_BUCKETS_ID: &str = "show-in-buckets";
+
+/// Element id of the loading hint.
+pub const LOADING_ID: &str = "schedule-loading";
+
+/// Element id of the empty state.
+pub const EMPTY_ID: &str = "schedule-empty";
+
+/// Element id of the "Working now" banner.
+pub const WORKING_NOW_ID: &str = "working-now";
+
+/// The setting holding the strategy parameters (spec 08).
+pub const PARAMS_SETTING: &str = "schedule.params";
+
+/// Label of the strategy entry shown when the parameters match no preset.
+const CUSTOM_STRATEGY: &str = "Custom";
+
+/// How long a parameter edit waits before the list is recomputed (spec 08).
+pub const RECOMPUTE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// What the Scheduling tab asks the shell to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScheduleEvent {
+    /// Switch to the Work buckets tab and reveal this sequence (spec 08, the
+    /// explanation panel's "Show in buckets").
+    ShowInBuckets {
+        /// Root issue id of the sequence to reveal.
+        sequence_root_id: String,
+    },
 }
 
-impl ScheduleView {
-    /// Build the view.
-    pub fn new(services: Services, cx: &mut Context<Self>) -> Self {
+/// One rendered suggestion.
+struct Row {
+    /// The scheduler's slice.
+    suggestion: Suggestion,
+    /// An earlier row already suggests this ticket: a repeated slice, shown as
+    /// "(cont.)" (spec 08).
+    continuation: bool,
+    /// The reason tags of spec 08.
+    tags: Vec<ReasonTag>,
+}
+
+/// The suggestion the explanation panel describes.
+///
+/// The list is rebuilt on every recompute, so the selection is kept by domain
+/// identity — the head issue and its sequence — rather than by position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Selection {
+    issue_id: String,
+    sequence_root_id: String,
+}
+
+impl Selection {
+    /// The selection of a row.
+    fn of(row: &Row) -> Self {
         Self {
-            _services: services,
-            focus_handle: cx.focus_handle(),
+            issue_id: row.suggestion.issue_id.clone(),
+            sequence_root_id: row.suggestion.sequence_root_id.clone(),
         }
+    }
+
+    /// Whether `row` still shows this selection.
+    fn matches(&self, row: &Row) -> bool {
+        self.issue_id == row.suggestion.issue_id
+            && self.sequence_root_id == row.suggestion.sequence_root_id
+    }
+}
+
+/// Which control the user just used.
+///
+/// The value is written back to the *other* control only: rewriting the control
+/// under the pointer would fight the drag or the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    /// The slider of a Tune row.
+    Slider,
+    /// The number input of a Tune row.
+    Number,
+}
+
+/// The Scheduling tab.
+pub struct ScheduleView {
+    /// Injected by the shell (spec 00, "Runtime model").
+    services: Services,
+    focus_handle: FocusHandle,
+    /// The parameters the list is computed with.
+    params: StrategyParams,
+    /// The parameters the database holds: a failed save falls back to them.
+    saved: StrategyParams,
+    /// The strategy control: the presets of `docs/spec/04`; "Custom" is its
+    /// placeholder, shown when the parameters match none of them.
+    strategies: Entity<SelectState<SearchableVec<&'static str>>>,
+    /// One row per tunable parameter.
+    tune: Vec<TuneRow>,
+    /// Whether the Tune panel is revealed.
+    tune_open: bool,
+    /// The suggestion list, in rank order.
+    rows: Vec<Row>,
+    /// Linear url per issue id, for "Open in Linear".
+    urls: HashMap<String, String>,
+    /// The work interval that just ended, for the "Working now" banner.
+    working_now: Option<WorkingNow>,
+    /// Why the list is empty, when it is.
+    unschedulable: Option<Unschedulable>,
+    /// The selected suggestion.
+    selected: Option<Selection>,
+    /// Whether a load or recompute is in flight.
+    loading: bool,
+    /// The last load failure, shown instead of a stale list.
+    error: Option<String>,
+    /// The debounced recompute; replacing it cancels the pending one.
+    recompute: Option<Task<()>>,
+    /// Keeps the control subscriptions alive for as long as the view lives.
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ScheduleEvent> for ScheduleView {}
+
+impl ScheduleView {
+    /// Build the view: its controls, its subscriptions and its first load.
+    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let params = StrategyParams::default();
+        let strategies = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(strategy_items()),
+                strategy_index(&params),
+                window,
+                cx,
+            )
+        });
+
+        let mut tune = Vec::with_capacity(Param::ALL.len());
+        let mut subscriptions = Vec::new();
+        for param in Param::ALL {
+            let row = TuneRow::new(param, param.get(&params), window, cx);
+            subscriptions.push(cx.subscribe_in(
+                &row.slider,
+                window,
+                move |this: &mut Self, _, event: &SliderEvent, window, cx| {
+                    if let SliderEvent::Change(value) = event {
+                        this.set_parameter(
+                            param,
+                            f64::from(value.start()),
+                            Edit::Slider,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ));
+            subscriptions.push(cx.subscribe_in(
+                &row.number,
+                window,
+                move |this: &mut Self, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        // Intermediate states while typing ("", "1.") are left
+                        // to the next keystroke instead of becoming a value.
+                        if let Ok(value) = input.read(cx).value().parse::<f64>() {
+                            this.set_parameter(param, value, Edit::Number, window, cx);
+                        }
+                    }
+                },
+            ));
+            tune.push(row);
+        }
+
+        subscriptions.push(cx.subscribe_in(
+            &strategies,
+            window,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<&'static str>>, window, cx| {
+                let SelectEvent::Confirm(Some(label)) = event else {
+                    return;
+                };
+                if let Some(preset) = preset_of(label) {
+                    this.apply_params(preset.params(), window, cx);
+                }
+            },
+        ));
+
+        let mut view = Self {
+            services,
+            focus_handle: cx.focus_handle(),
+            params,
+            saved: StrategyParams::default(),
+            strategies,
+            tune,
+            tune_open: false,
+            rows: Vec::new(),
+            urls: HashMap::new(),
+            working_now: None,
+            unschedulable: None,
+            selected: None,
+            loading: true,
+            error: None,
+            recompute: None,
+            _subscriptions: subscriptions,
+        };
+        view.observe_changes(window, cx);
+        view.load_now(None, window, cx);
+        view
+    }
+
+    /// The services the tab runs on.
+    pub fn services(&self) -> &Services {
+        &self.services
+    }
+
+    // ----- selection -----------------------------------------------------
+
+    /// The row the explanation panel describes.
+    fn selected_row(&self) -> Option<&Row> {
+        let selection = self.selected.as_ref()?;
+        self.rows.iter().find(|row| selection.matches(row))
+    }
+
+    /// Select the row at `index` of the list.
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        let selected = self.rows.get(index).map(Selection::of);
+        if self.selected != selected {
+            self.selected = selected;
+            cx.notify();
+        }
+    }
+
+    /// Move the selection by `delta` rows.
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|selection| self.rows.iter().position(|row| selection.matches(row)))
+            .map_or(if delta > 0 { -1 } else { 0 }, |index| index as isize);
+        let last = self.rows.len() as isize - 1;
+        let next = (current + delta).clamp(0, last) as usize;
+        self.select(next, cx);
+    }
+
+    /// Clear the selection, closing the explanation panel.
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    // ----- parameters ----------------------------------------------------
+
+    /// Reveal or hide the Tune panel.
+    fn toggle_tune(&mut self, cx: &mut Context<Self>) {
+        self.tune_open = !self.tune_open;
+        cx.notify();
+    }
+
+    /// Apply a parameter the user edited.
+    ///
+    /// The value is clamped to the parameter's range and rounded to its step,
+    /// the change is persisted, and the list is recomputed after the debounce.
+    /// Editing a value that lands exactly on a preset keeps that preset.
+    fn set_parameter(
+        &mut self,
+        param: Param,
+        value: f64,
+        edit: Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = param.clamp(value);
+        if param.get(&self.params) == value {
+            return;
+        }
+        param.set(&mut self.params, value);
+
+        let row = &self.tune[param.index()];
+        match edit {
+            Edit::Slider => row.sync_input(value, window, cx),
+            Edit::Number => row.sync_slider(value, window, cx),
+        }
+        self.sync_strategy(window, cx);
+        self.persist(window, cx);
+        self.recompute_after_debounce(window, cx);
+    }
+
+    /// Use the parameters of a preset the user picked.
+    fn apply_params(
+        &mut self,
+        params: StrategyParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.params == params {
+            return;
+        }
+        self.params = params;
+        self.sync_controls(window, cx);
+        self.persist(window, cx);
+        self.recompute_after_debounce(window, cx);
+    }
+
+    /// Show the current parameters in the strategy control.
+    fn sync_strategy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = strategy_index(&self.params);
+        self.strategies
+            .update(cx, |state, cx| state.set_selected_index(index, window, cx));
+    }
+
+    /// Show the current parameters in the strategy control and the Tune panel.
+    fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_strategy(window, cx);
+        for row in &self.tune {
+            let value = row.param.get(&self.params);
+            row.sync_slider(value, window, cx);
+            row.sync_input(value, window, cx);
+        }
+    }
+
+    /// Write the parameters to `setting["schedule.params"]`.
+    ///
+    /// The write is asynchronous; a failure falls back to the parameters the
+    /// database still holds and says so (spec 08, "Async & state rules").
+    fn persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let db = self.services.database().clone();
+        let params = self.params.clone();
+        let written = params.clone();
+        let receiver = self
+            .services
+            .spawn(async move { repo::settings::set(&db, PARAMS_SETTING, &params).await });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = match receiver.await {
+                Ok(result) => result.map_err(|error| format!("{error:#}")),
+                Err(_) => Err("the settings task stopped".to_owned()),
+            };
+            this.update_in(cx, |view, window, cx| match outcome {
+                Ok(()) => view.params_saved(written),
+                Err(error) => view.params_not_saved(&error, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The database now holds `params`.
+    fn params_saved(&mut self, params: StrategyParams) {
+        self.saved = params;
+    }
+
+    /// A failed save: show the parameters the database still holds.
+    fn params_not_saved(&mut self, error: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.params = self.saved.clone();
+        self.sync_controls(window, cx);
+        window.push_notification(
+            Notification::error(format!("Could not save the strategy parameters: {error}")),
+            cx,
+        );
+        self.recompute_now(window, cx);
+    }
+
+    // ----- loading -------------------------------------------------------
+
+    /// Recompute the list after the debounce, cancelling a pending recompute.
+    fn recompute_after_debounce(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        let params = self.params.clone();
+        self.loading = true;
+        self.recompute = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(RECOMPUTE_DEBOUNCE).await;
+            let loaded = load(&services, Some(params)).await;
+            this.update_in(cx, |view, window, cx| view.apply(loaded, window, cx))
+                .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Recompute the list now, cancelling a pending recompute.
+    fn recompute_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_now(Some(self.params.clone()), window, cx);
+    }
+
+    /// Load the suggestions for `params`, or for the persisted parameters when
+    /// `params` is `None` (the first load).
+    fn load_now(
+        &mut self,
+        params: Option<StrategyParams>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let services = self.services.clone();
+        self.loading = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = load(&services, params).await;
+            this.update_in(cx, |view, window, cx| view.apply(loaded, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Take the result of a load.
+    fn apply(
+        &mut self,
+        loaded: Result<(StrategyParams, Scheduling)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = false;
+        match loaded {
+            Ok((params, scheduling)) => {
+                self.params = params.clone();
+                self.saved = params;
+                self.rows = rows_of(scheduling.suggestions);
+                self.urls = scheduling.urls;
+                self.working_now = scheduling.working_now;
+                self.unschedulable = scheduling.unschedulable;
+                self.error = None;
+                self.sync_controls(window, cx);
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selection| !self.rows.iter().any(|row| selection.matches(row)))
+                {
+                    self.selected = None;
+                }
+            }
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                self.rows.clear();
+                self.urls.clear();
+                self.working_now = None;
+                self.unschedulable = None;
+                self.selected = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Reload the list when something it is made of changed (spec 08, "Shell").
+    ///
+    /// The notifications arrive on the tokio runtime, so they are forwarded to
+    /// the GPUI thread first: the view is an *Observer* of the database.
+    fn observe_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (sender, mut changes) = futures::channel::mpsc::unbounded();
+        let mut events = self.services.subscribe();
+        // The receiver is only read by the forwarding task; the notification
+        // itself is fire-and-forget.
+        drop(self.services.spawn(async move {
+            while let Ok(changed) = events.recv().await {
+                if sender.unbounded_send(changed).is_err() {
+                    break;
+                }
+            }
+        }));
+
+        cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(changed) = changes.next().await {
+                if !matches!(
+                    changed,
+                    DataChanged::Issues
+                        | DataChanged::Buckets
+                        | DataChanged::Work
+                        | DataChanged::Estimates
+                ) {
+                    continue;
+                }
+                let reloaded = this.update_in(cx, |view, window, cx| {
+                    view.recompute_now(window, cx);
+                });
+                if reloaded.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ----- rendering -----------------------------------------------------
+
+    /// The header: the strategy control, the Tune toggle and the summary of
+    /// what the list holds.
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let summary = match self.rows.is_empty() {
+            true => String::new(),
+            false => {
+                let planned: f64 = self.rows.iter().map(|row| row.suggestion.slice_hours).sum();
+                format!(
+                    "{} suggestions · {} planned",
+                    self.rows.len(),
+                    hours(planned)
+                )
+            }
+        };
+
+        div()
+            .flex_none()
+            .h_flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Strategy"),
+            )
+            .child(
+                Select::new(&self.strategies)
+                    .id(STRATEGY_ID)
+                    .placeholder(CUSTOM_STRATEGY)
+                    .accessibility_label("Strategy")
+                    .w_48(),
+            )
+            .child(
+                Button::new(TUNE_ID)
+                    .ghost()
+                    .label("Tune")
+                    .icon(Icon::new(match self.tune_open {
+                        true => IconName::ChevronDown,
+                        false => IconName::ChevronRight,
+                    }))
+                    .toggled(self.tune_open)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_tune(cx))),
+            )
+            .child(div().flex_1())
+            .when(!summary.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(summary),
+                )
+            })
+    }
+
+    /// The "Working now" banner: a real work interval of a ticket ended less
+    /// than ten minutes ago (spec 08).
+    fn render_working_now(
+        &self,
+        working: &WorkingNow,
+        now: DateTime<Utc>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let minutes = (now - working.end).num_minutes().max(0);
+        let worked = (working.end - working.start).num_minutes().max(0);
+        div()
+            .id(WORKING_NOW_ID)
+            .role(Role::Status)
+            .aria_label(format!(
+                "Working now: {}, interval ended {} ago",
+                working.ticket,
+                minutes_ago(minutes),
+            ))
+            .test_support()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().group_box)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child("Working now"),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size)
+                    .child(working.ticket.clone()),
+            )
+            .when_some(working.title.clone(), |this, title| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(title),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "interval ended {} ago, {} logged",
+                        minutes_ago(minutes),
+                        logged(worked),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// One suggestion row (id `("suggestion", rank)`).
+    fn render_row(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let suggestion = &row.suggestion;
+        let selected = self
+            .selected
+            .as_ref()
+            .is_some_and(|selection| selection.matches(row));
+        let bucket = match suggestion.bucket_path.is_empty() {
+            true => SharedString::from("Root"),
+            false => SharedString::from(suggestion.bucket_path.join(" / ")),
+        };
+        let label = format!(
+            "{} {} — {} at +{}, from {}",
+            suggestion.identifier,
+            suggestion.title,
+            hours(suggestion.slice_hours),
+            hours(suggestion.cumulative_hours),
+            bucket,
+        );
+
+        div()
+            .id(("suggestion", suggestion.rank))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(label)
+            .aria_selected(selected)
+            .cursor_pointer()
+            .px_4()
+            .py_2()
+            .rounded(cx.theme().radius)
+            .when(selected, |this| this.bg(cx.theme().list_active))
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(cx.theme().list_hover))
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.focus_handle.focus(window, cx);
+                this.select(index, cx);
+            }))
+            .h_flex()
+            .items_start()
+            .gap_3()
+            .child(
+                div()
+                    .w_6()
+                    .flex_none()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(suggestion.rank.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_20()
+                                    .flex_none()
+                                    .text_sm()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(cx.theme().mono_font_size)
+                                    .child(suggestion.identifier.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(suggestion.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w_64()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(bucket),
+                            )
+                            .children(row.tags.iter().map(|tag| tag.element().into_any_element())),
+                    ),
+            )
+            // The numbers of both lines share one trailing column, so their
+            // right edges line up down the whole list (spec 08's lanes).
+            .child(
+                div()
+                    .w_48()
+                    .flex_none()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_12()
+                                    .flex_none()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(match row.continuation {
+                                        true => "(cont.)",
+                                        false => "",
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_12()
+                                    .flex_none()
+                                    .text_right()
+                                    .text_sm()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(cx.theme().mono_font_size)
+                                    .child(hours(suggestion.slice_hours)),
+                            )
+                            .child(
+                                div()
+                                    .w_16()
+                                    .flex_none()
+                                    .text_right()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(cx.theme().mono_font_size)
+                                    .child(start(suggestion.cumulative_hours)),
+                            ),
+                    )
+                    .child(
+                        div().w_full().h_flex().justify_end().child(
+                            div()
+                                .w_20()
+                                .flex_none()
+                                .text_right()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(format!("w {:.1}", suggestion.weight)),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The empty state of spec 08: why nothing is schedulable.
+    fn render_empty(&self, unschedulable: Unschedulable, cx: &Context<Self>) -> AnyElement {
+        let detail = match unschedulable {
+            Unschedulable::NothingPlaced => {
+                "No work sequence is placed in a bucket yet. Place a sequence in a bucket to see what to work on next.".to_owned()
+            }
+            Unschedulable::AllIdle => {
+                "Every placed sequence is idle: none of them has an open issue to work on. A sequence becomes schedulable again when one of its issues is actionable.".to_owned()
+            }
+            Unschedulable::AllKilled => {
+                "Every placed sequence sits in a killed bucket (weight 0). Raise the weight of a bucket to bring its work back into the schedule.".to_owned()
+            }
+            Unschedulable::IdleAndKilled { idle, killed } => format!(
+                "{} idle and {} in killed buckets (weight 0).",
+                sequences(idle),
+                sequences(killed),
+            ),
+        };
+
+        div()
+            .id(EMPTY_ID)
+            .test_support()
+            .role(Role::Status)
+            .aria_label(detail.clone())
+            .v_flex()
+            .items_center()
+            .gap_2()
+            .px_8()
+            .py_12()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child("Nothing to schedule"),
+            )
+            .child(
+                div()
+                    .max_w_96()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+
+    /// The suggestion list, with what surrounds it.
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(error) = &self.error {
+            return div()
+                .p_4()
+                .child(Alert::error("schedule-error", error.clone()))
+                .into_any_element();
+        }
+        if self.rows.is_empty() {
+            if self.loading {
+                return div()
+                    .id(LOADING_ID)
+                    .test_support()
+                    .p_4()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Loading suggestions…")
+                    .into_any_element();
+            }
+            return match self.unschedulable {
+                Some(unschedulable) => self.render_empty(unschedulable, cx),
+                None => div().into_any_element(),
+            };
+        }
+
+        let now = self.services.now();
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .v_flex()
+            .gap_2()
+            .p_2()
+            // The banner describes "now": it stays while the list scrolls.
+            .when_some(self.working_now.clone(), |this, working| {
+                this.child(self.render_working_now(&working, now, cx))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .v_flex()
+                    .overflow_y_scrollbar()
+                    .children(
+                        self.rows
+                            .iter()
+                            .enumerate()
+                            .map(|(index, row)| self.render_row(index, row, cx)),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for ScheduleView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = self.render_header(cx);
+        let tune = self.render_tune(cx);
+        let list = self.render_list(cx);
+        let explanation = self.render_explanation(cx);
+
+        div()
             .id(SCHEDULE_VIEW_ID)
             .role(Role::TabPanel)
             .test_support()
+            .key_context(KEY_CONTEXT)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "up" => this.move_selection(-1, cx),
+                    "down" => this.move_selection(1, cx),
+                    "escape" => this.clear_selection(cx),
+                    _ => {}
+                }
+            }))
             .track_focus(&self.focus_handle)
             .size_full()
             .min_h_0()
+            .v_flex()
+            .child(div().flex_none().v_flex().child(header).child(tune))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .h_flex()
+                    .items_stretch()
+                    .child(list)
+                    .child(
+                        div()
+                            .w_80()
+                            .flex_none()
+                            .min_h_0()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(cx.theme().border)
+                            .overflow_y_scrollbar()
+                            .child(explanation),
+                    ),
+            )
+    }
+}
+
+/// Key context of the Scheduling tab.
+const KEY_CONTEXT: &str = "Schedule";
+
+/// The items of the strategy control: the presets of `docs/spec/04` §Strategies.
+fn strategy_items() -> Vec<&'static str> {
+    StrategyPreset::ALL
+        .iter()
+        .map(|preset| preset.label())
+        .collect()
+}
+
+/// The index of the preset `params` match, or `None` for "Custom".
+fn strategy_index(params: &StrategyParams) -> Option<IndexPath> {
+    StrategyPreset::detect(params).map(|preset| IndexPath::new(preset_index(preset)))
+}
+
+/// The position of `preset` in the strategy control.
+fn preset_index(preset: StrategyPreset) -> usize {
+    StrategyPreset::ALL
+        .iter()
+        .position(|candidate| *candidate == preset)
+        .expect("StrategyPreset::ALL lists every preset")
+}
+
+/// The preset a strategy control label names.
+fn preset_of(label: &str) -> Option<StrategyPreset> {
+    StrategyPreset::ALL
+        .into_iter()
+        .find(|preset| preset.label() == label)
+}
+
+/// The display rows of a suggestion list.
+fn rows_of(suggestions: Vec<Suggestion>) -> Vec<Row> {
+    let mut seen: HashSet<String> = HashSet::new();
+    suggestions
+        .into_iter()
+        .map(|suggestion| {
+            let continuation = !seen.insert(suggestion.issue_id.clone());
+            let tags = suggestion
+                .reasons
+                .iter()
+                .filter_map(|reason| ReasonTag::of(reason))
+                .collect();
+            Row {
+                suggestion,
+                continuation,
+                tags,
+            }
+        })
+        .collect()
+}
+
+/// `3 min ago`, `1 min ago`, `just now`.
+fn minutes_ago(minutes: i64) -> String {
+    match minutes {
+        0 => "just now".to_owned(),
+        1 => "1 min".to_owned(),
+        minutes => format!("{minutes} min"),
+    }
+}
+
+/// A logged duration: minutes below an hour, hours above (`45 min`, `2.5h`).
+fn logged(minutes: i64) -> String {
+    match minutes < 60 {
+        true => format!("{minutes} min"),
+        false => hours(minutes as f64 / 60.0),
+    }
+}
+
+/// `1 sequence` / `3 sequences`.
+fn sequences(count: usize) -> String {
+    match count {
+        1 => "1 sequence is".to_owned(),
+        count => format!("{count} sequences are"),
+    }
+}
+
+/// Load the persisted parameters and the suggestions they produce.
+///
+/// `params` is `None` on the first load, where the tab starts from what the
+/// database holds.
+async fn load(
+    services: &Services,
+    params: Option<StrategyParams>,
+) -> Result<(StrategyParams, Scheduling)> {
+    let db = services.database().clone();
+    let config = services.config().clone();
+    let now = services.now();
+
+    services
+        .spawn(async move {
+            let params = match params {
+                Some(params) => params,
+                None => persisted_params(&db).await?,
+            };
+            let scheduling = data::scheduling(&db, &config, &params, now).await?;
+            Ok((params, scheduling))
+        })
+        .await
+        .context("the scheduling load task stopped")?
+}
+
+/// The strategy parameters the database holds, or the Balanced defaults.
+async fn persisted_params(db: &DatabaseConnection) -> Result<StrategyParams> {
+    Ok(repo::settings::get::<StrategyParams>(db, PARAMS_SETTING)
+        .await
+        .with_context(|| format!("setting {PARAMS_SETTING} is not readable"))?
+        .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A suggestion of the demo shape, for the display-row rules.
+    fn suggestion(rank: usize, identifier: &str) -> Suggestion {
+        Suggestion {
+            rank,
+            issue_id: identifier.to_owned(),
+            identifier: identifier.to_owned(),
+            title: "title".to_owned(),
+            sequence_root_id: identifier.to_owned(),
+            bucket_path: Vec::new(),
+            bucket_weights: Vec::new(),
+            slice_hours: 1.0,
+            cumulative_hours: 0.0,
+            weight: 1.0,
+            priority_factor: 1.0,
+            urgency: 1.0,
+            size_factor: 1.0,
+            deadline_math: Vec::new(),
+            initial_surplus: 0.0,
+            reasons: vec!["Priority: Urgent".to_owned()],
+        }
+    }
+
+    #[test]
+    fn the_strategy_control_round_trips_every_preset() {
+        assert_eq!(strategy_items().len(), StrategyPreset::ALL.len());
+        for preset in StrategyPreset::ALL {
+            assert_eq!(preset_of(preset.label()), Some(preset));
+        }
+        assert_eq!(preset_of(CUSTOM_STRATEGY), None);
+    }
+
+    #[test]
+    fn the_strategy_control_shows_the_preset_the_parameters_are() {
+        for preset in StrategyPreset::ALL {
+            let index = strategy_index(&preset.params()).expect("a preset index");
+            assert_eq!(preset_index(preset), index.row);
+        }
+        let custom = StrategyParams {
+            alpha: 1.23,
+            ..StrategyParams::default()
+        };
+        assert_eq!(strategy_index(&custom), None, "a tuned copy reads Custom");
+    }
+
+    #[test]
+    fn a_repeated_ticket_is_marked_as_a_continuation() {
+        let rows = rows_of(vec![
+            suggestion(1, "LOG-22"),
+            suggestion(2, "LOG-23"),
+            suggestion(3, "LOG-22"),
+        ]);
+
+        assert_eq!(
+            rows.iter().map(|row| row.continuation).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert_eq!(rows[0].tags, [ReasonTag::Priority("Urgent")]);
+
+        // The selection follows the ticket, not the position.
+        let selected = Selection::of(&rows[0]);
+        assert!(selected.matches(&rows[2]), "the same ticket keeps it");
+        assert!(!selected.matches(&rows[1]), "another ticket does not");
+    }
+
+    #[test]
+    fn minutes_and_counts_read_naturally() {
+        assert_eq!(minutes_ago(0), "just now");
+        assert_eq!(minutes_ago(1), "1 min");
+        assert_eq!(minutes_ago(9), "9 min");
+        assert_eq!(sequences(1), "1 sequence is");
+        assert_eq!(sequences(3), "3 sequences are");
+        assert_eq!(logged(45), "45 min");
+        assert_eq!(logged(150), "2.5h");
     }
 }

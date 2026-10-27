@@ -20,10 +20,11 @@ use gpui_kit::{
     Action, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, base::TestSupportExt as _, div,
+    Subscription, Window, base::TestSupportExt as _, div,
 };
 
 use crate::services::Services;
+use crate::views::schedule::ScheduleEvent;
 use crate::views::{BucketsView, ScheduleView, TriageView};
 
 gpui_kit::actions!(autosched, [ShowTriage, ShowBuckets, ShowSchedule]);
@@ -113,6 +114,15 @@ pub struct AppView {
     triage_view: Entity<TriageView>,
     buckets_view: Entity<BucketsView>,
     schedule_view: Entity<ScheduleView>,
+    /// The sequence the Scheduling tab asked the Work buckets tab to reveal.
+    ///
+    /// Spec 08: "Show in buckets" switches tab *and* selects the sequence. The
+    /// shell is the only owner both tabs share, so the request lands here;
+    /// [`AppView::pending_bucket_sequence`] is what the buckets view reads once
+    /// it grows its own selection API (T13).
+    pending_bucket_sequence: Option<String>,
+    /// Keeps the shell's subscriptions alive for as long as it lives.
+    _subscriptions: Vec<Subscription>,
 }
 
 impl AppView {
@@ -123,10 +133,19 @@ impl AppView {
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let triage_view = cx.new(|cx| TriageView::new(services.clone(), cx));
         let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), cx));
-        let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), cx));
+        let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), window, cx));
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+
+        let subscriptions = vec![cx.subscribe(
+            &schedule_view,
+            |this, _, event: &ScheduleEvent, cx| match event {
+                ScheduleEvent::ShowInBuckets { sequence_root_id } => {
+                    this.show_sequence_in_buckets(sequence_root_id, cx);
+                }
+            },
+        )];
 
         Self {
             focus_handle,
@@ -135,7 +154,24 @@ impl AppView {
             triage_view,
             buckets_view,
             schedule_view,
+            pending_bucket_sequence: None,
+            _subscriptions: subscriptions,
         }
+    }
+
+    /// The sequence the Scheduling tab asked the Work buckets tab to reveal.
+    pub fn pending_bucket_sequence(&self) -> Option<&str> {
+        self.pending_bucket_sequence.as_deref()
+    }
+
+    /// Show the Work buckets tab and ask it to reveal `sequence_root_id`
+    /// (spec 08, the explanation panel's "Show in buckets").
+    ///
+    /// The buckets view grows its own selection API in T13; until then the
+    /// request is kept on the shell, which is the only owner both tabs share.
+    pub fn show_sequence_in_buckets(&mut self, sequence_root_id: &str, cx: &mut Context<Self>) {
+        self.pending_bucket_sequence = Some(sequence_root_id.to_owned());
+        self.select_tab(MainTab::Buckets, cx);
     }
 
     /// The services this shell and its views run on.
