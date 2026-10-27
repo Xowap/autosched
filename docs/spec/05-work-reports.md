@@ -115,7 +115,7 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   Never throw out of hooks: catch, log via `console.error` with the
   `[autosched]` prefix, continue. Must add < 5 ms per event (no network).
 - Options: `machine`, `dir`, `threshold`, `teamKeys`, `featureSkills`.
-- Install: `autosched plugin install [--remote <name>]` copies the plugin to
+- Install: Settings › Work reports › **Install plugin** (local, and per remote) copies the plugin to
   `~/.config/opencode/plugins/autosched-work-report/` (and runs `bun install`
   there) on the local or remote machine. Verify against the V2 docs whether a
   global plugins directory auto-loads; if not, the installer adds the absolute
@@ -141,8 +141,8 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   `backfill/` (one file per day of `ts`), overwriting backfill files it
   regenerates (idempotent).
 - Prints a summary: sessions, messages, markers by source, top 20 tickets.
-- `autosched worklog backfill [--remote <name>]` runs this script locally or
-  via ssh, then ingests.
+- Settings › Work reports › **Import history** runs this script locally or
+  via ssh (per remote), then ingests; progress and summary in Activity.
 
 ## 5. Ingestion (`autosched-worklog`)
 
@@ -150,7 +150,7 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   `ingest_cursor` (`position` JSON `{ "<relpath>": offset }`); read only
   complete lines past the offset. Backfill files that are rewritten (size
   smaller than cursor, or mtime changed) are re-read from 0 (dedupe protects).
-- Remote (per `[[worklog.remote]]`): use the system `ssh` binary with
+- Remote (per configured remote machine): use the system `ssh` binary with
   `-o BatchMode=yes -o ConnectTimeout=10`:
   1. `ssh <host> "cd <path> && find . -name '*.jsonl' -printf '%P\t%s\t%T@\n'"`
   2. for each file grown past its cursor: `ssh <host> "tail -c +<offset+1> <path>/<file>"`.
@@ -161,7 +161,7 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   first as a low-confidence mention, later upgraded — e.g. once the session
   title is known; the highest confidence wins), then
   recompute `work_interval` and publish `DataChanged::Work`.
-- Schedule: every 2 minutes in the app; `autosched worklog ingest` CLI.
+- Schedule: every 2 minutes in the app (background job, spec 12 §5).
 
 ## 6. Interval derivation (`autosched-core::worklog`, pure)
 
@@ -175,7 +175,7 @@ pub fn worked_hours(intervals, mode: Attribution /* Full | Split */) -> HashMap<
 ```
 
 0. Ignore every event of a session whose `directory` is under one of
-   `[worklog] exclude_directories` (e.g. the Autosched repo itself: agents
+   the configured excluded directories (e.g. the Autosched repo itself: agents
    working on Autosched mention tickets without working on them).
 1. Ignore markers below `min_confidence` or whose ticket is not in
    `known_tickets` (the app always passes the identifiers of the `issue`
@@ -201,5 +201,4 @@ two concurrent sessions on different tickets (both full, split halves);
 child session inheritance; low-confidence markers ignored; end event;
 cross-machine union; output formatting of the report line.
 
-`autosched worklog report [--since 2026-10-01] [--ticket KFF-129]` prints one
-line per ticket in the format at the top, sorted by most recent activity.
+The **Work log** page (spec 12, 14) shows these reports per ticket and per day.

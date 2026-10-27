@@ -222,7 +222,7 @@ async fn ssh_ingests_a_remote_tree_and_resumes_at_the_cursor() {
     assert_eq!(summary.name, "laptop");
     assert_eq!(summary.files, 1);
     assert_eq!(summary.events, 2);
-    assert_eq!(summary.inserted, 2);
+    assert_eq!(summary.written, 2);
     assert!(summary.failures.is_empty(), "{:?}", summary.failures);
     assert_eq!(
         autosched_db::repo::worklog::events(&db)
@@ -251,7 +251,7 @@ async fn ssh_ingests_a_remote_tree_and_resumes_at_the_cursor() {
         (line.len() + 1) as u64,
         "only the appended line travels"
     );
-    assert_eq!(summary.inserted, 1);
+    assert_eq!(summary.written, 1);
     assert!(summary.failures.is_empty(), "{:?}", summary.failures);
     assert_eq!(
         autosched_db::repo::worklog::events(&db)

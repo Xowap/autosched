@@ -91,11 +91,12 @@ content the text was derived from), `model`, `created_at`. PK (`issue_id`, `aspe
 
 ### `embedding`
 `issue_id`, `aspect`, `model`, `dim` int, `vector` blob (little-endian f32),
-`content_hash`. PK (`issue_id`, `aspect`, `model`).
+`content_hash`, `text_hash` (sha256 of the aspect text; index `(text_hash, model)`, spec 06 §0). PK (`issue_id`, `aspect`, `model`).
 
 ### `estimate`
 `issue_id` PK, `hours` real, `p10` real, `p90` real, `model_version` text,
-`method` text (`gbm` / `knn` / `prior`), `created_at`.
+`method` text (`gbm` / `knn` / `prior`), `content_hash` (extraction key the
+prediction was computed from), `created_at`.
 
 ### `model_artifact`
 `version` text PK, `kind`, `blob` (serialized model), `metrics_json`,

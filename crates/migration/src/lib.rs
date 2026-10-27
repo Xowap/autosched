@@ -6,6 +6,7 @@
 pub use sea_orm_migration::prelude::*;
 
 mod m20261027_000001_initial_schema;
+mod m20261027_000002_estimation_cache_keys;
 
 /// All migrations of the Autosched database, in application order.
 pub struct Migrator;
@@ -13,7 +14,10 @@ pub struct Migrator;
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261027_000001_initial_schema::Migration)]
+        vec![
+            Box::new(m20261027_000001_initial_schema::Migration),
+            Box::new(m20261027_000002_estimation_cache_keys::Migration),
+        ]
     }
 }
 
@@ -22,9 +26,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrator_exposes_the_initial_schema() {
+    fn migrator_exposes_every_migration_in_order() {
         let migrations = Migrator::migrations();
         let names: Vec<&str> = migrations.iter().map(|m| m.name()).collect();
-        assert_eq!(names, vec!["m20261027_000001_initial_schema"]);
+        assert_eq!(
+            names,
+            vec![
+                "m20261027_000001_initial_schema",
+                "m20261027_000002_estimation_cache_keys",
+            ]
+        );
     }
 }
