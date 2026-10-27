@@ -71,7 +71,7 @@ Spec 05 §5 (upsert keeps highest confidence) and §6 rule 0 (excluded directori
 ### T23 — Bucket queue order — status: done — deps T13, T14
 Spec 04 §Hierarchical SRR (visit order = `position`, the user's queue) + §Placement order + 08 §Work buckets (queue order, drag up/down with insertion line, Alt+↑/↓) + 08 §Triage (assign inserts by priority). Core: SRR visits children in position order (replace T14's weight-desc order), pure `insertion_position`; update the required tests of 04. App: triage assign and drop-on-bucket-row use `insertion_position`; tree shows buckets and sequences interleaved in position order. UI tests: reorder by drag and by Alt+↑/↓ changes the Scheduling order; an Urgent ticket assigned from triage lands above Medium ones.
 
-### T25 — Complete DataChanged publishers + one position space — status: wip — deps T23
+### T25 — Complete DataChanged publishers + one position space — status: done — deps T23
 Every bucket mutation (weight, rename, create, delete, move) publishes `DataChanged::Buckets` so Scheduling never shows a stale list (UI test: change a weight on Work buckets → Scheduling list changes). Number buckets and placements of a bucket in one position space in `repo::tree` for every write (`buckets::create`/`move_bucket`/`delete` re-parent, `placements::append`/`place`), plus a migration renumbering existing rows; then delete the tie walk in `data::insertion_position`.
 
 ### T24 — Top pick per strategy — status: wip — deps T23
