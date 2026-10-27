@@ -95,6 +95,15 @@ User feedback on the real app:
 8. Show the Linear project's name of an issue when it has one (`issue.project_name`, already synced): on its rows (Triage, buckets, Scheduling — e.g. a muted tag next to the team key) and in the details/inspector. Demo data gets a few issues with projects.
 UI tests for each item, shots light/dark, live check via scripts/isolated-app.sh.
 
+### T29 — Work log layout on real data (user, 2026-10-28) — status: todo — deps T21
+On the user's real history (3239 intervals) the Work log day view and its ticket detail overlap and overflow ("it's overlapping and shit"):
+- the detail pane's content is not clipped to its pane: long lines (session row `machine · ses_… · /path · time`, the raw "worked on from [2026-10-27 14:10, …]" report line, marker lines) run over the day view and past the window; interval/duration columns of the day rows collide with the pane edge;
+- the day's "Ignored signals (39)" list dominates the page with multi-line excerpts — collapse it (closed by default, count in the header), one line per signal, ellipsized, details on demand;
+- rows need a real layout: ticket title ellipsized, interval list + duration in fixed right columns that never overlap the title, wrapping intervals into a "+N more" rather than overflowing;
+- detail pane: grouped sections (summary, intervals, sessions, markers, ignored) with consistent spacing per `shell::space`, values ellipsized with full text on hover/tooltip, the report line formatted as human ranges ("14:10–14:14"), not the raw `[2026-10-27 14:10, …]` text;
+- check at 1280×800 and 1440×900 with realistic long content (seed a shots scenario with long titles, long paths, 40 ignored signals, 10 sessions).
+Live check against a COPY of the user's DB is allowed: `sqlite3 -readonly ~/.local/share/autosched/autosched.db ".backup /tmp/opencode/<dir>/copy.db"` then `scripts/isolated-app.sh start -- --db /tmp/opencode/<dir>/copy.db`.
+
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
 Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.
 
