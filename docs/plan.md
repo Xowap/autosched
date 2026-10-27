@@ -83,6 +83,17 @@ Spec 08 §Layout & balance. User feedback: "the panels/columns don't feel very b
 ### T27 — UI polish backlog — status: todo — deps T21
 After a restore, the reopened DB records the restore run and does not show the snapshot's in-flight backup row as "stopped while running"; Status panel + Activity on the `shell::space` scale; Activity run status as word + dot (not colour only); status rows keyboard-focusable; Tune option columns flexible; Settings Save/Test disabled while running; "Open data folder" hidden for in-memory DBs; ui_backup test scrolls instead of a tall window; scheduling usable at 960 px (raise MIN_SIZE or collapsible explanation pane).
 
+### T28 — Triage & buckets feedback (user, 2026-10-28) — status: todo — deps T12, T13
+User feedback on the real app:
+1. Triage: after assigning a ticket to a bucket, the bucket picker's filter text resets (empty), ready for the next ticket.
+2. Undo for "add to bucket" (placement), not only for discard — same undo affordance (toast/button + shortcut) as discard, restoring the ticket to Triage.
+3. Quick actions "Mark done" / "Mark canceled" on an issue (Triage details, bucket inspector): a Linear `issueUpdate(stateId)` mutation (first Linear write — spec 02 gets a §Mutations). The target is a state of the issue's team with type `completed` / `canceled`; when the team has several (e.g. Done, In Production, Merged…), the action is a menu of them (fetch & cache team states with the sync); the cache updates from the mutation's returned issue, the ticket leaves Triage/its sequence head, and it is undoable (restores the previous state). Errors shown, not swallowed.
+4. Buckets tree: creating an item lags strongly — profile and fix (likely a full reload/re-render per DataChanged or an O(n²) rebuild); renaming: the old name sometimes comes back into the text field while typing — a reload must never overwrite an input being edited (keep the editing InputState, ignore/merge DataChanged for the row under edit).
+5. Resizable panes "work moderately well": make dragging smooth and reliable (hit area, min sizes, no jumps, persisted sizes restored exactly) on every page.
+6. Ticket lists are cut at the end: the last rows of Triage / bucket / scheduling lists must be reachable (scroll containers with `min_h_0`, no clipping by the status panel/footer).
+7. "Locate in buckets": from an issue (Triage details, Scheduling, Work log), an action that switches to Work buckets, expands every ancestor bucket of the ticket's placement (or the whole tree), scrolls to and selects the ticket row.
+UI tests for each item, shots light/dark, live check via scripts/isolated-app.sh.
+
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
 Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.
 
