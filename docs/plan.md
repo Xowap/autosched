@@ -77,6 +77,9 @@ Every bucket mutation (weight, rename, create, delete, move) publishes `DataChan
 ### T24 — Top pick per strategy — status: done — deps T23
 Spec 08 §Scheduling "Top pick per strategy" (`top-picks`): rank-1 per preset, agreeing strategies grouped, current one highlighted, click selects the row (switching strategy only if needed). UI test + screenshots.
 
+### T26 — Scheduling page responsive layout — status: todo — deps T24
+Resizable/collapsible panes (list / explanation / top-picks column) per the design guides' responsive desktop windows; usable at 960×600 with the picks reachable (collapsed column instead of hidden); "Working now" banner copy shortened so the title survives.
+
 ### T19 — Settings in SQLite + keyring + Settings window — status: wip — deps T10
 Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.
 
