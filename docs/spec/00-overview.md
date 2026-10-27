@@ -102,7 +102,7 @@ config file and no CLI. Settings sections and their defaults:
 | Linear accounts (spec 13) | per account: name, API key (keyring), `base_url` (`https://api.linear.app/graphql`, test override only), enabled |
 | General | timezone (`Europe/Madrid`) |
 | Scheduling | hard deadline label (`Hard Deadline`), review state names (`In Review`, `Review`, `To be tested`, `QA`), default strategy (Balanced) |
-| Estimation | OpenRouter API key (keyring), `base_url` (`https://openrouter.ai/api/v1`), chat model (`deepseek/deepseek-v4.1-flash`), embedding model (`qwen/qwen3-embedding-8b`), max calls per run (500) |
+| Estimation | OpenRouter API key (keyring), `base_url` (`https://openrouter.ai/api/v1`), chat model (`deepseek/deepseek-v4.1-flash`), embedding model (`openai/text-embedding-3-small`), max calls per run (500) |
 | Work hours | days (Mon–Fri), start (09:00), end (18:00), meeting fraction (0.5) |
 | Work reports | machine name (hostname), idle gap (20 min), trailing pad (5 min), excluded directories (`~/offworld-nexus/autosched`), remote machines (name, ssh destination, reports path `~/.local/share/autosched/work-reports`, ssh args) |
 | Backup | enabled (false), endpoint (`https://ams3.digitaloceanspaces.com`), region (`ams3`), bucket, prefix (`autosched`), access key + secret (keyring) |

@@ -56,8 +56,12 @@ key, from the OS keyring under `everhour/<id>`; spec 13), JSON. Rate limit
   404, `GET /tasks/search?query=<identifier>&searchInClosed=true` and accept a
   single exact match on the identifier. Cache mappings **per account** in
   `setting["everhour.<account id>.task_map"]` (spec 13: two Everhour accounts
-  share neither task ids nor permissions). (Verify the id scheme on a real
-  account during T18's manual check and adjust.)
+  share neither task ids nor permissions).
+  **Verified on the real account (2026-10-27)**: Linear-imported projects are
+  `li:<linear project uuid>`, tasks `li:<linear issue uuid>` with `number` =
+  the Linear identifier (e.g. `KFF-15`) and `url` = the Linear issue URL;
+  `GET /tasks/li:<issue uuid>` resolves directly. Other platforms coexist in
+  the same account (`ev:` native, `no:` Notion) and are never touched.
 - `POST /time` with `{ "task": "<task id>", "date": "YYYY-MM-DD",
   "time": <seconds>, "user": <id>, "comment": "autosched: <identifier>" }`.
 

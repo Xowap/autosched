@@ -313,7 +313,7 @@ impl Default for Estimation {
         Self {
             base_url: "https://openrouter.ai/api/v1".to_owned(),
             chat_model: "deepseek/deepseek-v4.1-flash".to_owned(),
-            embedding_model: "qwen/qwen3-embedding-8b".to_owned(),
+            embedding_model: "openai/text-embedding-3-small".to_owned(),
             max_calls_per_run: 500,
         }
     }

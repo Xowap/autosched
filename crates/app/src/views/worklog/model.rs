@@ -76,6 +76,9 @@ pub struct WorklogData {
     /// Where every ticket's time came from, by day: the stored (per session)
     /// intervals of the range, cut at the day boundary.
     pieces: BTreeMap<(NaiveDate, String), Vec<SessionPiece>>,
+    /// The accounts that make an identifier ambiguous (spec 13), so the
+    /// ignored signals of a ticket detail can name them too.
+    ambiguous: HashMap<String, Vec<String>>,
 }
 
 /// An inclusive range of local days, as the page's range control hands it over
@@ -166,24 +169,16 @@ pub struct IgnoredSignal {
     pub confidence: Option<f64>,
     /// The excerpt the detector based its decision on.
     pub evidence: Option<String>,
+    /// The accounts that carry `ticket` when more than one does, in candidate
+    /// order (spec 13). Empty for an identifier that resolves to one issue or
+    /// to none.
+    pub ambiguous: Vec<String>,
 }
 
 impl IgnoredSignal {
-    /// Why the signal was ignored, as the page words it (spec 14 §Ticket
-    /// detail: "with the reason, so mis-detections are explainable").
-    pub fn reason(&self) -> &'static str {
-        match self.verdict {
-            MarkerVerdict::Accepted => "",
-            MarkerVerdict::LowConfidence => "below the confidence threshold",
-            MarkerVerdict::TooManyTicketsInMessage => "the message lists too many tickets",
-            MarkerVerdict::UnknownTicket => "the ticket is not cached",
-            MarkerVerdict::ExcludedDirectory => "the directory is excluded",
-        }
-    }
-}
-
-impl From<&MarkerReport> for IgnoredSignal {
-    fn from(report: &MarkerReport) -> Self {
+    /// The signal of `report`, with the accounts that make its ticket
+    /// ambiguous when it is (spec 13).
+    fn of(report: &MarkerReport, ambiguous: &HashMap<String, Vec<String>>) -> Self {
         Self {
             verdict: report.verdict,
             ticket: report.ticket.clone(),
@@ -192,7 +187,58 @@ impl From<&MarkerReport> for IgnoredSignal {
             source: report.source,
             confidence: report.confidence,
             evidence: report.evidence.clone(),
+            ambiguous: ambiguous.get(&report.ticket).cloned().unwrap_or_default(),
         }
+    }
+
+    /// Why the signal was ignored, as the page words it (spec 14 §Ticket
+    /// detail: "with the reason, so mis-detections are explainable").
+    ///
+    /// An identifier several accounts claim is the one case of
+    /// [`MarkerVerdict::UnknownTicket`] the user can act on, so it names its
+    /// candidate accounts instead of reading as a missing ticket (spec 13).
+    pub fn reason(&self) -> String {
+        match self.verdict {
+            MarkerVerdict::Accepted => String::new(),
+            MarkerVerdict::UnknownTicket if !self.ambiguous.is_empty() => {
+                format!("ambiguous between {}", and_list(&self.ambiguous))
+            }
+            MarkerVerdict::UnknownTicket => "the ticket is not cached".to_owned(),
+            MarkerVerdict::LowConfidence => "below the confidence threshold".to_owned(),
+            MarkerVerdict::TooManyTicketsInMessage => {
+                "the message lists too many tickets".to_owned()
+            }
+            MarkerVerdict::ExcludedDirectory => "the directory is excluded".to_owned(),
+        }
+    }
+}
+
+/// The candidate accounts of every identifier more than one account carries,
+/// in candidate order (spec 13).
+///
+/// A candidate that cannot name its account leaves the marker without the
+/// accounts that disagree, which is the only thing that makes the reason
+/// readable: such an identifier is not recorded here and its markers read as
+/// any other unknown ticket.
+fn ambiguities(index: &repo::issues::IdentifierIndex) -> HashMap<String, Vec<String>> {
+    index
+        .ambiguous()
+        .filter_map(|(identifier, candidates)| {
+            let names: Option<Vec<String>> = candidates
+                .iter()
+                .map(|issue| index.account_name(issue).map(str::to_owned))
+                .collect();
+            names.map(|names| (identifier.to_owned(), names))
+        })
+        .collect()
+}
+
+/// The names as one phrase: `a`, `a and b`, `a, b and c`.
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -285,8 +331,11 @@ impl WorklogData {
     /// The rules of spec 05 §6 are per session (a directory drops a session
     /// whole, a message batches markers), so the whole event set of those
     /// sessions is read and the rules run over it here, with the configured
-    /// tuning and the identifiers of the cached issues — the same inputs the
-    /// ingestion derived the stored intervals with.
+    /// tuning and the identifiers that resolve to exactly one cached issue
+    /// ([`repo::issues::IdentifierIndex::known`]) — the same inputs the
+    /// ingestion derived the stored intervals with, so a marker that names an
+    /// identifier two accounts claim is ignored here too and can say why
+    /// (spec 13).
     pub async fn load(
         db: &DatabaseConnection,
         settings: &Settings,
@@ -308,18 +357,21 @@ impl WorklogData {
 
         let intervals = repo::worklog::intervals_between(db, start, end).await?;
         let events = repo::worklog::events_of_sessions_in(db, start, end).await?;
-        let issues = repo::issues::list(db).await?;
-        let known: HashSet<String> = issues
-            .iter()
-            .map(|issue| issue.identifier.clone())
+        // One read of the issue table and the accounts that cache it, the same
+        // one the ingestion derives its intervals from (spec 13): an identifier
+        // two accounts carry resolves to neither, so it is not a ticket the
+        // rules accept (spec 05 §6 rule 1) and the page lists its markers as
+        // ambiguous rather than judging them cached.
+        let index = repo::issues::IdentifierIndex::load(db).await?;
+        let known: HashSet<String> = index.known().map(str::to_owned).collect();
+        let titles: HashMap<String, String> = index
+            .resolved()
+            .map(|(identifier, issue)| (identifier.to_owned(), issue.title.clone()))
             .collect();
-        let titles: HashMap<String, String> = issues
-            .into_iter()
-            .map(|issue| (issue.identifier, issue.title))
-            .collect();
+        let ambiguous = ambiguities(&index);
 
         Self::build(
-            request, tz, boundary, tuning, known, titles, &intervals, &events,
+            request, tz, boundary, tuning, known, titles, ambiguous, &intervals, &events,
         )
     }
 
@@ -335,6 +387,7 @@ impl WorklogData {
         tuning: IntervalTuning,
         known_tickets: HashSet<String>,
         titles: HashMap<String, String>,
+        ambiguous: HashMap<String, Vec<String>>,
         intervals: &[WorkInterval],
         events: &[WorkEvent],
     ) -> Result<Self> {
@@ -388,7 +441,7 @@ impl WorklogData {
             ignored_by_day
                 .entry(day::day_of(report.ts, boundary, tz))
                 .or_default()
-                .push(IgnoredSignal::from(report));
+                .push(IgnoredSignal::of(report, &ambiguous));
         }
 
         let mut pieces: BTreeMap<(NaiveDate, String), Vec<SessionPiece>> = BTreeMap::new();
@@ -508,6 +561,7 @@ impl WorklogData {
             worked_days,
             reports,
             pieces,
+            ambiguous,
         })
     }
 
@@ -584,7 +638,7 @@ impl WorklogData {
                 .iter()
                 .filter(|report| report.verdict != MarkerVerdict::Accepted)
                 .filter(in_day)
-                .map(IgnoredSignal::from)
+                .map(|report| IgnoredSignal::of(report, &self.ambiguous))
                 .collect(),
         })
     }
@@ -775,6 +829,7 @@ mod tests {
             tuning(),
             known,
             titles,
+            HashMap::new(),
             intervals,
             events,
         )
@@ -1121,6 +1176,105 @@ mod tests {
         assert_eq!(data.worked_days, 0);
     }
 
+    /// A second Linear workspace that caches a ticket the demo workspace
+    /// already carries: the identifier then resolves to neither (spec 13).
+    ///
+    /// The ticket is one no session worked on, so the marker a test records
+    /// for it cannot end up in a day's ticket list.
+    async fn claim_a_ticket_twice(db: &DatabaseConnection) -> String {
+        let account = repo::accounts::create_linear(
+            db,
+            "Personal workspace",
+            autosched_db::settings::DEFAULT_LINEAR_BASE_URL,
+            demo::now(),
+        )
+        .await
+        .expect("a second Linear account");
+
+        let worked: HashSet<String> = repo::worklog::intervals(db)
+            .await
+            .expect("the stored intervals")
+            .into_iter()
+            .map(|interval| interval.ticket)
+            .collect();
+        let mut issue = repo::issues::list(db)
+            .await
+            .expect("the cached tickets")
+            .into_iter()
+            .find(|issue| !worked.contains(&issue.identifier))
+            .expect("the demo dataset has a ticket no session worked on");
+
+        let identifier = issue.identifier.clone();
+        // Linear UUIDs stay globally unique (spec 13); the suffix also sorts
+        // the copy after the demo row, so the candidates read in a known order.
+        issue.id = format!("{}~second", issue.id);
+        issue.account_id = Some(account.id);
+        repo::issues::upsert(db, &issue)
+            .await
+            .expect("the second workspace's copy of the ticket");
+        identifier
+    }
+
+    #[tokio::test]
+    async fn an_identifier_two_accounts_claim_is_ambiguous_and_names_them() {
+        let (db, settings) = demo_db().await;
+        let identifier = claim_a_ticket_twice(&db).await;
+
+        // A confident marker naming that identifier — what the ingestion reads
+        // and derives no interval from, because the identifier resolves to no
+        // ticket (spec 13). A day before the demo history, so the day carries
+        // the signal alone.
+        let at = "2026-09-15T08:00:00Z";
+        repo::worklog::insert_events(
+            &db,
+            &[marker(
+                &identifier,
+                "zbook",
+                "ses_ambiguous",
+                at,
+                0.85,
+                "/home/remys/dev/foo",
+            )],
+        )
+        .await
+        .expect("the marker");
+
+        let wanted = date(2026, 9, 15);
+        let data = WorklogData::load(
+            &db,
+            &settings,
+            std::path::Path::new("/tmp"),
+            &ask(wanted, wanted),
+        )
+        .await
+        .expect("the page loads");
+
+        let day = data
+            .day(wanted)
+            .expect("the day carries the ignored signal");
+        assert!(
+            day.tickets.is_empty(),
+            "the identifier names no ticket, so no time is attributed to it: {day:?}"
+        );
+        assert_eq!(day.ignored.len(), 1, "{:?}", day.ignored);
+        let signal = &day.ignored[0];
+        assert_eq!(signal.ticket, identifier);
+        assert_eq!(
+            signal.verdict,
+            MarkerVerdict::UnknownTicket,
+            "the verdict is the one the ingestion reached"
+        );
+        assert_eq!(
+            signal.ambiguous,
+            ["Demo workspace", "Personal workspace"],
+            "the candidates are named, in issue id order"
+        );
+        assert_eq!(
+            signal.reason(),
+            "ambiguous between Demo workspace and Personal workspace"
+        );
+    }
+
     #[test]
     fn an_ignored_signal_of_a_listed_ticket_belongs_to_its_detail() {
         // The ticket was worked on that day (a confident marker), and a cheap
@@ -1223,6 +1377,7 @@ mod tests {
             tuning,
             known(&["KFF-1"]),
             titles(&[("KFF-1", "Seminal")]),
+            HashMap::new(),
             &[],
             &events,
         )

@@ -12,7 +12,7 @@
 //! scene into the corner of a 2560×1600 image), so each PNG covers the
 //! 1280×800 window at 2560×1600 device pixels.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use autosched_core::sequence;
-use autosched_core::worklog::WorkInterval;
+use autosched_core::worklog::{
+    EventKind, MarkerSource, WORK_EVENT_VERSION, WorkEvent, WorkInterval,
+};
 use autosched_db::repo;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
@@ -49,7 +51,7 @@ use crate::window;
 type Ready = fn(&mut Window, &mut App, &Entity<AppView>) -> bool;
 
 /// Undoes the [`Scenario::setup`] it came from.
-type Undo = Box<dyn FnOnce(&Services)>;
+pub type Undo = Box<dyn FnOnce(&Services)>;
 
 /// One screenshot: the page it shows, what it needs staged, and what it does to
 /// that page before the capture.
@@ -323,6 +325,17 @@ pub fn scenarios() -> &'static [Scenario] {
                 window.click(worklog::ticket_id(date, &ticket), cx);
             },
         },
+        // A ticket two workspaces claim, and a confident marker naming it: the
+        // identifier resolves to no issue, so the page must list the marker
+        // under "Ignored signals" as ambiguous with its candidate accounts
+        // (spec 13, spec 14 §Ticket detail).
+        Scenario {
+            name: "worklog-ambiguous",
+            page: Page::Worklog,
+            setup: Some(ambiguous_ticket),
+            ready: Some(worklog_loaded),
+            drive: nothing,
+        },
         // A range the reports say nothing about: the ticket search matches no
         // ticket, so the empty state explains where work reports come from.
         Scenario {
@@ -511,6 +524,88 @@ fn exclude_gaz_directory(services: &Services) -> Undo {
 
 /// The directory of the demo sessions that worked on the `GAZ` tickets.
 const GAZ_DIRECTORY: &str = "/home/remys/dev/gaz";
+
+/// The second Linear workspace the `worklog-ambiguous` shot connects
+/// (`docs/spec/13-multi-account.md`).
+const AMBIGUOUS_ACCOUNT: &str = "Personal workspace";
+
+/// A ticket two workspaces claim, and a confident marker naming it, so the
+/// identifier resolves to no issue and the rules derive no interval for it
+/// (spec 13): the Work log must list the marker under "Ignored signals" as
+/// ambiguous with its candidate accounts (spec 14 §Ticket detail).
+///
+/// The `worklog-ambiguous` scenario shows it; the page's UI test drives the
+/// same staging.
+pub fn ambiguous_ticket(services: &Services) -> Undo {
+    let db = services.database().clone();
+    let now = services.now();
+    let (session, account_id) = blocking(services, async move {
+        let account = repo::accounts::create_linear(
+            &db,
+            AMBIGUOUS_ACCOUNT,
+            autosched_db::settings::DEFAULT_LINEAR_BASE_URL,
+            now,
+        )
+        .await?;
+
+        // A demo ticket no session worked on: it can never be one of a day's
+        // tickets, so the signal is drawn on the day rather than hidden in a
+        // ticket detail.
+        let worked: HashSet<String> = repo::worklog::intervals(&db)
+            .await?
+            .into_iter()
+            .map(|interval| interval.ticket)
+            .collect();
+        let mut claimed = repo::issues::list(&db)
+            .await?
+            .into_iter()
+            .find(|issue| !worked.contains(&issue.identifier))
+            .context("the demo dataset has a ticket no session worked on")?;
+        // Linear UUIDs stay globally unique (spec 13).
+        claimed.id = format!("{}~{AMBIGUOUS_ACCOUNT}", claimed.id);
+        claimed.account_id = Some(account.id);
+        repo::issues::upsert(&db, &claimed).await?;
+
+        // Five minutes before the demo instant: the newest day of the page's
+        // default range, on its own, so the signal is in the first frame.
+        let session = format!("ses-shots-ambiguous-{}", claimed.identifier);
+        repo::worklog::insert_events(
+            &db,
+            &[WorkEvent {
+                v: WORK_EVENT_VERSION,
+                id: format!("{session}-marker"),
+                kind: EventKind::Marker,
+                ts: now - chrono::Duration::minutes(5),
+                machine: "zbook".to_owned(),
+                session_id: session.clone(),
+                parent_session_id: None,
+                directory: Some("/home/remys/dev/ambiguous".to_owned()),
+                role: None,
+                message_id: Some(format!("{session}-m1")),
+                ticket: Some(claimed.identifier.clone()),
+                source: Some(MarkerSource::UserIntent),
+                confidence: Some(0.85),
+                evidence: Some(format!("“implement {}”", claimed.identifier)),
+            }],
+        )
+        .await?;
+
+        Ok::<_, anyhow::Error>((session, account.id))
+    })
+    .expect("the shot stages a ticket two workspaces claim");
+
+    Box::new(move |services: &Services| {
+        let db = services.database().clone();
+        blocking(services, async move {
+            repo::worklog::delete_session_events(&db, &session).await?;
+            // The second workspace's copy goes with the account: deleting a
+            // Linear account cascades into its issues (spec 13).
+            repo::accounts::delete_linear(&db, account_id).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("the shot restores the single-account dataset");
+    })
+}
 
 /// Whether the Work log page shows its day list (spec 14).
 fn worklog_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {

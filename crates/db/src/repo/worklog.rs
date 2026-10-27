@@ -95,6 +95,21 @@ pub async fn insert_events(db: &DatabaseConnection, events: &[WorkEvent]) -> Res
     Ok(written)
 }
 
+/// Delete every stored event of one session and report how many rows went.
+///
+/// Ingestion only ever inserts (spec 05 §5, [`insert_events`]): this is for a
+/// caller that recorded events of its own and must take them back — the
+/// screenshot scenarios stage a marker to show what the Work log does with it
+/// and put the database back afterwards.
+pub async fn delete_session_events(db: &DatabaseConnection, session_id: &str) -> Result<u64> {
+    let deleted = entity::work_event::Entity::delete_many()
+        .filter(entity::work_event::Column::SessionId.eq(session_id))
+        .exec(db)
+        .await?
+        .rows_affected;
+    Ok(deleted)
+}
+
 /// `ON CONFLICT(id) DO UPDATE SET … WHERE excluded.confidence >
 /// work_event.confidence` (spec 05 §5).
 ///

@@ -521,3 +521,48 @@ fn ignored_signals_are_explained_on_the_day(cx: &mut TestAppContext) {
         "and the excerpt it decided on: {unknown:?}"
     );
 }
+
+#[gpui_kit::test]
+fn a_marker_two_workspaces_claim_names_them(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+
+    // A second workspace claims a demo ticket, and a confident marker names
+    // it: the identifier resolves to no issue, so the ingestion derives no
+    // interval and the page must say why instead of hiding the marker
+    // (`docs/spec/13-multi-account.md`, spec 14 §Ignored signals).
+    let undo = autosched_app::shots::ambiguous_ticket(&services);
+    services.notify(DataChanged::Work);
+
+    // Five minutes before the demo instant, on the day the page's default
+    // range has: the rules see the marker there, not work.
+    let at = autosched_app::demo::now() - chrono::Duration::minutes(5);
+    let date = autosched_core::day::day_of(
+        at,
+        autosched_core::day::DayBoundary::default(),
+        chrono_tz::Europe::Madrid,
+    );
+
+    wait_for_ui(cx, handle, "the ambiguous signal", |window, _| {
+        window.try_find(ignored_id(date)).is_some()
+    });
+
+    let signal = label_of(
+        cx,
+        handle,
+        (
+            ElementId::from("worklog-ignored-signal"),
+            format!("{date}/0"),
+        ),
+    );
+    assert!(
+        signal.contains("ambiguous between Demo workspace and Personal workspace"),
+        "the signal names the workspaces that claim the identifier: {signal:?}"
+    );
+    assert!(
+        !signal.contains("not cached"),
+        "and does not read as a missing ticket: {signal:?}"
+    );
+
+    undo(&services);
+}

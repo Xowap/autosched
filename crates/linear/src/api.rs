@@ -2,14 +2,15 @@
 //! transport of [`crate::client`].
 //!
 //! Every operation is a *method* of [`LinearClient`]; the documents and the
-//! fragments are the constants below. Cursor pagination is always
-//! `first: 100` + `pageInfo`: the top-level `issues` connection is followed by
+//! fragments are the constants below. Cursor pagination is
+//! `first: 25` (issues) / `first: 50` (nested) + `pageInfo`, under Linear's
+//! complexity limit of 10 000: the top-level `issues` connection is followed by
 //! [`crate::sync`], and the nested `children` / `relations` /
 //! `inverseRelations` of an issue are completed by
 //! [`LinearClient::complete_nested`] — one request per round of follow-up
 //! pages.
 //!
-//! Lookups by id or identifier are batched with GraphQL aliases (≤ 50 values
+//! Lookups by id or identifier are batched with GraphQL aliases (≤ 20 values
 //! per request, spec 02 §5). Linear declares `issue(id:): Issue!`, so one
 //! unknown value can null the whole response: a value that came back with
 //! neither a node nor an error was nulled by a sibling's error and is looked
@@ -47,8 +48,12 @@ pub struct Organization {
     pub url_key: String,
 }
 
-/// GraphQL alias batch size of the spec.
-const MAX_ALIASES: usize = 50;
+/// GraphQL alias batch size.
+///
+/// Linear rejects a query whose complexity exceeds 10 000, and every alias
+/// costs a full issue with its four nested connections (~ 200 points with
+/// `first: 50`): 20 aliases stay well inside the budget (spec 02 §5).
+const MAX_ALIASES: usize = 20;
 
 /// `issue` fields of spec 02 §4.
 const ISSUE_FIELDS: &str = r#"
@@ -72,22 +77,22 @@ fragment IssueFields on Issue {
   team { key }
   project { name }
   state { name type }
-  labels(first: 100) { nodes { name } }
+  labels(first: 50) { nodes { name } }
   parent { id }
   creator { id }
   assignee { id }
-  children(first: 100) { pageInfo { hasNextPage endCursor } nodes { id } }
+  children(first: 50) { pageInfo { hasNextPage endCursor } nodes { id } }
 }
 "#;
 
 /// `relations` / `inverseRelations` of spec 02 §4.
 const RELATION_FIELDS: &str = r#"
 fragment RelationFields on Issue {
-  relations(first: 100) {
+  relations(first: 50) {
     pageInfo { hasNextPage endCursor }
     nodes { id type relatedIssue { id } }
   }
-  inverseRelations(first: 100) {
+  inverseRelations(first: 50) {
     pageInfo { hasNextPage endCursor }
     nodes { id type issue { id } }
   }
@@ -102,7 +107,7 @@ query Viewer {
 
 const MINE_QUERY: &str = r#"
 query Mine($filter: IssueFilter!, $after: String) {
-  issues(filter: $filter, includeArchived: true, orderBy: updatedAt, first: 100, after: $after) {
+  issues(filter: $filter, includeArchived: true, orderBy: updatedAt, first: 25, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes { ...IssueFields ...RelationFields }
   }
@@ -199,7 +204,7 @@ impl LinearClient {
     }
 
     /// Make the nested connections of `issue` complete: the fragments ask for
-    /// `first: 100`, so a bigger `children` / `relations` /
+    /// `first: 50`, so a bigger `children` / `relations` /
     /// `inverseRelations` needs follow-up pages — the closure needs every
     /// descendant and every relation (spec 02 §3).
     pub(crate) async fn complete_nested(&self, issue: &mut IssueRaw) -> Result<()> {
@@ -254,7 +259,7 @@ impl LinearClient {
         Ok((resolved, unavailable))
     }
 
-    /// Resolve `values` with aliased `issue(id:)` lookups, ≤ 50 per request.
+    /// Resolve `values` with aliased `issue(id:)` lookups, ≤ 20 per request.
     async fn issue_batch(
         &self,
         values: &[String],
@@ -456,12 +461,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alias_batches_hold_at_most_fifty_values() {
+    fn alias_batches_hold_at_most_twenty_values() {
         let values: Vec<String> = (0..120).map(|index| format!("id-{index}")).collect();
         let batches = alias_batches(&values);
         assert_eq!(
             batches.iter().map(Vec::len).collect::<Vec<_>>(),
-            [50, 50, 20]
+            [20, 20, 20, 20, 20, 20]
         );
         assert_eq!(batches.concat(), values);
         assert!(alias_batches(&[]).is_empty());
