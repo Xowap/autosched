@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use autosched_app::app_view::{self, AppView, MAIN_TABS_ID, MainTab, STATUS_BAR_ID, SYNC_NOW_ID};
+use autosched_app::app_view::{self, AppView, MAIN_TABS_ID, MainTab};
 use autosched_app::services::Services;
 use autosched_app::views::{BUCKETS_VIEW_ID, SCHEDULE_VIEW_ID, TRIAGE_VIEW_ID};
 use autosched_app::{runtime, window};
@@ -47,7 +47,7 @@ fn open_shell(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
 }
 
 #[gpui_kit::test]
-fn the_shell_starts_on_triage_with_its_status_bar(cx: &mut TestAppContext) {
+fn the_shell_starts_on_triage(cx: &mut TestAppContext) {
     let (handle, app_view) = open_shell(cx);
 
     cx.update_window(handle, |_, window, cx| {
@@ -56,20 +56,6 @@ fn the_shell_starts_on_triage_with_its_status_bar(cx: &mut TestAppContext) {
         assert!(window.try_find(TRIAGE_VIEW_ID).is_some(), "triage is shown");
         assert!(window.try_find(BUCKETS_VIEW_ID).is_none());
         assert!(window.try_find(SCHEDULE_VIEW_ID).is_none());
-
-        assert!(
-            window.find(STATUS_BAR_ID).visible(),
-            "the status bar is drawn"
-        );
-        assert!(
-            window.find(SYNC_NOW_ID).visible(),
-            "the sync button is drawn"
-        );
-        assert_eq!(
-            window.find(SYNC_NOW_ID).disabled(),
-            Some(true),
-            "sync is not connected yet, so the button must not promise work"
-        );
 
         assert_eq!(
             window

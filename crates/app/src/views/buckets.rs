@@ -1,28 +1,29 @@
 //! The Work buckets tab: the bucket tree and its inspector.
+//!
+//! The tree arrives in T13; until then the panel is empty, because nothing real
+//! can be drawn in it yet.
 
-use gpui_kit::component::{IconName, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    Context, FocusHandle, InteractiveElement as _, IntoElement, Render, Role,
     StatefulInteractiveElement as _, Styled as _, Window, base::TestSupportExt as _,
 };
 
 use crate::services::Services;
-
-use super::placeholder;
 
 /// Element id of the view root.
 pub const BUCKETS_VIEW_ID: &str = "buckets-view";
 
 /// The Work buckets tab.
 pub struct BucketsView {
-    /// Injected by the shell (spec 00, "Runtime model"); the tree reads the
-    /// buckets, placements and work intervals from here once they exist.
+    /// Injected by the shell (spec 00, "Runtime model"); the view reads its
+    /// buckets and placements from here once they exist.
     _services: Services,
     focus_handle: FocusHandle,
 }
 
 impl BucketsView {
-    /// Build the view; the tree arrives with the bucket repository.
+    /// Build the view.
     pub fn new(services: Services, cx: &mut Context<Self>) -> Self {
         Self {
             _services: services,
@@ -40,10 +41,5 @@ impl Render for BucketsView {
             .track_focus(&self.focus_handle)
             .size_full()
             .min_h_0()
-            .child(placeholder(
-                IconName::Folder,
-                "No buckets yet",
-                "Buckets group related tickets and carry a weight for scheduling.",
-            ))
     }
 }

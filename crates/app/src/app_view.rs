@@ -1,18 +1,19 @@
-//! The application shell: window title bar, main tab bar, the active view and
-//! the status bar (spec 08, "Shell").
+//! The application shell: window title bar, main tab bar and the active view
+//! (spec 08, "Shell").
 //!
 //! The shell owns only navigation and chrome. Each tab's content is an
 //! `Entity` created here once and kept alive across tab switches, so a view
 //! keeps its selection, scroll position and component state while the user
 //! moves between tabs.
+//!
+//! The status bar and the triage badge of spec 08 are not drawn yet: they
+//! describe Linear sync, ingestion and replication state that no code can
+//! produce, and nothing may appear in the UI unless it works.
 
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
-    badge::Badge,
-    button::{Button, ButtonVariants as _},
-    status_bar::StatusBar,
+    ActiveTheme as _, TitleBar,
     tab::{Tab, TabBar},
 };
 use gpui_kit::{
@@ -32,12 +33,6 @@ pub const APP_VIEW_ID: &str = "app-view";
 
 /// Element id of the main tab bar.
 pub const MAIN_TABS_ID: &str = "main-tabs";
-
-/// Element id of the bottom status bar.
-pub const STATUS_BAR_ID: &str = "status-bar";
-
-/// Element id of the "Sync now" button.
-pub const SYNC_NOW_ID: &str = "sync-now";
 
 /// Key context of the app body.
 ///
@@ -112,11 +107,6 @@ pub fn bind_keys(cx: &mut App) {
 pub struct AppView {
     focus_handle: FocusHandle,
     active_tab: MainTab,
-    /// Open triage tickets, shown as the Triage tab's badge.
-    ///
-    /// Zero until the database and a Linear sync exist; a zero count renders
-    /// no badge.
-    triage_count: usize,
     /// The services injected by the composition root (spec 00, "Runtime
     /// model"): the shell keeps them and hands a clone to every tab view.
     services: Services,
@@ -141,7 +131,6 @@ impl AppView {
         Self {
             focus_handle,
             active_tab: MainTab::Triage,
-            triage_count: 0,
             services,
             triage_view,
             buckets_view,
@@ -168,15 +157,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// Set the number of open triage tickets.
-    pub fn set_triage_count(&mut self, count: usize, cx: &mut Context<Self>) {
-        if self.triage_count == count {
-            return;
-        }
-        self.triage_count = count;
-        cx.notify();
-    }
-
     fn render_title_bar(&self) -> impl IntoElement + use<> {
         TitleBar::new().child(
             div()
@@ -189,21 +169,7 @@ impl AppView {
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let triage_count = self.triage_count;
-
-        let tab = move |tab: MainTab| {
-            let item = Tab::new().label(tab.label());
-            // A zero count renders no badge, so it must not leave the gap of one.
-            if tab == MainTab::Triage && triage_count > 0 {
-                item.suffix(
-                    div()
-                        .relative()
-                        .child(Badge::new().count(triage_count).max(99).small()),
-                )
-            } else {
-                item
-            }
-        };
+        let tab = move |tab: MainTab| Tab::new().label(tab.label());
 
         TabBar::new(MAIN_TABS_ID)
             .selected_index(self.active_tab.index())
@@ -224,28 +190,6 @@ impl AppView {
             MainTab::Schedule => self.schedule_view.clone().into_any_element(),
         }
     }
-
-    /// The bottom status line.
-    ///
-    /// Every state reads "not connected" until the background jobs exist; the
-    /// "Sync now" button stays disabled for the same reason, so it cannot
-    /// promise work it cannot do.
-    fn render_status_bar(&self) -> impl IntoElement + use<> {
-        div().id(STATUS_BAR_ID).test_support().child(
-            StatusBar::new()
-                .left(SharedString::from("Linear: never synced"))
-                .child(SharedString::from("Work reports: none"))
-                .right(SharedString::from("Replication: off"))
-                .right(
-                    Button::new(SYNC_NOW_ID)
-                        .small()
-                        .ghost()
-                        .label("Sync now")
-                        .disabled(true)
-                        .tooltip("Sync runs once Linear is connected"),
-                ),
-        )
-    }
 }
 
 impl Render for AppView {
@@ -253,7 +197,6 @@ impl Render for AppView {
         let content = self.render_content();
         let title_bar = self.render_title_bar();
         let tabs = self.render_tabs(cx);
-        let status_bar = self.render_status_bar();
 
         div()
             .id(APP_VIEW_ID)
@@ -281,6 +224,5 @@ impl Render for AppView {
             .child(title_bar)
             .child(tabs)
             .child(div().flex_1().min_h_0().child(content))
-            .child(status_bar)
     }
 }
