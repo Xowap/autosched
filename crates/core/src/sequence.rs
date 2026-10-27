@@ -188,8 +188,7 @@ fn no_active_blocker_up_to_root(graph: &IssueGraph, seq: &WorkSequence, leaf_id:
 /// Remaining work of a sequence, in hours (`docs/spec/03`).
 ///
 /// Sums, over the leaves that are mine and not done-ish,
-/// `max(estimate − worked, 0.25 × estimate, 0.25)`, using
-/// [`DEFAULT_ESTIMATE_HOURS`] when the leaf has no estimate.
+/// [`leaf_remaining_hours`].
 ///
 /// `estimates` and `worked` may be keyed either by issue id or by identifier
 /// (`KFF-129`), which is what the DB and the work-log produce respectively;
@@ -204,14 +203,41 @@ pub fn remaining_hours(
         .iter()
         .filter_map(|leaf_id| graph.node(leaf_id))
         .filter(|leaf| leaf.is_mine && !graph.is_done_ish(&leaf.id))
-        .map(|leaf| {
-            let estimate = lookup(estimates, leaf).unwrap_or(DEFAULT_ESTIMATE_HOURS);
-            let worked = lookup(worked, leaf).unwrap_or(0.0);
-            (estimate - worked)
-                .max(REMAINING_ESTIMATE_FRACTION * estimate)
-                .max(REMAINING_FLOOR_HOURS)
-        })
+        .map(|leaf| leaf_remaining_hours(leaf, estimates, worked))
         .sum()
+}
+
+/// Remaining work of one leaf, in hours (`docs/spec/03`): the term
+/// [`remaining_hours`] sums, and the remaining hours of a head
+/// (`docs/spec/04` `HeadInfo`).
+///
+/// `max(estimate − worked, 0.25 × estimate, 0.25)`, using
+/// [`DEFAULT_ESTIMATE_HOURS`] when the leaf has no estimate. `estimates` and
+/// `worked` may be keyed by issue id or by identifier; the issue id wins. The
+/// mine / done-ish filter of [`remaining_hours`] is the caller's business.
+pub fn leaf_remaining_hours(
+    leaf: &IssueNode,
+    estimates: &HashMap<String, f64>,
+    worked: &HashMap<String, f64>,
+) -> f64 {
+    let estimate = lookup(estimates, leaf).unwrap_or(DEFAULT_ESTIMATE_HOURS);
+    let worked = lookup(worked, leaf).unwrap_or(0.0);
+    (estimate - worked)
+        .max(REMAINING_ESTIMATE_FRACTION * estimate)
+        .max(REMAINING_FLOOR_HOURS)
+}
+
+/// The Linear priority of a sequence (`docs/spec/04` `SeqInfo::priority`): the
+/// smallest non-zero priority among its members (`1` = urgent), or `0` when no
+/// member has one.
+pub fn sequence_priority(graph: &IssueGraph, seq: &WorkSequence) -> u8 {
+    seq.members
+        .iter()
+        .filter_map(|member_id| graph.node(member_id))
+        .map(|member| member.priority)
+        .filter(|priority| *priority != 0)
+        .min()
+        .unwrap_or(0)
 }
 
 /// Looks a leaf up by id, then by identifier.
@@ -663,6 +689,63 @@ mod tests {
             // a: max(2 - 5, 0.5, 0.25) = 0.5; b: 2.0.
             2.5
         );
+    }
+
+    #[test]
+    fn leaf_remaining_hours_is_the_term_of_the_sum() {
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("a", "KFF-1", |n| n.mine().creator("me"))
+            .node("b", "KFF-2", |n| n.mine().creator("me"))
+            .build();
+        let estimates = HashMap::from([("a".to_string(), 8.0)]);
+        let worked = HashMap::from([("KFF-1".to_string(), 3.0)]);
+
+        assert_eq!(
+            leaf_remaining_hours(graph.node("a").expect("cached"), &estimates, &worked),
+            5.0
+        );
+        // No estimate ⇒ the default 2.0 applies.
+        assert_eq!(
+            leaf_remaining_hours(graph.node("b").expect("cached"), &estimates, &worked),
+            DEFAULT_ESTIMATE_HOURS
+        );
+        // The floor of 0.25 h beats a negative remainder.
+        assert_eq!(
+            leaf_remaining_hours(
+                graph.node("a").expect("cached"),
+                &estimates,
+                &HashMap::from([("a".to_string(), 100.0)])
+            ),
+            2.0
+        );
+    }
+
+    #[test]
+    fn sequence_priority_is_the_smallest_non_zero_priority() {
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().priority(0))
+            .node("a", "KFF-2", |n| n.parent("root").mine().priority(3))
+            .node("b", "KFF-3", |n| n.parent("root").mine().priority(1))
+            .build();
+        let seq = sequence_of(&graph, "root").expect("sequence");
+        assert_eq!(sequence_priority(&graph, &seq), 1);
+
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().priority(0))
+            .node("a", "KFF-2", |n| n.parent("root").mine().priority(4))
+            .build();
+        let seq = sequence_of(&graph, "root").expect("sequence");
+        assert_eq!(sequence_priority(&graph, &seq), 4);
+
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("A", "KFF-1", |n| n.mine().priority(0))
+            .build();
+        let seq = sequence_of(&graph, "A").expect("sequence");
+        assert_eq!(sequence_priority(&graph, &seq), 0);
     }
 
     #[test]

@@ -35,15 +35,18 @@
 //!   ([`Suggestion`]).
 //! - `params`: [`StrategyParams`] and the [`StrategyPreset`]s.
 //! - `weights`: priority factor, urgency, size factor and node weights.
+//! - `history`: the decayed served hours (`served_hours_decayed`).
 //! - `srr`: the simulation itself.
 //! - `explain`: human-readable reasons.
 
 mod explain;
+mod history;
 mod params;
 mod srr;
 mod types;
 mod weights;
 
+pub use history::served_hours_decayed;
 pub use params::{StrategyParams, StrategyPreset};
 pub use types::{
     FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, Suggestion,

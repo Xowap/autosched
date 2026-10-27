@@ -86,7 +86,8 @@ pub struct Options {
 /// per file.
 ///
 /// The services come from the caller (the `autosched-shots` binary, which is
-/// its own composition root), exactly as the live binary receives them.
+/// its own composition root and seeds the demo dataset), exactly as the live
+/// binary receives them.
 pub fn run(services: Services, options: &Options) -> Result<()> {
     let selected = select_scenarios(&options.scenarios)?;
 
