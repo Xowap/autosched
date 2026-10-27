@@ -56,6 +56,19 @@ export interface MessageInput {
    * user text (spec 05 §2: "assistant *text* never creates markers").
    */
   userText?: string;
+  /**
+   * True when this is the session's first user message (R3 pasted ticket body,
+   * R5 single-id session title). The live plugin sees the first prompt of every
+   * session it observes; the backfill knows it from `seq`.
+   */
+  firstInSession?: boolean;
+  /**
+   * Session title, when known: live from `session.created` / `session.renamed`,
+   * backfill from `session_v2.title` (R5/R6/R7-title).
+   */
+  sessionTitle?: string;
+  /** True when the session is a subagent session (`parentID` set) → R7. */
+  subagent?: boolean;
 }
 
 export interface DetectorOptions {

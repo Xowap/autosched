@@ -23,6 +23,8 @@ export interface SessionRow {
   id: string;
   parentId: string | null;
   directory: string;
+  /** Session title (`session_v2.title` / `session.title`), when set. */
+  title: string | null;
   timeCreated: number;
   timeArchived: number | null;
 }
@@ -175,6 +177,7 @@ interface SessionColumns {
   id: string;
   parent_id: string | null;
   directory: string;
+  title: string | null;
   time_created: number;
   time_archived: number | null;
 }
@@ -184,6 +187,7 @@ function toSession(row: SessionColumns): SessionRow {
     id: row.id,
     parentId: row.parent_id,
     directory: row.directory,
+    title: row.title,
     timeCreated: row.time_created,
     timeArchived: row.time_archived,
   };
@@ -191,7 +195,7 @@ function toSession(row: SessionColumns): SessionRow {
 
 export function readV2Sessions(db: Database): SessionRow[] {
   const statement = db.query(
-    `SELECT id, parent_id, directory, time_created, time_archived
+    `SELECT id, parent_id, directory, title, time_created, time_archived
      FROM session_v2
      ORDER BY time_created, id`,
   );
@@ -230,7 +234,7 @@ interface LegacyPartRow extends LegacyMessageRow {
 
 export function readLegacySessions(db: Database): SessionRow[] {
   const statement = db.query(
-    `SELECT id, parent_id, directory, time_created, time_archived
+    `SELECT id, parent_id, directory, title, time_created, time_archived
      FROM session
      ORDER BY time_created, id`,
   );

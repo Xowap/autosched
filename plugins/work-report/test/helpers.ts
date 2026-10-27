@@ -40,6 +40,7 @@ export interface V2Fixture {
     id: string;
     parent_id?: string | null;
     directory: string;
+    title?: string | null;
     time_created: number;
     time_archived?: number | null;
   }[];
@@ -63,6 +64,7 @@ export function makeV2Db(path: string, fixture: V2Fixture): void {
     parent_id text,
     slug text NOT NULL DEFAULT '',
     directory text NOT NULL,
+    title text,
     version text NOT NULL DEFAULT '2.0.0',
     time_created integer NOT NULL,
     time_updated integer NOT NULL DEFAULT 0,
@@ -83,13 +85,14 @@ export function makeV2Db(path: string, fixture: V2Fixture): void {
   db.run("CREATE INDEX session_message_session_type_seq_idx ON session_message (session_id, type, seq)");
   db.run("CREATE INDEX session_message_time_created_idx ON session_message (time_created)");
   const insertSession = db.query(
-    "INSERT INTO session_v2 (id, parent_id, directory, time_created, time_updated, time_archived) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT INTO session_v2 (id, parent_id, directory, title, time_created, time_updated, time_archived) VALUES (?, ?, ?, ?, ?, ?, ?)",
   );
   for (const session of fixture.sessions) {
     insertSession.run(
       session.id,
       session.parent_id ?? null,
       session.directory,
+      session.title ?? null,
       session.time_created,
       session.time_created,
       session.time_archived ?? null,
@@ -113,7 +116,7 @@ export function makeV2Db(path: string, fixture: V2Fixture): void {
 }
 
 export interface LegacyFixture {
-  sessions: { id: string; parent_id?: string | null; directory: string; time_created: number }[];
+  sessions: { id: string; parent_id?: string | null; directory: string; title?: string | null; time_created: number }[];
   /** `raw` overrides the stored `data` JSON (used to simulate damaged rows). */
   messages: { id: string; session_id: string; time_created: number; role: "user" | "assistant"; raw?: string }[];
   parts: { id: string; message_id: string; session_id: string; time_created: number; data: Record<string, unknown> }[];
@@ -126,6 +129,7 @@ export function makeLegacyDb(path: string, fixture: LegacyFixture): void {
     id text PRIMARY KEY,
     parent_id text,
     directory text NOT NULL,
+    title text,
     time_created integer NOT NULL,
     time_updated integer NOT NULL DEFAULT 0,
     time_archived integer
@@ -146,10 +150,17 @@ export function makeLegacyDb(path: string, fixture: LegacyFixture): void {
     data text NOT NULL
   )`);
   const insertSession = db.query(
-    "INSERT INTO session (id, parent_id, directory, time_created, time_updated) VALUES (?, ?, ?, ?, ?)",
+    "INSERT INTO session (id, parent_id, directory, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)",
   );
   for (const session of fixture.sessions) {
-    insertSession.run(session.id, session.parent_id ?? null, session.directory, session.time_created, session.time_created);
+    insertSession.run(
+      session.id,
+      session.parent_id ?? null,
+      session.directory,
+      session.title ?? null,
+      session.time_created,
+      session.time_created,
+    );
   }
   const insertMessage = db.query(
     "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)",
@@ -171,6 +182,19 @@ export function makeLegacyDb(path: string, fixture: LegacyFixture): void {
   }
   db.close();
 }
+
+/**
+ * The 47 Linear team keys of the user's workspace
+ * (`docs/research/work-start-patterns.md` §2; also the `--team-keys` list of the
+ * backfill CLI): used by the team-key filter tests and by the labelled-cases
+ * acceptance test.
+ */
+export const TEAM_KEYS: readonly string[] = [
+  "FAH", "ARC", "HOR", "MAZ", "LOG", "GAZ", "DSP", "IMA", "CARPT", "POW", "KFF", "BON", "LEF",
+  "CAWLW", "HRS", "REMY", "CHAW", "JMJ", "KIN", "LANK", "ART", "EMG", "WAL", "BOK", "PKP", "CHATF",
+  "MW", "FIL", "TFS", "TWC", "WOW", "TECNA", "JEU", "CHA", "RODA", "AGP", "LAN", "CAMC", "WIT", "AS",
+  "LOR", "JCD", "TEC", "WLR", "DOPE",
+];
 
 /** Read every line of every JSONL file under `dir` (recursive). */
 export function readJsonlFiles(dir: string): { file: string; events: WorkEvent[] }[] {
