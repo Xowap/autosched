@@ -1,0 +1,82 @@
+# Everhour export
+
+Report past work time (from work intervals, spec 05) into Everhour, for all
+or part of the past, **only on days that are empty in Everhour**.
+
+## 1. Allocation algorithm (`autosched-core::export`, pure)
+
+Input: the merged per-ticket intervals (`merge_by_ticket`, spec 05 §6) over
+the requested range, and the user's timezone.
+
+1. **Split at local midnight.** Everhour records time per date, so every
+   interval is cut at 00:00 in `tz`; each piece belongs to one local date.
+2. **Continuous work segments.** Per date, a segment is a maximal set of
+   intervals (any tickets) whose union is connected — intervals that overlap
+   or touch chain into one segment.
+3. **Per-ticket time in a segment.** `t_i` = duration of the union of ticket
+   `i`'s intervals inside the segment.
+4. **Pro-rata to wall clock.** `W` = segment length (end − start).
+   Allocation `a_i = W · t_i / Σ t_j`.
+
+   Example: A 13:00–14:00, B 13:30–14:30 → one segment, `W` = 1h30,
+   `t_A = t_B` = 1h, Σ = 2h → A = 45 min, B = 45 min.
+5. **Per date and ticket**, sum the allocations over segments, then round to
+   whole minutes with the largest-remainder method so that the rounded total
+   of the date equals the rounded total wall-clock time of its segments.
+   Entries rounding to 0 are dropped.
+
+```rust
+pub struct DayAllocation { pub date: NaiveDate, pub entries: Vec<(String /*ticket*/, u32 /*minutes*/)>, pub wall_minutes: u32 }
+pub fn allocate(intervals: &TicketIntervals, from: NaiveDate, to: NaiveDate, tz: Tz) -> Vec<DayAllocation>;
+```
+
+Required tests: the example above; disjoint intervals → separate segments;
+a chain A–B–C where A and C do not overlap but both touch B → one segment;
+a segment crossing midnight → two dates; rounding keeps the day total.
+
+## 2. Everhour client (`autosched-everhour` crate, Adapter)
+
+REST API `https://api.everhour.com` (`[everhour] base_url` overridable),
+header `X-Api-Key` (secret from env var named by `[everhour] api_key_env`,
+default `EVERHOUR_API_KEY`, read in the composition root), JSON. Rate limit
+≈ 20 req / 10 s: on 429 wait `Retry-After` seconds.
+
+- `GET /users/me` → user id.
+- `GET /users/{id}/time?from=YYYY-MM-DD&to=YYYY-MM-DD&limit=…` → time records
+  of the range; a date is **empty** iff it has no record.
+- Task mapping: Everhour's Linear integration uses task ids
+  `li:<linear issue id>`. Resolve with `GET /tasks/li:<issue uuid>`; if that is
+  404, `GET /tasks/search?query=<identifier>&searchInClosed=true` and accept a
+  single exact match on the identifier. Cache mappings in
+  `setting["everhour.task_map"]`. (Verify the id scheme on a real account
+  during T18's manual check and adjust.)
+- `POST /time` with `{ "task": "<task id>", "date": "YYYY-MM-DD",
+  "time": <seconds>, "user": <id>, "comment": "autosched: <identifier>" }`.
+
+## 3. Export procedure
+
+`autosched everhour export --from <date> [--to <date>] [--ticket KFF-129 …] [--apply]`
+
+1. Recompute allocations for the range (optionally restricted to the given
+   tickets: other tickets still shape the segments but are not exported).
+2. Fetch the user's Everhour records for the range; keep only **empty** dates
+   (and dates strictly before today in `tz`: the current day is never exported).
+3. Resolve every ticket of the kept dates to an Everhour task. A date with
+   any unresolved ticket is **not** exported (posting a partial day would mark
+   it non-empty forever); it is listed with the unresolved identifiers.
+4. Without `--apply`: print the plan, one line per date
+   (`2026-10-20  KFF-129 1h45m, GAZ-207 0h45m  (wall 2h30m)`), then the skipped
+   dates with their reason (`not empty in Everhour`, `unresolved: FAH-84`).
+   With `--apply`: post the entries date by date and print what was posted.
+   Re-running is safe: a posted date is no longer empty.
+
+UI (later, once wired for real): an "Export to Everhour" dialog showing the
+same plan with a date range picker and an Apply button.
+
+## 4. Tests
+
+- Core: §1 tests.
+- Client: wiremock tests for the calls above (incl. 429 + Retry-After).
+- E2E: E2E-1 ends by exporting its work report to a local `FakeEverhour`
+  (allowed fake, like Linear): first run posts the empty days, second run
+  posts nothing, a pre-filled day is skipped.
