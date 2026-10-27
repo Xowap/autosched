@@ -1,0 +1,114 @@
+/**
+ * Shared types for the Autosched work-report plugin.
+ *
+ * The on-disk contract is `plugins/work-report/schema/work-event.schema.json`
+ * (spec 05 §1). Everything here is pure data: no IO, no OpenCode imports, so it
+ * can be reused by the live plugin (`src/index.ts`) and by the history backfill
+ * (`src/backfill.ts`).
+ */
+
+/** Marker provenance, in decreasing order of credibility (this is also the tie-break order). */
+export type MarkerSource =
+  | "linear_tool"
+  | "skill"
+  | "git_branch"
+  | "linear_url"
+  | "user_intent"
+  | "commit"
+  | "user_mention";
+
+/**
+ * Tie-break order for equal-confidence signals. The event id is derived from
+ * `(session, message, kind, ticket, role)` and therefore does **not** include
+ * the source: one message can only ever contribute one marker per ticket, so a
+ * ticket matched by several rules must be resolved deterministically.
+ */
+export const SOURCE_PRIORITY: readonly MarkerSource[] = [
+  "linear_tool",
+  "skill",
+  "git_branch",
+  "linear_url",
+  "user_intent",
+  "commit",
+  "user_mention",
+];
+
+/** A detected (ticket, signal) pair for one message. */
+export interface Marker {
+  ticket: string;
+  source: MarkerSource;
+  confidence: number;
+  /** Short excerpt (≤ 200 chars) that justified the marker. */
+  evidence: string;
+}
+
+/** Input of `detect()`, mirroring spec 05 §2. */
+export interface MessageInput {
+  role: "user" | "assistant";
+  text: string;
+  /** Assistant tool calls: the tool name and its decoded input. */
+  tools: { name: string; input: unknown }[];
+  /** Skills activated in this turn. */
+  skills: string[];
+  /**
+   * Text of the user prompt this assistant turn answers. Only used by the
+   * `skill` rule for assistant messages, because the ticket must come from the
+   * user text (spec 05 §2: "assistant *text* never creates markers").
+   */
+  userText?: string;
+}
+
+export interface DetectorOptions {
+  /** Markers below this confidence are not emitted (default 0.6). */
+  threshold?: number;
+  /** If non-empty, only these Linear team keys are accepted. */
+  teamKeys?: readonly string[];
+  /** Skills that count as "this is a feature implementation" (default `["model-w-feature"]`). */
+  featureSkills?: readonly string[];
+}
+
+export const KIND_ACTIVITY = "activity";
+export const KIND_MARKER = "marker";
+export const KIND_END = "end";
+
+export type EventKind = typeof KIND_ACTIVITY | typeof KIND_MARKER | typeof KIND_END;
+
+/** Live events are written to `live/`, backfill events to `backfill/`. */
+export type EventStream = "live" | "backfill";
+
+/** Fields every event carries; `id` is `sha1(session_id|message_id|kind|ticket|role)`. */
+export interface WorkEventBase {
+  /** Contract version. */
+  v: 1;
+  /** `sha1(session_id|message_id|kind|ticket|role)`, stable across live capture and backfill. */
+  id: string;
+  ts: string;
+  machine: string;
+  session_id: string;
+  parent_session_id: string | null;
+  directory: string;
+}
+
+/** One `activity` per user message and one per assistant message. */
+export interface ActivityEvent extends WorkEventBase {
+  kind: typeof KIND_ACTIVITY;
+  role: "user" | "assistant";
+  message_id: string;
+}
+
+/** Work on `ticket` starts in this session at `ts`. */
+export interface MarkerEvent extends WorkEventBase {
+  kind: typeof KIND_MARKER;
+  ticket: string;
+  source: MarkerSource;
+  confidence: number;
+  evidence: string;
+  message_id: string;
+}
+
+/** Explicit end of work in a session (archived/deleted). */
+export interface EndEvent extends WorkEventBase {
+  kind: typeof KIND_END;
+}
+
+export type WorkEvent = ActivityEvent | MarkerEvent | EndEvent;
