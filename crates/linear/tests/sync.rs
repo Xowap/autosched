@@ -9,7 +9,10 @@ mod common;
 use std::collections::HashMap;
 
 use autosched_db::repo::{issues, relations, settings};
-use autosched_linear::{Error, Organization, SyncMode, Viewer, fetch_by_identifiers, sync};
+use autosched_linear::{
+    Error, Organization, SyncMode, Viewer, fetch_by_identifiers, last_sync_key, sync,
+    unknown_identifiers_key, viewer_key,
+};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use common::*;
 use serde_json::{Value, json};
@@ -52,7 +55,7 @@ async fn full_sync_pages_mine_and_follows_the_structure_closure() {
     mount_full_workspace(&server).await;
     let db = db().await;
 
-    let report = sync(&db, &client(&server), SyncMode::Full, now())
+    let report = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect("sync");
 
@@ -124,7 +127,7 @@ async fn full_sync_pages_mine_and_follows_the_structure_closure() {
     assert_eq!(blocks.relation_type, "blocks");
 
     assert_eq!(
-        settings::get::<Viewer>(&db, "linear.viewer")
+        settings::get::<Viewer>(&db, &viewer_key(ACCOUNT))
             .await
             .expect("viewer"),
         Some(Viewer {
@@ -137,7 +140,7 @@ async fn full_sync_pages_mine_and_follows_the_structure_closure() {
         })
     );
     assert_eq!(
-        settings::get::<DateTime<Utc>>(&db, "linear.last_sync")
+        settings::get::<DateTime<Utc>>(&db, &last_sync_key(ACCOUNT))
             .await
             .expect("cursor"),
         Some(instant("2027-01-12T11:00:00Z")),
@@ -180,11 +183,15 @@ async fn a_full_sync_ignores_the_cursor() {
     .await;
 
     let db = db().await;
-    settings::set(&db, "linear.last_sync", &instant("2027-01-14T00:00:00Z"))
-        .await
-        .expect("seed the cursor");
+    settings::set(
+        &db,
+        &last_sync_key(ACCOUNT),
+        &instant("2027-01-14T00:00:00Z"),
+    )
+    .await
+    .expect("seed the cursor");
 
-    sync(&db, &client(&server), SyncMode::Full, now())
+    sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect("sync");
 
@@ -232,11 +239,15 @@ async fn an_incremental_sync_overlaps_the_cursor_by_five_minutes() {
     .await;
 
     let db = db().await;
-    settings::set(&db, "linear.last_sync", &instant("2027-01-11T00:00:00Z"))
-        .await
-        .expect("seed the cursor");
+    settings::set(
+        &db,
+        &last_sync_key(ACCOUNT),
+        &instant("2027-01-11T00:00:00Z"),
+    )
+    .await
+    .expect("seed the cursor");
 
-    let report = sync(&db, &client(&server), SyncMode::Incremental, now())
+    let report = sync(&db, &client(&server), ACCOUNT, SyncMode::Incremental, now())
         .await
         .expect("sync");
 
@@ -272,7 +283,7 @@ async fn sync_follows_the_nested_pages_of_children_and_relations() {
     .await;
 
     let db = db().await;
-    let report = sync(&db, &client(&server), SyncMode::Full, now())
+    let report = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect("sync");
 
@@ -315,7 +326,7 @@ async fn a_cursor_that_does_not_advance_fails_the_sync() {
     mount_graphql(&server, json!({ "after": "stuck" }), page).await;
 
     let db = db().await;
-    let error = sync(&db, &client(&server), SyncMode::Full, now())
+    let error = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect_err("a stuck cursor must not loop");
 
@@ -363,7 +374,7 @@ async fn a_nested_cursor_that_does_not_advance_fails_the_sync() {
     .await;
 
     let db = db().await;
-    let error = sync(&db, &client(&server), SyncMode::Full, now())
+    let error = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect_err("a stuck cursor must not loop");
 
@@ -392,7 +403,7 @@ async fn http_429_is_retried_with_the_injected_backoff() {
 
     let db = db().await;
     let started = std::time::Instant::now();
-    let report = sync(&db, &client(&server), SyncMode::Full, now())
+    let report = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect("the retried requests must succeed");
     assert_eq!(report.issues, 7);
@@ -417,7 +428,7 @@ async fn a_ratelimited_graphql_error_is_retried() {
 
     let db = db().await;
     let started = std::time::Instant::now();
-    let report = sync(&db, &client(&server), SyncMode::Full, now())
+    let report = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect("the retried requests must succeed");
     assert_eq!(report.issues, 7);
@@ -436,7 +447,7 @@ async fn graphql_errors_fail_the_sync() {
     .await;
 
     let db = db().await;
-    let error = sync(&db, &client(&server), SyncMode::Full, now())
+    let error = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect_err("an authentication error must not pass");
 
@@ -467,7 +478,7 @@ async fn a_closure_issue_linear_cannot_return_fails_the_sync() {
     .await;
 
     let db = db().await;
-    let error = sync(&db, &client(&server), SyncMode::Full, now())
+    let error = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
         .await
         .expect_err("a missing ancestor must fail the sync");
 
@@ -525,7 +536,7 @@ async fn fetch_by_identifiers_records_the_unknown_ones() {
 
     let db = db().await;
     let identifiers = ["KFF-1", "KFF-404", "KFF-2"].map(str::to_owned);
-    let report = fetch_by_identifiers(&db, &client(&server), &identifiers, now())
+    let report = fetch_by_identifiers(&db, &client(&server), ACCOUNT, &identifiers, now())
         .await
         .expect("fetch");
 
@@ -533,7 +544,7 @@ async fn fetch_by_identifiers_records_the_unknown_ones() {
     assert_eq!(report.unknown, ["KFF-404"]);
     assert!(report.skipped.is_empty());
     assert_eq!(
-        settings::get::<HashMap<String, DateTime<Utc>>>(&db, "linear.unknown_identifiers")
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, &unknown_identifiers_key(ACCOUNT))
             .await
             .expect("unknowns"),
         Some(HashMap::from([("KFF-404".to_owned(), now())]))
@@ -554,7 +565,7 @@ async fn fetch_by_identifiers_records_the_unknown_ones() {
             .is_none()
     );
     assert_eq!(
-        settings::get::<DateTime<Utc>>(&db, "linear.last_sync")
+        settings::get::<DateTime<Utc>>(&db, &last_sync_key(ACCOUNT))
             .await
             .expect("cursor"),
         None,
@@ -581,7 +592,7 @@ async fn an_all_or_nothing_batch_error_is_isolated_per_identifier() {
 
     let db = db().await;
     let identifiers = ["KFF-1", "KFF-404", "KFF-2"].map(str::to_owned);
-    let report = fetch_by_identifiers(&db, &client(&server), &identifiers, now())
+    let report = fetch_by_identifiers(&db, &client(&server), ACCOUNT, &identifiers, now())
         .await
         .expect("fetch");
 
@@ -602,7 +613,7 @@ async fn a_repeated_identifier_is_looked_up_once() {
 
     let db = db().await;
     let identifiers = ["KFF-1", "kff-1"].map(str::to_owned);
-    let report = fetch_by_identifiers(&db, &client(&server), &identifiers, now())
+    let report = fetch_by_identifiers(&db, &client(&server), ACCOUNT, &identifiers, now())
         .await
         .expect("fetch");
 
@@ -626,7 +637,7 @@ async fn an_error_that_names_no_value_fails_the_fetch() {
     .await;
 
     let db = db().await;
-    let error = fetch_by_identifiers(&db, &client(&server), &["KFF-1".to_owned()], now())
+    let error = fetch_by_identifiers(&db, &client(&server), ACCOUNT, &["KFF-1".to_owned()], now())
         .await
         .expect_err("only an error that names an identifier means 'unknown'");
 
@@ -654,14 +665,20 @@ async fn fetch_by_identifiers_records_a_single_unknown_identifier() {
     .await;
 
     let db = db().await;
-    let report = fetch_by_identifiers(&db, &client(&server), &["KFF-404".to_owned()], now())
-        .await
-        .expect("fetch");
+    let report = fetch_by_identifiers(
+        &db,
+        &client(&server),
+        ACCOUNT,
+        &["KFF-404".to_owned()],
+        now(),
+    )
+    .await
+    .expect("fetch");
 
     assert_eq!(report.issues, 0);
     assert_eq!(report.unknown, ["KFF-404"]);
     assert_eq!(
-        settings::get::<HashMap<String, DateTime<Utc>>>(&db, "linear.unknown_identifiers")
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, &unknown_identifiers_key(ACCOUNT))
             .await
             .expect("unknowns"),
         Some(HashMap::from([("KFF-404".to_owned(), now())]))
@@ -683,14 +700,14 @@ async fn unknown_identifiers_are_not_retried_within_seven_days() {
     let yesterday = now() - TimeDelta::days(1);
     settings::set(
         &db,
-        "linear.unknown_identifiers",
+        &unknown_identifiers_key(ACCOUNT),
         &HashMap::from([("kff-404".to_owned(), yesterday)]),
     )
     .await
     .expect("seed the unknown identifiers");
 
     let identifiers = ["KFF-1", "KFF-404"].map(str::to_owned);
-    let report = fetch_by_identifiers(&db, &client(&server), &identifiers, now())
+    let report = fetch_by_identifiers(&db, &client(&server), ACCOUNT, &identifiers, now())
         .await
         .expect("fetch");
 
@@ -698,7 +715,7 @@ async fn unknown_identifiers_are_not_retried_within_seven_days() {
     assert!(report.unknown.is_empty());
     assert_eq!(report.skipped, ["KFF-404"]);
     assert_eq!(
-        settings::get::<HashMap<String, DateTime<Utc>>>(&db, "linear.unknown_identifiers")
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, &unknown_identifiers_key(ACCOUNT))
             .await
             .expect("unknowns"),
         Some(HashMap::from([("KFF-404".to_owned(), yesterday)])),
@@ -720,19 +737,25 @@ async fn unknown_identifiers_are_retried_after_seven_days() {
     let db = db().await;
     settings::set(
         &db,
-        "linear.unknown_identifiers",
+        &unknown_identifiers_key(ACCOUNT),
         &HashMap::from([("KFF-404".to_owned(), now() - TimeDelta::days(8))]),
     )
     .await
     .expect("seed the unknown identifiers");
 
-    let report = fetch_by_identifiers(&db, &client(&server), &["KFF-404".to_owned()], now())
-        .await
-        .expect("fetch");
+    let report = fetch_by_identifiers(
+        &db,
+        &client(&server),
+        ACCOUNT,
+        &["KFF-404".to_owned()],
+        now(),
+    )
+    .await
+    .expect("fetch");
 
     assert_eq!(report.unknown, ["KFF-404"]);
     assert_eq!(
-        settings::get::<HashMap<String, DateTime<Utc>>>(&db, "linear.unknown_identifiers")
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, &unknown_identifiers_key(ACCOUNT))
             .await
             .expect("unknowns"),
         Some(HashMap::from([("KFF-404".to_owned(), now())])),

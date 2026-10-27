@@ -19,6 +19,7 @@
 //! - [`testing`]: the composition root of the UI integration tests.
 
 pub mod app_view;
+pub mod clients;
 pub mod connections;
 pub mod data;
 pub mod demo;

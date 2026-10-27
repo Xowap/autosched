@@ -1,21 +1,27 @@
 //! `sync` and `fetch_by_identifiers`: pull Linear into the local cache.
 //!
-//! Both are async free functions taking the connection and the client —
-//! dependencies are passed in, the crate has no state of its own. Cursors
-//! live in the `setting` table under the keys of `docs/spec/02-linear-sync.md`:
+//! Both are async free functions taking the connection, the client and the
+//! account they belong to — dependencies are passed in, the crate has no state
+//! of its own. Everything a run remembers lives in the `setting` table per
+//! account (`docs/spec/13-multi-account.md`: each account has its own client,
+//! API key, viewer, cursor and unknown-identifier list), under the keys of
+//! `docs/spec/02-linear-sync.md`:
 //!
-//! * `linear.viewer` — `{ id, name }` of the authenticated user, which is
-//!   what `issue.is_mine` is computed against;
-//! * `linear.last_sync` — the greatest `updatedAt` seen so far; an
+//! * `linear.<account>.viewer` — `{ id, name }` of the authenticated user,
+//!   which is what `issue.is_mine` is computed against;
+//! * `linear.<account>.last_sync` — the greatest `updatedAt` seen so far; an
 //!   incremental run queries `updatedAt > last_sync - 5 minutes` (overlap for
 //!   clock skew);
-//! * `linear.unknown_identifiers` — identifiers Linear refused to return
-//!   (deleted, or no access), with the instant they were recorded; they are
-//!   not retried for 7 days.
+//! * `linear.<account>.unknown_identifiers` — identifiers Linear refused to
+//!   return (deleted, or no access), with the instant they were recorded; they
+//!   are not retried for 7 days.
+//!
+//! The run also refreshes the account row's viewer and workspace, so the
+//! Settings window shows what the account really is.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use autosched_db::repo::{issues, relations, settings};
+use autosched_db::repo::{accounts, issues, relations, settings};
 use autosched_db::row::IssueRelationRow;
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::DatabaseConnection;
@@ -25,14 +31,25 @@ use crate::client::LinearClient;
 use crate::error::Result;
 use crate::model::IssueRaw;
 
-/// `setting` key holding the `viewer { id name }` of the last sync.
-pub const VIEWER_KEY: &str = "linear.viewer";
+/// `setting` key holding the `viewer { id name }` of one account's last sync
+/// (`docs/spec/13-multi-account.md`: every account has its own viewer).
+pub fn viewer_key(account_id: i32) -> String {
+    format!("linear.{account_id}.viewer")
+}
 
-/// `setting` key holding the greatest `updatedAt` seen by a sync.
-pub const LAST_SYNC_KEY: &str = "linear.last_sync";
+/// `setting` key holding the greatest `updatedAt` one account's sync has seen.
+///
+/// Per account: two workspaces have independent histories, so a shared cursor
+/// would make one account's incremental sync skip the other's issues.
+pub fn last_sync_key(account_id: i32) -> String {
+    format!("linear.{account_id}.last_sync")
+}
 
-/// `setting` key holding identifiers Linear could not return.
-pub const UNKNOWN_IDENTIFIERS_KEY: &str = "linear.unknown_identifiers";
+/// `setting` key holding the identifiers one account's Linear could not
+/// return.
+pub fn unknown_identifiers_key(account_id: i32) -> String {
+    format!("linear.{account_id}.unknown_identifiers")
+}
 
 /// Overlap of the incremental cursor, for clock skew (spec 02).
 const SYNC_OVERLAP: TimeDelta = TimeDelta::minutes(5);
@@ -58,7 +75,7 @@ pub struct SyncReport {
     pub relations: usize,
     /// The authenticated user the sync belongs to.
     pub viewer: Viewer,
-    /// The greatest `updatedAt` this run saw, i.e. `linear.last_sync` after
+    /// The greatest `updatedAt` this run saw, i.e. the account's `last_sync` after
     /// the run; `None` when it saw no issue at all (the cursor then stays put).
     pub last_sync: Option<DateTime<Utc>>,
 }
@@ -76,22 +93,35 @@ pub struct FetchReport {
 }
 
 /// Sync the configured user's issues, the structure around them and their
-/// relations.
+/// relations, for one Linear `account_id` (spec 13: one client, one cursor).
 ///
 /// `now` is the `synced_at` timestamp and the reference point of the cursor
 /// arithmetic; the caller (the composition root) owns the clock.
 pub async fn sync(
     db: &DatabaseConnection,
     client: &LinearClient,
+    account_id: i32,
     mode: SyncMode,
     now: DateTime<Utc>,
 ) -> Result<SyncReport> {
     let viewer = client.viewer().await?;
-    settings::set(db, VIEWER_KEY, &viewer).await?;
+    settings::set(db, &viewer_key(account_id), &viewer).await?;
+    // The account row keeps the workspace and user the last sync saw, so the
+    // Settings window shows what the account really is (spec 12 §2).
+    accounts::set_linear_viewer(db, account_id, &viewer.id, &viewer.name).await?;
+    accounts::set_linear_workspace(
+        db,
+        account_id,
+        &viewer.organization.id,
+        &viewer.organization.url_key,
+    )
+    .await?;
 
     let since = match mode {
         SyncMode::Full => None,
-        SyncMode::Incremental => last_sync(db).await?.map(|last| last - SYNC_OVERLAP),
+        SyncMode::Incremental => last_sync(db, account_id)
+            .await?
+            .map(|last| last - SYNC_OVERLAP),
     };
 
     let mut issues_written = 0;
@@ -109,7 +139,7 @@ pub async fn sync(
             client.complete_nested(&mut issue).await?;
             complete.push(issue);
         }
-        issues_written += write_issues(db, &complete, &viewer.id, now).await?;
+        issues_written += write_issues(db, &complete, &viewer.id, account_id, now).await?;
         relations_written += write_relations(db, &complete).await?;
         last_seen = max_updated_at(last_seen, &complete);
         mine.extend(complete);
@@ -132,7 +162,7 @@ pub async fn sync(
         for node in &mut nodes {
             client.complete_nested(node).await?;
         }
-        issues_written += write_issues(db, &nodes, &viewer.id, now).await?;
+        issues_written += write_issues(db, &nodes, &viewer.id, account_id, now).await?;
         relations_written += write_relations(db, &nodes).await?;
         last_seen = max_updated_at(last_seen, &nodes);
 
@@ -142,7 +172,7 @@ pub async fn sync(
 
     // 4. The cursor is the greatest `updatedAt` seen (spec 02 §Incremental).
     if let Some(last_sync) = last_seen {
-        settings::set(db, LAST_SYNC_KEY, &last_sync).await?;
+        settings::set(db, &last_sync_key(account_id), &last_sync).await?;
     }
 
     Ok(SyncReport {
@@ -162,12 +192,13 @@ pub async fn sync(
 pub async fn fetch_by_identifiers(
     db: &DatabaseConnection,
     client: &LinearClient,
+    account_id: i32,
     identifiers: &[String],
     now: DateTime<Utc>,
 ) -> Result<FetchReport> {
-    let viewer = viewer(db, client).await?;
+    let viewer = viewer(db, client, account_id).await?;
 
-    let mut known_unknown: HashMap<String, DateTime<Utc>> = unknown_identifiers(db)
+    let mut known_unknown: HashMap<String, DateTime<Utc>> = unknown_identifiers(db, account_id)
         .await?
         .into_iter()
         .map(|(identifier, recorded)| (normalize(&identifier), recorded))
@@ -192,7 +223,7 @@ pub async fn fetch_by_identifiers(
     }
 
     let (nodes, unavailable) = client.issues_by_identifier(&pending).await?;
-    let issues_written = write_issues(db, &nodes, &viewer.id, now).await?;
+    let issues_written = write_issues(db, &nodes, &viewer.id, account_id, now).await?;
     write_relations(db, &nodes).await?;
 
     let unknown: Vec<String> = unavailable
@@ -205,7 +236,7 @@ pub async fn fetch_by_identifiers(
     for identifier in &unknown {
         known_unknown.insert(normalize(identifier), now);
     }
-    settings::set(db, UNKNOWN_IDENTIFIERS_KEY, &known_unknown).await?;
+    settings::set(db, &unknown_identifiers_key(account_id), &known_unknown).await?;
 
     Ok(FetchReport {
         issues: issues_written,
@@ -216,18 +247,19 @@ pub async fn fetch_by_identifiers(
 
 /// The `viewer` of the last sync, querying and storing it when the cache is
 /// still empty.
-async fn viewer(db: &DatabaseConnection, client: &LinearClient) -> Result<Viewer> {
-    if let Some(viewer) = settings::get::<Viewer>(db, VIEWER_KEY).await? {
+async fn viewer(db: &DatabaseConnection, client: &LinearClient, account_id: i32) -> Result<Viewer> {
+    let key = viewer_key(account_id);
+    if let Some(viewer) = settings::get::<Viewer>(db, &key).await? {
         return Ok(viewer);
     }
     let viewer = client.viewer().await?;
-    settings::set(db, VIEWER_KEY, &viewer).await?;
+    settings::set(db, &key, &viewer).await?;
     Ok(viewer)
 }
 
-/// `linear.last_sync`, when a sync has run before.
-async fn last_sync(db: &DatabaseConnection) -> Result<Option<DateTime<Utc>>> {
-    Ok(settings::get(db, LAST_SYNC_KEY).await?)
+/// One account's `last_sync`, when a sync has run before.
+async fn last_sync(db: &DatabaseConnection, account_id: i32) -> Result<Option<DateTime<Utc>>> {
+    Ok(settings::get(db, &last_sync_key(account_id)).await?)
 }
 
 /// The ids a previous sync cached: the closure walk stops when it reaches one
@@ -241,8 +273,11 @@ async fn cached_ids(db: &DatabaseConnection) -> Result<HashSet<String>> {
 }
 
 /// `linear.unknown_identifiers`: identifier → when it was recorded.
-async fn unknown_identifiers(db: &DatabaseConnection) -> Result<HashMap<String, DateTime<Utc>>> {
-    Ok(settings::get(db, UNKNOWN_IDENTIFIERS_KEY)
+async fn unknown_identifiers(
+    db: &DatabaseConnection,
+    account_id: i32,
+) -> Result<HashMap<String, DateTime<Utc>>> {
+    Ok(settings::get(db, &unknown_identifiers_key(account_id))
         .await?
         .unwrap_or_default())
 }
@@ -296,6 +331,7 @@ async fn write_issues(
     db: &DatabaseConnection,
     nodes: &[IssueRaw],
     me: &str,
+    account_id: i32,
     now: DateTime<Utc>,
 ) -> Result<usize> {
     if nodes.is_empty() {
@@ -303,7 +339,7 @@ async fn write_issues(
     }
     let rows = nodes
         .iter()
-        .map(|node| node.to_row(me, now))
+        .map(|node| node.to_row(me, account_id, now))
         .collect::<Result<Vec<_>>>()?;
     Ok(issues::upsert_many(db, &rows).await?)
 }

@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use autosched_db::repo;
 use autosched_db::testing::memory_db;
 use autosched_linear::{LinearClient, SyncMode, SyncReport, sync};
 use chrono::{DateTime, Utc};
@@ -51,9 +52,24 @@ pub fn client(server: &MockServer) -> LinearClient {
         .with_backoff(Duration::from_millis(1), Duration::from_millis(5))
 }
 
-/// A migrated in-memory database.
+/// The id of the Linear account every test syncs: `db()` creates it, so the
+/// per-account cursors, viewer and unknown identifiers (spec 13) have a row to
+/// belong to.
+pub const ACCOUNT: i32 = 1;
+
+/// A migrated in-memory database with one Linear account.
 pub async fn db() -> DatabaseConnection {
-    memory_db().await
+    let db = memory_db().await;
+    let account = repo::accounts::create_linear(
+        &db,
+        "recorded workspace",
+        "https://api.linear.app/graphql",
+        now(),
+    )
+    .await
+    .expect("the account is created");
+    assert_eq!(account.id, ACCOUNT, "the first account is the test account");
+    db
 }
 
 /// A recorded response, parsed.
@@ -146,5 +162,5 @@ pub async fn sync_one_mine_page(page: Value) -> Result<SyncReport, autosched_lin
     mount_graphql(&server, json!({ "after": null }), page).await;
 
     let db = db().await;
-    sync(&db, &client(&server), SyncMode::Full, now()).await
+    sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now()).await
 }
