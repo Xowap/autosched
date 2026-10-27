@@ -6,3 +6,4 @@
 node_modules/
 /plugins/*/dist
 .DS_Store
+/.worktrees
