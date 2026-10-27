@@ -74,6 +74,65 @@ impl RunOptions {
     }
 }
 
+/// What a run would pay for (spec 06 §0): the calls it would make, what the
+/// cache already covers, and whether that fits `max_calls_per_run`.
+///
+/// This is what Settings › Estimation shows before **Train on history** runs
+/// (spec 06 §7): the number of paid calls a run needs *now*, without making a
+/// single one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallPlan {
+    /// Issues whose aspects are not cached: one chat call each.
+    pub chat_calls: usize,
+    /// Issues whose aspects the cache already holds.
+    pub chat_calls_cached: usize,
+    /// Embedding requests a run would make (≤ 64 inputs each).
+    pub embedding_calls: usize,
+    /// Aspect vectors the cache already holds.
+    pub embeddings_cached: usize,
+    /// Paid calls the plan needs: `chat_calls + embedding_calls`.
+    pub planned_calls: usize,
+    /// The budget the caller asked about (`max_calls_per_run`).
+    pub max_calls: usize,
+    /// Whether the plan needs more calls than the budget allows; a run then
+    /// refuses to start (spec 06 §0: no silent partial skipping).
+    pub budget_exceeded: bool,
+}
+
+/// The paid calls a run would make right now, reading only the caches
+/// (spec 06 §0, §7).
+///
+/// The caller passes the models its clients use, so the plan is the plan of
+/// *those* clients.
+pub async fn plan_calls(
+    db: &DatabaseConnection,
+    chat_model: &str,
+    embedding_model: &str,
+    max_calls: usize,
+) -> Result<CallPlan> {
+    let cached = dataset::pipeline_issues(db).await?;
+    let (aspect_rows, embedding_rows) = dataset::grouped_rows(db).await?;
+    let plan = plan(
+        db,
+        &cached,
+        &aspect_rows,
+        &embedding_rows,
+        chat_model,
+        embedding_model,
+    )
+    .await?;
+    let planned_calls = plan.planned_calls();
+    Ok(CallPlan {
+        chat_calls: plan.extract.len(),
+        chat_calls_cached: plan.cached_extractions,
+        embedding_calls: plan.embedding_calls(),
+        embeddings_cached: plan.embeddings_current,
+        planned_calls,
+        max_calls,
+        budget_exceeded: planned_calls > max_calls,
+    })
+}
+
 /// An issue whose extraction failed, so it was skipped (spec 06 §1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionFailure {

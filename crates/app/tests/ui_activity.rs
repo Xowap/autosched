@@ -223,14 +223,18 @@ fn clicking_a_job_row_opens_activity(cx: &mut TestAppContext) {
     wait_for_ui(cx, handle, "the Activity page", |window, _| {
         window.try_find(ACTIVITY_VIEW_ID).is_some()
     });
-    // Filtered on that job: its run is listed, the other jobs' are not.
-    wait_for_ui(cx, handle, "the work-report runs", |window, _| {
-        window.try_find(run_id(2)).is_some()
+    // Filtered on that job: its run is listed, the other jobs' are not. The
+    // page renders once before the filter lands, so waiting for the run to
+    // *appear* is not enough: the others have to be gone.
+    wait_for_ui(cx, handle, "the work-report runs", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(run_id(2)).is_some() && window.try_find(run_id(1)).is_none()
     });
     let shown: Vec<i32> = cx
         .update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            (1..=5)
+            // Every run the demo dataset recorded, as `runs()` numbers them.
+            (1..=6)
                 .filter(|id| window.try_find(run_id(*id)).is_some())
                 .collect()
         })
@@ -255,7 +259,7 @@ fn the_activity_page_lists_the_runs_the_log_and_the_error_chain(cx: &mut TestApp
 
     let services = cx.read_entity(&app_view, |view, _| view.services().clone());
     let recorded = runs(&services);
-    assert_eq!(recorded.len(), 5, "the demo dataset recorded five runs");
+    assert_eq!(recorded.len(), 6, "the demo dataset recorded six runs");
     assert!(!log_lines(&services).is_empty(), "and a log");
 
     cx.update_window(handle, |_, window, cx| {

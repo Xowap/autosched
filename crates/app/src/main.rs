@@ -45,6 +45,10 @@ const HOME_ENV: &str = "HOME";
 /// live under `$XDG_DATA_HOME/autosched/work-reports`).
 const DATA_HOME_ENV: &str = "XDG_DATA_HOME";
 
+/// The XDG config directory (`docs/spec/05-work-reports.md` §3: OpenCode's
+/// plugins live under `$XDG_CONFIG_HOME/opencode/plugins`).
+const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+
 /// Names the file of the test keyring (`docs/spec/10-e2e.md`): the app then
 /// stores its secrets there instead of in the user's keyring.
 const TEST_KEYRING_ENV: &str = "AUTOSCHED_TEST_KEYRING";
@@ -101,7 +105,7 @@ fn run() -> Result<()> {
     // window loop, so the guard is kept here (and dropped at the end of the
     // process). The demo's work reports live *inside* that directory: a demo
     // reads (and writes) nothing of the machine it runs on.
-    let (settings, database, clock, path, data_dir, _demo_directory) = if args.demo {
+    let (settings, database, clock, path, data_dir, config_dir, _demo_directory) = if args.demo {
         if args.db.is_some() {
             tracing::warn!("--demo ignores --db and AUTOSCHED_DB: it seeds a fresh database");
         }
@@ -118,7 +122,11 @@ fn run() -> Result<()> {
             database,
             clock_from(Some(now.as_str()))?,
             None,
+            // The demo's reports and the plugin it installs live *inside* its
+            // own temporary directory: a demo never touches the user's data or
+            // config directory.
             directory.path().to_path_buf(),
+            directory.path().join("config"),
             Some(directory),
         )
     } else {
@@ -133,6 +141,7 @@ fn run() -> Result<()> {
             clock_from_env()?,
             Some(path),
             data_dir(&home)?,
+            config_dir(&home)?,
             None,
         )
     };
@@ -141,7 +150,7 @@ fn run() -> Result<()> {
     // so it starts once the database is open.
     init_tracing(&handle, &database, Arc::clone(&clock))?;
 
-    let process = Process::live(path.clone(), home.clone(), data_dir);
+    let process = Process::live(path.clone(), home.clone(), data_dir, config_dir);
     let reopen = process.reopen();
     let services = Services::new(
         handle,
@@ -215,6 +224,16 @@ fn reopen_process(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn reopen_process(path: &Path) -> Result<()> {
     bail!("restored {}; start Autosched again", path.display())
+}
+
+/// The XDG config directory OpenCode keeps its plugins under (spec 05 §3).
+fn config_dir(home: &Path) -> Result<PathBuf> {
+    match env_value(CONFIG_HOME_ENV)? {
+        Some(value) if !value.trim().is_empty() => {
+            Ok(autosched_db::paths::expand_path(value.trim(), home))
+        }
+        _ => Ok(home.join(".config")),
+    }
 }
 
 /// The XDG data directory the work reports live under.

@@ -19,10 +19,12 @@ use gpui_kit::{
 
 use crate::connections::{EverhourUser, LinearViewer};
 use crate::jobs::{JobId, Outcome};
+use crate::machines::Machine;
 use crate::services::DataChanged;
 use crate::settings::SettingsSection;
 use crate::settings::window::{
-    AccountKind, AccountRef, SettingsWindow, Status, StatusKey, one_line, restore_generation_id,
+    AccountKind, AccountRef, PluginState, Plugins, SettingsWindow, Status, StatusKey, one_line,
+    restore_generation_id,
 };
 
 /// What **Restore…** does to the database in use, in one sentence: the object
@@ -35,18 +37,28 @@ fn restore_note(target: &str) -> String {
 }
 
 impl SettingsWindow {
-    /// Follow the backup runs: the Backup section reports their outcome, and a
-    /// successful restore ends the process — the composition root starts again
-    /// on the restored database (spec 12 §2: "reopens").
-    pub(super) fn follow_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Follow the manual runs the Settings window asks for: the backup
+    /// section reports the backup runs, the Work reports section the plugin
+    /// install and the history import, the Estimation section the training.
+    /// A successful restore ends the process — the composition root starts
+    /// again on the restored database (spec 12 §2: "reopens").
+    pub(super) fn follow_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut events = self.services.jobs().subscribe();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
-                if !matches!(event.job(), JobId::Backup | JobId::Restore) {
+                let job = event.job();
+                if !matches!(
+                    job,
+                    JobId::Backup
+                        | JobId::Restore
+                        | JobId::PluginInstall
+                        | JobId::HistoryImport
+                        | JobId::TrainOnHistory
+                ) {
                     continue;
                 }
-                let restored = matches!(event.job(), JobId::Restore)
-                    && matches!(event.outcome(), Outcome::Ok { .. });
+                let restored =
+                    matches!(job, JobId::Restore) && matches!(event.outcome(), Outcome::Ok { .. });
                 let status = match event.outcome() {
                     Outcome::Ok { summary } => Status::Done(summary.clone()),
                     Outcome::Failed { message, hint } => Status::Failed(match hint {
@@ -54,9 +66,30 @@ impl SettingsWindow {
                         None => message.clone(),
                     }),
                 };
+                let key = StatusKey::Section(job.section());
                 if this
                     .update_in(cx, |view, _, cx| {
-                        view.set_status(StatusKey::Section(SettingsSection::Backup), status, cx);
+                        view.set_status(key, status.clone(), cx);
+                        // An install changed a machine, an import changed the
+                        // history, a training warmed the caches: the section
+                        // reads its facts again instead of showing what was
+                        // true before the run (spec 05 §3, §4; spec 06 §7).
+                        match job {
+                            JobId::HistoryImport => {
+                                // A machine that cannot be reached takes its
+                                // ten-second timeout to answer, so the line
+                                // reports the run that just finished *now*, and
+                                // the read below replaces it with what the
+                                // database recorded (spec 05 §4).
+                                if let Status::Done(summary) = &status {
+                                    view.last_import = Some((view.services.now(), summary.clone()));
+                                }
+                                view.reload_machines(cx);
+                            }
+                            JobId::PluginInstall => view.reload_machines(cx),
+                            JobId::TrainOnHistory => view.reload_call_plan(cx),
+                            _ => {}
+                        }
                     })
                     .is_err()
                 {
@@ -392,6 +425,135 @@ impl SettingsWindow {
             });
         })
         .detach();
+    }
+
+    /// Load what the Work reports section reports about the machines
+    /// (`docs/spec/05-work-reports.md` §3, §4): the plugin version each of them
+    /// holds, and what the last history import did.
+    ///
+    /// This is a *read* of the machines: the rows say what is really installed,
+    /// so the "not installed" state is a fact and not a placeholder.
+    pub(super) fn reload_machines(&mut self, cx: &mut Context<Self>) {
+        let clients = self.services.clients();
+        let database = self.services.database().clone();
+        let config_dir = self.services.config_dir().to_path_buf();
+        let mut machines = vec![Machine::Local];
+        machines.extend(
+            self.draft
+                .work_reports
+                .remote
+                .iter()
+                .cloned()
+                .map(Machine::Remote),
+        );
+
+        let receiver = self.services.spawn(async move {
+            let mut states = Vec::with_capacity(machines.len());
+            for machine in &machines {
+                let shell = clients.machine(machine);
+                let dir = machine.plugin_dir(&config_dir);
+                states.push(
+                    match autosched_worklog::installed_plugin_version(shell.as_ref(), &dir).await {
+                        Ok(version) => PluginState::Installed(version),
+                        Err(error) => {
+                            PluginState::Unreachable(one_line(&format!("{error:#}"), 200))
+                        }
+                    },
+                );
+            }
+            let last = repo::jobs::latest_ok(&database, &JobId::HistoryImport.key()).await?;
+            Ok::<_, anyhow::Error>((states, last))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = match receiver.await {
+                Ok(Ok(loaded)) => Ok(loaded),
+                Ok(Err(error)) => Err(one_line(&format!("{error:#}"), 200)),
+                Err(_) => Err("the task that reads the machines stopped".to_owned()),
+            };
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok((states, last)) => {
+                        view.plugins = Plugins::new(states);
+                        view.last_import = last.map(|run| {
+                            (
+                                run.finished_at.unwrap_or(run.started_at),
+                                run.summary().unwrap_or_default(),
+                            )
+                        });
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "cannot read the machines");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Load the paid calls the next estimation run would make
+    /// (`docs/spec/06-estimation.md` §0): what **Train on history** shows
+    /// before it runs.
+    pub(super) fn reload_call_plan(&mut self, cx: &mut Context<Self>) {
+        let database = self.services.database().clone();
+        // The models the *form* shows, so the preview follows an edit that has
+        // not been saved yet.
+        let estimation = self.draft.estimation.clone();
+        let receiver = self.services.spawn(async move {
+            autosched_estimate::plan_calls(
+                &database,
+                &estimation.chat_model,
+                &estimation.embedding_model,
+                estimation.max_calls_per_run,
+            )
+            .await
+            .map_err(|error| one_line(&format!("{error:#}"), 200))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let plan = match receiver.await {
+                Ok(plan) => plan,
+                Err(_) => Err("the task that plans the run stopped".to_owned()),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.call_plan = Some(plan);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// **Install plugin** (spec 05 §3): copy the plugin this build carries onto
+    /// `machine`.
+    pub(super) fn install_plugin(&mut self, machine: &Machine, cx: &mut Context<Self>) {
+        self.services.jobs().install_plugin(machine.clone());
+        self.set_status(
+            StatusKey::Section(SettingsSection::WorkReports),
+            Status::Working(format!("Installing the plugin on {}…", machine.label())),
+            cx,
+        );
+    }
+
+    /// **Import history** (spec 05 §4): backfill every machine, then ingest.
+    pub(super) fn import_history(&mut self, cx: &mut Context<Self>) {
+        self.services.jobs().import_history();
+        self.set_status(
+            StatusKey::Section(SettingsSection::WorkReports),
+            Status::Working("Importing the history…".to_owned()),
+            cx,
+        );
+    }
+
+    /// **Train on history** (spec 06 §7): fetch what the history names, then
+    /// estimate.
+    pub(super) fn train_on_history(&mut self, cx: &mut Context<Self>) {
+        self.services.jobs().train_on_history();
+        self.set_status(
+            StatusKey::Section(SettingsSection::Estimation),
+            Status::Working("Training on the history…".to_owned()),
+            cx,
+        );
     }
 
     // ----- the section Test buttons ---------------------------------------

@@ -339,3 +339,50 @@ async fn events_and_intervals_survive_a_reopen() {
     assert_eq!(worklog::events(&db).await.expect("events").len(), 1);
     assert_eq!(worklog::intervals(&db).await.expect("intervals").len(), 1);
 }
+
+#[tokio::test]
+async fn marked_tickets_are_the_confident_markers() {
+    let db = memory_db().await;
+    let marker = |id: &str, ticket: &str, confidence: f64| {
+        let mut event = work_event("zbook", id, EventKind::Marker, at(10));
+        event.ticket = Some(ticket.to_owned());
+        event.confidence = Some(confidence);
+        event
+    };
+    let mut no_ticket = work_event("zbook", "end", EventKind::End, at(11));
+    no_ticket.ticket = None;
+    no_ticket.confidence = None;
+
+    worklog::insert_events(
+        &db,
+        &[
+            marker("a", "KFF-129", 0.9),
+            // A mention is not a work start: below the interval threshold
+            // (spec 05 §6 rule 1) it is not a ticket the history trains on.
+            marker("b", "FAH-84", 0.4),
+            marker("c", "KFF-129", 0.65),
+            marker("d", "LOG-12", 0.6),
+            no_ticket,
+        ],
+    )
+    .await
+    .expect("insert");
+
+    assert_eq!(
+        worklog::marked_tickets(&db, 0.6).await.expect("tickets"),
+        vec!["KFF-129".to_owned(), "LOG-12".to_owned()],
+        "one identifier per ticket, at or above the threshold, in order"
+    );
+    assert_eq!(
+        worklog::marked_tickets(&db, 0.9).await.expect("tickets"),
+        vec!["KFF-129".to_owned()],
+        "a higher threshold keeps only the strongest markers"
+    );
+    assert!(
+        worklog::marked_tickets(&db, 0.95)
+            .await
+            .expect("tickets")
+            .is_empty(),
+        "above every marker there is nothing to train on"
+    );
+}

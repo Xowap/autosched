@@ -131,6 +131,34 @@ fn confidence_upgrade() -> OnConflict {
     conflict
 }
 
+/// Every identifier a confident marker names, once, in identifier order
+/// (`docs/spec/06-estimation.md` §7: the tickets the history backfill trains
+/// on).
+///
+/// "Confident" is the interval rule of spec 05 §6 rule 1: markers at or above
+/// the threshold the caller passes (`IntervalTuning::min_confidence`, `0.6` by
+/// default). The `user_mention` markers below it are cheap remarks, not work.
+pub async fn marked_tickets<C>(db: &C, min_confidence: f64) -> Result<Vec<String>>
+where
+    C: ConnectionTrait,
+{
+    let models = entity::work_event::Entity::find()
+        .select_only()
+        .column(entity::work_event::Column::Ticket)
+        .filter(entity::work_event::Column::Kind.eq("marker"))
+        .filter(entity::work_event::Column::Confidence.gte(min_confidence))
+        .distinct()
+        .order_by_asc(entity::work_event::Column::Ticket)
+        .into_tuple::<Option<String>>()
+        .all(db)
+        .await?;
+    Ok(models
+        .into_iter()
+        .flatten()
+        .filter(|ticket| !ticket.trim().is_empty())
+        .collect())
+}
+
 /// Every stored event, oldest first.
 pub async fn events<C>(db: &C) -> Result<Vec<WorkEvent>>
 where

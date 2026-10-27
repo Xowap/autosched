@@ -20,9 +20,16 @@ src/writer.ts       synchronous JSONL appender
 schema/work-event.schema.json  the on-disk contract (validated by TS and Rust tests)
 ```
 
-## Install (until `autosched plugin install` lands in T16)
+## Install
 
-OpenCode auto-discovers **immediate plugin package directories** under
+**Settings › Work reports › Install plugin** does this for you, on this machine
+or on any of the configured remote machines (`docs/spec/05-work-reports.md` §3):
+it copies this plugin's runtime files (`package.json`, `bun.lock`, `src/**`) to
+`~/.config/opencode/plugins/autosched-work-report/` and runs `bun install`
+there, keeping the installation it replaces under
+`~/.local/share/autosched/plugin-backups/`.
+
+Manually, OpenCode auto-discovers **immediate plugin package directories** under
 `.opencode/plugins/` in a project and, globally, under the config directory
 (verified against <https://opencode.ai/v2/docs/plugins>), so copying this
 directory and installing its dependencies is enough:
