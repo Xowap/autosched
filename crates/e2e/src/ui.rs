@@ -31,6 +31,14 @@ use crate::session::Session;
 /// How long one accessibility call may take before it is a failure.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How deep the accessibility tree is read, and how many nodes at most.
+///
+/// The windows are deep (the shell, the panes, a page and its detail pane),
+/// and a shallow or truncated dump would silently miss the widgets a scenario
+/// is looking for, so both limits are generous.
+const DUMP_DEPTH: u32 = 28;
+const DUMP_NODES: u32 = 20_000;
+
 /// One node of the accessibility tree.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Node {
@@ -70,7 +78,10 @@ impl UiDriver {
 
     /// Every node of the tree, depth first.
     pub fn nodes(&self) -> Result<Vec<Node>> {
-        let answer = self.call("dump", &[&self.app, "2000"])?;
+        let answer = self.call(
+            "dump",
+            &[&self.app, &DUMP_NODES.to_string(), &DUMP_DEPTH.to_string()],
+        )?;
         let nodes: Nodes = serde_json::from_value(answer).context("reading the tree dump")?;
         Ok(nodes.nodes)
     }

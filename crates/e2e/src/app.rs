@@ -215,7 +215,9 @@ impl App {
                 }
                 None if Instant::now() >= deadline => {
                     bail!(
-                        "the application did not exit within {timeout:?}; the app log is {}",
+                        "the application did not exit within {timeout:?}; its windows are {:?} \
+                         and its log is {}",
+                        self.windows().unwrap_or_default(),
                         self.log.display()
                     );
                 }

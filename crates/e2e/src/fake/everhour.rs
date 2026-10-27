@@ -11,12 +11,12 @@
 //! Its state is inspectable: which records it holds ([`FakeEverhour::times`])
 //! and what was posted to it ([`FakeEverhour::posts`]).
 //!
-//! Only `GET /users/me` has a real client today ([`crates/everhour`] exposes
-//! just `user()`); the time records, tasks `li:<id>` and `POST /time` are the
-//! envelopes of `docs/spec/11-everhour-export.md` §2 as it stands, and the
-//! export client of T18 may describe them differently. **E1 aligns this fake
-//! with `crates/everhour` once it exists**, so the fixture test drives every
-//! endpoint through the real client instead of raw `reqwest` calls.
+//! The envelopes are those of the real `autosched_everhour::EverhourClient` —
+//! `GET /users/me`, `GET /users/<id>/time?from=&to=&limit=&page=`,
+//! `GET /tasks/<id>`, `GET /tasks/search?query=&searchInClosed=true` and
+//! `POST /time` with `{task, date, time, user, comment}` — and
+//! `tests/fixtures.rs` drives every one of them through that client, so a
+//! drift between the two fails there rather than in a scenario.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -198,6 +198,16 @@ fn dispatch(state: &Mutex<State>, request: &Request) -> ResponseTemplate {
             fake::json(200, json!({ "id": state.user_id, "name": state.user_name }))
         }
         ("GET", _) if path.ends_with("/time") => {
+            let asked = path
+                .trim_start_matches("/users/")
+                .trim_end_matches("/time")
+                .to_owned();
+            if asked != state.user_id {
+                return fake::json(
+                    404,
+                    json!({ "message": format!("FakeEverhour has no user {asked}") }),
+                );
+            }
             let range = match range_of(request) {
                 Ok(range) => range,
                 Err(error) => return bad_request(&error),

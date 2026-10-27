@@ -798,12 +798,45 @@ impl ExportWindow {
             })
             .collect();
 
-        let accessible = format!(
+        // The card announces what it holds: the day's totals would hide the
+        // tickets and the minutes a screen reader cannot otherwise hear
+        // (spec 11 §3b: the preview exists to say what will be posted).
+        let entries_text = day
+            .accounts
+            .iter()
+            .flat_map(|account| account.entries.iter())
+            .map(|entry| format!("{} {}", entry.ticket, format_minutes(entry.minutes)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dropped_text = day
+            .dropped
+            .iter()
+            .map(|dropped| match dropped.reason {
+                DropReason::NotInEverhour => format!(
+                    "not in Everhour: {} ({})",
+                    dropped.ticket,
+                    format_minutes(dropped.minutes)
+                ),
+                DropReason::SeveralAccounts => format!(
+                    "in several Everhour accounts: {} ({})",
+                    dropped.ticket,
+                    format_minutes(dropped.minutes)
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut accessible = format!(
             "{} · {} · {}",
             day_label(day.date),
             format_minutes(day.wall_minutes),
             status_text(day)
         );
+        for part in [entries_text, dropped_text] {
+            if !part.is_empty() {
+                accessible.push_str(" · ");
+                accessible.push_str(&part);
+            }
+        }
         let body = v_flex()
             .gap(rems(space::GROUP_GAP))
             .child(

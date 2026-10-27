@@ -982,6 +982,7 @@ impl WorklogView {
                                                 ElementId::from("worklog-session"),
                                                 format!("{}/{index}/{piece}", detail.ticket),
                                             ))
+                                            .role(Role::ListItem)
                                             .test_support()
                                             .aria_label(SharedString::from(session.label()))
                                             .pl(rems(space::BLOCK_GAP))

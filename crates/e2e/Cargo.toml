@@ -27,8 +27,11 @@ x11rb.workspace = true
 # that talks to it in production (`docs/spec/10-e2e.md`), and one scenario
 # checks the S3 gateway through `object_store` itself.
 [dev-dependencies]
+autosched-core.workspace = true
 autosched-estimate.workspace = true
 autosched-everhour.workspace = true
 autosched-linear.workspace = true
+autosched-worklog.workspace = true
+chrono-tz.workspace = true
 object_store.workspace = true
 reqwest.workspace = true
