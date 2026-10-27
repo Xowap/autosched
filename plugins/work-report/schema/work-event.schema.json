@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autosched.dev/schema/work-event.schema.json",
+  "title": "Autosched work-report event",
+  "description": "One JSON object per line in $XDG_DATA_HOME/autosched/work-reports/<machine>/{live,backfill}/<YYYY-MM-DD>.jsonl. Contract shared by the OpenCode plugin (TS) and ingestion (Rust); see docs/spec/05-work-reports.md §1.",
+  "type": "object",
+  "required": [
+    "v",
+    "id",
+    "kind",
+    "ts",
+    "machine",
+    "session_id",
+    "parent_session_id",
+    "directory"
+  ],
+  "properties": {
+    "v": {
+      "description": "Contract version.",
+      "const": 1
+    },
+    "id": {
+      "description": "sha1(session_id|message_id|kind|ticket|role) — identical for live capture and backfill of the same message.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "kind": {
+      "enum": ["activity", "marker", "end"]
+    },
+    "ts": {
+      "description": "UTC instant with millisecond precision.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "machine": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "parent_session_id": {
+      "type": ["string", "null"]
+    },
+    "directory": {
+      "type": "string"
+    },
+    "role": {
+      "enum": ["user", "assistant"]
+    },
+    "message_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ticket": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}$"
+    },
+    "source": {
+      "enum": [
+        "linear_tool",
+        "user_intent",
+        "linear_url",
+        "skill",
+        "git_branch",
+        "commit",
+        "user_mention"
+      ]
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "evidence": {
+      "type": "string",
+      "maxLength": 200
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "activity"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["role", "message_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "marker"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["ticket", "source", "confidence", "evidence", "message_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "end"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": ["ticket"]
+            },
+            {
+              "required": ["role"]
+            },
+            {
+              "required": ["message_id"]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
