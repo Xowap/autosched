@@ -20,15 +20,22 @@ use anyhow::{Context as _, Result, bail};
 use autosched_core::sequence;
 use autosched_db::repo;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Window};
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, MouseButton, Window, point,
+};
 
 use crate::app_view::{AppView, MainTab};
-use crate::data::Dataset;
+use crate::data::{Dataset, RowId};
 use crate::demo;
 use crate::services::Services;
+use crate::views::buckets::{TREE_ID, bucket_row_id, sequence_row_id};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
+
+/// What a scenario waits for before it is driven: whether the window already
+/// shows what `drive` acts on.
+type Ready = fn(&mut Window, &mut App, &Entity<AppView>) -> bool;
 
 /// One screenshot: a name, and the function that drives the shell into the
 /// state to capture.
@@ -40,7 +47,11 @@ pub struct Scenario {
     setup: Option<fn(&Services)>,
     /// Whether the window already shows what `drive` acts on. Leaving this
     /// `None` means the window is ready as soon as it is open.
-    ready: Option<fn(&mut Window, &mut App) -> bool>,
+    ///
+    /// The shell renders only the active tab (spec 08 §Shell), so a scenario
+    /// that acts on another tab shows it here and, with `false`, is asked
+    /// again until its view has loaded.
+    ready: Option<Ready>,
     drive: fn(&mut Window, &mut App, &Entity<AppView>),
 }
 
@@ -90,11 +101,37 @@ pub fn scenarios() -> &'static [Scenario] {
                 window.render_frame(cx);
             },
         },
+        // The Work buckets tree, its drag highlight and its two inspectors
+        // (spec 09 §Screenshots).
         Scenario {
             name: "buckets",
-            setup: None,
-            ready: None,
-            drive: |window, cx, app_view| show_tab(MainTab::Buckets, window, cx, app_view),
+            setup: Some(place_food_home),
+            ready: Some(buckets_loaded),
+            drive: show_buckets,
+        },
+        Scenario {
+            name: "buckets-drag-over",
+            setup: Some(place_food_home),
+            ready: Some(buckets_loaded),
+            drive: show_buckets_drag_over,
+        },
+        Scenario {
+            name: "buckets-inspector-bucket",
+            setup: Some(place_food_home),
+            ready: Some(buckets_loaded),
+            drive: |window, cx, app_view| {
+                show_buckets(window, cx, app_view);
+                select_bucket(window, cx, app_view, "Clients");
+            },
+        },
+        Scenario {
+            name: "buckets-inspector-sequence",
+            setup: Some(place_food_home),
+            ready: Some(buckets_loaded),
+            drive: |window, cx, app_view| {
+                show_buckets(window, cx, app_view);
+                select_sequence(window, cx, app_view, "KFF-300");
+            },
         },
         Scenario {
             name: "schedule",
@@ -106,7 +143,7 @@ pub fn scenarios() -> &'static [Scenario] {
         Scenario {
             name: "empty-triage",
             setup: Some(place_every_sequence),
-            ready: Some(|window, _| window.try_find(EMPTY_ID).is_some()),
+            ready: Some(|window, _, _| window.try_find(EMPTY_ID).is_some()),
             drive: show_triage,
         },
     ];
@@ -128,6 +165,108 @@ fn show_triage(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
     show_tab(MainTab::Triage, window, cx, app_view);
 }
 
+/// Show the Work buckets tab.
+fn show_buckets(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
+    show_tab(MainTab::Buckets, window, cx, app_view);
+}
+
+/// Whether the Work buckets tree has its rows.
+///
+/// The shell renders only the active tab, so this shows it and then waits for
+/// the rows: a scenario must never drag a row that is not there yet.
+fn buckets_loaded(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) -> bool {
+    show_buckets(window, cx, app_view);
+    window.try_find(TREE_ID).is_some()
+}
+
+/// Select a bucket row, by name.
+fn select_bucket(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>, name: &str) {
+    let buckets = app_view.read(cx).buckets_view().clone();
+    let id = buckets.read(cx).model().and_then(|model| {
+        model
+            .buckets()
+            .iter()
+            .find(|bucket| bucket.name == name)
+            .map(|bucket| bucket.id)
+    });
+    let Some(id) = id else {
+        panic!("the demo tree has no bucket called {name}");
+    };
+    buckets.update(cx, |view, cx| {
+        view.select(Some(RowId::Bucket(id)), window, cx)
+    });
+    window.render_frame(cx);
+}
+
+/// Select a sequence row, by the identifier of its root.
+fn select_sequence(
+    window: &mut Window,
+    cx: &mut App,
+    app_view: &Entity<AppView>,
+    identifier: &str,
+) {
+    let buckets = app_view.read(cx).buckets_view().clone();
+    let root_id = buckets.read(cx).model().and_then(|model| {
+        model
+            .sequences()
+            .find(|sequence| sequence.identifier == identifier)
+            .map(|sequence| sequence.root_id.clone())
+    });
+    let Some(root_id) = root_id else {
+        panic!("the demo tree has no sequence rooted at {identifier}");
+    };
+    buckets.update(cx, |view, cx| {
+        view.select(Some(RowId::Sequence(root_id)), window, cx)
+    });
+    window.render_frame(cx);
+}
+
+/// Hold a drag of the first Kerfufoo sequence over the `Clients` bucket, so the
+/// capture shows the drop highlight (spec 08 §Work buckets).
+fn show_buckets_drag_over(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
+    show_buckets(window, cx, app_view);
+
+    let from = window.find(sequence_row_id("KFF-300")).bounds().center();
+    let to = window
+        .find(bucket_row_id(clients_id(cx, app_view)))
+        .bounds()
+        .center();
+
+    // The pointer walks to the target in steps, as a real drag does: the drop
+    // target is recomputed on every move, and the drag only starts once it has
+    // moved far enough.
+    window.pointer_down(from, MouseButton::Left, cx);
+    for step in 1..=8 {
+        let fraction = step as f32 / 8.;
+        window.pointer_move(
+            point(
+                from.x + (to.x - from.x) * fraction,
+                from.y + (to.y - from.y) * fraction,
+            ),
+            Some(MouseButton::Left),
+            cx,
+        );
+    }
+    window.render_frame(cx);
+}
+
+/// The demo bucket called `Clients`.
+fn clients_id(cx: &mut App, app_view: &Entity<AppView>) -> i32 {
+    app_view
+        .read(cx)
+        .buckets_view()
+        .read(cx)
+        .model()
+        .and_then(|model| {
+            model
+                .buckets()
+                .iter()
+                .find(|bucket| bucket.name == "Clients")
+                .map(|bucket| bucket.id)
+        })
+        .expect("the demo tree has a Clients bucket")
+}
+
 /// The first row of the demo triage set (`docs/spec/09` §Demo dataset), which
 /// the `triage` scenarios select to show a filled details pane.
 const FIRST_TRIAGE: &str = "FAH-60";
@@ -138,7 +277,7 @@ const NESTED_TRIAGE: &str = "FAH-50";
 
 /// Whether the Triage tab shows its rows. Every scenario's window opens after
 /// its setup ran, so the first load already carries the rows it drives.
-fn triage_loaded(window: &mut Window, _: &mut App) -> bool {
+fn triage_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
     window.try_find(row_id(FIRST_TRIAGE)).is_some()
 }
 
@@ -152,6 +291,28 @@ fn unplace_food_home(services: &Services) {
     futures::executor::block_on(receiver)
         .expect("the setup task runs")
         .expect("FAH-50 is back in triage");
+}
+
+/// Put `FAH-50` back in `Clients / Food@Home`, where the demo dataset places
+/// it: `triage-nested` above unplaces it, and the Work buckets scenarios show
+/// a sequence with a hard deadline.
+fn place_food_home(services: &Services) {
+    let database = services.database().clone();
+    let root = demo::issue_id(NESTED_TRIAGE);
+    let now = services.now();
+    let receiver = services.spawn(async move {
+        let bucket = repo::buckets::list(&database)
+            .await?
+            .into_iter()
+            .find(|bucket| bucket.name == "Food@Home")
+            .context("the demo dataset has a Food@Home bucket")?;
+        repo::placements::append(&database, &root, Some(bucket.id), now).await?;
+        Ok::<(), anyhow::Error>(())
+    });
+
+    futures::executor::block_on(receiver)
+        .expect("the setup task runs")
+        .expect("FAH-50 is placed in Food@Home");
 }
 
 /// Put every triage sequence in the root of the tree, so triage is empty.
@@ -224,7 +385,12 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
         // runs a task only when it is pumped, so the scenario waits for its
         // window to show what it drives before driving it.
         if let Some(ready) = scenario.ready {
-            pump_until(&mut cx, handle, ready, scenario.name())?;
+            pump_until(
+                &mut cx,
+                handle,
+                |window, cx| ready(window, cx, &app_view),
+                scenario.name(),
+            )?;
         }
 
         cx.update_window(handle, |_, window, cx| {
@@ -321,7 +487,11 @@ fn select_scenarios(requested: &[String]) -> Result<Vec<&'static Scenario>> {
 fn headless_context() -> HeadlessAppContext {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(gpui_kit::assets::Assets),
+        // The full Lucide catalog: the default bundle misses icons the pages
+        // use (sequence check marks, issue state circles, menu actions), and a
+        // missing icon renders as nothing at all (Design Guides §Visual
+        // language).
+        Arc::new(gpui_kit::assets::AllAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(gpui_kit::init);

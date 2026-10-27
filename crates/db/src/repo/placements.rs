@@ -4,7 +4,7 @@
 //! `None` means the implicit root bucket.
 
 use sea_orm::entity::prelude::*;
-use sea_orm::{ConnectionTrait, DatabaseConnection, QueryOrder, Set, TransactionTrait};
+use sea_orm::{ConnectionTrait, QueryOrder, Set};
 
 use crate::entity;
 use crate::error::Result;
@@ -110,45 +110,6 @@ where
         .exec(db)
         .await?;
     Ok(result.rows_affected > 0)
-}
-
-/// Renumber the placements of `bucket_id` in the given order, using positions
-/// `1.0, 2.0, ...`. Sequences that are not in that bucket are ignored.
-pub async fn reorder(
-    db: &DatabaseConnection,
-    bucket_id: Option<i32>,
-    ordered_issue_ids: &[String],
-    now: DateTimeUtc,
-) -> Result<u64> {
-    let ordered_issue_ids = ordered_issue_ids.to_vec();
-    let moved = db
-        .transaction::<_, _, crate::error::Error>(|txn| {
-            Box::pin(async move {
-                let mut moved = 0;
-                for (issue_id, position) in ordered_issue_ids
-                    .iter()
-                    .zip(position::spaced(ordered_issue_ids.len()))
-                {
-                    let query = entity::placement::Entity::update_many()
-                        .set(entity::placement::ActiveModel {
-                            position: Set(position),
-                            placed_at: Set(now),
-                            ..Default::default()
-                        })
-                        .filter(entity::placement::Column::IssueId.eq(issue_id.as_str()));
-                    let query = match bucket_id {
-                        Some(bucket_id) => {
-                            query.filter(entity::placement::Column::BucketId.eq(bucket_id))
-                        }
-                        None => query.filter(entity::placement::Column::BucketId.is_null()),
-                    };
-                    moved += query.exec(txn).await?.rows_affected;
-                }
-                Ok(moved)
-            })
-        })
-        .await?;
-    Ok(moved)
 }
 
 /// Ids of every placed sequence — the triage set excludes them.

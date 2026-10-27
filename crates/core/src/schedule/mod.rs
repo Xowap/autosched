@@ -51,6 +51,7 @@ pub use params::{StrategyParams, StrategyPreset};
 pub use types::{
     FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, Suggestion,
 };
+pub use weights::sequence_urgency;
 
 /// Compute the ordered list of suggested work slices.
 ///

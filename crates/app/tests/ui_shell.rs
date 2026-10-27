@@ -43,6 +43,9 @@ fn open_shell(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
         Arc::new(autosched_db::Config::default()),
     );
 
+    // The tab views load their rows on the tokio runtime, outside the test
+    // executor: parking has to be allowed for the wake-up that comes back.
+    cx.executor().allow_parking();
     cx.update(gpui_kit::init);
     cx.update(app_view::bind_keys);
 

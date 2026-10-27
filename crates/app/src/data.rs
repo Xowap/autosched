@@ -20,10 +20,10 @@ use autosched_core::schedule::{
 };
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
-use autosched_core::worklog::{Attribution, WorkInterval, worked_hours};
+use autosched_core::worklog::{Attribution, WorkInterval, worked_hours, worked_hours_between};
 use autosched_db::row::{BucketRow, PlacementRow};
 use autosched_db::{Config, repo};
-use chrono::{DateTime, NaiveTime, Utc, Weekday};
+use chrono::{DateTime, Duration, NaiveTime, Utc, Weekday};
 use chrono_tz::Tz;
 use sea_orm::DatabaseConnection;
 
@@ -220,8 +220,7 @@ pub async fn load_sched_tree(
         estimates: estimates(db).await?,
         worked: worked_hours(&intervals, Attribution::Full),
         intervals,
-        buckets: &buckets,
-        placements: &placements,
+        buckets: buckets.iter().map(|bucket| (bucket.id, bucket)).collect(),
         children: children_by_parent(&buckets, &placements),
     };
 
@@ -233,58 +232,134 @@ pub async fn load_sched_tree(
     })
 }
 
-/// One child of a bucket: an index into the bucket or the placement list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Child {
-    /// A sub-bucket.
-    Bucket(usize),
-    /// A sequence placed in the bucket.
-    Sequence(usize),
+/// One child of a bucket: the row and its `position` among its siblings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BucketChild {
+    /// The child itself.
+    pub row: RowId,
+    /// `bucket.position` / `placement.position` (spec 01).
+    pub position: f64,
+}
+
+/// Identification of one row of the bucket tree, as the Work buckets tab
+/// (`docs/spec/08-ui.md`) and the tree order of `docs/spec/04` §Inputs name it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowId {
+    /// The implicit root bucket: weight 1, no name, not deletable (spec 00).
+    Root,
+    /// A bucket, by id.
+    Bucket(i32),
+    /// A placed work sequence, by the root issue id of the sequence (spec 03).
+    Sequence(String),
 }
 
 /// The children of every bucket (and of the implicit root), in position order.
 ///
 /// Buckets and placements have independent position spaces (they are two
-/// tables), so ties are broken by kind — buckets first — and, within a kind, by
-/// the row's rank in its own table, which is ordered by position then id
-/// (`docs/spec/04` §Inputs: "ties: `position`, then id"). The input order is
-/// stable in the two tables' own ordering, so the tree is deterministic.
-fn children_by_parent(
+/// tables), so ties are broken by kind — buckets first — and then by id
+/// (`docs/spec/04` §Inputs: "ties: `position`, then id"). The result is
+/// deterministic whatever the order of the two input slices.
+pub fn children_by_parent(
     buckets: &[BucketRow],
     placements: &[PlacementRow],
-) -> HashMap<Option<i32>, Vec<Child>> {
-    let mut children: HashMap<Option<i32>, Vec<Child>> = HashMap::new();
-    for (index, bucket) in buckets.iter().enumerate() {
+) -> HashMap<Option<i32>, Vec<BucketChild>> {
+    let mut children: HashMap<Option<i32>, Vec<BucketChild>> = HashMap::new();
+    for bucket in buckets {
         children
             .entry(bucket.parent_id)
             .or_default()
-            .push(Child::Bucket(index));
+            .push(BucketChild {
+                row: RowId::Bucket(bucket.id),
+                position: bucket.position,
+            });
     }
-    for (index, placement) in placements.iter().enumerate() {
+    for placement in placements {
         children
             .entry(placement.bucket_id)
             .or_default()
-            .push(Child::Sequence(index));
+            .push(BucketChild {
+                row: RowId::Sequence(placement.issue_id.clone()),
+                position: placement.position,
+            });
     }
     for siblings in children.values_mut() {
         siblings.sort_by(|left, right| {
-            let left = sort_key(buckets, placements, *left);
-            let right = sort_key(buckets, placements, *right);
-            left.0
-                .total_cmp(&right.0)
-                .then_with(|| left.1.cmp(&right.1))
-                .then_with(|| left.2.cmp(&right.2))
+            left.position
+                .total_cmp(&right.position)
+                .then_with(|| row_key(&left.row).cmp(&row_key(&right.row)))
         });
     }
     children
 }
 
-/// `(position, kind, rank-within-kind)` of a child, the sort key of its
-/// sibling list.
-fn sort_key(buckets: &[BucketRow], placements: &[PlacementRow], child: Child) -> (f64, u8, usize) {
-    match child {
-        Child::Bucket(index) => (buckets[index].position, 0, index),
-        Child::Sequence(index) => (placements[index].position, 1, index),
+/// Tie-break key of two siblings sharing a position: buckets before sequences,
+/// then by bucket id / root issue id.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RowKey<'a> {
+    Bucket(i32),
+    Sequence(&'a str),
+}
+
+fn row_key(row: &RowId) -> RowKey<'_> {
+    match row {
+        RowId::Bucket(id) => RowKey::Bucket(*id),
+        RowId::Sequence(root_id) => RowKey::Sequence(root_id),
+        // The implicit root is never a child of a bucket.
+        RowId::Root => RowKey::Bucket(ROOT_BUCKET_ID as i32),
+    }
+}
+
+/// The Work buckets tab's data (`docs/spec/08-ui.md` §Work buckets): the rows
+/// it shows plus the issue graph and the work history every row and both
+/// inspectors read.
+pub struct BucketData {
+    /// Every bucket, ordered by position then id.
+    pub buckets: Vec<BucketRow>,
+    /// Every placement, ordered by bucket then position.
+    pub placements: Vec<PlacementRow>,
+    /// The cached issues of the configured user (spec 03).
+    pub graph: IssueGraph,
+    /// Estimated hours per issue id (spec 06).
+    pub estimates: HashMap<String, f64>,
+    /// Worked hours per ticket identifier, all time (spec 05).
+    pub worked: HashMap<String, f64>,
+    /// Worked hours per ticket identifier inside [`WORKED_WINDOW_DAYS`] (spec 08).
+    pub worked_recent: HashMap<String, f64>,
+    /// The working week of the configuration (spec 04 §Work hours).
+    pub schedule: WorkSchedule,
+    /// The instant the data was loaded at.
+    pub now: DateTime<Utc>,
+}
+
+/// How far back the Work buckets inspector counts worked hours
+/// (spec 08 §Work buckets: "worked hours (last 14 days)").
+pub const WORKED_WINDOW_DAYS: i64 = 14;
+
+impl BucketData {
+    /// Load everything the Work buckets tab shows.
+    ///
+    /// A configuration whose working week cannot be built is an error, not an
+    /// empty tab: the deadline urgency of the inspector needs it.
+    pub async fn load(
+        db: &DatabaseConnection,
+        config: &Config,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        let from = now - Duration::days(WORKED_WINDOW_DAYS);
+        Ok(Self {
+            buckets: repo::buckets::list(db).await?,
+            placements: repo::placements::list(db).await?,
+            graph: load_issue_graph(db, config).await?,
+            estimates: estimates(db).await?,
+            worked: worked(db).await?,
+            worked_recent: worked_hours_between(
+                &repo::worklog::intervals_between(db, from, now).await?,
+                from,
+                now,
+            ),
+            schedule: work_schedule(config)?,
+            now,
+        })
     }
 }
 
@@ -296,9 +371,8 @@ struct Assembly<'a> {
     estimates: HashMap<String, f64>,
     worked: HashMap<String, f64>,
     intervals: Vec<WorkInterval>,
-    buckets: &'a [BucketRow],
-    placements: &'a [PlacementRow],
-    children: HashMap<Option<i32>, Vec<Child>>,
+    buckets: HashMap<i32, &'a BucketRow>,
+    children: HashMap<Option<i32>, Vec<BucketChild>>,
 }
 
 impl Assembly<'_> {
@@ -310,9 +384,13 @@ impl Assembly<'_> {
 
         let mut nodes = Vec::with_capacity(children.len());
         for child in children {
-            match *child {
-                Child::Bucket(index) => {
-                    let bucket = &self.buckets[index];
+            match &child.row {
+                RowId::Bucket(id) => {
+                    let bucket = self.buckets.get(id).with_context(|| {
+                        format!(
+                            "bucket {id} is a child of {parent:?} but is not in the bucket list"
+                        )
+                    })?;
                     let weight = u32::try_from(bucket.weight).with_context(|| {
                         format!("bucket {} has weight {}", bucket.id, bucket.weight)
                     })?;
@@ -323,12 +401,12 @@ impl Assembly<'_> {
                         children: self.build(Some(bucket.id))?,
                     });
                 }
-                Child::Sequence(index) => {
-                    let placement = &self.placements[index];
-                    if let Some(node) = self.sequence(&placement.issue_id) {
+                RowId::Sequence(root_id) => {
+                    if let Some(node) = self.sequence(root_id) {
                         nodes.push(node);
                     }
                 }
+                RowId::Root => bail!("the implicit root is never a child of a bucket"),
             }
         }
         Ok(nodes)

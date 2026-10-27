@@ -32,6 +32,9 @@ pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVie
     cx.dispatcher.allow_parking();
 
     let services = demo_services();
+    // The views load their rows on the tokio runtime, outside the test
+    // executor: parking has to be allowed for the wake-up that comes back.
+    cx.executor().allow_parking();
     cx.update(gpui_kit::init);
     cx.update(app_view::bind_keys);
 

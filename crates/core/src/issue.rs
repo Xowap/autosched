@@ -41,6 +41,21 @@ impl StateType {
     }
 }
 
+/// The name of a Linear priority (`0` none, `1` urgent … `4` low), or `None`
+/// for "no priority".
+///
+/// The label the UI shows next to a ticket; the sort rank is
+/// [`priority_rank`].
+pub fn priority_label(priority: u8) -> Option<&'static str> {
+    match priority {
+        1 => Some("Urgent"),
+        2 => Some("High"),
+        3 => Some("Medium"),
+        4 => Some("Low"),
+        _ => None,
+    }
+}
+
 /// Maps a Linear priority (`0` none, `1` urgent, `2` high, `3` medium,
 /// `4` low) to its rank for sorting: Urgent = 0 … None = 4.
 pub fn priority_rank(priority: u8) -> u8 {
@@ -62,6 +77,8 @@ pub struct IssueNode {
     pub identifier: String,
     /// Title.
     pub title: String,
+    /// Linear URL of the issue, for the pages that link back to it.
+    pub url: String,
     /// State kind.
     pub state_type: StateType,
     /// State name as configured in Linear, e.g. `In Review`.
@@ -402,6 +419,7 @@ mod testing {
                         id: builder.id,
                         identifier: builder.identifier,
                         title: builder.title,
+                        url: builder.url,
                         state_type: builder.state_type,
                         state_name: builder.state_name,
                         priority: builder.priority,
@@ -433,6 +451,7 @@ mod testing {
         id: String,
         identifier: String,
         title: String,
+        url: String,
         state_type: StateType,
         state_name: String,
         priority: u8,
@@ -463,6 +482,7 @@ mod testing {
                 title: identifier.clone(),
                 id: id.into(),
                 identifier,
+                url: String::new(),
                 state_type: StateType::Unstarted,
                 state_name: "Todo".to_string(),
                 priority: 0,
@@ -482,6 +502,12 @@ mod testing {
         /// Title (defaults to the identifier).
         pub fn title(mut self, title: impl Into<String>) -> Self {
             self.title = title.into();
+            self
+        }
+
+        /// Linear URL (defaults to empty).
+        pub fn url(mut self, url: impl Into<String>) -> Self {
+            self.url = url.into();
             self
         }
 
@@ -620,6 +646,16 @@ mod tests {
         assert!(StateType::Canceled.is_closed());
         assert!(!StateType::Started.is_closed());
         assert!(!StateType::Triage.is_closed());
+    }
+
+    #[test]
+    fn priority_labels_are_the_linear_names() {
+        assert_eq!(priority_label(1), Some("Urgent"));
+        assert_eq!(priority_label(2), Some("High"));
+        assert_eq!(priority_label(3), Some("Medium"));
+        assert_eq!(priority_label(4), Some("Low"));
+        assert_eq!(priority_label(0), None);
+        assert_eq!(priority_label(7), None);
     }
 
     #[test]
