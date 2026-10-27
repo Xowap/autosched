@@ -39,6 +39,7 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, rems,
 };
+use tokio::sync::broadcast;
 
 use autosched_db::repo;
 use autosched_db::repo::buckets::{MAX_WEIGHT, MIN_WEIGHT};
@@ -222,24 +223,20 @@ impl BucketsView {
     /// `DataChanged`").
     ///
     /// The broadcast is read on the tokio runtime and re-sent through a
-    /// `futures` channel: a GPUI executor must not poll tokio's channels.
+    /// `futures` channel: a GPUI executor must not poll tokio's channels. A
+    /// `None` means the tab fell behind and lost notifications — not that its
+    /// subscription ended — so it reloads whatever it missed.
     pub(super) fn watch_changes(services: &Services, window: &mut Window, cx: &mut Context<Self>) {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
-        let mut events = services.subscribe();
+        let events = services.subscribe();
         // Nobody waits for the forwarding task: it ends when the view's
         // receiver goes away with it.
-        drop(services.spawn(async move {
-            while let Ok(kind) = events.recv().await {
-                if sender.unbounded_send(kind).is_err() {
-                    break;
-                }
-            }
-        }));
+        drop(services.spawn(forward(events, sender)));
 
         cx.spawn_in(window, async move |this, cx| {
             let mut receiver = receiver;
-            while let Some(kind) = receiver.next().await {
-                if !reloads_on(kind) {
+            while let Some(change) = receiver.next().await {
+                if change.is_some_and(|kind| !reloads_on(kind)) {
                     continue;
                 }
                 let updated =
@@ -1011,6 +1008,29 @@ fn reloads_on(kind: DataChanged) -> bool {
     )
 }
 
+/// Forward every change of `events` to `sender`, until the view stops
+/// listening.
+///
+/// `None` means the tab fell behind the broadcast and lost notifications —
+/// not that its subscription ended — so the view reloads whatever it missed.
+/// The broadcast is read on the tokio runtime and re-sent through a `futures`
+/// channel, because a GPUI executor must not poll tokio's channels.
+async fn forward(
+    mut events: broadcast::Receiver<DataChanged>,
+    sender: futures::channel::mpsc::UnboundedSender<Option<DataChanged>>,
+) {
+    loop {
+        let change = match events.recv().await {
+            Ok(kind) => Some(kind),
+            Err(broadcast::error::RecvError::Lagged(_)) => None,
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        if sender.unbounded_send(change).is_err() {
+            break;
+        }
+    }
+}
+
 /// A count and its noun: "1 bucket", "2 buckets" (interface copy, Design Guides
 /// §Interface language).
 fn count(n: usize, noun: &str) -> String {
@@ -1140,6 +1160,44 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_lagged_subscription_keeps_forwarding() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a tokio runtime");
+
+        runtime.block_on(async {
+            // Two slots and five notifications: the forwarder has to report
+            // the lag as a reload instead of ending the view's subscription
+            // (spec 08 §Shell — the tab reloads for the changes it missed too).
+            let (events, subscription) = broadcast::channel(2);
+            let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+            for _ in 0..5 {
+                events.send(DataChanged::Buckets).expect("a subscriber");
+            }
+
+            let forwarding = tokio::spawn(forward(subscription, sender));
+            assert_eq!(
+                receiver.next().await,
+                Some(None),
+                "a lag is forwarded as a reload"
+            );
+
+            // The subscription survived the lag: the notifications still in
+            // the buffer, and the next one, come through.
+            events.send(DataChanged::Work).expect("a subscriber");
+            loop {
+                match receiver.next().await {
+                    Some(Some(DataChanged::Work)) => break,
+                    Some(_) => continue,
+                    None => panic!("the forwarder ended on a lag"),
+                }
+            }
+            forwarding.abort();
+        });
+    }
 
     #[test]
     fn weight_text_clamps_to_the_spec_range() {

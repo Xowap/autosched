@@ -17,7 +17,7 @@ use autosched_app::app_view::{AppView, MainTab};
 use autosched_app::data::RowId;
 use autosched_app::demo;
 use autosched_app::runtime;
-use autosched_app::services::DataChanged;
+use autosched_app::services::{DataChanged, Services};
 use autosched_app::testing::open_demo_app;
 use autosched_app::views::buckets::{
     BUCKET_DELETE_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, NEW_BUCKET_ID, RETRY_ID, SEQ_TO_TRIAGE_ID,
@@ -26,7 +26,6 @@ use autosched_app::views::buckets::{
 use autosched_db::repo;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext, point, px};
-use sea_orm::DatabaseConnection;
 
 /// How long a test waits for work that runs on the tokio runtime.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,18 +65,22 @@ fn wait_until(cx: &mut TestAppContext, mut check: impl FnMut(&mut TestAppContext
     panic!("the UI did not reach the expected state in {TIMEOUT:?}");
 }
 
-/// The database the shell runs on.
-fn database(cx: &TestAppContext, app_view: &Entity<AppView>) -> DatabaseConnection {
-    cx.read(|cx| app_view.read(cx).services().database().clone())
+/// The services the shell runs on.
+fn services(cx: &TestAppContext, app_view: &Entity<AppView>) -> Services {
+    cx.read(|cx| app_view.read(cx).services().clone())
 }
 
-/// Run one database query from the test thread.
-fn query<R>(
-    cx: &TestAppContext,
-    app_view: &Entity<AppView>,
-    f: impl FnOnce(DatabaseConnection) -> R,
-) -> R {
-    f(database(cx, app_view))
+/// Run one database query from the test thread, on the shell's own runtime.
+///
+/// A test must never start a tokio runtime of its own: each `runtime::start()`
+/// is a multi-thread runtime on its own threads that lives for the rest of the
+/// process, so the polling loops of this file used to build thousands of them
+/// and exhaust the machine's process table. The query goes through
+/// [`Services::spawn`] instead, exactly as the views do.
+fn await_result<R>(receiver: futures::channel::oneshot::Receiver<anyhow::Result<R>>) -> R {
+    futures::executor::block_on(receiver)
+        .expect("the database task runs")
+        .expect("the query succeeds")
 }
 
 /// The bucket a placed sequence sits in, straight from the database: `None`
@@ -87,49 +90,45 @@ fn placed_bucket(
     app_view: &Entity<AppView>,
     identifier: &str,
 ) -> Option<Option<i32>> {
-    let db = query(cx, app_view, |db| db);
+    let database = services(cx, app_view).database().clone();
     let issue_id = demo::issue_id(identifier);
-    runtime::start().expect("a tokio runtime").block_on(async {
-        repo::placements::list(&db)
-            .await
-            .expect("placements")
-            .into_iter()
-            .find(|placement| placement.issue_id == issue_id)
-            .map(|placement| placement.bucket_id)
-    })
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(
+            repo::placements::list(&database)
+                .await?
+                .into_iter()
+                .find(|placement| placement.issue_id == issue_id)
+                .map(|placement| placement.bucket_id),
+        )
+    });
+    await_result(receiver)
 }
 
 /// The weight a bucket has in the database.
 fn stored_weight(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> i32 {
-    let db = query(cx, app_view, |db| db);
-    runtime::start().expect("a tokio runtime").block_on(async {
-        repo::buckets::require(&db, id)
-            .await
-            .expect("bucket")
-            .weight
-    })
+    let database = services(cx, app_view).database().clone();
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, id).await?.weight)
+    });
+    await_result(receiver)
 }
 
 /// The parent a bucket has in the database (`None` = the root of the tree).
 fn stored_parent(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> Option<i32> {
-    let db = query(cx, app_view, |db| db);
-    runtime::start().expect("a tokio runtime").block_on(async {
-        repo::buckets::require(&db, id)
-            .await
-            .expect("bucket")
-            .parent_id
-    })
+    let database = services(cx, app_view).database().clone();
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, id).await?.parent_id)
+    });
+    await_result(receiver)
 }
 
 /// The position a bucket has in the database.
 fn stored_position(cx: &TestAppContext, app_view: &Entity<AppView>, id: i32) -> f64 {
-    let db = query(cx, app_view, |db| db);
-    runtime::start().expect("a tokio runtime").block_on(async {
-        repo::buckets::require(&db, id)
-            .await
-            .expect("bucket")
-            .position
-    })
+    let database = services(cx, app_view).database().clone();
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, id).await?.position)
+    });
+    await_result(receiver)
 }
 
 /// The position of a placed sequence in the database, if it is placed.
@@ -138,16 +137,18 @@ fn stored_placement_position(
     app_view: &Entity<AppView>,
     identifier: &str,
 ) -> Option<f64> {
-    let db = query(cx, app_view, |db| db);
+    let database = services(cx, app_view).database().clone();
     let issue_id = demo::issue_id(identifier);
-    runtime::start().expect("a tokio runtime").block_on(async {
-        repo::placements::list(&db)
-            .await
-            .expect("placements")
-            .into_iter()
-            .find(|placement| placement.issue_id == issue_id)
-            .map(|placement| placement.position)
-    })
+    let receiver = services(cx, app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(
+            repo::placements::list(&database)
+                .await?
+                .into_iter()
+                .find(|placement| placement.issue_id == issue_id)
+                .map(|placement| placement.position),
+        )
+    });
+    await_result(receiver)
 }
 
 /// The id of a demo bucket, by name, as the view knows it.
@@ -490,13 +491,15 @@ async fn collapsing_a_bucket_hides_its_children_and_is_remembered(cx: &mut TestA
 
     // The state is written to `setting["ui.expanded_buckets"]` (spec 08).
     wait_until(cx, |cx| {
-        let db = query(cx, &app_view, |db| db);
-        runtime::start().expect("a tokio runtime").block_on(async {
-            let expanded: Option<Vec<i32>> = repo::settings::get(&db, "ui.expanded_buckets")
-                .await
-                .expect("setting");
-            expanded.is_some_and(|ids| !ids.contains(&clients))
-        })
+        let database = services(cx, &app_view).database().clone();
+        let receiver = services(cx, &app_view).spawn(async move {
+            Ok::<_, anyhow::Error>(
+                repo::settings::get::<Vec<i32>>(&database, "ui.expanded_buckets")
+                    .await?
+                    .is_some_and(|ids| !ids.contains(&clients)),
+            )
+        });
+        await_result(receiver)
     });
 }
 
@@ -536,15 +539,14 @@ async fn the_tree_shows_buckets_sequences_and_their_state(cx: &mut TestAppContex
 #[gpui_kit::test]
 async fn a_change_notification_reloads_the_rows(cx: &mut TestAppContext) {
     let (handle, app_view) = open_buckets(cx).await;
-    let db = query(cx, &app_view, |db| db);
 
     // Something outside the tab writes a bucket, as a background job would
     // (spec 08 §Shell: views reload on the `DataChanged` they subscribe to).
-    runtime::start().expect("a tokio runtime").block_on(async {
-        repo::buckets::create(&db, None, "Later", demo::now())
-            .await
-            .expect("bucket")
+    let database = services(cx, &app_view).database().clone();
+    let receiver = services(cx, &app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::create(&database, None, "Later", demo::now()).await?)
     });
+    await_result(receiver);
 
     let has_later = |cx: &mut TestAppContext| {
         cx.update(|cx| {
@@ -732,7 +734,6 @@ async fn dropping_on_a_rows_lower_quarter_reorders_the_siblings(cx: &mut TestApp
 #[gpui_kit::test]
 async fn a_drop_that_needs_a_renumber_numbers_both_tables_together(cx: &mut TestAppContext) {
     let (handle, app_view) = open_buckets(cx).await;
-    let db = query(cx, &app_view, |db| db);
     let clients = bucket_id(cx, &app_view, "Clients");
     let primagaz = bucket_id(cx, &app_view, "Primagaz");
     let food_at_home = bucket_id(cx, &app_view, "Food@Home");
@@ -741,14 +742,34 @@ async fn a_drop_that_needs_a_renumber_numbers_both_tables_together(cx: &mut Test
     // drop between them leaves no room to aim at, so the drop has to renumber
     // the siblings (spec 01 §positions, `Error::NoSpaceBetween`).
     let position = stored_position(cx, &app_view, primagaz);
-    runtime::start().expect("a tokio runtime").block_on(async {
-        repo::buckets::move_bucket_to(&db, food_at_home, Some(clients), position, demo::now())
-            .await
-            .expect("squeeze Food@Home onto Primagaz");
+    let database = services(cx, &app_view).database().clone();
+    let receiver = services(cx, &app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(
+            repo::buckets::move_bucket_to(
+                &database,
+                food_at_home,
+                Some(clients),
+                position,
+                demo::now(),
+            )
+            .await?,
+        )
     });
+    await_result(receiver);
     cx.update(|cx| app_view.read(cx).services().notify(DataChanged::Buckets));
+    // The tab has to *show* the squeezed positions before the drop: a drop
+    // computes where it lands from the tree it loaded.
     wait_until(cx, |cx| {
-        stored_position(cx, &app_view, food_at_home) == position
+        cx.update(|cx| {
+            app_view
+                .read(cx)
+                .buckets_view()
+                .read(cx)
+                .model()
+                .and_then(|model| model.bucket(food_at_home))
+                .map(|bucket| bucket.position)
+                == Some(position)
+        })
     });
 
     // Drop KFF-300 on the upper quarter of Food@Home: it lands between
@@ -837,14 +858,11 @@ async fn renaming_a_bucket_writes_the_new_name(cx: &mut TestAppContext) {
         })
     });
 
-    let stored = query(cx, &app_view, |db| db);
-    let name = runtime::start().expect("a tokio runtime").block_on(async {
-        repo::buckets::require(&stored, clients)
-            .await
-            .expect("bucket")
-            .name
+    let database = services(cx, &app_view).database().clone();
+    let receiver = services(cx, &app_view).spawn(async move {
+        Ok::<_, anyhow::Error>(repo::buckets::require(&database, clients).await?.name)
     });
-    assert_eq!(name, "Customers");
+    assert_eq!(await_result(receiver), "Customers");
 }
 
 #[gpui_kit::test]

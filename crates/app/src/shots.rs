@@ -33,6 +33,10 @@ use crate::views::buckets::{TREE_ID, bucket_row_id, sequence_row_id};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
 
+/// What a scenario waits for before it is driven: whether the window already
+/// shows what `drive` acts on.
+type Ready = fn(&mut Window, &mut App, &Entity<AppView>) -> bool;
+
 /// One screenshot: a name, and the function that drives the shell into the
 /// state to capture.
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +47,11 @@ pub struct Scenario {
     setup: Option<fn(&Services)>,
     /// Whether the window already shows what `drive` acts on. Leaving this
     /// `None` means the window is ready as soon as it is open.
-    ready: Option<fn(&mut Window, &mut App) -> bool>,
+    ///
+    /// The shell renders only the active tab (spec 08 §Shell), so a scenario
+    /// that acts on another tab shows it here and, with `false`, is asked
+    /// again until its view has loaded.
+    ready: Option<Ready>,
     drive: fn(&mut Window, &mut App, &Entity<AppView>),
 }
 
@@ -97,19 +105,19 @@ pub fn scenarios() -> &'static [Scenario] {
         // (spec 09 §Screenshots).
         Scenario {
             name: "buckets",
-            setup: None,
+            setup: Some(place_food_home),
             ready: Some(buckets_loaded),
             drive: show_buckets,
         },
         Scenario {
             name: "buckets-drag-over",
-            setup: None,
+            setup: Some(place_food_home),
             ready: Some(buckets_loaded),
             drive: show_buckets_drag_over,
         },
         Scenario {
             name: "buckets-inspector-bucket",
-            setup: None,
+            setup: Some(place_food_home),
             ready: Some(buckets_loaded),
             drive: |window, cx, app_view| {
                 show_buckets(window, cx, app_view);
@@ -118,7 +126,7 @@ pub fn scenarios() -> &'static [Scenario] {
         },
         Scenario {
             name: "buckets-inspector-sequence",
-            setup: None,
+            setup: Some(place_food_home),
             ready: Some(buckets_loaded),
             drive: |window, cx, app_view| {
                 show_buckets(window, cx, app_view);
@@ -135,7 +143,7 @@ pub fn scenarios() -> &'static [Scenario] {
         Scenario {
             name: "empty-triage",
             setup: Some(place_every_sequence),
-            ready: Some(|window, _| window.try_find(EMPTY_ID).is_some()),
+            ready: Some(|window, _, _| window.try_find(EMPTY_ID).is_some()),
             drive: show_triage,
         },
     ];
@@ -162,9 +170,12 @@ fn show_buckets(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
     show_tab(MainTab::Buckets, window, cx, app_view);
 }
 
-/// Whether the Work buckets tree has its rows: the tree only exists once the
-/// tab loaded them, so a scenario never drags a row that is not there yet.
-fn buckets_loaded(window: &mut Window, _: &mut App) -> bool {
+/// Whether the Work buckets tree has its rows.
+///
+/// The shell renders only the active tab, so this shows it and then waits for
+/// the rows: a scenario must never drag a row that is not there yet.
+fn buckets_loaded(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) -> bool {
+    show_buckets(window, cx, app_view);
     window.try_find(TREE_ID).is_some()
 }
 
@@ -181,7 +192,9 @@ fn select_bucket(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>, 
     let Some(id) = id else {
         panic!("the demo tree has no bucket called {name}");
     };
-    buckets.update(cx, |view, cx| view.select(Some(RowId::Bucket(id)), window, cx));
+    buckets.update(cx, |view, cx| {
+        view.select(Some(RowId::Bucket(id)), window, cx)
+    });
     window.render_frame(cx);
 }
 
@@ -202,7 +215,9 @@ fn select_sequence(
     let Some(root_id) = root_id else {
         panic!("the demo tree has no sequence rooted at {identifier}");
     };
-    buckets.update(cx, |view, cx| view.select(Some(RowId::Sequence(root_id)), window, cx));
+    buckets.update(cx, |view, cx| {
+        view.select(Some(RowId::Sequence(root_id)), window, cx)
+    });
     window.render_frame(cx);
 }
 
@@ -212,7 +227,10 @@ fn show_buckets_drag_over(window: &mut Window, cx: &mut App, app_view: &Entity<A
     show_buckets(window, cx, app_view);
 
     let from = window.find(sequence_row_id("KFF-300")).bounds().center();
-    let to = window.find(bucket_row_id(clients_id(cx, app_view))).bounds().center();
+    let to = window
+        .find(bucket_row_id(clients_id(cx, app_view)))
+        .bounds()
+        .center();
 
     // The pointer walks to the target in steps, as a real drag does: the drop
     // target is recomputed on every move, and the drag only starts once it has
@@ -259,7 +277,7 @@ const NESTED_TRIAGE: &str = "FAH-50";
 
 /// Whether the Triage tab shows its rows. Every scenario's window opens after
 /// its setup ran, so the first load already carries the rows it drives.
-fn triage_loaded(window: &mut Window, _: &mut App) -> bool {
+fn triage_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
     window.try_find(row_id(FIRST_TRIAGE)).is_some()
 }
 
@@ -273,6 +291,28 @@ fn unplace_food_home(services: &Services) {
     futures::executor::block_on(receiver)
         .expect("the setup task runs")
         .expect("FAH-50 is back in triage");
+}
+
+/// Put `FAH-50` back in `Clients / Food@Home`, where the demo dataset places
+/// it: `triage-nested` above unplaces it, and the Work buckets scenarios show
+/// a sequence with a hard deadline.
+fn place_food_home(services: &Services) {
+    let database = services.database().clone();
+    let root = demo::issue_id(NESTED_TRIAGE);
+    let now = services.now();
+    let receiver = services.spawn(async move {
+        let bucket = repo::buckets::list(&database)
+            .await?
+            .into_iter()
+            .find(|bucket| bucket.name == "Food@Home")
+            .context("the demo dataset has a Food@Home bucket")?;
+        repo::placements::append(&database, &root, Some(bucket.id), now).await?;
+        Ok::<(), anyhow::Error>(())
+    });
+
+    futures::executor::block_on(receiver)
+        .expect("the setup task runs")
+        .expect("FAH-50 is placed in Food@Home");
 }
 
 /// Put every triage sequence in the root of the tree, so triage is empty.
@@ -345,7 +385,12 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
         // runs a task only when it is pumped, so the scenario waits for its
         // window to show what it drives before driving it.
         if let Some(ready) = scenario.ready {
-            pump_until(&mut cx, handle, ready, scenario.name())?;
+            pump_until(
+                &mut cx,
+                handle,
+                |window, cx| ready(window, cx, &app_view),
+                scenario.name(),
+            )?;
         }
 
         cx.update_window(handle, |_, window, cx| {
