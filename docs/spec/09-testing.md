@@ -15,13 +15,15 @@ OpenRouter or S3 credentials.
 | UI integration (headless) | `crates/app/tests/ui_*.rs`, `gpui-kit` `test-support` | `cargo test -p autosched-app --features test-support` |
 | Screenshots (headless GPU render) | `autosched-shots` binary | `cargo run -p autosched-app --features test-support --bin autosched-shots -- --out target/shots` |
 | Live app | real window | `cargo run -p autosched-app -- --demo` + computer-use MCP screenshot |
+| End to end | real binaries + real window, spec 10 | `scripts/e2e.sh` |
 
 `scripts/check.sh` runs: `cargo fmt --check`, `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo test --workspace`, plugin `bun test`.
 
-## Demo dataset (`autosched dev seed`)
+## Demo dataset (`autosched_app::demo::seed`)
 
-`autosched dev seed --db <path> [--seed 42]` creates a deterministic,
+`demo::seed(db, seed)` (library function; the app's developer flag `--demo`
+opens a fresh database seeded with it) creates a deterministic,
 realistic dataset (no network):
 
 - me = `user-me`; ~45 issues across teams `KFF`, `GAZ`, `FAH`, `LOG`, `REMY`
