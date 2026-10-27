@@ -14,6 +14,7 @@
 
 use std::path::Path;
 
+use autosched_core::day::DayBoundary;
 use autosched_core::issue::GraphConfig;
 use autosched_core::schedule::StrategyPreset;
 use autosched_core::workhours::WorkSchedule;
@@ -427,17 +428,35 @@ impl Settings {
         }
     }
 
-    /// The working week of `config.work_hours` (spec 04 §Work hours).
-    pub fn work_schedule(&self) -> Result<WorkSchedule> {
+    /// The time zone of `config.general` (`docs/spec/12-application.md` §2):
+    /// the local time every date and time the UI shows is expressed in.
+    ///
+    /// Saving a section validates it, so this fails only on a value a
+    /// hand-edited database holds.
+    pub fn timezone(&self) -> Result<Tz> {
         self.require_valid(Section::General)?;
-        self.require_valid(Section::WorkHours)?;
-        self.require_valid(Section::Scheduling)?;
-
-        let tz: Tz = self
+        Ok(self
             .general
             .timezone
             .parse()
-            .expect("a validated time zone parses");
+            .expect("a validated time zone parses"))
+    }
+
+    /// The local day boundary of `config.everhour` (spec 11 §1, spec 14): the
+    /// time of day a working day starts at, `04:00` by default.
+    pub fn day_boundary(&self) -> Result<DayBoundary> {
+        self.require_valid(Section::Everhour)?;
+        Ok(DayBoundary::new(
+            parse_clock_time(&self.everhour.day_boundary).expect("a validated day boundary parses"),
+        ))
+    }
+
+    /// The working week of `config.work_hours` (spec 04 §Work hours).
+    pub fn work_schedule(&self) -> Result<WorkSchedule> {
+        self.require_valid(Section::WorkHours)?;
+        self.require_valid(Section::Scheduling)?;
+
+        let tz = self.timezone()?;
         let days: Vec<Weekday> = self
             .work_hours
             .days
@@ -798,6 +817,33 @@ mod tests {
             WorkSchedule::default(),
             "the settings and the core describe the same week"
         );
+    }
+
+    #[test]
+    fn the_time_zone_and_the_day_boundary_come_from_their_sections() {
+        let mut settings = Settings::default();
+        settings.work_reports.machine_name = "zbook".to_owned();
+        assert_eq!(settings.timezone().unwrap(), chrono_tz::Europe::Madrid);
+        assert_eq!(
+            settings.day_boundary().unwrap(),
+            DayBoundary::new(NaiveTime::from_hms_opt(4, 0, 0).expect("04:00 is a valid time"))
+        );
+
+        settings.general.timezone = "Europe/Paris".to_owned();
+        settings.everhour.day_boundary = "02:30".to_owned();
+        assert_eq!(settings.timezone().unwrap(), chrono_tz::Europe::Paris);
+        assert_eq!(
+            settings.day_boundary().unwrap().time(),
+            NaiveTime::from_hms_opt(2, 30, 0).expect("02:30 is a valid time")
+        );
+
+        // A value a hand-edited database holds is an error, not a guess.
+        settings.everhour.day_boundary = "4".to_owned();
+        assert!(settings.day_boundary().is_err());
+        settings.everhour.day_boundary = "04:00".to_owned();
+        settings.general.timezone = "Mars/Olympus".to_owned();
+        assert!(settings.timezone().is_err());
+        assert!(settings.work_schedule().is_err(), "and so is the week");
     }
 
     #[test]

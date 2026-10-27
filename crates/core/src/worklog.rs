@@ -15,6 +15,9 @@
 //! 4. [`worked_hours`] reports hours per ticket under [`Attribution::Full`] or
 //!    [`Attribution::Split`].
 //! 5. [`format_report_line`] renders the human report line of the spec header.
+//! 6. [`marker_report`] says what the rules did with every marker — the
+//!    accepted ones and the ignored ones, with the reason — which is what the
+//!    Work log explains (`docs/spec/14-work-log.md` §Ticket detail).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -74,6 +77,27 @@ pub enum MarkerSource {
     /// A source value this build does not know about.
     #[serde(other)]
     Unknown,
+}
+
+impl MarkerSource {
+    /// The name the detector writes it under (spec 05 §1): `linear_tool`,
+    /// `user_intent`, … The UI shows this name, so a user can match a signal
+    /// against the rules of spec 05 §2.
+    ///
+    /// It is the serde name of the enum by hand, and the test below holds the
+    /// two together.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            MarkerSource::LinearTool => "linear_tool",
+            MarkerSource::UserIntent => "user_intent",
+            MarkerSource::LinearUrl => "linear_url",
+            MarkerSource::Skill => "skill",
+            MarkerSource::GitBranch => "git_branch",
+            MarkerSource::Commit => "commit",
+            MarkerSource::UserMention => "user_mention",
+            MarkerSource::Unknown => "unknown",
+        }
+    }
 }
 
 /// A single JSONL work-report event (spec 05 §1).
@@ -230,6 +254,57 @@ pub enum Attribution {
     Split,
 }
 
+/// What the rules of `docs/spec/05-work-reports.md` §6 did with one marker.
+///
+/// The Work log lists the markers it ignored with their verdict, so a
+/// mis-detection is explainable (spec 14 §Ticket detail); the accepted ones
+/// are the markers that started work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerVerdict {
+    /// The marker started work on its ticket.
+    Accepted,
+    /// Below [`IntervalParams::min_confidence`]: a cheap mention, kept for a
+    /// later re-thresholding but not work (rule 1).
+    LowConfidence,
+    /// The message carried more than [`IntervalParams::max_tickets_per_message`]
+    /// distinct confident tickets, so it lists tickets instead of starting
+    /// work on them (rule 1).
+    TooManyTicketsInMessage,
+    /// The identifier is not in [`IntervalParams::known_tickets`]: it is not
+    /// cached, or — `docs/spec/13-multi-account.md` — it resolves to several
+    /// accounts, which is never guessed.
+    UnknownTicket,
+    /// The session ran in a directory of `exclude_directories`: the whole
+    /// session is ignored (rule 0).
+    ExcludedDirectory,
+}
+
+/// One marker event and what the rules did with it.
+///
+/// Every field is what the event carried: nothing here is inferred, so the
+/// Work log can show the evidence a marker was based on (spec 14).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkerReport {
+    /// Ticket the marker named.
+    pub ticket: String,
+    /// Timestamp of the event.
+    pub ts: DateTime<Utc>,
+    /// Machine the session ran on.
+    pub machine: String,
+    /// OpenCode session the marker was seen in.
+    pub session_id: String,
+    /// Working directory the session reported.
+    pub directory: Option<String>,
+    /// How the marker was detected (spec 05 §2).
+    pub source: Option<MarkerSource>,
+    /// How confident the detector was.
+    pub confidence: Option<f64>,
+    /// Excerpt the detector based its decision on.
+    pub evidence: Option<String>,
+    /// What the interval rules did with it.
+    pub verdict: MarkerVerdict,
+}
+
 /// Ticket -> merged, sorted, non-overlapping `[start, end)` pairs.
 pub type TicketIntervals = BTreeMap<String, Vec<(DateTime<Utc>, DateTime<Utc>)>>;
 
@@ -331,28 +406,42 @@ fn active_at(
     result
 }
 
-/// Derive work intervals from raw work-report events (spec 05 §6).
-///
-/// Every event of a session whose `directory` is under one of
-/// `p.exclude_directories` is ignored whole (rule 0), so such a session is
-/// never an active-ticket source for its children either.
-/// Markers below `p.min_confidence` (or whose ticket is not in
-/// `p.known_tickets`) are ignored, and so is every marker of a message
-/// carrying more than `p.max_tickets_per_message` distinct confident tickets
-/// (their ticket does not have to be a known one to be counted).
-/// Per session, events are sorted by `ts`; the active tickets at time `t` are
-/// the tickets of the latest marker batch at or before `t` (a batch is a set of
-/// markers sharing one message id). A session with no marker of its own yet
-/// inherits its parent's active tickets as of the child's first event.
-/// Activities and markers are attributed to the active tickets; attributed
-/// instants are grouped into runs whose gaps are ≤ `idle_gap` and padded by
-/// `trailing_pad`, never past a ticket-set switch or an `end` event.
-pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInterval> {
-    let mut sessions: HashMap<SessionKey, SessionAcc> = HashMap::new();
+/// One marker event of the input, with where the rules filed it.
+struct MarkerInput {
+    /// Index in the input, so the report can name the event it describes.
+    index: usize,
+    /// Ticket the marker named.
+    ticket: String,
+    /// The session the marker belongs to.
+    session: SessionKey,
+    /// The message batch the marker joined, `None` when it is below the
+    /// confidence threshold and never became part of a batch.
+    batch: Option<String>,
+}
 
-    for e in events {
+/// The sessions of one rule pass and what the rules did with every marker.
+struct Analysis {
+    /// The sessions the rules kept, with their accepted markers folded into
+    /// batches, ready for the interval derivation.
+    sessions: HashMap<SessionKey, SessionAcc>,
+    /// Every marker of the input, with the verdict of the rules.
+    markers: Vec<MarkerReport>,
+}
+
+/// Apply the rules of spec 05 §6 to `events`: which markers start work, which
+/// batches they form, and which sessions are dropped whole.
+///
+/// [`derive_intervals`] reads the sessions of the result, [`marker_report`]
+/// the verdicts: one implementation of the rules, so what the Work log
+/// explains (spec 14) is what the intervals were computed with.
+fn analyse(events: &[WorkEvent], p: &IntervalParams) -> Analysis {
+    let mut sessions: HashMap<SessionKey, SessionAcc> = HashMap::new();
+    let mut markers: Vec<MarkerInput> = Vec::new();
+
+    for (index, e) in events.iter().enumerate() {
+        let session = (e.machine.clone(), e.session_id.clone());
         let acc = sessions
-            .entry((e.machine.clone(), e.session_id.clone()))
+            .entry(session.clone())
             .or_insert_with(|| SessionAcc::new(&e.machine, &e.session_id, e.ts));
         if e.ts < acc.first_ts {
             acc.first_ts = e.ts;
@@ -372,34 +461,107 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
             EventKind::Activity => acc.activities.push(e.ts),
             EventKind::End => acc.ends.push(e.ts),
             EventKind::Marker => {
-                let Some(ticket) = confident_ticket(e, p) else {
+                // A marker without a ticket names no work; the JSONL contract
+                // requires one (spec 05 §1), so there is nothing to report
+                // either: it is not a signal.
+                let Some(ticket) = e.ticket.as_deref() else {
                     continue;
                 };
-                // Markers of the same message form one batch (markers without
-                // a message id are their own batch). Every *confident* ticket
-                // counts towards the message's batch, known to the issue table
-                // or not: a message listing tickets lists them all.
-                let batch_key = e
-                    .message_id
-                    .clone()
-                    .unwrap_or_else(|| format!("\u{0}single\u{0}{}", e.id));
-                let batch = acc
-                    .batch_index
-                    .entry(batch_key.clone())
-                    .or_insert_with(|| Batch {
-                        ts: e.ts,
-                        tickets: BTreeSet::new(),
-                    });
-                if e.ts < batch.ts {
-                    batch.ts = e.ts;
+                let mut batch = None;
+                if confident_ticket(e, p).is_some() {
+                    // Markers of the same message form one batch (markers
+                    // without a message id are their own batch). Every
+                    // *confident* ticket counts towards the message's batch,
+                    // known to the issue table or not: a message listing
+                    // tickets lists them all.
+                    let batch_key = e
+                        .message_id
+                        .clone()
+                        .unwrap_or_else(|| format!("\u{0}single\u{0}{}", e.id));
+                    let entry = acc
+                        .batch_index
+                        .entry(batch_key.clone())
+                        .or_insert_with(|| Batch {
+                            ts: e.ts,
+                            tickets: BTreeSet::new(),
+                        });
+                    if e.ts < entry.ts {
+                        entry.ts = e.ts;
+                    }
+                    entry.tickets.insert(ticket.to_string());
+                    if p.known_tickets.contains(ticket) {
+                        acc.markers.push((e.ts, batch_key.clone()));
+                    }
+                    batch = Some(batch_key);
                 }
-                batch.tickets.insert(ticket.to_string());
-                if p.known_tickets.contains(ticket) {
-                    acc.markers.push((e.ts, batch_key));
-                }
+                markers.push(MarkerInput {
+                    index,
+                    ticket: ticket.to_owned(),
+                    session,
+                    batch,
+                });
             }
         }
     }
+
+    // Rule 1: a message carrying more than `max_tickets_per_message` distinct
+    // confident tickets lists tickets instead of starting work on them —
+    // every marker of that message is ignored. It is decided before the
+    // batches are folded away, because the Work log names it as the reason of
+    // each of their markers.
+    let oversized: HashMap<SessionKey, BTreeSet<String>> = sessions
+        .iter()
+        .map(|(key, acc)| {
+            let keys = acc
+                .batch_index
+                .iter()
+                .filter(|(_, batch)| batch.tickets.len() > p.max_tickets_per_message)
+                .map(|(batch_key, _)| batch_key.clone())
+                .collect();
+            (key.clone(), keys)
+        })
+        .collect();
+
+    // What the rules did with every marker of the input. Rule 0 comes first
+    // because it drops the whole session: for a marker that ran in an excluded
+    // tree, the directory — not its confidence — is the reason it is not work.
+    let mut reports: Vec<MarkerReport> = markers
+        .into_iter()
+        .map(|marker| {
+            let event = &events[marker.index];
+            let verdict = if sessions[&marker.session].excluded(&p.exclude_directories) {
+                MarkerVerdict::ExcludedDirectory
+            } else {
+                match &marker.batch {
+                    None => MarkerVerdict::LowConfidence,
+                    Some(batch) if oversized[&marker.session].contains(batch) => {
+                        MarkerVerdict::TooManyTicketsInMessage
+                    }
+                    Some(_) if !p.known_tickets.contains(&marker.ticket) => {
+                        MarkerVerdict::UnknownTicket
+                    }
+                    Some(_) => MarkerVerdict::Accepted,
+                }
+            };
+            MarkerReport {
+                ticket: marker.ticket,
+                ts: event.ts,
+                machine: event.machine.clone(),
+                session_id: event.session_id.clone(),
+                directory: event.directory.clone(),
+                source: event.source,
+                confidence: event.confidence,
+                evidence: event.evidence.clone(),
+                verdict,
+            }
+        })
+        .collect();
+    reports.sort_by(|left, right| {
+        left.ts
+            .cmp(&right.ts)
+            .then_with(|| left.ticket.cmp(&right.ticket))
+            .then_with(|| left.session_id.cmp(&right.session_id))
+    });
 
     // Rule 0: a session that ran inside an excluded tree is dropped whole —
     // its markers would attribute work that never happened, and its children
@@ -407,24 +569,16 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
     sessions.retain(|_, acc| !acc.excluded(&p.exclude_directories));
 
     // Sort and fold per-session data; merge batches that share a timestamp.
-    for acc in sessions.values_mut() {
+    for (key, acc) in sessions.iter_mut() {
         acc.activities.sort();
         acc.markers.sort();
         acc.ends.sort();
-        // Rule 1: a message carrying more than `max_tickets_per_message`
-        // distinct confident tickets lists tickets instead of starting work on
-        // them — every marker of that message is ignored.
-        let oversized: BTreeSet<String> = acc
-            .batch_index
-            .iter()
-            .filter(|(_, batch)| batch.tickets.len() > p.max_tickets_per_message)
-            .map(|(key, _)| key.clone())
-            .collect();
-        acc.markers.retain(|(_, key)| !oversized.contains(key));
+        let oversized = &oversized[key];
+        acc.markers.retain(|(_, batch)| !oversized.contains(batch));
         let mut raw: Vec<Batch> = acc
             .batch_index
             .drain()
-            .filter(|(key, _)| !oversized.contains(key))
+            .filter(|(batch_key, _)| !oversized.contains(batch_key))
             .map(|(_, mut batch)| {
                 // Only cached issues can be active tickets; unknown ones were
                 // counted for the limit above and are dropped here.
@@ -448,6 +602,46 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
         }
         acc.batches = merged;
     }
+
+    Analysis {
+        sessions,
+        markers: reports,
+    }
+}
+
+/// What the rules of spec 05 §6 did with every marker of `events`, oldest
+/// first (`docs/spec/14-work-log.md` §Ticket detail).
+///
+/// The accepted markers are the ones that started work; the others are the
+/// signals the rules ignored, each with the reason — `exclude_directories`
+/// (rule 0), a confidence below `min_confidence`, a message that lists more
+/// than `max_tickets_per_message` tickets, or a ticket that is not cached.
+///
+/// The whole event set of the sessions the caller asks about must be passed
+/// in: the rules of a marker look at its session (rule 0) and at the other
+/// markers of its message.
+pub fn marker_report(events: &[WorkEvent], p: &IntervalParams) -> Vec<MarkerReport> {
+    analyse(events, p).markers
+}
+
+/// Derive work intervals from raw work-report events (spec 05 §6).
+///
+/// Every event of a session whose `directory` is under one of
+/// `p.exclude_directories` is ignored whole (rule 0), so such a session is
+/// never an active-ticket source for its children either.
+/// Markers below `p.min_confidence` (or whose ticket is not in
+/// `p.known_tickets`) are ignored, and so is every marker of a message
+/// carrying more than `p.max_tickets_per_message` distinct confident tickets
+/// (their ticket does not have to be a known one to be counted).
+/// Per session, events are sorted by `ts`; the active tickets at time `t` are
+/// the tickets of the latest marker batch at or before `t` (a batch is a set of
+/// markers sharing one message id). A session with no marker of its own yet
+/// inherits its parent's active tickets as of the child's first event.
+/// Activities and markers are attributed to the active tickets; attributed
+/// instants are grouped into runs whose gaps are ≤ `idle_gap` and padded by
+/// `trailing_pad`, never past a ticket-set switch or an `end` event.
+pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInterval> {
+    let sessions = analyse(events, p).sessions;
 
     let keys: Vec<SessionKey> = sessions.keys().cloned().collect();
     let mut out: Vec<WorkInterval> = Vec::new();
@@ -550,20 +744,49 @@ pub fn merge_by_ticket(intervals: &[WorkInterval]) -> TicketIntervals {
             .push((iv.start, iv.end));
     }
     for list in map.values_mut() {
-        list.sort();
-        let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
-        for (s, e) in list.drain(..) {
-            if let Some(last) = merged.last_mut()
-                && s <= last.1
-            {
-                last.1 = last.1.max(e);
-                continue;
-            }
-            merged.push((s, e));
-        }
-        *list = merged;
+        *list = merge_ranges(list);
     }
     map
+}
+
+/// Merge overlapping or adjacent `[start, end)` pairs into the runs they form
+/// (spec 05 §6 step 5): the result is sorted by start and no two pairs touch or
+/// overlap.
+///
+/// It is the union of a set of intervals, so it answers two questions with one
+/// rule: per ticket, what [`merge_by_ticket`] returns for that ticket, and
+/// across tickets, the continuous work of a day ([`wall_clock`]).
+pub fn merge_ranges(
+    ranges: &[(DateTime<Utc>, DateTime<Utc>)],
+) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut ranges = ranges.to_vec();
+    ranges.sort();
+    let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// The wall-clock time `ranges` cover, whichever ticket they belong to: the
+/// total length of the continuous work they form (spec 11 §1 steps 2 and 4).
+///
+/// This is the time that actually passed, and it is what a per-date total is
+/// measured against: two tickets worked on at once are each credited their full
+/// time under [`Attribution::Full`], so their sum is larger than the clock.
+/// Splitting the ranges per day first ([`crate::day::split_by_day`]) gives the
+/// wall clock of each day (spec 14 §Day list).
+pub fn wall_clock(ranges: &[(DateTime<Utc>, DateTime<Utc>)]) -> Duration {
+    merge_ranges(ranges)
+        .iter()
+        .map(|(start, end)| *end - *start)
+        .sum()
 }
 
 /// Hours per ticket under the requested [`Attribution`].
@@ -672,8 +895,12 @@ pub fn format_report_line(
     format!("{ticket}: worked on from {}  ({total})", parts.join(", "))
 }
 
-/// Format a whole number of minutes as `3h35m` (or `35m` under one hour).
-fn format_minutes(minutes: i64) -> String {
+/// Format a whole number of minutes as `3h35m` (or `35m` under one hour), the
+/// shape of the report lines of spec 05 §6.
+///
+/// The app shows every attributed time with it, so a day's total and the
+/// report line of a ticket are read the same way.
+pub fn format_minutes(minutes: i64) -> String {
     let minutes = minutes.max(0);
     let h = minutes / 60;
     let m = minutes % 60;
@@ -1534,6 +1761,315 @@ mod tests {
         assert_eq!(format_minutes(60), "1h0m");
         assert_eq!(format_minutes(35), "35m");
         assert_eq!(format_minutes(0), "0m");
+    }
+
+    #[test]
+    fn ranges_merge_into_the_runs_they_form() {
+        let ranges = [
+            (t("2026-10-20T09:00:00Z"), t("2026-10-20T10:00:00Z")),
+            // Overlaps the first.
+            (t("2026-10-20T09:30:00Z"), t("2026-10-20T10:30:00Z")),
+            // Touches it: the two are one run.
+            (t("2026-10-20T10:30:00Z"), t("2026-10-20T11:00:00Z")),
+            // A gap after it is a run of its own.
+            (t("2026-10-20T13:00:00Z"), t("2026-10-20T13:30:00Z")),
+        ];
+        assert_eq!(
+            merge_ranges(&ranges),
+            [
+                (t("2026-10-20T09:00:00Z"), t("2026-10-20T11:00:00Z")),
+                (t("2026-10-20T13:00:00Z"), t("2026-10-20T13:30:00Z")),
+            ]
+        );
+        assert_eq!(merge_ranges(&[]), []);
+    }
+
+    #[test]
+    fn the_wall_clock_is_the_union_of_every_ticket() {
+        let ranges = [
+            (t("2026-10-20T09:00:00Z"), t("2026-10-20T10:00:00Z")),
+            // The same hour, a second ticket: the clock still only ran once.
+            (t("2026-10-20T09:30:00Z"), t("2026-10-20T10:30:00Z")),
+        ];
+        assert_eq!(wall_clock(&ranges), Duration::minutes(90));
+        // Under Full attribution the two tickets together claim two hours.
+        let full = worked_hours(
+            &[
+                iv("KFF-129", "2026-10-20T09:00:00Z", "2026-10-20T10:00:00Z"),
+                iv("FAH-84", "2026-10-20T09:30:00Z", "2026-10-20T10:30:00Z"),
+            ],
+            Attribution::Full,
+        );
+        assert!((full["KFF-129"] + full["FAH-84"] - 2.0).abs() < 1e-9);
+
+        // Disjoint work adds up; touching intervals are one run.
+        assert_eq!(
+            wall_clock(&[
+                (t("2026-10-20T09:00:00Z"), t("2026-10-20T09:30:00Z")),
+                (t("2026-10-20T09:30:00Z"), t("2026-10-20T10:00:00Z")),
+                (t("2026-10-20T11:00:00Z"), t("2026-10-20T11:15:00Z")),
+            ]),
+            Duration::minutes(75)
+        );
+        assert_eq!(wall_clock(&[]), Duration::zero());
+    }
+
+    /// The wire name the UI shows is the name the detector writes: the two
+    /// spellings of a source cannot drift apart.
+    #[test]
+    fn a_source_is_named_as_it_is_serialized() {
+        for source in [
+            MarkerSource::LinearTool,
+            MarkerSource::UserIntent,
+            MarkerSource::LinearUrl,
+            MarkerSource::Skill,
+            MarkerSource::GitBranch,
+            MarkerSource::Commit,
+            MarkerSource::UserMention,
+            MarkerSource::Unknown,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&source).unwrap(),
+                format!("\"{}\"", source.wire_name()),
+                "{source:?}"
+            );
+        }
+    }
+
+    // ----- the marker report of the Work log (spec 14) --------------------
+
+    /// The verdicts of `events`, as `(ticket, verdict)` in report order.
+    fn verdicts(events: &[WorkEvent], p: &IntervalParams) -> Vec<(String, MarkerVerdict)> {
+        marker_report(events, p)
+            .into_iter()
+            .map(|report| (report.ticket, report.verdict))
+            .collect()
+    }
+
+    #[test]
+    fn an_accepted_marker_carries_what_the_event_said() {
+        let events = vec![
+            activity("zbook", "ses1", "2026-10-20T09:00:00Z", Role::User, "m1"),
+            marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:00:00Z",
+                "KFF-129",
+                MarkerSource::LinearTool,
+                0.9,
+                "m1",
+            ),
+        ];
+        let reports = marker_report(&events, &params(&["KFF-129"]));
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.verdict, MarkerVerdict::Accepted);
+        assert_eq!(report.ticket, "KFF-129");
+        assert_eq!(report.ts, t("2026-10-20T09:00:00Z"));
+        assert_eq!(report.machine, "zbook");
+        assert_eq!(report.session_id, "ses1");
+        assert_eq!(report.source, Some(MarkerSource::LinearTool));
+        assert_eq!(report.confidence, Some(0.9));
+        assert_eq!(report.evidence.as_deref(), Some("evidence"));
+
+        // Accepted markers are exactly the ones that started work: every one
+        // of them is covered by an interval of its session and ticket.
+        let intervals = derive_intervals(&events, &params(&["KFF-129"]));
+        assert!(intervals.iter().any(|interval| {
+            interval.ticket == report.ticket
+                && interval.session_id == report.session_id
+                && interval.start <= report.ts
+                && report.ts < interval.end
+        }));
+    }
+
+    #[test]
+    fn the_report_names_the_reason_of_every_ignored_marker() {
+        let tuned = |tuning: IntervalTuning| params_with(tuning, &["KFF-129", "FAH-84"]);
+        // (events, the verdict of each marker in the input, in report order)
+        let ignored = vec![
+            activity("zbook", "ses1", "2026-10-20T09:00:00Z", Role::User, "m1"),
+            // A cheap mention: below the confidence threshold.
+            marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T08:00:00Z",
+                "KFF-129",
+                MarkerSource::UserMention,
+                0.4,
+                "m0",
+            ),
+            // A confident marker of a ticket the cache does not know.
+            marker(
+                "zbook",
+                "ses1",
+                None,
+                "2026-10-20T09:00:00Z",
+                "ZZZ-9",
+                MarkerSource::UserIntent,
+                0.8,
+                "m1",
+            ),
+        ];
+        assert_eq!(
+            verdicts(&ignored, &tuned(IntervalTuning::default())),
+            [
+                ("KFF-129".to_owned(), MarkerVerdict::LowConfidence),
+                ("ZZZ-9".to_owned(), MarkerVerdict::UnknownTicket),
+            ],
+            "reported oldest first, whatever the input order was"
+        );
+
+        // The same marker, once the ticket is cached, is work.
+        assert_eq!(
+            verdicts(
+                &ignored,
+                &params_with(IntervalTuning::default(), &["KFF-129", "ZZZ-9"])
+            ),
+            [
+                ("KFF-129".to_owned(), MarkerVerdict::LowConfidence),
+                ("ZZZ-9".to_owned(), MarkerVerdict::Accepted),
+            ]
+        );
+
+        // A marker of a message that lists four tickets starts no work, even
+        // though its own ticket is cached and confident.
+        let listed = vec![
+            marker(
+                "zbook",
+                "ses2",
+                None,
+                "2026-10-20T09:00:00Z",
+                "KFF-129",
+                MarkerSource::UserIntent,
+                0.8,
+                "m1",
+            ),
+            marker(
+                "zbook",
+                "ses2",
+                None,
+                "2026-10-20T09:00:00Z",
+                "FAH-84",
+                MarkerSource::UserIntent,
+                0.8,
+                "m1",
+            ),
+            marker(
+                "zbook",
+                "ses2",
+                None,
+                "2026-10-20T09:00:00Z",
+                "LOG-12",
+                MarkerSource::UserIntent,
+                0.8,
+                "m1",
+            ),
+            marker(
+                "zbook",
+                "ses2",
+                None,
+                "2026-10-20T09:00:00Z",
+                "GAZ-35",
+                MarkerSource::UserIntent,
+                0.8,
+                "m1",
+            ),
+        ];
+        let reports = marker_report(
+            &listed,
+            &params_with(IntervalTuning::default(), &["KFF-129", "FAH-84", "LOG-12"]),
+        );
+        assert_eq!(reports.len(), 4);
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.verdict == MarkerVerdict::TooManyTicketsInMessage),
+            "{reports:?}"
+        );
+        assert!(
+            reports.iter().all(|report| !report.evidence.is_none()),
+            "the evidence stays readable: the user judges the detection"
+        );
+    }
+
+    #[test]
+    fn an_excluded_session_is_the_reason_before_the_confidence() {
+        // The Autosched repo itself: the agent mentions KFF-129 while working
+        // on Autosched, so the directory — not the confidence — is why the
+        // marker is not work.
+        let events = vec![
+            in_directory(
+                marker(
+                    "zbook",
+                    "ses_agent",
+                    None,
+                    "2026-10-20T09:00:00Z",
+                    "KFF-129",
+                    MarkerSource::UserMention,
+                    0.4,
+                    "m1",
+                ),
+                Some("/home/remys/offworld-nexus/autosched/.worktrees/T21"),
+            ),
+            in_directory(
+                marker(
+                    "zbook",
+                    "ses_agent",
+                    None,
+                    "2026-10-20T09:00:00Z",
+                    "KFF-129",
+                    MarkerSource::LinearTool,
+                    0.9,
+                    "m2",
+                ),
+                Some("/home/remys/offworld-nexus/autosched/.worktrees/T21"),
+            ),
+        ];
+        let tuning = tuning_excluding(&["/home/remys/offworld-nexus/autosched"]);
+        let reports = marker_report(&events, &params_with(tuning, &["KFF-129"]));
+        assert_eq!(reports.len(), 2);
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.verdict == MarkerVerdict::ExcludedDirectory),
+            "{reports:?}"
+        );
+        assert_eq!(
+            reports[0].directory.as_deref(),
+            Some("/home/remys/offworld-nexus/autosched/.worktrees/T21"),
+            "the report names the directory the marker was ignored for"
+        );
+    }
+
+    #[test]
+    fn a_marker_without_a_ticket_is_no_signal_at_all() {
+        let mut broken = marker(
+            "zbook",
+            "ses1",
+            None,
+            "2026-10-20T09:00:00Z",
+            "KFF-129",
+            MarkerSource::UserIntent,
+            0.8,
+            "m1",
+        );
+        broken.ticket = None;
+        assert!(marker_report(&[broken], &params(&["KFF-129"])).is_empty());
+    }
+
+    #[test]
+    fn the_report_is_empty_for_events_without_markers() {
+        let events = vec![activity(
+            "zbook",
+            "ses1",
+            "2026-10-20T09:00:00Z",
+            Role::User,
+            "m1",
+        )];
+        assert!(marker_report(&events, &params(&["KFF-129"])).is_empty());
     }
 
     #[test]

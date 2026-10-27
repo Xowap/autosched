@@ -40,6 +40,7 @@ use crate::views::activity;
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
 use crate::views::schedule::{HIDE_PICKS_ID, LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
+use crate::views::worklog;
 use crate::window;
 
 /// What a scenario waits for before it is driven: whether the page already
@@ -251,6 +252,70 @@ pub fn scenarios() -> &'static [Scenario] {
                 window.click(activity::run_id(failed_run_id(&services)), cx);
             },
         },
+        // The Work log of spec 14 over the demo work history: the totals per
+        // ISO week, the day list with one timeline per day, and the tickets of
+        // each day with their intervals.
+        Scenario {
+            name: "worklog",
+            page: Page::Worklog,
+            setup: None,
+            ready: Some(worklog_loaded),
+            drive: nothing,
+        },
+        // Two tickets worked on at once, up to the demo instant: the day row
+        // shows the clock of the day beside the sum of the shares, which is
+        // larger (spec 11 §1, spec 14 §Day list).
+        Scenario {
+            name: "worklog-parallel",
+            page: Page::Worklog,
+            setup: Some(parallel_work),
+            ready: Some(worklog_loaded),
+            drive: nothing,
+        },
+        // A ticket selected: the report line of the range, the sessions its
+        // time came from and the markers that started it (spec 14 §Ticket
+        // detail).
+        Scenario {
+            name: "worklog-ticket",
+            page: Page::Worklog,
+            setup: None,
+            ready: Some(worklog_loaded),
+            drive: |window, cx, app_view| {
+                let worklog = app_view.read(cx).worklog_view().clone();
+                let Some((date, ticket)) = worklog.read(cx).first_ticket() else {
+                    panic!("the demo work history has a day with a ticket");
+                };
+                window.click(worklog::ticket_id(date, &ticket), cx);
+            },
+        },
+        // A signal the rules ignored, on the ticket it was seen for: the
+        // directory of those sessions is excluded, so the detail says why the
+        // markers are not work (spec 14 §Ticket detail, spec 05 §6 rule 0).
+        Scenario {
+            name: "worklog-ignored",
+            page: Page::Worklog,
+            setup: Some(exclude_gaz_directory),
+            ready: Some(worklog_loaded),
+            drive: |window, cx, app_view| {
+                let worklog = app_view.read(cx).worklog_view().clone();
+                let Some((date, ticket)) = worklog.read(cx).first_ticket() else {
+                    panic!("the demo work history has a day with a ticket");
+                };
+                window.click(worklog::ticket_id(date, &ticket), cx);
+            },
+        },
+        // A range the reports say nothing about: the ticket search matches no
+        // ticket, so the empty state explains where work reports come from.
+        Scenario {
+            name: "worklog-empty",
+            page: Page::Worklog,
+            setup: None,
+            ready: Some(worklog_loaded),
+            drive: |window, cx, _| {
+                window.click(worklog::SEARCH_ID, cx);
+                window.input(NO_TICKET, cx);
+            },
+        },
     ];
     SCENARIOS
 }
@@ -365,6 +430,31 @@ const FIRST_TRIAGE: &str = "FAH-60";
 /// The sequence `triage-nested` puts back in triage: three levels deep, with a
 /// hard deadline (`docs/spec/09` §Demo dataset).
 const NESTED_TRIAGE: &str = "FAH-50";
+
+/// Exclude the directory the demo's `GAZ` sessions ran in, so the rules
+/// ignore their markers: the shot shows the ignored-signal list of spec 14
+/// §Ticket detail with a reason the user can act on.
+fn exclude_gaz_directory(services: &Services) -> Undo {
+    let previous = services.settings();
+    let mut settings = (*previous).clone();
+    settings.work_reports.exclude_directories = vec![GAZ_DIRECTORY.to_owned()];
+    services.settings_store().replace(settings);
+
+    Box::new(move |services: &Services| {
+        services.settings_store().replace((*previous).clone());
+    })
+}
+
+/// The directory of the demo sessions that worked on the `GAZ` tickets.
+const GAZ_DIRECTORY: &str = "/home/remys/dev/gaz";
+
+/// Whether the Work log page shows its day list (spec 14).
+fn worklog_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
+    window.try_find(worklog::DAYS_ID).is_some()
+}
+/// The ticket the `worklog-empty` scenario searches for: it matches nothing,
+/// which is how a user reaches the empty state.
+const NO_TICKET: &str = "ZZZ-9";
 
 /// Whether the Activity page has loaded: the demo dataset's first run is one of
 /// the rows it draws, so its presence means the list is there.
@@ -608,6 +698,36 @@ fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Resu
     })
 }
 
+/// Add two work intervals that overlap and end at the demo "now", on two
+/// machines and two tickets: the day then holds more attributed time than the
+/// clock, which is what the day row shows (spec 11 §1).
+fn parallel_work(services: &Services) -> Undo {
+    let previous = stored_intervals(services).expect("the shot cannot read the work history");
+    let now = services.now();
+    let mut staged = previous.clone();
+    staged.extend([
+        WorkInterval {
+            ticket: "GAZ-103".to_owned(),
+            start: now - chrono::Duration::hours(3),
+            end: now,
+            session_id: "ses-shots-parallel-a".to_owned(),
+            machine: "desktop".to_owned(),
+        },
+        WorkInterval {
+            ticket: "LOG-22".to_owned(),
+            start: now - chrono::Duration::hours(2),
+            end: now - Duration::from_secs(30 * 60),
+            session_id: "ses-shots-parallel-b".to_owned(),
+            machine: "zbook".to_owned(),
+        },
+    ]);
+    store_intervals(services, staged).expect("the shot cannot stage the work history");
+
+    Box::new(move |services: &Services| {
+        store_intervals(services, previous).expect("the shot cannot restore the work history");
+    })
+}
+
 /// Add a work interval that ended three minutes before the demo "now", so the
 /// "Working now" banner of spec 08 has real history to describe.
 fn work_just_ended(services: &Services) -> Undo {
@@ -701,6 +821,7 @@ fn declared_panes(services: &Services) -> Result<()> {
             Screen::Triage,
             Screen::Buckets,
             Screen::Schedule,
+            Screen::Worklog,
             Screen::Settings,
         ] {
             repo::settings::set(

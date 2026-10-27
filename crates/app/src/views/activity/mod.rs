@@ -37,6 +37,7 @@ use gpui_kit::{
 
 use crate::services::Services;
 use crate::shell::{self, DotColor, Page, PageHeader};
+use crate::views::timezone;
 
 use model::{ActivityData, Health, LOG_LIMIT, RUN_LIMIT};
 
@@ -386,7 +387,7 @@ impl Render for ActivityView {
 impl ActivityView {
     /// The four health cards of spec 12 §3.
     fn render_health(&self, health: &Health, cx: &App) -> impl IntoElement {
-        let tz = model::timezone(&self.services.settings());
+        let tz = timezone(&self.services.settings());
         let now = self.services.now();
         let linear = match health.last_sync {
             Some(at) => format!("last sync {}", clock_time(at, now, tz)),
@@ -547,7 +548,7 @@ impl ActivityView {
     /// One run of the list.
     fn run_row(&self, run: &JobRunRow, data: &ActivityData, cx: &Context<Self>) -> AnyElement {
         let selected = self.selected == Some(run.id);
-        let tz = model::timezone(&self.services.settings());
+        let tz = timezone(&self.services.settings());
         let now = self.services.now();
         let label = data
             .jobs
@@ -634,7 +635,7 @@ impl ActivityView {
     /// The details of the selected run: its summary, its error chain, the hint
     /// of spec 12 §4 and the log lines it emitted.
     fn render_detail(&self, data: &ActivityData, cx: &Context<Self>) -> AnyElement {
-        let tz = model::timezone(&self.services.settings());
+        let tz = timezone(&self.services.settings());
         let now = self.services.now();
         let Some(selected) = self.selected else {
             return div()
@@ -742,7 +743,7 @@ impl ActivityView {
 
     /// The log viewer of spec 12 §3, with its level filter and search.
     fn render_logs(&self, data: &ActivityData, cx: &Context<Self>) -> impl IntoElement {
-        let tz = model::timezone(&self.services.settings());
+        let tz = timezone(&self.services.settings());
         let levels: Vec<AnyElement> = Level::ALL
             .into_iter()
             .map(|level| {
