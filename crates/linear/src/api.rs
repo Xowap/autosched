@@ -3,24 +3,26 @@
 //!
 //! Every operation is a *method* of [`LinearClient`]; the documents and the
 //! fragments are the constants below. Cursor pagination is always
-//! `first: 100` + `pageInfo`, and a connection that still has pages is
-//! followed before the caller sees it — [`LinearClient::complete_nested`]
-//! makes an issue's `children` / `relations` / `inverseRelations` complete.
+//! `first: 100` + `pageInfo`: the top-level `issues` connection is followed by
+//! [`crate::sync`], and the nested `children` / `relations` /
+//! `inverseRelations` of an issue are completed by
+//! [`LinearClient::complete_nested`] — one request per round of follow-up
+//! pages.
 //!
 //! Lookups by id or identifier are batched with GraphQL aliases (≤ 50 values
 //! per request, spec 02 §5). Linear declares `issue(id:): Issue!`, so one
-//! unknown value can null the whole response: when a batch comes back without
-//! data for a value, that batch is split in half and retried until the values
-//! resolve or stand alone and report their own error.
+//! unknown value can null the whole response: a value that came back with
+//! neither a node nor an error was nulled by a sibling's error and is looked
+//! up again without the values Linear blamed.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::client::{Envelope, LinearClient};
 use crate::error::{Error, GraphQlError, Result};
-use crate::model::{Connection, IdOnly, InverseRelationRaw, IssueRaw, PageInfo, RelationRaw};
+use crate::model::{Connection, IdOnly, InverseRelationRaw, IssueRaw, RelationRaw};
 
 /// The authenticated user (`viewer { id name }`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -93,35 +95,23 @@ query Mine($filter: IssueFilter!, $after: String) {
 }
 "#;
 
-const CHILDREN_QUERY: &str = r#"
-query Children($id: String!, $after: String) {
+/// The nested connections of one issue, for the pages after the first.
+///
+/// A connection the fragment already completed is asked without a cursor (its
+/// first page is ignored), so one round of follow-up pages costs one request.
+const NESTED_QUERY: &str = r#"
+query Nested($id: String!, $children: String, $relations: String, $inverseRelations: String) {
   issue(id: $id) {
     id
-    children(first: 100, after: $after) {
+    children(first: 100, after: $children) {
       pageInfo { hasNextPage endCursor }
       nodes { id }
     }
-  }
-}
-"#;
-
-const RELATIONS_QUERY: &str = r#"
-query Relations($id: String!, $after: String) {
-  issue(id: $id) {
-    id
-    relations(first: 100, after: $after) {
+    relations(first: 100, after: $relations) {
       pageInfo { hasNextPage endCursor }
       nodes { id type relatedIssue { id } }
     }
-  }
-}
-"#;
-
-const INVERSE_RELATIONS_QUERY: &str = r#"
-query InverseRelations($id: String!, $after: String) {
-  issue(id: $id) {
-    id
-    inverseRelations(first: 100, after: $after) {
+    inverseRelations(first: 100, after: $inverseRelations) {
       pageInfo { hasNextPage endCursor }
       nodes { id type issue { id } }
     }
@@ -129,50 +119,25 @@ query InverseRelations($id: String!, $after: String) {
 }
 "#;
 
-/// One page of a top-level connection.
-#[derive(Debug)]
-pub(crate) struct Page<T> {
-    pub(crate) page_info: PageInfo,
-    pub(crate) nodes: Vec<T>,
-}
-
 /// `{ issues: IssueConnection! }`.
 #[derive(Debug, Deserialize)]
 struct MineData {
     issues: Connection<IssueRaw>,
 }
 
-/// `{ issue: { children } }`.
+/// `{ issue: { children relations inverseRelations } }`.
 #[derive(Debug, Deserialize)]
-struct ChildrenData {
-    issue: ChildrenIssue,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChildrenIssue {
+#[serde(rename_all = "camelCase")]
+struct NestedPages {
     children: Connection<IdOnly>,
-}
-
-/// `{ issue: { relations } }`.
-#[derive(Debug, Deserialize)]
-struct RelationsData {
-    issue: RelationsIssue,
-}
-
-#[derive(Debug, Deserialize)]
-struct RelationsIssue {
     relations: Connection<RelationRaw>,
-}
-
-/// `{ issue: { inverseRelations } }`.
-#[derive(Debug, Deserialize)]
-struct InverseRelationsData {
-    issue: InverseRelationsIssue,
-}
-
-#[derive(Debug, Deserialize)]
-struct InverseRelationsIssue {
     inverse_relations: Connection<InverseRelationRaw>,
+}
+
+/// `{ issue: { … } }` of [`NESTED_QUERY`].
+#[derive(Debug, Deserialize)]
+struct NestedData {
+    issue: NestedPages,
 }
 
 /// `{ viewer: User! }`.
@@ -199,7 +164,11 @@ impl LinearClient {
     }
 
     /// One page of the "mine" issue filter.
-    pub(crate) async fn mine(&self, filter: &Value, after: Option<&str>) -> Result<Page<IssueRaw>> {
+    pub(crate) async fn mine(
+        &self,
+        filter: &Value,
+        after: Option<&str>,
+    ) -> Result<Connection<IssueRaw>> {
         let variables = serde_json::json!({ "filter": filter, "after": after });
         let envelope: Envelope<MineData> = self
             .query(
@@ -208,100 +177,33 @@ impl LinearClient {
                 variables,
             )
             .await?;
-        let connection = envelope.into_data("Mine")?.issues;
-        Ok(Page {
-            page_info: connection.page_info,
-            nodes: connection.nodes,
-        })
+        Ok(envelope.into_data("Mine")?.issues)
     }
 
-    /// Make the nested connections of `issue` complete: the fragment asks for
+    /// Make the nested connections of `issue` complete: the fragments ask for
     /// `first: 100`, so a bigger `children` / `relations` /
-    /// `inverseRelations` needs extra requests.
+    /// `inverseRelations` needs follow-up pages — the closure needs every
+    /// descendant and every relation (spec 02 §3).
     pub(crate) async fn complete_nested(&self, issue: &mut IssueRaw) -> Result<()> {
-        let id = issue.id.clone();
-
-        let mut cursor: Option<String> = None;
-        while issue.children.page_info.has_next_page {
-            cursor = Some(
-                issue
-                    .children
-                    .page_info
-                    .next_cursor(cursor.as_deref(), "Children")?,
-            );
-            let page = self.children_of(&id, cursor.as_deref()).await?;
-            issue.children.nodes.extend(page.nodes);
-            issue.children.page_info = page.page_info;
+        let mut cursors = NestedCursors::default();
+        while let Some(request) = NestedCursors::next(issue, &cursors)? {
+            let page = self.nested_pages(&issue.id, &request).await?;
+            page.merge_into(issue, &request);
+            cursors = request;
         }
-
-        let mut cursor: Option<String> = None;
-        while issue.relations.page_info.has_next_page {
-            cursor = Some(
-                issue
-                    .relations
-                    .page_info
-                    .next_cursor(cursor.as_deref(), "Relations")?,
-            );
-            let page = self.relations_of(&id, cursor.as_deref()).await?;
-            issue.relations.nodes.extend(page.nodes);
-            issue.relations.page_info = page.page_info;
-        }
-
-        let mut cursor: Option<String> = None;
-        while issue.inverse_relations.page_info.has_next_page {
-            cursor = Some(
-                issue
-                    .inverse_relations
-                    .page_info
-                    .next_cursor(cursor.as_deref(), "InverseRelations")?,
-            );
-            let page = self.inverse_relations_of(&id, cursor.as_deref()).await?;
-            issue.inverse_relations.nodes.extend(page.nodes);
-            issue.inverse_relations.page_info = page.page_info;
-        }
-
         Ok(())
     }
 
-    async fn children_of(&self, issue_id: &str, after: Option<&str>) -> Result<Page<IdOnly>> {
-        let variables = serde_json::json!({ "id": issue_id, "after": after });
-        let envelope: Envelope<ChildrenData> =
-            self.query("Children", CHILDREN_QUERY, variables).await?;
-        let connection = envelope.into_data("Children")?.issue.children;
-        Ok(Page {
-            page_info: connection.page_info,
-            nodes: connection.nodes,
-        })
-    }
-
-    async fn relations_of(&self, issue_id: &str, after: Option<&str>) -> Result<Page<RelationRaw>> {
-        let variables = serde_json::json!({ "id": issue_id, "after": after });
-        let envelope: Envelope<RelationsData> =
-            self.query("Relations", RELATIONS_QUERY, variables).await?;
-        let connection = envelope.into_data("Relations")?.issue.relations;
-        Ok(Page {
-            page_info: connection.page_info,
-            nodes: connection.nodes,
-        })
-    }
-
-    async fn inverse_relations_of(
-        &self,
-        issue_id: &str,
-        after: Option<&str>,
-    ) -> Result<Page<InverseRelationRaw>> {
-        let variables = serde_json::json!({ "id": issue_id, "after": after });
-        let envelope: Envelope<InverseRelationsData> = self
-            .query("InverseRelations", INVERSE_RELATIONS_QUERY, variables)
-            .await?;
-        let connection = envelope
-            .into_data("InverseRelations")?
-            .issue
-            .inverse_relations;
-        Ok(Page {
-            page_info: connection.page_info,
-            nodes: connection.nodes,
-        })
+    /// The nested connections of one issue, from the cursors of `request`.
+    async fn nested_pages(&self, issue_id: &str, request: &NestedCursors) -> Result<NestedPages> {
+        let variables = serde_json::json!({
+            "id": issue_id,
+            "children": request.children,
+            "relations": request.relations,
+            "inverseRelations": request.inverse_relations,
+        });
+        let envelope: Envelope<NestedData> = self.query("Nested", NESTED_QUERY, variables).await?;
+        Ok(envelope.into_data("Nested")?.issue)
     }
 
     /// Issues by Linear UUID; every id must resolve.
@@ -339,37 +241,24 @@ impl LinearClient {
         &self,
         values: &[String],
     ) -> Result<(HashMap<String, IssueRaw>, Vec<Unavailable>)> {
-        let mut queue: VecDeque<Vec<String>> = alias_batches(values).into();
         let mut found: HashMap<String, IssueRaw> = HashMap::new();
         let mut unavailable = Vec::new();
 
-        while let Some(batch) = queue.pop_front() {
-            let outcome = self.issue_batch_request(&batch).await?;
-            found.extend(outcome.resolved);
-
-            // An error on a value is definitive: it is unknown or out of
-            // reach. A value that came back with neither data nor an error
-            // was nulled by a sibling's error on a non-null field
-            // (`issue(id:): Issue!`), so it is retried on its own until the
-            // batch narrows down to the culprit.
-            let mut unexplained = Vec::new();
-            for (value, error) in outcome.unavailable {
-                match error {
-                    Some(error) => unavailable.push(Unavailable { value, error }),
-                    None => unexplained.push(value),
+        for batch in alias_batches(values) {
+            let mut pending = batch;
+            while !pending.is_empty() {
+                let outcome = self.issue_batch_request(&pending).await?;
+                found.extend(outcome.resolved);
+                unavailable.extend(outcome.errored);
+                if outcome.unresolved.len() == pending.len() {
+                    // Linear failed the batch without blaming a value: nothing
+                    // here can resolve, and retrying would loop forever.
+                    return Err(Error::Empty {
+                        operation: "Issues",
+                    });
                 }
+                pending = outcome.unresolved;
             }
-            if unexplained.is_empty() {
-                continue;
-            }
-            if unexplained.len() == 1 {
-                return Err(Error::Empty {
-                    operation: "Issues",
-                });
-            }
-            let middle = unexplained.len() / 2;
-            queue.push_back(unexplained[..middle].to_vec());
-            queue.push_back(unexplained[middle..].to_vec());
         }
 
         Ok((found, unavailable))
@@ -380,13 +269,22 @@ impl LinearClient {
         let (document, variables) = batch_document(values);
         let envelope: Envelope<HashMap<String, Option<IssueRaw>>> =
             self.query("Issues", &document, variables).await?;
-        let data = envelope.data.unwrap_or_default();
+
         let errors: HashMap<&str, &GraphQlError> = envelope
             .errors
             .iter()
             .filter_map(|error| Some((error.alias()?, error)))
             .collect();
+        if errors.len() != envelope.errors.len() {
+            // An error Linear did not blame on a value says nothing about
+            // which looked-up value is at fault.
+            return Err(Error::GraphQl {
+                operation: "Issues",
+                errors: envelope.errors,
+            });
+        }
 
+        let data = envelope.data.unwrap_or_default();
         let mut outcome = BatchOutcome::default();
         for (index, value) in values.iter().enumerate() {
             let alias = format!("i{index}");
@@ -394,10 +292,13 @@ impl LinearClient {
                 Some(issue) => {
                     outcome.resolved.insert(value.clone(), issue.clone());
                 }
-                None => outcome.unavailable.push((
-                    value.clone(),
-                    errors.get(alias.as_str()).map(|e| (*e).clone()),
-                )),
+                None => match errors.get(alias.as_str()) {
+                    Some(error) => outcome.errored.push(Unavailable {
+                        value: value.clone(),
+                        error: (*error).clone(),
+                    }),
+                    None => outcome.unresolved.push(value.clone()),
+                },
             }
         }
         Ok(outcome)
@@ -409,9 +310,77 @@ impl LinearClient {
 struct BatchOutcome {
     /// The nodes that came back, keyed by the value they were looked up with.
     resolved: HashMap<String, IssueRaw>,
-    /// The values without a node, with the error Linear attached to them (if
-    /// any).
-    unavailable: Vec<(String, Option<GraphQlError>)>,
+    /// The values Linear reported an error for.
+    errored: Vec<Unavailable>,
+    /// The values with neither a node nor an error: nulled by a sibling's
+    /// error (`issue(id:): Issue!`), to look up again without it.
+    unresolved: Vec<String>,
+}
+
+/// The next-page cursors of one round of [`LinearClient::complete_nested`]:
+/// `Some` for the connections that still have pages, `None` for the ones that
+/// are already complete.
+#[derive(Debug, Default)]
+struct NestedCursors {
+    children: Option<String>,
+    relations: Option<String>,
+    inverse_relations: Option<String>,
+}
+
+impl NestedCursors {
+    /// What to request next, or `None` once every connection is complete.
+    fn next(issue: &IssueRaw, previous: &Self) -> Result<Option<Self>> {
+        let next = Self {
+            children: next_cursor(&issue.children, previous.children.as_deref(), "Children")?,
+            relations: next_cursor(&issue.relations, previous.relations.as_deref(), "Relations")?,
+            inverse_relations: next_cursor(
+                &issue.inverse_relations,
+                previous.inverse_relations.as_deref(),
+                "InverseRelations",
+            )?,
+        };
+        let complete =
+            next.children.is_none() && next.relations.is_none() && next.inverse_relations.is_none();
+        Ok(if complete { None } else { Some(next) })
+    }
+}
+
+impl NestedPages {
+    /// Append the pages that were requested to `issue`; the connections that
+    /// were complete are left untouched.
+    fn merge_into(self, issue: &mut IssueRaw, requested: &NestedCursors) {
+        if requested.children.is_some() {
+            issue.children.nodes.extend(self.children.nodes);
+            issue.children.page_info = self.children.page_info;
+        }
+        if requested.relations.is_some() {
+            issue.relations.nodes.extend(self.relations.nodes);
+            issue.relations.page_info = self.relations.page_info;
+        }
+        if requested.inverse_relations.is_some() {
+            issue
+                .inverse_relations
+                .nodes
+                .extend(self.inverse_relations.nodes);
+            issue.inverse_relations.page_info = self.inverse_relations.page_info;
+        }
+    }
+}
+
+/// The cursor to request next for one nested connection, `None` when it is
+/// complete.
+fn next_cursor<T>(
+    connection: &Connection<T>,
+    previous: Option<&str>,
+    operation: &'static str,
+) -> Result<Option<String>> {
+    if !connection.page_info.has_next_page {
+        return Ok(None);
+    }
+    connection
+        .page_info
+        .next_cursor(previous, operation)
+        .map(Some)
 }
 
 /// Split lookup values into alias batches of at most [`MAX_ALIASES`].

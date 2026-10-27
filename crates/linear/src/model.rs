@@ -8,6 +8,7 @@
 //! outside `0..=4`, a `dueDate` that is not `YYYY-MM-DD`.
 
 use autosched_core::issue::StateType;
+use autosched_db::repo::relations::BLOCKS;
 use autosched_db::row::{IssueRelationRow, IssueRow};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 /// `PageInfo` of a cursor-paginated connection.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PageInfo {
     pub(crate) has_next_page: bool,
@@ -39,7 +40,7 @@ impl PageInfo {
 }
 
 /// A Relay connection as far as this crate needs it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Connection<T> {
     pub(crate) page_info: PageInfo,
@@ -47,25 +48,25 @@ pub(crate) struct Connection<T> {
 }
 
 /// `relationship #label` — just the id.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct IdOnly {
     pub(crate) id: String,
 }
 
 /// `team { key }`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TeamRaw {
     pub(crate) key: String,
 }
 
 /// `project { name }`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ProjectRaw {
     pub(crate) name: String,
 }
 
 /// `state { name type }`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StateRaw {
     pub(crate) name: String,
     #[serde(rename = "type")]
@@ -73,19 +74,19 @@ pub(crate) struct StateRaw {
 }
 
 /// `labels { nodes { name } }`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LabelsRaw {
     pub(crate) nodes: Vec<LabelRaw>,
 }
 
 /// One label.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LabelRaw {
     pub(crate) name: String,
 }
 
 /// One entry of `relations`: this issue is the source of the relation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RelationRaw {
     pub(crate) id: String,
@@ -95,7 +96,7 @@ pub(crate) struct RelationRaw {
 }
 
 /// One entry of `inverseRelations`: this issue is the target of the relation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InverseRelationRaw {
     pub(crate) id: String,
@@ -105,7 +106,7 @@ pub(crate) struct InverseRelationRaw {
 }
 
 /// An `Issue` node as the fragment of `docs/spec/02-linear-sync.md` selects it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IssueRaw {
     pub(crate) id: String,
@@ -160,12 +161,6 @@ impl IssueRaw {
         self.assignee.as_ref().map(|user| user.id.as_str())
     }
 
-    /// `issue.raw_json`: the node exactly as Linear sent it (plus any nested
-    /// page this crate had to fetch separately to make it complete).
-    pub(crate) fn raw_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(self)?)
-    }
-
     /// The row to cache for this node.
     ///
     /// `me` is the Linear user id of the sync (`linear.viewer`), `now` the
@@ -205,7 +200,9 @@ impl IssueRaw {
             canceled_at: self.canceled_at,
             archived_at: self.archived_at,
             is_mine: self.creator_id() == Some(me) || self.assignee_id() == Some(me),
-            raw_json: self.raw_json()?,
+            // The node exactly as Linear sent it (plus any nested page this
+            // crate had to fetch separately to make it complete).
+            raw_json: serde_json::to_string(self)?,
             synced_at: now,
         })
     }
@@ -249,13 +246,13 @@ impl IssueRaw {
             .relations
             .nodes
             .iter()
-            .filter(|relation| relation.relation_type == crate::sync::BLOCKS)
+            .filter(|relation| relation.relation_type == BLOCKS)
             .map(|relation| relation.related_issue.id.as_str())
             .chain(
                 self.inverse_relations
                     .nodes
                     .iter()
-                    .filter(|relation| relation.relation_type == crate::sync::BLOCKS)
+                    .filter(|relation| relation.relation_type == BLOCKS)
                     .map(|relation| relation.issue.id.as_str()),
             );
         ClosureNeighbours {

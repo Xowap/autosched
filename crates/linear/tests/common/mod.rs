@@ -4,8 +4,6 @@
 //! responses of `tests/fixtures/*.json` (spec 02 §Testability), with a
 //! millisecond backoff so the rate-limit tests never wait for real seconds.
 
-#![allow(dead_code)]
-
 use std::time::Duration;
 
 use autosched_db::testing::memory_db;
@@ -31,7 +29,6 @@ pub const C: &str = "44444444-0000-4000-8000-000000000001";
 pub const GC: &str = "55555555-0000-4000-8000-000000000001";
 pub const B: &str = "66666666-0000-4000-8000-000000000001";
 pub const OTHER: &str = "99999999-0000-4000-8000-000000000001";
-pub const M2: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 pub const N: &str = "bbbbbbbb-0000-4000-8000-000000000001";
 pub const C1: &str = "cccccccc-0000-4000-8000-000000000001";
 pub const C2: &str = "dddddddd-0000-4000-8000-000000000001";
@@ -111,6 +108,25 @@ pub async fn received_variables(server: &MockServer) -> Vec<Value> {
         .expect("requests are recorded")
         .iter()
         .map(|request| request.body_json::<Value>().expect("a graphql body")["variables"].clone())
+        .collect()
+}
+
+/// The `Authorization` header of every request the server received.
+pub async fn authorizations(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("requests are recorded")
+        .iter()
+        .map(|request| {
+            request
+                .headers
+                .get("authorization")
+                .expect("every GraphQL request is authenticated")
+                .to_str()
+                .expect("an ASCII header value")
+                .to_owned()
+        })
         .collect()
 }
 

@@ -113,13 +113,13 @@ pub struct GraphQlError {
 
 impl GraphQlError {
     /// Linear's error code (`errors[].extensions.code`), when sent.
-    pub fn code(&self) -> Option<&str> {
+    pub(crate) fn code(&self) -> Option<&str> {
         self.extensions.as_ref()?.get("code")?.as_str()
     }
 
     /// `true` when Linear refused the request because of its rate limit; see
     /// `docs/spec/02-linear-sync.md`.
-    pub fn is_rate_limited(&self) -> bool {
+    pub(crate) fn is_rate_limited(&self) -> bool {
         self.code() == Some(RATE_LIMITED)
     }
 

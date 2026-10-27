@@ -34,10 +34,6 @@ pub const LAST_SYNC_KEY: &str = "linear.last_sync";
 /// `setting` key holding identifiers Linear could not return.
 pub const UNKNOWN_IDENTIFIERS_KEY: &str = "linear.unknown_identifiers";
 
-/// Relation type Linear uses for "blocks" (spec 01: `issue_id` blocks
-/// `related_issue_id`).
-pub(crate) const BLOCKS: &str = "blocks";
-
 /// Overlap of the incremental cursor, for clock skew (spec 02).
 const SYNC_OVERLAP: TimeDelta = TimeDelta::minutes(5);
 
@@ -62,7 +58,8 @@ pub struct SyncReport {
     pub relations: usize,
     /// The authenticated user the sync belongs to.
     pub viewer: Viewer,
-    /// `linear.last_sync` after the run.
+    /// The greatest `updatedAt` this run saw, i.e. `linear.last_sync` after
+    /// the run; `None` when it saw no issue at all (the cursor then stays put).
     pub last_sync: Option<DateTime<Utc>>,
 }
 
@@ -123,9 +120,12 @@ pub async fn sync(
         cursor = Some(page.page_info.next_cursor(cursor.as_deref(), "Mine")?);
     }
 
-    // 3. Structure closure around mine.
+    // 3. Structure closure around mine: walk the ancestors, descendants and
+    // blockers that this sync has not seen yet, stopping at what a previous
+    // sync already cached (spec 02 §3).
+    let cached = cached_ids(db).await?;
     let mut visited: HashSet<String> = mine.iter().map(|issue| issue.id.clone()).collect();
-    let mut frontier = closure_frontier(db, &mine, &visited).await?;
+    let mut frontier = closure_frontier(&cached, &mine, &visited);
     while !frontier.is_empty() {
         let lookup: Vec<String> = frontier.iter().cloned().collect();
         let mut nodes = client.issues_by_id(&lookup).await?;
@@ -137,7 +137,7 @@ pub async fn sync(
         last_seen = max_updated_at(last_seen, &nodes);
 
         visited.extend(nodes.iter().map(|issue| issue.id.clone()));
-        frontier = closure_frontier(db, &nodes, &visited).await?;
+        frontier = closure_frontier(&cached, &nodes, &visited);
     }
 
     // 4. The cursor is the greatest `updatedAt` seen (spec 02 §Incremental).
@@ -149,7 +149,7 @@ pub async fn sync(
         issues: issues_written,
         relations: relations_written,
         viewer,
-        last_sync: last_seen.or(last_sync(db).await?),
+        last_sync: last_seen,
     })
 }
 
@@ -176,8 +176,15 @@ pub async fn fetch_by_identifiers(
 
     let mut pending = Vec::new();
     let mut skipped = Vec::new();
+    let mut seen = HashSet::new();
     for identifier in identifiers {
-        if known_unknown.contains_key(&normalize(identifier)) {
+        let key = normalize(identifier);
+        // Linear matches identifiers case-insensitively and a batch is keyed
+        // by value: a repeated identifier is looked up once.
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if known_unknown.contains_key(&key) {
             skipped.push(identifier.clone());
         } else {
             pending.push(identifier.clone());
@@ -223,6 +230,16 @@ async fn last_sync(db: &DatabaseConnection) -> Result<Option<DateTime<Utc>>> {
     Ok(settings::get(db, LAST_SYNC_KEY).await?)
 }
 
+/// The ids a previous sync cached: the closure walk stops when it reaches one
+/// of them (spec 02 §3).
+async fn cached_ids(db: &DatabaseConnection) -> Result<HashSet<String>> {
+    Ok(issues::list(db)
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect())
+}
+
 /// `linear.unknown_identifiers`: identifier → when it was recorded.
 async fn unknown_identifiers(db: &DatabaseConnection) -> Result<HashMap<String, DateTime<Utc>>> {
     Ok(settings::get(db, UNKNOWN_IDENTIFIERS_KEY)
@@ -252,17 +269,11 @@ fn mine_filter(since: Option<DateTime<Utc>>) -> serde_json::Value {
 /// The ids around `nodes` that the cache is missing (ancestors, descendants)
 /// plus the blockers to refresh: a blocker's state decides whether a sequence
 /// has a head, so it is re-read even when it is already cached (spec 02 §3).
-async fn closure_frontier(
-    db: &DatabaseConnection,
+fn closure_frontier(
+    cached: &HashSet<String>,
     nodes: &[IssueRaw],
     visited: &HashSet<String>,
-) -> Result<BTreeSet<String>> {
-    let cached: HashSet<String> = issues::list(db)
-        .await?
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
-
+) -> BTreeSet<String> {
     let mut frontier = BTreeSet::new();
     for node in nodes {
         let neighbours = node.closure_neighbours();
@@ -277,7 +288,7 @@ async fn closure_frontier(
             }
         }
     }
-    Ok(frontier)
+    frontier
 }
 
 /// Write issues of one page in a single transaction.

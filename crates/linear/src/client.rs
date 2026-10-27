@@ -33,6 +33,9 @@ const MAX_BODY_IN_ERROR: usize = 512;
 
 /// A GraphQL response: `data` may be absent (or null) when `errors` is not
 /// empty, which is exactly what the aliased batch lookups need to see.
+///
+/// The explicit `bound` is what keeps a missing `data` a `None`: without it
+/// serde would add `T: Default` to the impl, which no response type is.
 #[derive(Debug, serde::Deserialize)]
 #[serde(bound(deserialize = "T: serde::Deserialize<'de>"))]
 pub(crate) struct Envelope<T> {
@@ -160,7 +163,7 @@ impl LinearClient {
         }
         let delay = self
             .backoff_base
-            .saturating_mul(1u32 << attempt.min(10))
+            .saturating_mul(1u32 << attempt)
             .min(self.backoff_max);
         tracing::warn!(
             operation,

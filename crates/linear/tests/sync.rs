@@ -9,10 +9,7 @@ mod common;
 use std::collections::HashMap;
 
 use autosched_db::repo::{issues, relations, settings};
-use autosched_linear::{
-    Error, LAST_SYNC_KEY, SyncMode, UNKNOWN_IDENTIFIERS_KEY, VIEWER_KEY, Viewer,
-    fetch_by_identifiers, sync,
-};
+use autosched_linear::{Error, SyncMode, Viewer, fetch_by_identifiers, sync};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use common::*;
 use serde_json::{Value, json};
@@ -123,7 +120,7 @@ async fn full_sync_pages_mine_and_follows_the_structure_closure() {
     assert_eq!(blocks.relation_type, "blocks");
 
     assert_eq!(
-        settings::get::<Viewer>(&db, VIEWER_KEY)
+        settings::get::<Viewer>(&db, "linear.viewer")
             .await
             .expect("viewer"),
         Some(Viewer {
@@ -132,11 +129,16 @@ async fn full_sync_pages_mine_and_follows_the_structure_closure() {
         })
     );
     assert_eq!(
-        settings::get::<DateTime<Utc>>(&db, LAST_SYNC_KEY)
+        settings::get::<DateTime<Utc>>(&db, "linear.last_sync")
             .await
             .expect("cursor"),
         Some(instant("2027-01-12T11:00:00Z")),
         "the cursor is the greatest updatedAt seen"
+    );
+    assert_eq!(
+        authorizations(&server).await,
+        vec![API_KEY.to_owned(); 5],
+        "a personal API key is sent bare, without `Bearer` (spec 02)"
     );
 }
 
@@ -170,7 +172,7 @@ async fn a_full_sync_ignores_the_cursor() {
     .await;
 
     let db = db().await;
-    settings::set(&db, LAST_SYNC_KEY, &instant("2027-01-14T00:00:00Z"))
+    settings::set(&db, "linear.last_sync", &instant("2027-01-14T00:00:00Z"))
         .await
         .expect("seed the cursor");
 
@@ -222,7 +224,7 @@ async fn an_incremental_sync_overlaps_the_cursor_by_five_minutes() {
     .await;
 
     let db = db().await;
-    settings::set(&db, LAST_SYNC_KEY, &instant("2027-01-11T00:00:00Z"))
+    settings::set(&db, "linear.last_sync", &instant("2027-01-11T00:00:00Z"))
         .await
         .expect("seed the cursor");
 
@@ -245,14 +247,13 @@ async fn sync_follows_the_nested_pages_of_children_and_relations() {
     .await;
     mount_graphql(
         &server,
-        json!({ "id": N, "after": "children-cursor-1" }),
-        fixture("children_page2.json"),
-    )
-    .await;
-    mount_graphql(
-        &server,
-        json!({ "id": N, "after": "relations-cursor-1" }),
-        fixture("relations_page2.json"),
+        json!({
+            "id": N,
+            "children": "children-cursor-1",
+            "relations": "relations-cursor-1",
+            "inverseRelations": null,
+        }),
+        fixture("nested_page2.json"),
     )
     .await;
     mount_graphql(
@@ -292,6 +293,80 @@ async fn sync_follows_the_nested_pages_of_children_and_relations() {
     assert!(
         issues::get(&db, C2).await.expect("get").is_some(),
         "the child of the second page joins the closure"
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_that_does_not_advance_fails_the_sync() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    // `hasNextPage` without a cursor that moves forward would page forever.
+    let mut page = fixture("mine_page1.json");
+    page["data"]["issues"]["pageInfo"] = json!({ "hasNextPage": true, "endCursor": "stuck" });
+    mount_graphql(&server, json!({ "after": null }), page.clone()).await;
+    mount_graphql(&server, json!({ "after": "stuck" }), page).await;
+
+    let db = db().await;
+    let error = sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect_err("a stuck cursor must not loop");
+
+    assert!(
+        matches!(error, Error::MissingEndCursor { operation: "Mine" }),
+        "got {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_nested_cursor_that_does_not_advance_fails_the_sync() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "after": null }),
+        fixture("mine_nested.json"),
+    )
+    .await;
+    // The children page claims another page at the cursor it was asked with.
+    mount_graphql(
+        &server,
+        json!({
+            "id": N,
+            "children": "children-cursor-1",
+            "relations": "relations-cursor-1",
+            "inverseRelations": null,
+        }),
+        json!({ "data": { "issue": {
+            "id": N,
+            "children": {
+                "pageInfo": { "hasNextPage": true, "endCursor": "children-cursor-1" },
+                "nodes": [],
+            },
+            "relations": {
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                "nodes": [],
+            },
+            "inverseRelations": {
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                "nodes": [],
+            },
+        }}}),
+    )
+    .await;
+
+    let db = db().await;
+    let error = sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect_err("a stuck cursor must not loop");
+
+    assert!(
+        matches!(
+            error,
+            Error::MissingEndCursor {
+                operation: "Children"
+            }
+        ),
+        "got {error}"
     );
 }
 
@@ -450,7 +525,7 @@ async fn fetch_by_identifiers_records_the_unknown_ones() {
     assert_eq!(report.unknown, ["KFF-404"]);
     assert!(report.skipped.is_empty());
     assert_eq!(
-        settings::get::<HashMap<String, DateTime<Utc>>>(&db, UNKNOWN_IDENTIFIERS_KEY)
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, "linear.unknown_identifiers")
             .await
             .expect("unknowns"),
         Some(HashMap::from([("KFF-404".to_owned(), now())]))
@@ -471,7 +546,7 @@ async fn fetch_by_identifiers_records_the_unknown_ones() {
             .is_none()
     );
     assert_eq!(
-        settings::get::<DateTime<Utc>>(&db, LAST_SYNC_KEY)
+        settings::get::<DateTime<Utc>>(&db, "linear.last_sync")
             .await
             .expect("cursor"),
         None,
@@ -490,19 +565,11 @@ async fn an_all_or_nothing_batch_error_is_isolated_per_identifier() {
     )
     .await;
     // `issue(id:): Issue!`, so the missing identifier nulls the whole
-    // response: the siblings are re-requested on their own.
-    mount_graphql(
-        &server,
-        json!({ "i0": "KFF-1" }),
-        fixture("identifier_kff1.json"),
-    )
-    .await;
-    mount_graphql(
-        &server,
-        json!({ "i0": "KFF-2" }),
-        fixture("identifier_kff2.json"),
-    )
-    .await;
+    // response: the retry asks for the values Linear did not blame, and they
+    // resolve together.
+    let mut retry = fixture("identifier_kff1.json");
+    retry["data"]["i1"] = fixture("identifier_kff2.json")["data"]["i0"].clone();
+    mount_graphql(&server, json!({ "i0": "KFF-1", "i1": "KFF-2" }), retry).await;
 
     let db = db().await;
     let identifiers = ["KFF-1", "KFF-404", "KFF-2"].map(str::to_owned);
@@ -512,6 +579,59 @@ async fn an_all_or_nothing_batch_error_is_isolated_per_identifier() {
 
     assert_eq!(report.issues, 2);
     assert_eq!(report.unknown, ["KFF-404"]);
+}
+
+#[tokio::test]
+async fn a_repeated_identifier_is_looked_up_once() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-1" }),
+        fixture("identifier_kff1.json"),
+    )
+    .await;
+
+    let db = db().await;
+    let identifiers = ["KFF-1", "kff-1"].map(str::to_owned);
+    let report = fetch_by_identifiers(&db, &client(&server), &identifiers, now())
+        .await
+        .expect("fetch");
+
+    assert_eq!(report.issues, 1);
+    assert!(report.unknown.is_empty());
+    assert!(report.skipped.is_empty());
+}
+
+#[tokio::test]
+async fn an_error_that_names_no_value_fails_the_fetch() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-1" }),
+        json!({
+            "data": null,
+            "errors": [{ "message": "Authentication required" }]
+        }),
+    )
+    .await;
+
+    let db = db().await;
+    let error = fetch_by_identifiers(&db, &client(&server), &["KFF-1".to_owned()], now())
+        .await
+        .expect_err("only an error that names an identifier means 'unknown'");
+
+    assert!(
+        matches!(
+            error,
+            Error::GraphQl {
+                operation: "Issues",
+                ..
+            }
+        ),
+        "got {error}"
+    );
 }
 
 #[tokio::test]
@@ -533,7 +653,7 @@ async fn fetch_by_identifiers_records_a_single_unknown_identifier() {
     assert_eq!(report.issues, 0);
     assert_eq!(report.unknown, ["KFF-404"]);
     assert_eq!(
-        settings::get::<HashMap<String, DateTime<Utc>>>(&db, UNKNOWN_IDENTIFIERS_KEY)
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, "linear.unknown_identifiers")
             .await
             .expect("unknowns"),
         Some(HashMap::from([("KFF-404".to_owned(), now())]))
@@ -555,7 +675,7 @@ async fn unknown_identifiers_are_not_retried_within_seven_days() {
     let yesterday = now() - TimeDelta::days(1);
     settings::set(
         &db,
-        UNKNOWN_IDENTIFIERS_KEY,
+        "linear.unknown_identifiers",
         &HashMap::from([("kff-404".to_owned(), yesterday)]),
     )
     .await
@@ -570,7 +690,7 @@ async fn unknown_identifiers_are_not_retried_within_seven_days() {
     assert!(report.unknown.is_empty());
     assert_eq!(report.skipped, ["KFF-404"]);
     assert_eq!(
-        settings::get::<HashMap<String, DateTime<Utc>>>(&db, UNKNOWN_IDENTIFIERS_KEY)
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, "linear.unknown_identifiers")
             .await
             .expect("unknowns"),
         Some(HashMap::from([("KFF-404".to_owned(), yesterday)])),
@@ -592,7 +712,7 @@ async fn unknown_identifiers_are_retried_after_seven_days() {
     let db = db().await;
     settings::set(
         &db,
-        UNKNOWN_IDENTIFIERS_KEY,
+        "linear.unknown_identifiers",
         &HashMap::from([("KFF-404".to_owned(), now() - TimeDelta::days(8))]),
     )
     .await
@@ -604,7 +724,7 @@ async fn unknown_identifiers_are_retried_after_seven_days() {
 
     assert_eq!(report.unknown, ["KFF-404"]);
     assert_eq!(
-        settings::get::<HashMap<String, DateTime<Utc>>>(&db, UNKNOWN_IDENTIFIERS_KEY)
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, "linear.unknown_identifiers")
             .await
             .expect("unknowns"),
         Some(HashMap::from([("KFF-404".to_owned(), now())])),
