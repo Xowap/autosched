@@ -17,14 +17,23 @@ const DEFAULT_SIZE: (f32, f32) = (1280., 800.);
 const MIN_SIZE: (f32, f32) = (960., 600.);
 
 /// The production window options.
+pub fn options() -> WindowOptions {
+    options_at(DEFAULT_SIZE)
+}
+
+/// The window options of a window `width` × `height` logical pixels.
+///
+/// The screenshot driver renders the same window at the sizes the layout has to
+/// survive (spec 08 §Layout & balance: 1280×800 and 1600×1000), so the size is
+/// a parameter of the one definition of the window.
 ///
 /// Window bounds are physical window geometry, which the design scale keeps in
 /// `px`: the value describes the OS window, not application spacing.
-pub fn options() -> WindowOptions {
+pub fn options_at((width, height): (f32, f32)) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.), px(0.)),
-            size: size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)),
+            size: size(px(width), px(height)),
         })),
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         app_id: Some("autosched".to_owned()),

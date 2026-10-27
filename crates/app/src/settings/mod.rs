@@ -28,4 +28,4 @@ mod sections;
 
 pub use field::Field;
 pub use section::{LAST_SECTION_KEY, SettingsSection, section_from_key};
-pub use window::{SETTINGS_WINDOW_ID, SettingsWindow, options};
+pub use window::{SETTINGS_WINDOW_ID, SettingsWindow, options, options_at};

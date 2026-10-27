@@ -152,11 +152,16 @@ fn open_backup_settings(
     cx.update(gpui_kit::init);
     let (handle, view) = cx
         .update(|cx| {
-            gpui_kit::open_window(autosched_app::settings::options(), cx, |window, cx| {
-                cx.new(|cx| {
-                    SettingsWindow::new(services.clone(), SettingsSection::Backup, window, cx)
-                })
-            })
+            // Tall enough that the Backup section's actions sit above the fold.
+            gpui_kit::open_window(
+                autosched_app::settings::options_at((1280., 1400.)),
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        SettingsWindow::new(services.clone(), SettingsSection::Backup, window, cx)
+                    })
+                },
+            )
         })
         .expect("open the Settings window");
     wait_for_ui(cx, handle, "the settings load", |window, cx| {

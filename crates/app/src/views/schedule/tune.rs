@@ -15,10 +15,11 @@ use gpui_kit::component::{
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Styled as _, Window, base::TestSupportExt as _, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, rems,
 };
 
 use super::ScheduleView;
+use crate::shell::space;
 
 /// A parameter of the Tune panel, in panel order.
 ///
@@ -210,12 +211,12 @@ impl ScheduleView {
             let label = row.param.label();
             v_flex()
                 .w_full()
-                .gap_1()
+                .gap(rems(space::LABEL_GAP))
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
-                        .gap_3()
+                        .gap(rems(space::BLOCK_GAP))
                         .text_sm()
                         .child(div().text_color(cx.theme().foreground).child(label))
                         .child(
@@ -241,10 +242,10 @@ impl ScheduleView {
             .test_support()
             .h_flex()
             .flex_wrap()
-            .gap_x_8()
-            .gap_y_3()
-            .px_6()
-            .py_4()
+            .gap_x(rems(space::SECTION_GAP))
+            .gap_y(rems(space::BLOCK_GAP))
+            .px(rems(space::PAGE_PAD))
+            .py(rems(space::PANE_PAD))
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)

@@ -15,9 +15,10 @@ use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex};
 use gpui_kit::{
     Action, AnyElement, App, ElementId, InteractiveElement as _, IntoElement, KeyBinding,
     KeyBindingContextPredicate, ParentElement as _, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Window, div, rems,
 };
 
+use crate::shell::space;
 use crate::views::{
     ACTIVITY_VIEW_ID, BUCKETS_VIEW_ID, SCHEDULE_VIEW_ID, TRIAGE_VIEW_ID, WORKLOG_VIEW_ID,
 };
@@ -222,9 +223,9 @@ impl RenderOnce for PageHeader {
             .test_support()
             .flex_none()
             .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
+            .gap(rems(space::BLOCK_GAP))
+            .px(rems(space::PAGE_PAD))
+            .py(rems(space::BLOCK_GAP))
             .border_b_1()
             .border_color(cx.theme().border)
             .child(div().font_medium().child(self.page.label()))

@@ -15,6 +15,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState},
     label::Label,
+    resizable::h_resizable,
     scroll::ScrollableElement as _,
     select::Select,
     sidebar::{Sidebar, SidebarCollapsible, SidebarItem, SidebarMenuItem},
@@ -41,6 +42,11 @@ use crate::settings::window::{
     account_button_id, account_card_id, account_input_id, account_key, add_id, one_line,
     remote_key, remove_remote_id, test_id, test_remote_id,
 };
+use crate::shell::space;
+
+/// Element id of the resizable sections | form split (spec 08 §Layout &
+/// balance).
+const SPLIT_ID: &str = "settings-split";
 
 /// Element id of the Work hours preview line (spec 12 §2: "live preview").
 const FOCUS_PREVIEW_ID: &str = "settings-focus-preview";
@@ -50,11 +56,29 @@ const FOCUS_PREVIEW_ID: &str = "settings-focus-preview";
 const KEYRING_NOTICE_CHARS: usize = 240;
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A window that shrank below what the panes hold gives them back the
+        // room (spec 08 §Layout & balance).
+        self.panes.refit(window, cx);
         let title_bar = self.render_title_bar();
         let nav = self.render_nav(cx);
         let body = self.render_active_section(cx);
         let scroll = self.form_scroll.clone();
+        let sections = self.panes.panel(0, window).child(nav);
+        let on_resize = self.panes.on_resize();
+        let form = self.panes.panel(1, window).child(
+            div()
+                .id(FORM_ID)
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .vertical_scrollbar(&scroll)
+                .child(body),
+        );
 
         div()
             .id(SETTINGS_WINDOW_ID)
@@ -72,23 +96,11 @@ impl Render for SettingsWindow {
             .text_color(cx.theme().foreground)
             .child(title_bar)
             .child(
-                h_flex()
-                    .items_stretch()
-                    .flex_1()
-                    .min_h_0()
-                    .child(nav)
-                    .child(
-                        div()
-                            .id(FORM_ID)
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .vertical_scrollbar(&scroll)
-                            .child(body),
-                    ),
+                h_resizable(SPLIT_ID)
+                    .with_state(self.panes.state())
+                    .on_resize(on_resize)
+                    .child(sections)
+                    .child(form),
             )
     }
 }
@@ -155,7 +167,9 @@ impl SettingsWindow {
             // Nothing collapses the list: it carries labels and no icons to
             // fall back on.
             .collapsible(SidebarCollapsible::None)
-            .w(rems(11.))
+            // The list fills the pane that holds it: its width is the user's to
+            // drag (spec 08 §Layout & balance).
+            .w_full()
             .border_r_1()
             .border_color(cx.theme().border)
             .children(SettingsSection::ALL.map(|section| NavRow {
@@ -170,7 +184,7 @@ impl SettingsWindow {
         let body: AnyElement = match self.section {
             SettingsSection::Linear => self.render_accounts(AccountKind::Linear, cx),
             SettingsSection::Everhour => v_flex()
-                .gap_8()
+                .gap(rems(space::SECTION_GAP))
                 .w_full()
                 .child(self.render_accounts(AccountKind::Everhour, cx))
                 .child(self.render_stored_section(Section::Everhour, cx))
@@ -193,7 +207,7 @@ impl SettingsWindow {
             .min_h_0()
             .child(self.render_header(cx))
             .child(self.render_keyring_notice(cx))
-            .child(div().p_6().w_full().child(body))
+            .child(div().p(rems(space::PAGE_PAD)).w_full().child(body))
     }
 
     /// The band with the section's name and, when it edits stored settings,
@@ -203,9 +217,9 @@ impl SettingsWindow {
         h_flex()
             .flex_none()
             .items_center()
-            .gap_3()
-            .px_6()
-            .py_3()
+            .gap(rems(space::BLOCK_GAP))
+            .px(rems(space::PAGE_PAD))
+            .py(rems(space::BLOCK_GAP))
             .border_b_1()
             .border_color(cx.theme().border)
             .child(div().font_medium().child(section.label()))
@@ -240,8 +254,8 @@ impl SettingsWindow {
             .test_support()
             .when_some(message, |this, message| {
                 this.w_full()
-                    .px_6()
-                    .py_3()
+                    .px(rems(space::PAGE_PAD))
+                    .py(rems(space::BLOCK_GAP))
                     .text_sm()
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -287,13 +301,15 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let backup_off = section == Section::Backup && !self.draft.backup.enabled;
-        let mut form = v_form().w_full();
+        // `large` is the form's own rhythm: 4 px between a label and the
+        // control it names, 12 px between fields (GPUI Kit, `Form::with_size`).
+        let mut form = v_form().large().w_full();
         for field in Field::of(section) {
             form = form.child(self.render_field(field, cx));
         }
 
         v_flex()
-            .gap_4()
+            .gap(rems(space::SECTION_GAP))
             .w_full()
             .child(form)
             .when(section == Section::WorkHours, |this| {
@@ -374,14 +390,16 @@ impl SettingsWindow {
         };
 
         v_flex()
-            .gap_2()
+            .gap(rems(space::BLOCK_GAP))
             .w_full()
             .child(div().font_medium().child("Cache"))
             .children(rows.into_iter().map(|(label, value)| {
                 h_flex()
-                    .gap_4()
+                    .gap(rems(space::SECTION_GAP))
                     .text_sm()
                     .child(
+                        // One lane for the labels, so the values share a column
+                        // (Design Guides §Alignment details).
                         div()
                             .w(rems(14.))
                             .text_color(cx.theme().muted_foreground)
@@ -539,7 +557,7 @@ impl SettingsWindow {
         let empty = cards.is_empty();
 
         v_flex()
-            .gap_4()
+            .gap(rems(space::SECTION_GAP))
             .w_full()
             .child(
                 h_flex()
@@ -607,15 +625,15 @@ impl SettingsWindow {
         v_flex()
             .id(account_card_id(account))
             .test_support()
-            .gap_3()
-            .p_4()
+            .gap(rems(space::BLOCK_GAP))
+            .p(rems(space::PANE_PAD))
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap(rems(space::BLOCK_GAP))
                     .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
@@ -683,13 +701,13 @@ impl SettingsWindow {
             ))
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap(rems(space::BLOCK_GAP))
                     .items_end()
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
+                            .gap(rems(space::LABEL_GAP))
                             .child(
                                 Label::new("API key")
                                     .text_sm()
@@ -718,7 +736,7 @@ impl SettingsWindow {
             .child(
                 h_flex()
                     .flex_wrap()
-                    .gap_6()
+                    .gap(rems(space::SECTION_GAP))
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .children(facts.into_iter().map(Label::new)),
@@ -738,7 +756,7 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> AnyElement {
         v_flex()
-            .gap_1()
+            .gap(rems(space::LABEL_GAP))
             .w_full()
             .child(
                 Label::new(label)
@@ -762,7 +780,7 @@ impl SettingsWindow {
     fn render_remote_machines(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let count = self.draft.work_reports.remote.len();
         v_flex()
-            .gap_4()
+            .gap(rems(space::SECTION_GAP))
             .w_full()
             .child(
                 h_flex()
@@ -794,15 +812,15 @@ impl SettingsWindow {
         }
 
         v_flex()
-            .gap_3()
-            .p_4()
+            .gap(rems(space::BLOCK_GAP))
+            .p(rems(space::PANE_PAD))
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap(rems(space::BLOCK_GAP))
                     .items_end()
                     .child(self.remote_field(index, "name", "Name", "Names its report folder", cx))
                     .child(self.remote_field(
@@ -815,7 +833,7 @@ impl SettingsWindow {
             )
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap(rems(space::BLOCK_GAP))
                     .items_end()
                     .child(self.remote_field(
                         index,
@@ -834,7 +852,7 @@ impl SettingsWindow {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap(rems(space::GROUP_GAP))
                     .child(
                         Button::new(test_remote_id(index))
                             .outline()
@@ -871,7 +889,7 @@ impl SettingsWindow {
     ) -> AnyElement {
         let input = self.inputs.get(&remote_key(index, part)).cloned();
         v_flex()
-            .gap_1()
+            .gap(rems(space::LABEL_GAP))
             .flex_1()
             .min_w_0()
             .child(
@@ -908,7 +926,7 @@ impl SettingsWindow {
         };
 
         v_flex()
-            .gap_8()
+            .gap(rems(space::SECTION_GAP))
             .w_full()
             .child(facts(
                 "Database",
@@ -998,7 +1016,7 @@ fn facts(
     cx: &App,
 ) -> impl IntoElement + use<> {
     v_flex()
-        .gap_2()
+        .gap(rems(space::BLOCK_GAP))
         .w_full()
         .child(
             h_flex()
@@ -1009,7 +1027,7 @@ fn facts(
         )
         .children(rows.into_iter().map(|(label, value)| {
             h_flex()
-                .gap_4()
+                .gap(rems(space::SECTION_GAP))
                 .text_sm()
                 .child(
                     div()

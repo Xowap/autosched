@@ -12,7 +12,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    resizable::{h_resizable, resizable_panel},
+    resizable::h_resizable,
     scroll::Scrollbar,
     tag::Tag,
     v_flex,
@@ -20,11 +20,12 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, base::TestSupportExt as _,
-    div, prelude::FluentBuilder as _,
+    div, prelude::FluentBuilder as _, rems,
 };
 
 use super::model::{Due, Sequence, TriageData, format_hours};
-use super::{LIST_WIDTH_REMS, PANES_ID, TriageView};
+use super::{PANES_ID, TriageView};
+use crate::shell::space;
 
 /// Element id of the "Assign to bucket…" button (spec 08).
 pub const ASSIGN_BUCKET_ID: &str = "assign-bucket";
@@ -36,7 +37,7 @@ pub const DISCARD_ID: &str = "discard";
 pub const SHOW_DISCARDED_ID: &str = "show-discarded";
 
 /// Element id of the scrolling list itself; the tab's keyboard owner.
-const LIST_ID: &str = "triage-list";
+pub const LIST_ID: &str = "triage-list";
 
 /// Element id of the discarded section's heading.
 const DISCARDED_ID: &str = "triage-discarded";
@@ -65,22 +66,27 @@ fn discarded_row_id(identifier: &str) -> ElementId {
 }
 
 impl TriageView {
-    /// The two panes of the tab: the list and the details (spec 08 §Triage).
+    /// The two panes of the tab: the list and the details (spec 08 §Triage,
+    /// §Layout & balance).
     pub(super) fn render_panes(
         &self,
         data: &TriageData,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let rem = window.rem_size();
         h_resizable(PANES_ID)
+            .with_state(self.panes.state())
+            .on_resize(self.panes.on_resize())
             .child(
-                resizable_panel()
-                    .size(rem * LIST_WIDTH_REMS)
-                    .size_range(rem * 16. ..rem * 34.)
+                self.panes
+                    .panel(0, window)
                     .child(self.render_list(data, cx)),
             )
-            .child(resizable_panel().child(self.render_details(data, cx)))
+            .child(
+                self.panes
+                    .panel(1, window)
+                    .child(self.render_details(data, cx)),
+            )
     }
 
     /// The list pane: its commands, the rows of the triage set, and the
@@ -106,7 +112,7 @@ impl TriageView {
             v_flex()
                 .flex_1()
                 .min_h_0()
-                .p_3()
+                .p(rems(space::PANE_PAD))
                 .child(self.render_empty(data, cx))
                 .into_any_element()
         } else {
@@ -137,9 +143,9 @@ impl TriageView {
                                 div()
                                     .id(DISCARDED_ID)
                                     .test_support()
-                                    .px_3()
-                                    .pt_4()
-                                    .pb_1()
+                                    .px(rems(space::ROW_PAD_X))
+                                    .pt(rems(space::SECTION_GAP))
+                                    .pb(rems(space::LABEL_GAP))
                                     .text_xs()
                                     .font_medium()
                                     .text_color(cx.theme().muted_foreground)
@@ -177,8 +183,8 @@ impl TriageView {
                 this.child(
                     h_flex()
                         .flex_shrink_0()
-                        .px_3()
-                        .py_2()
+                        .px(rems(space::ROW_PAD_X))
+                        .py(rems(space::ROW_PAD_Y))
                         .border_t_1()
                         .border_color(cx.theme().border)
                         .child(
@@ -214,9 +220,9 @@ impl TriageView {
     ) -> impl IntoElement + use<> {
         h_flex()
             .flex_shrink_0()
-            .gap_2()
-            .px_3()
-            .py_2()
+            .gap(rems(space::GROUP_GAP))
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
@@ -261,9 +267,9 @@ impl TriageView {
             .test_support()
             .w_full()
             .min_w_0()
-            .gap_1()
-            .px_3()
-            .py_2()
+            .gap(rems(space::LABEL_GAP))
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
             .border_b_1()
             .border_color(theme.border)
             .when(is_selected, |this| {
@@ -343,9 +349,9 @@ impl TriageView {
             .test_support()
             .w_full()
             .min_w_0()
-            .gap_2()
-            .px_3()
-            .py_1p5()
+            .gap(rems(space::GROUP_GAP))
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
             .items_center()
             .text_color(cx.theme().muted_foreground)
             .child(

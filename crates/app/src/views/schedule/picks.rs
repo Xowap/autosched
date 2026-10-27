@@ -11,21 +11,33 @@
 //! is what the page shows: the loader stays one rank-1 per strategy.
 
 use autosched_core::schedule::{StrategyPreset, Suggestion};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    scroll::ScrollableElement as _,
+    v_flex,
 };
 use gpui_kit::{
     AnyElement, ClickEvent, Context, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    base::TestSupportExt as _, div, prelude::FluentBuilder as _,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    base::TestSupportExt as _, div, prelude::FluentBuilder as _, rems,
 };
 
 use crate::data::TopPick;
+use crate::shell::space;
 
-use super::{Row, ScheduleView, bucket_path, same_ticket};
+use super::{
+    HIDE_PICKS_ID, PICKS_PANE, Row, SHOW_PICKS_ID, ScheduleView, bucket_path, same_ticket,
+};
 
 /// Element id of the column of cards (spec 08: `top-picks`).
 pub const TOP_PICKS_ID: &str = "top-picks";
+
+/// Element id of the rail the collapsed picks keep.
+pub const RAIL_ID: &str = "top-picks-rail";
 
 /// Element id of the card of the ticket `identifier`.
 pub fn pick_id(identifier: &str) -> ElementId {
@@ -115,14 +127,86 @@ pub(super) fn cards(picks: &[TopPick]) -> Vec<PickCard> {
 }
 
 impl ScheduleView {
+    /// The top-picks pane: the cards, or the rail that opens them (spec 08:
+    /// "The Scheduling top-picks pane is collapsible").
+    ///
+    /// The pane *is* its rail while it is narrower than a card needs, so the
+    /// toggle and a drag agree about what is on screen without keeping a second
+    /// piece of state next to the width.
+    pub(super) fn render_picks_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rail = self.panes.is_rail(PICKS_PANE, window, cx);
+        match !rail && !self.picks.is_empty() {
+            true => self.render_picks(cx),
+            false => self.render_picks_rail(window, !self.picks.is_empty(), cx),
+        }
+    }
+
+    /// The collapsed top picks: a slim rail keeping the button that opens them.
+    ///
+    /// The button is there while this window could hold the pane at the width
+    /// it opens with, and says so when it could not: a window too narrow for
+    /// three panes leaves the rail, and a control that would do nothing is
+    /// worse than one that explains why (Design Guides §Interaction states).
+    fn render_picks_rail(
+        &self,
+        window: &Window,
+        openable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let marker = match openable {
+            true => {
+                let openable = self.panes.affords(0, window);
+                Button::new(SHOW_PICKS_ID)
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronRight)
+                    .disabled(!openable)
+                    .accessibility_label("Show the top picks")
+                    .tooltip(match openable {
+                        true => "Top pick per strategy".to_owned(),
+                        false => "Top picks need a wider window".to_owned(),
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_picks(window, cx)))
+                    .into_any_element()
+            }
+            false => div()
+                .id(RAIL_ID)
+                .test_support()
+                .aria_label("Top pick per strategy")
+                .child(
+                    Icon::new(IconName::Trophy)
+                        .xsmall()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .id(RAIL_ID)
+            .test_support()
+            .role(Role::Complementary)
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .v_flex()
+            .items_center()
+            .py(rems(space::BLOCK_GAP))
+            .child(marker)
+            .into_any_element()
+    }
+
     /// The top picks of the strategies, in the column left of the suggestion
     /// list (spec 08: "column/strip `top-picks`, left of or above the list").
     ///
     /// A column: the cards stand beside the ranks they explain instead of
-    /// pushing them down, and the strategies that disagree stack in it. The
-    /// caller leaves the column out while the window has no room for a third
-    /// pane (`PICKS_COLUMN_FROM`).
-    pub(super) fn render_picks(&self, cx: &Context<Self>) -> AnyElement {
+    /// pushing them down, and the strategies that disagree stack in it.
+    pub(super) fn render_picks(&self, cx: &mut Context<Self>) -> AnyElement {
         let current = StrategyPreset::detect(&self.params);
 
         // The border and the scrolling stay outside the identified column, as
@@ -130,7 +214,7 @@ impl ScheduleView {
         // the element it wraps.
         div()
             .flex_none()
-            .w_40()
+            .w_full()
             .min_h_0()
             .h_full()
             .border_r_1()
@@ -143,13 +227,34 @@ impl ScheduleView {
                     .aria_label("Top pick per strategy")
                     .test_support()
                     .w_full()
-                    .gap_2()
-                    .p_2()
+                    .gap(rems(space::BLOCK_GAP))
+                    .p(rems(space::BLOCK_GAP))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Top pick per strategy"),
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap(rems(space::GROUP_GAP))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Top pick per strategy"),
+                            )
+                            .child(
+                                Button::new(HIDE_PICKS_ID)
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ChevronLeft)
+                                    .accessibility_label("Hide the top picks")
+                                    .tooltip("Hide the top picks")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_picks(window, cx)
+                                    })),
+                            ),
                     )
                     .children(
                         self.picks
@@ -186,6 +291,7 @@ impl ScheduleView {
             .aria_selected(highlighted)
             .cursor_pointer()
             .w_full()
+            .min_w_0()
             .when(highlighted, |this| {
                 this.bg(cx.theme().list_active)
                     .border_color(cx.theme().list_active_border)
@@ -195,9 +301,9 @@ impl ScheduleView {
                     .hover(|this| this.bg(cx.theme().list_hover))
             })
             .v_flex()
-            .gap_1()
-            .px_2()
-            .py_2()
+            .gap(rems(space::LABEL_GAP))
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
             .rounded(cx.theme().radius)
             .border_1()
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -205,16 +311,25 @@ impl ScheduleView {
                 this.select_pick(index, window, cx);
             }))
             // The names come first: the card *is* a group of strategies, and
-            // the ticket is what they agree on. One name per line, so a narrow
-            // column never breaks a name in half.
-            .children(card.strategies.iter().map(|strategy| {
-                div()
+            // the ticket is what they agree on. They wrap as a group — one
+            // name never breaks in half — so a wide pane reads as one line.
+            .child(
+                h_flex()
                     .w_full()
-                    .truncate()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap(rems(space::LABEL_GAP))
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(strategy_label(*strategy))
-            }))
+                    .children(card.strategies.iter().map(|strategy| {
+                        // The separator hangs off the name it follows, so a
+                        // wrapped group never starts a line with it.
+                        div().flex_shrink_0().child(SharedString::from(format!(
+                            "{}\u{2009}\u{b7}",
+                            strategy_label(*strategy),
+                        )))
+                    })),
+            )
             .child(ticket_line(ticket, cx))
             .child(
                 div()
