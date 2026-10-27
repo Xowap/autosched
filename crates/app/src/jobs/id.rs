@@ -78,6 +78,12 @@ impl JobId {
         }
     }
 
+    /// Whether **Sync now** runs this job (spec 12 §1: Linear sync plus the
+    /// work-report ingestion).
+    pub fn covered_by_sync_now(self) -> bool {
+        matches!(self, JobId::LinearSync { .. } | JobId::WorkReports)
+    }
+
     /// The Settings section that configures this job: where a "not
     /// configured" row links to (spec 12 §1).
     pub fn section(self) -> SettingsSection {

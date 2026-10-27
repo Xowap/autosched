@@ -13,7 +13,8 @@
 
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Alias, Expr, ExprTrait as _, OnConflict};
-use sea_orm::{DatabaseConnection, QueryOrder, Set, TransactionTrait};
+use sea_orm::{DatabaseConnection, QueryOrder, QuerySelect, Set, TransactionTrait};
+use serde::Serialize;
 
 use autosched_core::worklog::{EventKind, MarkerSource, Role, WorkEvent, WorkInterval};
 
@@ -25,6 +26,45 @@ use crate::error::{Error, Result};
 const EVENT_BATCH: usize = 50;
 /// Intervals have 7 columns.
 const INTERVAL_BATCH: usize = 100;
+
+/// One machine's work events, as the Activity page's health card shows them
+/// (`docs/spec/12-application.md` §3: "machines seen and their last event").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MachineSummary {
+    /// The machine the events came from.
+    pub machine: String,
+    /// How many events it produced.
+    pub events: u64,
+    /// Its last event.
+    pub last: DateTimeUtc,
+}
+
+/// Every machine that produced work events, with its event count and its last
+/// event, oldest machine name first.
+pub async fn machines<C>(db: &C) -> Result<Vec<MachineSummary>>
+where
+    C: ConnectionTrait,
+{
+    let rows = entity::work_event::Entity::find()
+        .select_only()
+        .column(entity::work_event::Column::Machine)
+        .column_as(entity::work_event::Column::Id.count(), "events")
+        .column_as(entity::work_event::Column::Ts.max(), "last")
+        .group_by(entity::work_event::Column::Machine)
+        .order_by_asc(entity::work_event::Column::Machine)
+        .into_tuple::<(String, i64, DateTimeUtc)>()
+        .all(db)
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(machine, events, last)| MachineSummary {
+            machine,
+            events: u64::try_from(events).unwrap_or(0),
+            last,
+        })
+        .collect())
+}
 
 /// Insert work events, ignoring the ones already stored.
 ///

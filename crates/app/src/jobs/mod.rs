@@ -48,7 +48,7 @@ pub use clients::FakeJobClients;
 #[cfg(any(test, feature = "test-support"))]
 pub use timer::ManualTimer;
 
-pub(crate) use runner::error_chain;
+pub(crate) use runner::{error_chain, one_line};
 
 #[cfg(test)]
 mod tests;

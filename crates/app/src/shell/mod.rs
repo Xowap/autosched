@@ -17,10 +17,12 @@
 
 mod nav;
 mod page;
+mod status;
 
 pub(crate) use nav::NavItem;
 pub use nav::{count_id, nav_id};
 pub use page::{
-    KEY_CONTEXT, LAST_PAGE_KEY, OpenSettings, Page, PageHeader, ShowBuckets, ShowSchedule,
-    ShowTriage,
+    KEY_CONTEXT, LAST_PAGE_KEY, OpenSettings, Page, PageHeader, ShowActivity, ShowBuckets,
+    ShowSchedule, ShowTriage,
 };
+pub use status::{STATUS_PANEL_ID, StatusAction, ago, state_text, status_panel, status_row_id};

@@ -311,6 +311,14 @@ row_dto! {
 }
 
 impl JobRunRow {
+    /// The hint of `docs/spec/12-application.md` §4 stored with a failed run,
+    /// when the failure is one the application knows how to fix.
+    pub fn hint(&self) -> Option<String> {
+        let json = self.summary_json.as_deref()?;
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        value.get("hint")?.as_str().map(str::to_owned)
+    }
+
     /// The run's duration, once it finished.
     pub fn duration(&self) -> Option<chrono::TimeDelta> {
         self.finished_at.map(|finished| finished - self.started_at)

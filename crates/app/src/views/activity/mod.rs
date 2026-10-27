@@ -1,0 +1,960 @@
+//! The Activity & diagnostics page (`docs/spec/12-application.md` §3).
+//!
+//! Everything the application did, and why: the job runs with their status,
+//! duration and summary; the selected run's error chain, its hint and the log
+//! lines it emitted; the whole log with a level filter and a search; and the
+//! four health cards.
+//!
+//! The page is a [`Services`]-driven `Entity` like the other pages: it loads
+//! on the runtime, reloads on every `DataChanged` (it reports on all of them),
+//! and takes its clock and its settings from the services it was given. The
+//! shell opens it filtered on a job (a click on the status panel) or on one
+//! run (the **Details** action of a failure notification).
+
+mod model;
+
+use autosched_db::repo::jobs::RunFilter;
+use autosched_db::repo::logs::{Level, LogFilter};
+use autosched_db::row::JobRunRow;
+use chrono::{DateTime, TimeDelta, Utc};
+use chrono_tz::Tz;
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, Toggle},
+    input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement as _,
+    spinner::Spinner,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+};
+
+use crate::services::Services;
+use crate::shell::{Page, PageHeader};
+
+use model::{ActivityData, Health, LOG_LIMIT, RUN_LIMIT};
+
+/// Element id of the page root (spec 12 §3).
+pub const ACTIVITY_VIEW_ID: &str = "activity-view";
+
+/// Element id of the "Job runs" list.
+pub const RUNS_ID: &str = "activity-runs";
+
+/// Element id of the detail pane of the selected run.
+pub const DETAIL_ID: &str = "activity-detail";
+
+/// Element id of the log list.
+pub const LOG_ID: &str = "activity-log";
+
+/// Element id of the log search field.
+pub const SEARCH_ID: &str = "activity-search";
+
+/// Element id of the row of a run.
+pub fn run_id(id: i32) -> ElementId {
+    (ElementId::from("activity-run"), id.to_string()).into()
+}
+
+/// Element id of a log line.
+pub fn log_line_id(id: i32) -> ElementId {
+    (ElementId::from("activity-log-line"), id.to_string()).into()
+}
+
+/// Element id of a job filter chip.
+pub fn job_chip_id(key: &str) -> ElementId {
+    (ElementId::from("activity-job-filter"), key.to_owned()).into()
+}
+
+/// Element id of a status filter chip.
+pub fn status_chip_id(status: &str) -> ElementId {
+    (ElementId::from("activity-status-filter"), status.to_owned()).into()
+}
+
+/// Element id of a level filter chip.
+pub fn level_chip_id(level: Level) -> ElementId {
+    (ElementId::from("activity-level-filter"), level.key()).into()
+}
+
+/// Element id of a health card.
+fn health_card_id(name: &'static str) -> ElementId {
+    (ElementId::from("activity-health"), name).into()
+}
+
+/// The filters of the job-run list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RunSelection {
+    /// The job key the list is filtered on.
+    job: Option<String>,
+    /// The status the list is filtered on.
+    status: Option<String>,
+}
+
+impl RunSelection {
+    /// The repository filter the list is loaded with.
+    fn filter(&self) -> RunFilter {
+        let mut filter = RunFilter::new().limit(RUN_LIMIT);
+        if let Some(job) = &self.job {
+            filter = filter.job(job.clone());
+        }
+        if let Some(status) = &self.status {
+            filter = filter.status(status.clone());
+        }
+        filter
+    }
+}
+
+/// What the page knows about its data.
+enum Load {
+    /// The first load is still running: nothing may claim there is nothing.
+    Loading,
+    /// The rows, the log and the health facts.
+    Ready(Box<ActivityData>),
+    /// Loading failed; the "Try again" control runs it again.
+    Failed(anyhow::Error),
+}
+
+/// The Activity page.
+pub struct ActivityView {
+    services: Services,
+    focus_handle: FocusHandle,
+    runs_scroll: ScrollHandle,
+    log_scroll: ScrollHandle,
+    state: Load,
+    /// The run whose details are shown.
+    selected: Option<i32>,
+    runs: RunSelection,
+    /// The least severe level the log shows.
+    min_level: Level,
+    /// What the user typed in the log search.
+    search: String,
+    search_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ActivityView {
+    /// Build the page and start loading it.
+    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search the log…")
+                .clean_on_escape()
+        });
+        let subscriptions = vec![cx.subscribe_in(
+            &search_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.search = input.read(cx).value().to_string();
+                    this.reload(cx);
+                }
+            },
+        )];
+
+        let mut view = Self {
+            services,
+            focus_handle: cx.focus_handle().tab_stop(true),
+            runs_scroll: ScrollHandle::new(),
+            log_scroll: ScrollHandle::new(),
+            state: Load::Loading,
+            selected: None,
+            runs: RunSelection::default(),
+            min_level: Level::Info,
+            search: String::new(),
+            search_input,
+            _subscriptions: subscriptions,
+        };
+        view.reload(cx);
+        view.watch_changes(cx);
+        view
+    }
+
+    /// The loaded data, once it is there.
+    fn data(&self) -> Option<&ActivityData> {
+        match &self.state {
+            Load::Ready(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    /// How many runs the page is showing, for the sidebar badge of the shell.
+    pub fn run_count(&self) -> Option<usize> {
+        self.data().map(|data| data.runs.len())
+    }
+
+    /// Show the details of `run` of `job`: the list is filtered on the job,
+    /// so the run the shell was told about is on screen with its siblings.
+    pub fn show_run_of(&mut self, job: String, run: i32, cx: &mut Context<Self>) {
+        self.runs = RunSelection {
+            job: Some(job),
+            status: None,
+        };
+        self.selected = Some(run);
+        self.reload(cx);
+    }
+
+    /// Filter the list on `job` (a click on the status panel), without a
+    /// selected run.
+    pub fn filter_job(&mut self, job: Option<String>, cx: &mut Context<Self>) {
+        self.runs.job = job;
+        self.selected = None;
+        self.reload(cx);
+    }
+
+    /// Load the page again, keeping what is on screen until the answer
+    /// arrives.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let database = self.services.database().clone();
+        let settings = self.services.settings();
+        let runs = self.runs.filter();
+        let mut logs = LogFilter::new().min_level(self.min_level).limit(LOG_LIMIT);
+        if !self.search.trim().is_empty() {
+            logs = logs.search(self.search.clone());
+        }
+        let selected = self.selected;
+        let path = self
+            .services
+            .database_path()
+            .map(std::path::Path::to_path_buf);
+        let receiver = self.services.spawn(async move {
+            ActivityData::load(
+                &database,
+                &settings,
+                &runs,
+                &logs,
+                selected,
+                path.as_deref(),
+            )
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match receiver.await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!("the database task was cancelled")),
+            };
+            let _ = this.update(cx, |view, cx| view.apply(result, cx));
+        })
+        .detach();
+    }
+
+    /// Store the result of a load.
+    fn apply(&mut self, result: anyhow::Result<ActivityData>, cx: &mut Context<Self>) {
+        self.state = match result {
+            Ok(data) => {
+                // A run that the filter does not hold any more is not
+                // selected: the page never claims to show one it does not.
+                if let Some(selected) = self.selected
+                    && data.run(selected).is_none()
+                {
+                    self.selected = None;
+                }
+                Load::Ready(Box::new(data))
+            }
+            Err(error) => Load::Failed(error),
+        };
+        cx.notify();
+    }
+
+    /// Reload on every change: this page reports on all of them.
+    fn watch_changes(&self, cx: &mut Context<Self>) {
+        let mut events = self.services.subscribe();
+        cx.spawn(async move |this, cx| {
+            while events.recv().await.is_ok() {
+                if this.update(cx, |view, cx| view.reload(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Select the row of a run.
+    fn select(&mut self, run: i32, cx: &mut Context<Self>) {
+        self.selected = Some(run);
+        self.reload(cx);
+    }
+
+    /// The header of the page: the title band of the shell.
+    fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
+        let trailing = match self.data() {
+            Some(data) => {
+                let failures = data
+                    .runs
+                    .iter()
+                    .filter(|run| run.status == autosched_db::repo::jobs::ERROR)
+                    .count();
+                format!("{} runs · {failures} failed", data.runs.len())
+            }
+            None => String::new(),
+        };
+        let _ = cx;
+        PageHeader::new(Page::Activity).trailing(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(SharedString::from(trailing)),
+        )
+    }
+}
+
+impl Render for ActivityView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = self.render_header(cx);
+        let body = match &self.state {
+            Load::Loading => v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new().color(cx.theme().muted_foreground))
+                .into_any_element(),
+            Load::Failed(error) => v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(div().text_sm().child(SharedString::from(format!(
+                    "The activity could not be read: {error}"
+                ))))
+                .child(
+                    Button::new("activity-retry")
+                        .small()
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                )
+                .into_any_element(),
+            Load::Ready(data) => {
+                let health = self.render_health(&data.health, cx);
+                let runs = self.render_runs(data, cx);
+                let detail = self.render_detail(data, cx);
+                let logs = self.render_logs(data, cx);
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    .p_4()
+                    .child(health)
+                    .child(
+                        div().flex_1().min_h_0().flex().gap_4().child(runs).child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .gap_3()
+                                .child(detail)
+                                .child(logs),
+                        ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .id(ACTIVITY_VIEW_ID)
+            .role(Role::Main)
+            .test_support()
+            .track_focus(&self.focus_handle)
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(header)
+            .child(body)
+    }
+}
+
+impl ActivityView {
+    /// The four health cards of spec 12 §3.
+    fn render_health(&self, health: &Health, cx: &App) -> impl IntoElement {
+        let tz = model::timezone(&self.services.settings());
+        let linear = match health.last_sync {
+            Some(at) => format!("last sync {}", clock_time(at, tz)),
+            None if health.has_account => "never synced".to_owned(),
+            None => "no account connected".to_owned(),
+        };
+        let linear = if health.rate_limited {
+            format!("{linear} · rate limited")
+        } else {
+            linear
+        };
+
+        let machines = match health.machines.len() {
+            0 => "no machine has reported yet".to_owned(),
+            1 => format!(
+                "1 machine · last {}",
+                clock_time(health.machines[0].last, tz)
+            ),
+            count => format!("{count} machines"),
+        };
+
+        let backup = match (&health.generation, health.wal_bytes) {
+            (Some(generation), Some(size)) => {
+                format!("generation {generation} · WAL {}", file_size(size))
+            }
+            (Some(generation), None) => format!("generation {generation}"),
+            (None, Some(size)) => format!("WAL {}", file_size(size)),
+            (None, None) => "not configured".to_owned(),
+        };
+
+        let estimates = match &health.estimates {
+            Some(estimates) => {
+                let method = estimates.method.as_deref().unwrap_or("unknown");
+                let samples = estimates
+                    .samples
+                    .map(|samples| format!(" · {samples} samples"))
+                    .unwrap_or_default();
+                let mae = estimates
+                    .mae_ln
+                    .map(|mae| format!(" · MAE {mae:.2}"))
+                    .unwrap_or_default();
+                let calls = match (estimates.calls, estimates.cached) {
+                    (Some(calls), Some(cached)) => format!(" · {calls} calls, {cached} cached"),
+                    (Some(calls), None) => format!(" · {calls} calls"),
+                    _ => String::new(),
+                };
+                format!("{method}{samples}{mae}{calls}")
+            }
+            None => "no run yet".to_owned(),
+        };
+
+        div().flex_none().flex().gap_3().children([
+            health_card(cx, "linear", "Linear", &linear),
+            health_card(cx, "reports", "Work reports", &machines),
+            health_card(cx, "backup", "Backup", &backup),
+            health_card(cx, "estimates", "Estimates", &estimates),
+        ])
+    }
+
+    /// The job-run list of spec 12 §3, with its filters.
+    fn render_runs(&self, data: &ActivityData, cx: &Context<Self>) -> impl IntoElement {
+        let jobs: Vec<AnyElement> =
+            std::iter::once(job_chip("all", "All jobs", self.runs.job.is_none(), {
+                let view = cx.entity();
+                move |_checked, _, cx| {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.filter_job(None, cx));
+                }
+            }))
+            .chain(data.jobs.iter().map(|(key, label)| {
+                job_chip(key, label, Some(key) == self.runs.job.as_ref(), {
+                    let view = cx.entity();
+                    let key = key.clone();
+                    move |_checked, _, cx| {
+                        let key = key.clone();
+                        let view = view.clone();
+                        view.update(cx, |view, cx| view.filter_job(Some(key), cx));
+                    }
+                })
+            }))
+            .collect();
+
+        let statuses: Vec<AnyElement> = [
+            ("all", "Any status", None),
+            (
+                autosched_db::repo::jobs::OK,
+                "Succeeded",
+                Some(autosched_db::repo::jobs::OK),
+            ),
+            (
+                autosched_db::repo::jobs::ERROR,
+                "Failed",
+                Some(autosched_db::repo::jobs::ERROR),
+            ),
+            (
+                autosched_db::repo::jobs::RUNNING,
+                "Running",
+                Some(autosched_db::repo::jobs::RUNNING),
+            ),
+        ]
+        .into_iter()
+        .map(|(key, label, value)| {
+            let active = self.runs.status.as_deref() == value;
+            status_chip(key, label, active, {
+                let view = cx.entity();
+                let value = value.map(str::to_owned);
+                move |_checked, _, cx| {
+                    let value = value.clone();
+                    let view = view.clone();
+                    view.update(cx, |view, cx| {
+                        view.runs.status = value.clone();
+                        view.selected = None;
+                        view.reload(cx);
+                    });
+                }
+            })
+        })
+        .collect();
+
+        let rows: Vec<AnyElement> = data
+            .runs
+            .iter()
+            .map(|run| self.run_row(run, data, cx))
+            .collect();
+        let empty = rows.is_empty();
+
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .gap_2()
+            .child(section_title("Job runs", cx))
+            .child(h_wrap(jobs))
+            .child(h_wrap(statuses))
+            .child(
+                div()
+                    .id(RUNS_ID)
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .track_scroll(&self.runs_scroll)
+                    .overflow_y_scrollbar()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .children(match empty {
+                        true => {
+                            vec![empty_note("No run matches this filter.", cx).into_any_element()]
+                        }
+                        false => rows,
+                    }),
+            )
+    }
+
+    /// One run of the list.
+    fn run_row(&self, run: &JobRunRow, data: &ActivityData, cx: &Context<Self>) -> AnyElement {
+        let selected = self.selected == Some(run.id);
+        let tz = model::timezone(&self.services.settings());
+        let label = data
+            .jobs
+            .iter()
+            .find(|(key, _)| *key == run.job)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| run.job.clone());
+        let id = run.id;
+
+        div()
+            .id(run_id(run.id))
+            .test_support()
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!(
+                "{label} {} {}",
+                run.status,
+                run.summary().unwrap_or_default()
+            )))
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .cursor_pointer()
+            .when(selected, |row| row.bg(cx.theme().list_active))
+            .hover(|row| row.bg(cx.theme().list_hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
+            .child(status_dot(&run.status, cx))
+            .child(
+                div()
+                    .w_40()
+                    .flex_none()
+                    .truncate()
+                    .text_sm()
+                    .child(SharedString::from(label)),
+            )
+            .child(
+                div()
+                    .w_16()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(run.trigger.clone())),
+            )
+            .child(
+                div()
+                    .w_32()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(clock_time(run.started_at, tz))),
+            )
+            .child(
+                div()
+                    .w_16()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(match run.duration() {
+                        Some(duration) => duration_text(duration),
+                        None => "running…".to_owned(),
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .child(SharedString::from(match run.summary() {
+                        Some(summary) => summary,
+                        None => run
+                            .error_chain
+                            .as_deref()
+                            .map(crate::jobs::one_line)
+                            .unwrap_or_default(),
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// The details of the selected run: its summary, its error chain, the hint
+    /// of spec 12 §4 and the log lines it emitted.
+    fn render_detail(&self, data: &ActivityData, cx: &Context<Self>) -> AnyElement {
+        let Some(selected) = self.selected else {
+            return div()
+                .flex_none()
+                .child(empty_note("Select a run to see what it did.", cx))
+                .into_any_element();
+        };
+        let Some(run) = data.run(selected) else {
+            return div()
+                .flex_none()
+                .child(empty_note("Select a run to see what it did.", cx))
+                .into_any_element();
+        };
+
+        let mut body = v_flex()
+            .id(DETAIL_ID)
+            .test_support()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .child(SharedString::from(format!("Run {} · {}", run.id, run.job))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(format!(
+                        "{} · {} · {}{}",
+                        run.trigger,
+                        run.status,
+                        clock_time(run.started_at, model::timezone(&self.services.settings())),
+                        run.duration()
+                            .map(|duration| format!(" · {}", duration_text(duration)))
+                            .unwrap_or_default(),
+                    ))),
+            );
+        if let Some(summary) = run.summary() {
+            body = body.child(div().text_sm().child(SharedString::from(summary)));
+        }
+        if let Some(chain) = &run.error_chain {
+            body = body.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(cx.theme().group_box)
+                    .font_family("monospace")
+                    .text_xs()
+                    .child(SharedString::from(chain.clone())),
+            );
+        }
+        if let Some(hint) = run.hint() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child(SharedString::from(hint)),
+            );
+        }
+        if !data.run_logs.is_empty() {
+            let lines: Vec<AnyElement> = data
+                .run_logs
+                .iter()
+                .map(|line| {
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(format!(
+                            "{} {}{}",
+                            line.level,
+                            line.target,
+                            if line.message.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {}", line.message)
+                            }
+                        )))
+                        .into_any_element()
+                })
+                .collect();
+            body = body.child(section_title("Log of this run", cx)).child(
+                v_flex()
+                    .max_h(px(120.))
+                    .overflow_y_scrollbar()
+                    .gap_0p5()
+                    .children(lines),
+            );
+        }
+        body.into_any_element()
+    }
+
+    /// The log viewer of spec 12 §3, with its level filter and search.
+    fn render_logs(&self, data: &ActivityData, cx: &Context<Self>) -> impl IntoElement {
+        let levels: Vec<AnyElement> = Level::ALL
+            .into_iter()
+            .map(|level| {
+                let active = self.min_level == level;
+                level_chip(level, active, {
+                    let view = cx.entity();
+                    move |_checked, _, cx| {
+                        view.update(cx, |view, cx| {
+                            view.min_level = level;
+                            view.reload(cx);
+                        });
+                    }
+                })
+            })
+            .collect();
+
+        let lines: Vec<AnyElement> = data
+            .logs
+            .iter()
+            .map(|line| {
+                div()
+                    .id(log_line_id(line.id))
+                    .test_support()
+                    .flex()
+                    .gap_2()
+                    .px_3()
+                    .py_0p5()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_24()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(clock_time_fine(
+                                line.ts,
+                                model::timezone(&self.services.settings()),
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_10()
+                            .child(SharedString::from(line.level.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_48()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(line.target.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(line.message.clone())),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let empty = lines.is_empty();
+
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .gap_2()
+            .child(section_title("Log", cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(h_wrap(levels))
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .child(Input::new(&self.search_input).small()),
+                    ),
+            )
+            .child(
+                div()
+                    .id(LOG_ID)
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .track_scroll(&self.log_scroll)
+                    .overflow_y_scrollbar()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .children(match empty {
+                        true => vec![empty_note("No log line matches.", cx).into_any_element()],
+                        false => lines,
+                    }),
+            )
+    }
+}
+
+/// A card of the health row.
+fn health_card(cx: &App, name: &'static str, title: &str, value: &str) -> impl IntoElement {
+    v_flex()
+        .id(health_card_id(name))
+        .test_support()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .p_3()
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded_lg()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(SharedString::from(title.to_owned())),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_sm()
+                .child(SharedString::from(value.to_owned())),
+        )
+}
+
+/// A section title, in the page's own hierarchy.
+fn section_title(title: &str, cx: &App) -> impl IntoElement {
+    div()
+        .text_sm()
+        .font_medium()
+        .text_color(cx.theme().muted_foreground)
+        .child(SharedString::from(title.to_owned()))
+}
+
+/// What a section says when it has nothing to show.
+fn empty_note(note: &str, cx: &App) -> impl IntoElement {
+    div()
+        .p_3()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(SharedString::from(note.to_owned()))
+}
+
+/// A wrapping row of filter chips.
+fn h_wrap(children: Vec<AnyElement>) -> impl IntoElement {
+    div().flex().flex_wrap().gap_1().children(children)
+}
+
+/// The status dot of a run.
+fn status_dot(status: &str, cx: &App) -> AnyElement {
+    match status {
+        autosched_db::repo::jobs::RUNNING => div()
+            .flex_none()
+            .child(Spinner::new().xsmall().color(cx.theme().primary))
+            .into_any_element(),
+        _ => div()
+            .flex_none()
+            .size_2()
+            .rounded_full()
+            .bg(match status {
+                autosched_db::repo::jobs::ERROR => cx.theme().danger,
+                _ => cx.theme().success,
+            })
+            .into_any_element(),
+    }
+}
+
+/// A job filter chip.
+fn job_chip(
+    key: &str,
+    label: &str,
+    active: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    Toggle::new(job_chip_id(key))
+        .label(label.to_owned())
+        .xsmall()
+        .checked(active)
+        .on_click(on_click)
+        .into_any_element()
+}
+
+/// A status filter chip.
+fn status_chip(
+    key: &str,
+    label: &str,
+    active: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    Toggle::new(status_chip_id(key))
+        .label(label.to_owned())
+        .xsmall()
+        .checked(active)
+        .on_click(on_click)
+        .into_any_element()
+}
+
+/// A level filter chip.
+fn level_chip(
+    level: Level,
+    active: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    Toggle::new(level_chip_id(level))
+        .label(level.key().to_owned())
+        .xsmall()
+        .checked(active)
+        .on_click(on_click)
+        .into_any_element()
+}
+
+/// `09:12` in the settings' time zone, with the day when it is not today's.
+pub fn clock_time(at: DateTime<Utc>, tz: Tz) -> String {
+    let local = at.with_timezone(&tz);
+    let today = Utc::now().with_timezone(&tz).date_naive();
+    match local.date_naive() == today {
+        true => local.format("%H:%M").to_string(),
+        false => local.format("%d %b %H:%M").to_string(),
+    }
+}
+
+/// `09:12:04`, the log's own granularity.
+pub fn clock_time_fine(at: DateTime<Utc>, tz: Tz) -> String {
+    at.with_timezone(&tz).format("%H:%M:%S").to_string()
+}
+
+/// A run's duration: milliseconds under a second, then seconds, then minutes.
+pub fn duration_text(duration: TimeDelta) -> String {
+    let millis = duration.num_milliseconds();
+    match millis {
+        millis if millis < 1000 => format!("{millis} ms"),
+        millis if millis < 60_000 => format!("{:.1} s", millis as f64 / 1000.0),
+        _ => format!(
+            "{} min {} s",
+            duration.num_minutes(),
+            duration.num_seconds() % 60
+        ),
+    }
+}
+
+/// `12 KB`, `3.4 MB`.
+pub fn file_size(size: u64) -> String {
+    match size {
+        0..1024 => format!("{size} B"),
+        1024..1_048_576 => format!("{:.0} KB", size as f64 / 1024.0),
+        _ => format!("{:.1} MB", size as f64 / 1_048_576.0),
+    }
+}

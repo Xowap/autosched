@@ -644,6 +644,7 @@ async fn the_panel_remembers_what_a_previous_process_did() {
         failed,
         now() - TimeDelta::minutes(2),
         "S3 error: 403 Forbidden",
+        None,
     )
     .await
     .unwrap();

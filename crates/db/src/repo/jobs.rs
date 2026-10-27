@@ -70,17 +70,23 @@ pub async fn finish_ok(
 }
 
 /// Complete a run that failed, with the formatted error chain of spec 12 §4.
+///
+/// `summary_json` carries what the Activity page shows next to the chain — the
+/// hint of spec 12 §4, when the failure is one we know how to fix:
+/// `{"hint": "check the key in Settings › Linear"}`.
 pub async fn finish_error(
     db: &impl ConnectionTrait,
     id: i32,
     now: DateTime<Utc>,
     error_chain: &str,
+    summary_json: Option<&str>,
 ) -> Result<()> {
     entity::job_run::Entity::update(entity::job_run::ActiveModel {
         id: Set(id),
         status: Set(ERROR.to_owned()),
         finished_at: Set(Some(now)),
         error_chain: Set(Some(error_chain.to_owned())),
+        summary_json: Set(summary_json.map(str::to_owned)),
         ..Default::default()
     })
     .exec(db)
@@ -198,6 +204,7 @@ pub async fn abandon_running(db: &DatabaseConnection, now: DateTime<Utc>) -> Res
             run.id,
             now,
             "the application stopped while this run was running",
+            None,
         )
         .await?;
     }
@@ -278,6 +285,7 @@ mod tests {
             id,
             instant(1),
             "Linear sync: fetch page 2\ncaused by: 401",
+            None,
         )
         .await
         .unwrap();
@@ -297,9 +305,15 @@ mod tests {
         let first = start(&db, "backup", "schedule", instant(0)).await.unwrap();
         finish_ok(&db, first, instant(1), None).await.unwrap();
         let failed = start(&db, "backup", "schedule", instant(2)).await.unwrap();
-        finish_error(&db, failed, instant(3), "S3: 403")
-            .await
-            .unwrap();
+        finish_error(
+            &db,
+            failed,
+            instant(3),
+            "S3: 403",
+            Some(r#"{"hint":"check the bucket credentials"}"#),
+        )
+        .await
+        .unwrap();
 
         let ok = latest_ok(&db, "backup").await.unwrap().unwrap();
         assert_eq!(ok.id, first);
@@ -316,7 +330,9 @@ mod tests {
             .unwrap();
         finish_ok(&db, a, instant(1), None).await.unwrap();
         let b = start(&db, "backup", "schedule", instant(2)).await.unwrap();
-        finish_error(&db, b, instant(3), "boom").await.unwrap();
+        finish_error(&db, b, instant(3), "boom", None)
+            .await
+            .unwrap();
 
         let all = list(&db, &RunFilter::new()).await.unwrap();
         assert_eq!(all.len(), 2);

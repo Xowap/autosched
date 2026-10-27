@@ -772,7 +772,14 @@ impl Runner {
                 let message = one_line(&format!("{error:#}"));
                 let hint = diagnose(&error).map(|hint| hint.message().to_owned());
                 tracing::error!(job = %key, error = %chain, "the run failed");
-                if let Err(failure) = runs::finish_error(&database, run_id, finished, &chain).await
+                // The hint of spec 12 §4 is what Activity shows next to the
+                // chain, so it is stored with the run.
+                let hint_json = hint
+                    .as_ref()
+                    .map(|hint| serde_json::json!({ "hint": hint }).to_string());
+                if let Err(failure) =
+                    runs::finish_error(&database, run_id, finished, &chain, hint_json.as_deref())
+                        .await
                 {
                     tracing::error!(%failure, run = run_id, "cannot complete the run");
                 }
@@ -850,16 +857,13 @@ impl Runner {
     }
 
     /// What **Sync now** runs (spec 12 §1): every Linear account's sync, then
-    /// the work reports.
+    /// the work reports, in registry order.
     fn what_sync_now_runs(&self) -> Vec<JobId> {
-        let mut ids: Vec<JobId> = self
-            .jobs
+        self.jobs
             .iter()
             .map(|job| job.id)
-            .filter(|id| matches!(id, JobId::LinearSync { .. }))
-            .collect();
-        ids.push(JobId::WorkReports);
-        ids
+            .filter(|id| id.covered_by_sync_now())
+            .collect()
     }
 
     /// Ask for a restore.

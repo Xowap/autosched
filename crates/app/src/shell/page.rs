@@ -17,7 +17,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
-use crate::views::{BUCKETS_VIEW_ID, SCHEDULE_VIEW_ID, TRIAGE_VIEW_ID};
+use crate::views::{ACTIVITY_VIEW_ID, BUCKETS_VIEW_ID, SCHEDULE_VIEW_ID, TRIAGE_VIEW_ID};
 
 /// Key context of the app body.
 ///
@@ -31,7 +31,13 @@ pub const LAST_PAGE_KEY: &str = "ui.last_page";
 
 gpui_kit::actions!(
     autosched,
-    [ShowTriage, ShowBuckets, ShowSchedule, OpenSettings]
+    [
+        ShowTriage,
+        ShowBuckets,
+        ShowSchedule,
+        ShowActivity,
+        OpenSettings
+    ]
 );
 
 /// A destination of the sidebar (spec 12 §1).
@@ -43,11 +49,13 @@ pub enum Page {
     Buckets,
     /// The ordered work suggestions.
     Schedule,
+    /// What the application did, and why (spec 12 §3).
+    Activity,
 }
 
 impl Page {
     /// Every page, in sidebar order; a page's position is its shortcut number.
-    pub const ALL: [Page; 3] = [Page::Triage, Page::Buckets, Page::Schedule];
+    pub const ALL: [Page; 4] = [Page::Triage, Page::Buckets, Page::Schedule, Page::Activity];
 
     /// The name the settings and the element ids use (spec 12 §1:
     /// `setting["ui.last_page"]` holds it).
@@ -56,6 +64,7 @@ impl Page {
             Page::Triage => "triage",
             Page::Buckets => "buckets",
             Page::Schedule => "schedule",
+            Page::Activity => "activity",
         }
     }
 
@@ -65,6 +74,7 @@ impl Page {
             Page::Triage => "Triage",
             Page::Buckets => "Work buckets",
             Page::Schedule => "Scheduling",
+            Page::Activity => "Activity",
         }
     }
 
@@ -81,6 +91,7 @@ impl Page {
             Page::Triage => TRIAGE_VIEW_ID,
             Page::Buckets => BUCKETS_VIEW_ID,
             Page::Schedule => SCHEDULE_VIEW_ID,
+            Page::Activity => ACTIVITY_VIEW_ID,
         }
     }
 
@@ -88,11 +99,14 @@ impl Page {
     ///
     /// The alias resolves against the host platform (⌘ on macOS, Ctrl
     /// elsewhere), which is why the bindings go through [`KeyBinding::load`].
+    /// The numbers follow the sidebar order, so T21's Work log takes 4 (where
+    /// spec 08's sidebar lists it) and Activity moves to 5.
     pub fn shortcut(self) -> &'static str {
         match self {
             Page::Triage => "secondary-1",
             Page::Buckets => "secondary-2",
             Page::Schedule => "secondary-3",
+            Page::Activity => "secondary-4",
         }
     }
 
@@ -106,6 +120,7 @@ impl Page {
             Page::Triage => Box::new(ShowTriage),
             Page::Buckets => Box::new(ShowBuckets),
             Page::Schedule => Box::new(ShowSchedule),
+            Page::Activity => Box::new(ShowActivity),
         }
     }
 
