@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use autosched_db::row::IssueRow;
 use autosched_db::testing;
-use autosched_worklog::{Error, RemoteShell, ShellFuture};
+use autosched_worklog::{RemoteFailure, RemoteShell, ShellFuture};
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::DatabaseConnection;
 
@@ -146,6 +146,14 @@ pub struct FakeShell {
     commands: Mutex<Vec<String>>,
 }
 
+/// A [`RemoteFailure`] of `command`.
+fn failure(command: &str, message: impl Into<String>) -> RemoteFailure {
+    RemoteFailure {
+        command: command.to_owned(),
+        message: message.into(),
+    }
+}
+
 impl FakeShell {
     /// A shell whose remote root is `root`.
     pub fn new(root: &str) -> Self {
@@ -190,7 +198,7 @@ impl FakeShell {
         self.commands.lock().expect("fake shell commands").clone()
     }
 
-    fn respond(&self, command: &str) -> Result<Vec<u8>, Error> {
+    fn respond(&self, command: &str) -> Result<Vec<u8>, RemoteFailure> {
         self.commands
             .lock()
             .expect("fake shell commands")
@@ -204,10 +212,7 @@ impl FakeShell {
             .find(|(matcher, _)| command.contains(matcher.as_str()))
             .cloned()
         {
-            return Err(Error::Remote {
-                command: command.to_owned(),
-                message,
-            });
+            return Err(failure(command, message));
         }
 
         if command.starts_with("cd ") && command.contains("find .") {
@@ -216,10 +221,7 @@ impl FakeShell {
         if let Some(rest) = command.strip_prefix("tail -c +") {
             return self.tail(command, rest);
         }
-        Err(Error::Remote {
-            command: command.to_owned(),
-            message: "unexpected command".to_owned(),
-        })
+        Err(failure(command, "unexpected command"))
     }
 
     /// `%P<TAB>%s<TAB>%T@` lines, like the `find` of spec 05 §5.
@@ -245,27 +247,21 @@ impl FakeShell {
     }
 
     /// `tail -c +N 'path'` over the fake tree. `N` is 1-based.
-    fn tail(&self, command: &str, rest: &str) -> Result<Vec<u8>, Error> {
-        let (count, path) = rest.split_once(' ').ok_or_else(|| Error::Remote {
-            command: command.to_owned(),
-            message: "malformed tail".to_owned(),
-        })?;
-        let count: usize = count.parse().map_err(|_| Error::Remote {
-            command: command.to_owned(),
-            message: format!("malformed byte count {count:?}"),
-        })?;
+    fn tail(&self, command: &str, rest: &str) -> Result<Vec<u8>, RemoteFailure> {
+        let (count, path) = rest
+            .split_once(' ')
+            .ok_or_else(|| failure(command, "malformed tail"))?;
+        let count: usize = count
+            .parse()
+            .map_err(|_| failure(command, format!("malformed byte count {count:?}")))?;
         let path = unquote(path);
         let rel = path
             .strip_prefix(&format!("{}/", self.root))
-            .ok_or_else(|| Error::Remote {
-                command: command.to_owned(),
-                message: format!("{path} is outside the remote root"),
-            })?;
+            .ok_or_else(|| failure(command, format!("{path} is outside the remote root")))?;
         let files = self.files.lock().expect("fake shell files");
-        let (content, _) = files.get(rel).ok_or_else(|| Error::Remote {
-            command: command.to_owned(),
-            message: format!("{rel}: no such file"),
-        })?;
+        let (content, _) = files
+            .get(rel)
+            .ok_or_else(|| failure(command, format!("{rel}: no such file")))?;
         let from = count.saturating_sub(1).min(content.len());
         Ok(content[from..].to_vec())
     }

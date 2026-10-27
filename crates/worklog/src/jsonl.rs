@@ -45,10 +45,11 @@ impl Chunk {
 ///
 /// `start` is the byte offset the chunk begins at, used to locate invalid
 /// lines (the cursor is a byte offset, so a file line number cannot be known
-/// without rescanning everything before it).
-pub fn parse_chunk(rel: &str, start: u64, data: &[u8]) -> Result<Chunk> {
+/// without rescanning everything before it). Invalid lines never fail the call
+/// (spec 05 §5); they come back in [`Chunk::invalid`].
+pub fn parse_chunk(rel: &str, start: u64, data: &[u8]) -> Chunk {
     let Some(last_newline) = data.iter().rposition(|byte| *byte == b'\n') else {
-        return Ok(Chunk::default());
+        return Chunk::default();
     };
 
     let mut chunk = Chunk::default();
@@ -79,7 +80,7 @@ pub fn parse_chunk(rel: &str, start: u64, data: &[u8]) -> Result<Chunk> {
             "skipping invalid work-report line"
         );
     }
-    Ok(chunk)
+    chunk
 }
 
 fn invalid(offset: u64, chunk_line: usize, error: impl std::fmt::Display) -> InvalidLine {
@@ -134,7 +135,7 @@ mod tests {
     #[test]
     fn parses_complete_lines_only() {
         let data = format!("{}\n{}\n{{\"v\":1,\"id\":\"partial\"", line("1"), line("2"));
-        let chunk = parse_chunk("live/a.jsonl", 0, data.as_bytes()).unwrap();
+        let chunk = parse_chunk("live/a.jsonl", 0, data.as_bytes());
         assert_eq!(chunk.events.len(), 2);
         // stops right after the second newline; the partial line is kept.
         assert_eq!(
@@ -146,7 +147,7 @@ mod tests {
 
     #[test]
     fn no_complete_line_consumes_nothing() {
-        let chunk = parse_chunk("live/a.jsonl", 0, b"{\"v\":1").unwrap();
+        let chunk = parse_chunk("live/a.jsonl", 0, b"{\"v\":1");
         assert!(chunk.is_empty());
         assert_eq!(chunk.consumed, 0);
     }
@@ -154,7 +155,7 @@ mod tests {
     #[test]
     fn invalid_lines_are_counted_and_skipped() {
         let data = format!("{}\nnot json\n\n{}\n", line("1"), line("2"));
-        let chunk = parse_chunk("live/a.jsonl", 0, data.as_bytes()).unwrap();
+        let chunk = parse_chunk("live/a.jsonl", 0, data.as_bytes());
         assert_eq!(chunk.events.len(), 2);
         assert_eq!(chunk.invalid.len(), 2, "bad JSON and the empty line");
         assert_eq!(chunk.invalid[0].chunk_line, 2);
@@ -171,7 +172,7 @@ mod tests {
     #[test]
     fn invalid_lines_are_located_from_the_chunk_start() {
         let data = format!("{}\nbroken\n", line("9"));
-        let chunk = parse_chunk("live/a.jsonl", 4096, data.as_bytes()).unwrap();
+        let chunk = parse_chunk("live/a.jsonl", 4096, data.as_bytes());
         assert_eq!(chunk.invalid.len(), 1);
         assert_eq!(chunk.invalid[0].offset, 4096 + (line("9").len() + 1) as u64);
     }
@@ -181,7 +182,7 @@ mod tests {
         let mut data = line("1").into_bytes();
         data.push(b'\n');
         data.extend_from_slice(&[0xff, 0xfe, b'\n']);
-        let chunk = parse_chunk("live/a.jsonl", 0, &data).unwrap();
+        let chunk = parse_chunk("live/a.jsonl", 0, &data);
         assert_eq!(chunk.events.len(), 1);
         assert_eq!(chunk.invalid.len(), 1);
         assert_eq!(chunk.consumed, data.len() as u64);

@@ -9,8 +9,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// Remote failures are **not** an [`Error`]: spec 05 §5 requires them to be
 /// logged and surfaced without killing the run, so they travel back inside the
-/// ingestion summary. This type is reserved for problems that must stop the
-/// caller (IO on the local tree, a corrupt cursor, the database).
+/// ingestion summary as [`crate::RemoteFailure`]. This type is reserved for
+/// problems that must stop the caller (IO on the local tree, a corrupt cursor,
+/// the database).
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Database or repository failure.
@@ -35,16 +36,6 @@ pub enum Error {
         /// `ingest_cursor.source` of the offending row.
         cursor: String,
         /// Why it could not be read.
-        message: String,
-    },
-
-    /// A command run through a [`crate::RemoteShell`] failed (spawn failure or
-    /// non-zero exit status).
-    #[error("ssh command {command:?} failed: {message}")]
-    Remote {
-        /// The command that was run on the remote host.
-        command: String,
-        /// Exit status or stderr of the failed command.
         message: String,
     },
 }

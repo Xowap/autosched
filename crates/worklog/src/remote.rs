@@ -8,7 +8,9 @@
 //!
 //! Remote failures never kill a run (spec 05 §5): they are logged with
 //! `tracing` and returned in the summary so the app can show them in its
-//! status bar, while the files that did work keep their new cursors.
+//! status bar, while the files that did work keep their new cursors. A listing
+//! that cannot be read is such a failure too — the whole run is a remote
+//! operation, nothing remote is fatal.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -19,17 +21,35 @@ use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 
 use crate::cursor::{self, FileMeta};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::jsonl;
 
 /// Boxed future returned by [`RemoteShell::run`]; the trait stays object-safe
 /// so ingestion can take a `&dyn RemoteShell`.
-pub type ShellFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>>;
+pub type ShellFuture<'a> =
+    Pin<Box<dyn Future<Output = std::result::Result<Vec<u8>, RemoteFailure>> + Send + 'a>>;
+
+/// A remote command that failed; spec 05 §5 asks for these to be logged and
+/// surfaced (status bar), never to be fatal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFailure {
+    /// The command that failed.
+    pub command: String,
+    /// Exit status or error message.
+    pub message: String,
+}
+
+impl std::fmt::Display for RemoteFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.command, self.message)
+    }
+}
 
 /// A way to run one command on one remote host and read its stdout.
 ///
 /// Adapter (GoF): the library depends on this port, the app injects
-/// [`SshShell`] or a fake.
+/// [`SshShell`] or a fake. A failure is a [`RemoteFailure`] — the type the
+/// summary carries — so the port cannot report anything else.
 pub trait RemoteShell: Send + Sync {
     /// Run `command` through the remote login shell and return its raw stdout.
     fn run(&self, command: &str) -> ShellFuture<'_>;
@@ -78,34 +98,19 @@ impl RemoteShell for SshShell {
                 .args(&args)
                 .output()
                 .await
-                .map_err(|source| Error::Remote {
+                .map_err(|source| RemoteFailure {
                     command: command.clone(),
                     message: format!("could not run ssh: {source}"),
                 })?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(Error::Remote {
+                return Err(RemoteFailure {
                     command,
                     message: format!("ssh exited with {}: {}", output.status, stderr.trim()),
                 });
             }
             Ok(output.stdout)
         })
-    }
-}
-
-/// A remote command that failed; spec 05 §5 asks for these to be surfaced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteFailure {
-    /// The command that failed.
-    pub command: String,
-    /// Exit status or error message.
-    pub message: String,
-}
-
-impl std::fmt::Display for RemoteFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.command, self.message)
     }
 }
 
@@ -161,14 +166,14 @@ pub async fn ingest_remote(
     let cursor_at = updated_at.unwrap_or(now);
 
     let listing = listing_command(&remote.path);
-    let listed = shell
+    let files = match shell
         .run(&listing)
         .await
-        .and_then(|stdout| parse_listing(&listing, &stdout));
-    let files = match listed {
+        .and_then(|stdout| parse_listing(&listing, &stdout))
+    {
         Ok(files) => files,
-        Err(error) => {
-            record(&mut summary, &remote.name, &error);
+        Err(failure) => {
+            record(&mut summary, &remote.name, failure);
             return Ok(summary);
         }
     };
@@ -180,19 +185,14 @@ pub async fn ingest_remote(
             continue;
         }
         let command = tail_command(&remote.path, &meta.rel, start);
-        let chunk = match shell.run(&command).await {
-            Ok(stdout) => match jsonl::parse_chunk(&meta.rel, start, &stdout) {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    record(&mut summary, &remote.name, &error);
-                    continue;
-                }
-            },
-            Err(error) => {
-                record(&mut summary, &remote.name, &error);
+        let stdout = match shell.run(&command).await {
+            Ok(stdout) => stdout,
+            Err(failure) => {
+                record(&mut summary, &remote.name, failure);
                 continue;
             }
         };
+        let chunk = jsonl::parse_chunk(&meta.rel, start, &stdout);
         if chunk.is_empty() {
             continue;
         }
@@ -235,37 +235,35 @@ pub fn tail_command(root: &str, rel: &str, offset: u64) -> String {
     )
 }
 
-/// Parse the output of [`listing_command`].
-fn parse_listing(command: &str, stdout: &[u8]) -> Result<Vec<FileMeta>> {
-    let text = std::str::from_utf8(stdout).map_err(|error| Error::Remote {
+/// Parse the output of [`listing_command`]. A listing that cannot be read is a
+/// remote failure like any other (spec 05 §5: logged, surfaced, never fatal).
+fn parse_listing(
+    command: &str,
+    stdout: &[u8],
+) -> std::result::Result<Vec<FileMeta>, RemoteFailure> {
+    let invalid = |message: String| RemoteFailure {
         command: command.to_owned(),
-        message: format!("listing is not UTF-8: {error}"),
-    })?;
+        message,
+    };
+    let text = std::str::from_utf8(stdout)
+        .map_err(|error| invalid(format!("listing is not UTF-8: {error}")))?;
 
     let mut files = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let mut fields = line.split('\t');
         let (Some(rel), Some(size), Some(mtime)) = (fields.next(), fields.next(), fields.next())
         else {
-            return Err(Error::Remote {
-                command: command.to_owned(),
-                message: format!("unexpected listing line {line:?}"),
-            });
+            return Err(invalid(format!("unexpected listing line {line:?}")));
         };
-        let size: u64 = size.parse().map_err(|error| Error::Remote {
-            command: command.to_owned(),
-            message: format!("invalid size {size:?} in {line:?}: {error}"),
-        })?;
-        let mtime: f64 = mtime.parse().map_err(|error| Error::Remote {
-            command: command.to_owned(),
-            message: format!("invalid mtime {mtime:?} in {line:?}: {error}"),
-        })?;
+        let size: u64 = size
+            .parse()
+            .map_err(|error| invalid(format!("invalid size {size:?} in {line:?}: {error}")))?;
+        let mtime: f64 = mtime
+            .parse()
+            .map_err(|error| invalid(format!("invalid mtime {mtime:?} in {line:?}: {error}")))?;
         let seconds = mtime.trunc();
         let mtime = DateTime::from_timestamp(seconds as i64, ((mtime - seconds) * 1e9) as u32)
-            .ok_or_else(|| Error::Remote {
-                command: command.to_owned(),
-                message: format!("mtime {mtime:?} is out of range"),
-            })?;
+            .ok_or_else(|| invalid(format!("mtime {mtime:?} is out of range")))?;
         files.push(FileMeta {
             rel: rel.to_owned(),
             size,
@@ -278,24 +276,9 @@ fn parse_listing(command: &str, stdout: &[u8]) -> Result<Vec<FileMeta>> {
 
 /// Record a failed command: logged immediately (spec 05 §5) and returned in
 /// the summary for the status bar.
-fn record(summary: &mut RemoteIngestSummary, remote: &str, error: &Error) {
-    let failure = failure(error);
+fn record(summary: &mut RemoteIngestSummary, remote: &str, failure: RemoteFailure) {
     tracing::warn!(remote = %remote, failure = %failure, "remote work-report ingestion failed");
     summary.failures.push(failure);
-}
-
-/// An [`Error`] as a surfaced [`RemoteFailure`].
-fn failure(error: &Error) -> RemoteFailure {
-    match error {
-        Error::Remote { command, message } => RemoteFailure {
-            command: command.clone(),
-            message: message.clone(),
-        },
-        other => RemoteFailure {
-            command: String::new(),
-            message: other.to_string(),
-        },
-    }
 }
 
 /// Single-quote `value` for the remote shell.
@@ -354,11 +337,12 @@ mod tests {
     }
 
     #[test]
-    fn malformed_listing_is_an_error() {
+    fn malformed_listing_is_a_remote_failure() {
         let error = parse_listing("find", b"live/a.jsonl\n").unwrap_err();
-        assert!(matches!(error, Error::Remote { .. }));
+        assert_eq!(error.command, "find");
+        assert!(error.message.contains("unexpected listing line"));
         let error = parse_listing("find", b"a.jsonl\tnot-a-size\t1.0\n").unwrap_err();
-        assert!(matches!(error, Error::Remote { .. }));
+        assert!(error.message.contains("invalid size"));
     }
 
     #[test]

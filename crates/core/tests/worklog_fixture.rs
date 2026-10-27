@@ -6,21 +6,21 @@
 use std::path::PathBuf;
 
 use autosched_core::worklog::{
-    Attribution, IntervalParams, WorkEvent, derive_intervals, format_report_line, merge_by_ticket,
-    worked_hours,
+    Attribution, IntervalParams, IntervalTuning, WorkEvent, derive_intervals, format_report_line,
+    merge_by_ticket, worked_hours,
 };
 use chrono::{DateTime, Utc};
 use chrono_tz::UTC;
 
 /// Default tunables with the tickets of the fixture (spec 05 §6 rule 1).
 fn params() -> IntervalParams {
-    IntervalParams {
-        known_tickets: ["KFF-129", "FAH-84", "LOG-12", "OLD-7"]
+    IntervalParams::new(
+        IntervalTuning::default(),
+        ["KFF-129", "FAH-84", "LOG-12", "OLD-7"]
             .into_iter()
             .map(str::to_string)
             .collect(),
-        ..IntervalParams::default()
-    }
+    )
 }
 
 fn t(s: &str) -> DateTime<Utc> {

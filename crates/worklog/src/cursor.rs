@@ -48,16 +48,6 @@ impl CursorPosition {
             message: error.to_string(),
         })
     }
-
-    /// Number of files with a recorded offset.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether no file has an offset yet.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 /// What the source (the local filesystem, or the `find` listing of a remote
@@ -82,7 +72,7 @@ impl FileMeta {
 
 /// Whether `rel` lives under `backfill/` (spec 05 §1 file layout).
 pub fn is_backfill(rel: &str) -> bool {
-    rel.starts_with("backfill/") || rel.starts_with("backfill\\")
+    rel.starts_with("backfill/")
 }
 
 /// Where to start reading `meta`, given the offset stored for it.

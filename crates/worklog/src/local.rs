@@ -71,7 +71,7 @@ pub async fn ingest_local(
 
         let path = root.join(&meta.rel);
         let data = jsonl::read_from(&path, start).await?;
-        let chunk = jsonl::parse_chunk(&meta.rel, start, &data)?;
+        let chunk = jsonl::parse_chunk(&meta.rel, start, &data);
         if chunk.is_empty() {
             // Only a partial line so far; leave the cursor where it is.
             continue;

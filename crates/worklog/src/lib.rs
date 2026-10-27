@@ -30,10 +30,7 @@ mod local;
 mod remote;
 mod report;
 
-pub use backfill::{
-    BACKFILL_SCRIPT, BackfillCommand, PLUGIN_DIR_NAME, backfill_command, backfill_script,
-};
-pub use cursor::{CursorPosition, FileMeta, start_offset};
+pub use backfill::{BackfillCommand, backfill_command, backfill_script};
 pub use error::{Error, Result};
 pub use intervals::{RecomputeSummary, recompute_intervals};
 pub use local::{IngestSummary, LOCAL_SOURCE, ingest_local, work_reports_root};

@@ -130,14 +130,12 @@ impl WorkEvent {
     }
 }
 
-/// Tunables for [`derive_intervals`] (spec 05 §6).
-///
-/// `known_tickets` is always provided, never optional: the app passes the
-/// identifiers of the `issue` table (spec 05 §6 rule 1). An empty set therefore
-/// means "no ticket is known" and drops every marker, it is *not* a wildcard —
-/// no silent fallback.
+/// The derivation tunables of [`derive_intervals`] (spec 05 §6), i.e. what the
+/// configuration can set. They hold no ticket set: which tickets count is not a
+/// setting but the contents of the `issue` table at the time of the run
+/// ([`IntervalParams::new`]).
 #[derive(Debug, Clone)]
-pub struct IntervalParams {
+pub struct IntervalTuning {
     /// Maximum gap between two attributed instants of the same run (default 20m).
     pub idle_gap: Duration,
     /// Padding added after the last instant of a run (default 5m).
@@ -148,19 +146,49 @@ pub struct IntervalParams {
     /// confident tickets: such a message lists tickets, it does not start work
     /// on them (default 3).
     pub max_tickets_per_message: usize,
-    /// Identifiers of the cached issues; markers of unknown tickets are
-    /// ignored.
-    pub known_tickets: HashSet<String>,
 }
 
-impl Default for IntervalParams {
+impl Default for IntervalTuning {
     fn default() -> Self {
         Self {
             idle_gap: Duration::minutes(20),
             trailing_pad: Duration::minutes(5),
             min_confidence: 0.6,
             max_tickets_per_message: 3,
-            known_tickets: HashSet::new(),
+        }
+    }
+}
+
+/// Everything [`derive_intervals`] needs (spec 05 §6): the tunables and the
+/// identifiers of the cached issues.
+#[derive(Debug, Clone)]
+pub struct IntervalParams {
+    /// Maximum gap between two attributed instants of the same run.
+    pub idle_gap: Duration,
+    /// Padding added after the last instant of a run.
+    pub trailing_pad: Duration,
+    /// Markers below this confidence are ignored.
+    pub min_confidence: f64,
+    /// Ignore every marker of a message carrying more than this many distinct
+    /// confident tickets.
+    pub max_tickets_per_message: usize,
+    /// Identifiers of the cached issues; markers of unknown tickets are
+    /// ignored. Always provided, never optional: an empty set means "no ticket
+    /// is known" and drops every marker, it is *not* a wildcard — no silent
+    /// fallback.
+    pub known_tickets: HashSet<String>,
+}
+
+impl IntervalParams {
+    /// The parameters of one derivation run: the configured `tuning` plus the
+    /// identifiers of the `issue` table (spec 05 §6 rule 1).
+    pub fn new(tuning: IntervalTuning, known_tickets: HashSet<String>) -> Self {
+        Self {
+            idle_gap: tuning.idle_gap,
+            trailing_pad: tuning.trailing_pad,
+            min_confidence: tuning.min_confidence,
+            max_tickets_per_message: tuning.max_tickets_per_message,
+            known_tickets,
         }
     }
 }
@@ -670,10 +698,15 @@ mod tests {
 
     /// Default tunables with the given known tickets (spec 05 §6 rule 1).
     fn params(known: &[&str]) -> IntervalParams {
-        IntervalParams {
-            known_tickets: known.iter().map(|t| t.to_string()).collect(),
-            ..IntervalParams::default()
-        }
+        params_with(IntervalTuning::default(), known)
+    }
+
+    /// Tunables of `tuning` with the given known tickets.
+    fn params_with(tuning: IntervalTuning, known: &[&str]) -> IntervalParams {
+        IntervalParams::new(
+            tuning,
+            known.iter().map(|t| t.to_string()).collect::<HashSet<_>>(),
+        )
     }
 
     fn iv(ticket: &str, s: &str, e: &str) -> WorkInterval {
@@ -1062,10 +1095,13 @@ mod tests {
         // Default limit 3: two tickets in one message is work on both.
         assert_eq!(derive_intervals(&events, &params(&known)).len(), 2);
 
-        let strict = IntervalParams {
-            max_tickets_per_message: 1,
-            ..params(&known)
-        };
+        let strict = params_with(
+            IntervalTuning {
+                max_tickets_per_message: 1,
+                ..IntervalTuning::default()
+            },
+            &known,
+        );
         assert!(derive_intervals(&events, &strict).is_empty());
     }
 

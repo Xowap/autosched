@@ -10,12 +10,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
-/// Directory name of the plugin under `~/.config/opencode/plugins`
-/// (spec 05 §3).
-pub const PLUGIN_DIR_NAME: &str = "autosched-work-report";
-
-/// Path of the backfill script inside the installed plugin directory.
-pub const BACKFILL_SCRIPT: &str = "src/backfill.ts";
+/// Path of the backfill script inside the installed plugin directory
+/// (spec 05 §4).
+const BACKFILL_SCRIPT: &str = "src/backfill.ts";
 
 /// Everything `autosched worklog backfill` can pass to the script
 /// (spec 05 §4 flags).

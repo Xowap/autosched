@@ -11,7 +11,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use autosched_core::worklog::IntervalParams;
+use autosched_core::worklog::IntervalTuning;
 use autosched_worklog::{ingest_local, recompute_intervals, report};
 use chrono_tz::UTC;
 
@@ -46,7 +46,7 @@ async fn ingest_fixture() -> sea_orm::DatabaseConnection {
 async fn fixture_derives_the_expected_intervals_and_report() {
     let db = ingest_fixture().await;
 
-    let recomputed = recompute_intervals(&db, &IntervalParams::default(), now())
+    let recomputed = recompute_intervals(&db, IntervalTuning::default(), now())
         .await
         .expect("recompute");
     assert_eq!(recomputed.events, 246);
@@ -73,7 +73,7 @@ async fn fixture_derives_the_expected_intervals_and_report() {
 #[tokio::test]
 async fn fixture_ingestion_and_recomputation_are_idempotent() {
     let db = ingest_fixture().await;
-    recompute_intervals(&db, &IntervalParams::default(), now())
+    recompute_intervals(&db, IntervalTuning::default(), now())
         .await
         .expect("first recompute");
 
@@ -82,7 +82,7 @@ async fn fixture_ingestion_and_recomputation_are_idempotent() {
         .expect("second ingest");
     assert_eq!(again.events, 0, "the cursors are past every file");
 
-    let recomputed = recompute_intervals(&db, &IntervalParams::default(), now())
+    let recomputed = recompute_intervals(&db, IntervalTuning::default(), now())
         .await
         .expect("second recompute");
     assert_eq!(recomputed.deleted, 26);
@@ -100,7 +100,7 @@ async fn tickets_unknown_to_the_issue_table_are_ignored() {
     ingest_local(&db, &fixture_root(), now())
         .await
         .expect("fixture ingest");
-    recompute_intervals(&db, &IntervalParams::default(), now())
+    recompute_intervals(&db, IntervalTuning::default(), now())
         .await
         .expect("recompute");
 
@@ -112,7 +112,7 @@ async fn tickets_unknown_to_the_issue_table_are_ignored() {
 #[tokio::test]
 async fn report_filters_by_since_and_ticket() {
     let db = ingest_fixture().await;
-    recompute_intervals(&db, &IntervalParams::default(), now())
+    recompute_intervals(&db, IntervalTuning::default(), now())
         .await
         .expect("recompute");
 
@@ -148,7 +148,7 @@ async fn an_empty_issue_table_derives_no_interval() {
         .await
         .expect("fixture ingest");
 
-    let recomputed = recompute_intervals(&db, &IntervalParams::default(), now())
+    let recomputed = recompute_intervals(&db, IntervalTuning::default(), now())
         .await
         .expect("recompute");
     assert_eq!(recomputed.events, 246);
@@ -200,7 +200,7 @@ async fn a_live_file_appended_to_the_fixture_tree_is_ingested() {
     assert_eq!(summary.files, 4);
     assert_eq!(summary.events, 248);
 
-    recompute_intervals(&db, &IntervalParams::default(), now())
+    recompute_intervals(&db, IntervalTuning::default(), now())
         .await
         .expect("recompute");
     let lines = report(&db, None, None, UTC).await.expect("report");
