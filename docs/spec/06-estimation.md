@@ -13,6 +13,28 @@ flowchart LR
   M --> P[estimate hours + p10/p90]
 ```
 
+## 0. Budget and caching (normative)
+
+Every paid call (LLM extraction, embedding) is cached, and so is every
+intermediate step, so a re-run costs nothing unless inputs changed.
+
+| Step | Cache key | Stored in |
+| --- | --- | --- |
+| Aspect extraction | `sha256(issue content) + chat_model + prompt_version` | `estimate_aspect` (`content_hash` covers all three) |
+| Embedding | `sha256(aspect text) + embedding_model` — keyed by the **text**, not the issue, so identical aspect texts (across issues or after an issue edit that did not change that aspect) are embedded once | `embedding` (lookup by text hash first) |
+| PCA + feature matrix | `model_version` = hash of (training set ids + their embedding hashes + feature code version) | `model_artifact` blob |
+| Trained model + CV metrics | same `model_version` — retraining is skipped when unchanged | `model_artifact` |
+| Predictions | `(issue content_hash, model_version)` — only recomputed when either changes | `estimate` |
+
+Rules: never call the API for something already cached; batch embeddings
+(≤ 64 inputs) and dedupe texts inside a batch; `[openrouter]
+max_calls_per_run` (default 500) caps paid calls per run — exceeding it stops
+the run with a clear message (no silent partial skipping); `--dry-run` prints
+exactly how many chat and embedding calls (and input tokens, estimated as
+chars/4) a run would make, and the run report prints calls made vs cache
+hits. A migration may add a `text_hash` column/index to `embedding` for the
+text-keyed lookup.
+
 ## 1. Aspect extraction (LLM)
 
 OpenRouter chat completions `POST https://openrouter.ai/api/v1/chat/completions`,

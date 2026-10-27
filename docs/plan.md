@@ -39,12 +39,12 @@ Specs: 05 §1–§4. TypeScript + bun. AC: JSON schema; `detector.ts` with ≥ 2
 ### C1 — Contract `autosched-core` (T02+T03+T04 merged without a contract phase) — status: done
 Reviewer-only task on the whole `crates/core`. Must include: one `Deadline` type (`sequence::Deadline`, schedule reuses it), one `WorkSchedule` (`workhours`), `struct ScheduleFocusHours { now, schedule }` implementing `schedule::FocusHours` via `workhours::available_focus_hours`; consistent naming across modules; DI check (`SystemClock` is the only wall-clock reader); delete defensive code and speculative API.
 
-### T06b — Data-driven marker rules — `plugins/work-report` — status: todo
+### T06b — Data-driven marker rules — `plugins/work-report` — status: done
 Spec 05 §2 (revised) + `docs/research/work-start-patterns.md` §7. AC: rules R1–R7, S1–S3; session titles captured live (`session.renamed`) and in backfill; `work-start-cases.jsonl` acceptance test with the precision/recall thresholds printed; backfill re-run summary vs previous (marker counts by source).
 
 ## Phase 2 — integrations (after their deps)
 
-### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: todo — deps T05
+### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: done — deps T05
 Specs: 07. AC: all tests of 07 §Tests with InMemory store; library `restore(...)` entry point (CLI wiring in T10); shipper task API `Replicator::start(db_path, store, cfg) -> handle` with status watch channel.
 
 ### T08 — Linear sync — `crates/linear` — status: done — deps T05
@@ -53,7 +53,7 @@ Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of 
 ### T09 — Work-report ingestion + report CLI — `crates/worklog` — status: done — deps T04, T05
 Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `ssh_args`; `max_tickets_per_message` rule in core (05 §6.1); library entry points for ingest / report / backfill (CLI wiring in T10).
 
-### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: wip (split: T10a now = seed, composition root, DB, `triage`/`place`/`schedule`/`dev seed` CLI, SchedNode assembly, `--demo`; T10b after T07–T09 = `sync`, `worklog *`, `restore` CLI) — deps T01, T05 (T10b: T07, T08, T09; T10b also implements `[worklog] exclude_directories`, spec 05 §6 rule 0)
+### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: T10a done, T10b wip (split: T10a now = seed, composition root, DB, `triage`/`place`/`schedule`/`dev seed` CLI, SchedNode assembly, `--demo`; T10b after T07–T09 = `sync`, `worklog *`, `restore` CLI) — deps T01, T05 (T10b: T07, T08, T09; T10b also implements `[worklog] exclude_directories`, spec 05 §6 rule 0, and the highest-confidence upsert of work events, spec 05 §5)
 Specs: 09 §Demo dataset, 00 §Configuration, rust-patterns §CLI. Composition root: read `AUTOSCHED_CONFIG`/`AUTOSCHED_DB`/`AUTOSCHED_NOW`/secret env vars in main.rs, open the DB, build clients, inject. Wire CLI subcommands `sync`, `worklog ingest|report|backfill`, `restore`, `triage`, `place`, `schedule`, `dev seed`. Implements the `db → SchedNode` assembly (placements + buckets + sequences + estimates + intervals → `SchedNode`, in `autosched-db` or a small app module) used by both the `schedule` CLI and T14. AC: deterministic seed; `autosched dev seed --db /tmp/x.db` then `autosched worklog report --db /tmp/x.db` prints intervals; `--demo` opens the app on it; `open_demo_app` test helper.
 
 ### T11 — Estimation pipeline — `crates/estimate` — status: todo — deps T05, T09

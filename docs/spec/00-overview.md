@@ -115,6 +115,7 @@ base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 chat_model = "deepseek/deepseek-v4.1-flash"
 embedding_model = "qwen/qwen3-embedding-8b"
+max_calls_per_run = 500        # hard cap on paid calls per estimation run
 
 [work_hours]                   # used by urgency computation
 days = ["mon", "tue", "wed", "thu", "fri"]

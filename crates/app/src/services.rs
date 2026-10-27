@@ -1,11 +1,11 @@
 //! The services the whole app runs on (spec 00, "Runtime model").
 //!
 //! `Services` is the single seam between the GPUI thread and everything that
-//! must not run on it: the tokio runtime handle, the (not yet open) database,
-//! the clock, and the change-notification channel. The composition root
-//! (`main.rs`) builds it and injects it — into `AppView::new` and from there
-//! into every child view — so views carry no global state and no `Global`
-//! registry.
+//! must not run on it: the tokio runtime handle, the open database, the clock,
+//! and the change-notification channel. The composition root (`main.rs`) and
+//! the two test composition roots (`shots`, `testing`) build it and inject it —
+//! into `AppView::new` and from there into every child view — so views carry
+//! no global state and no `Global` registry.
 //!
 //! The change channel is an *Observer*: background jobs announce a
 //! [`DataChanged`] and every subscribed view reloads.
@@ -20,6 +20,7 @@ use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 
 use autosched_core::clock::Clock;
+use autosched_db::Config;
 
 /// What changed in the database, so views know whether to reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,36 +43,43 @@ pub enum DataChanged {
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// Everything a view needs from the application, injected by its parent.
-///
-/// The database stays `None` until the persistence layer exists; views must
-/// handle that case with an empty state rather than assuming data.
 #[derive(Clone)]
 pub struct Services {
     runtime: Handle,
-    database: Option<DatabaseConnection>,
+    database: DatabaseConnection,
     clock: Arc<dyn Clock>,
+    config: Arc<Config>,
     events: broadcast::Sender<DataChanged>,
 }
 
 impl Services {
-    /// Build the services from an already running tokio runtime.
+    /// Build the services from an already running tokio runtime, an open
+    /// database, the process clock and the loaded configuration.
     pub fn new(
         runtime: Handle,
-        database: Option<DatabaseConnection>,
+        database: DatabaseConnection,
         clock: Arc<dyn Clock>,
+        config: Arc<Config>,
     ) -> Self {
         let (events, _receiver) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             runtime,
             database,
             clock,
+            config,
             events,
         }
     }
 
-    /// The database connection, once the persistence layer is wired up.
-    pub fn database(&self) -> Option<&DatabaseConnection> {
-        self.database.as_ref()
+    /// The open database connection.
+    pub fn database(&self) -> &DatabaseConnection {
+        &self.database
+    }
+
+    /// The configuration the process loaded (`docs/spec/00-overview.md`
+    /// §Configuration).
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     /// The clock the whole application reads "now" from.
@@ -128,7 +136,8 @@ mod tests {
                 .expect("a valid instant"),
         ));
         let runtime = runtime::start().expect("a tokio runtime");
-        Services::new(runtime, None, clock)
+        let database = runtime.block_on(autosched_db::testing::memory_db());
+        Services::new(runtime, database, clock, Arc::new(Config::default()))
     }
 
     #[test]

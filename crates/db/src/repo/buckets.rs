@@ -123,13 +123,22 @@ pub async fn set_weight(
     weight: i32,
     now: DateTimeUtc,
 ) -> Result<BucketRow> {
-    if !(MIN_WEIGHT..=MAX_WEIGHT).contains(&weight) {
-        return Err(Error::InvalidWeight(weight));
-    }
+    check_weight(weight)?;
     let mut active: entity::bucket::ActiveModel = (&require(db, id).await?).into();
     active.weight = Set(weight);
     active.updated_at = Set(now);
     Ok(active.update(db).await?.into())
+}
+
+/// Reject a weight outside `MIN_WEIGHT..=MAX_WEIGHT`, so callers that must
+/// validate an argument before they write anything share one rule with
+/// [`set_weight`].
+pub fn check_weight(weight: i32) -> Result<()> {
+    if (MIN_WEIGHT..=MAX_WEIGHT).contains(&weight) {
+        Ok(())
+    } else {
+        Err(Error::InvalidWeight(weight))
+    }
 }
 
 /// Move a bucket inside `new_parent`, appended last among its new siblings.

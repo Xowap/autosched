@@ -53,6 +53,21 @@ async fn place_append_and_read_back() {
             "issue-3".to_owned()
         ]
     );
+
+    // `list` spans every bucket, the implicit root first.
+    assert_eq!(
+        placements::list(&db)
+            .await
+            .expect("list")
+            .iter()
+            .map(|placement| (placement.issue_id.as_str(), placement.bucket_id))
+            .collect::<Vec<_>>(),
+        vec![
+            ("issue-1", None),
+            ("issue-2", None),
+            ("issue-3", Some(bucket.id))
+        ]
+    );
 }
 
 #[tokio::test]

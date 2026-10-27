@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Plugin } from "@opencode/plugin";
 import { setup, readPromptEvent } from "../src/index.ts";
+import { WATCHED_EVENTS } from "../src/service.ts";
 import { cleanupDir, readJsonlFiles, tempDir } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -70,27 +71,15 @@ function captureErrors<T>(body: () => Promise<T>): Promise<{ result: T; logs: st
 const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
 
 describe("setup()", () => {
-  test("registers the prompt hook and subscribes to the ten document types", async () => {
+  test("registers the prompt hook and subscribes to every watched event type", async () => {
     const dir = tempDir("autosched-setup-");
     dirs.push(dir);
     const { ctx, calls } = fakeContext({ dir, machine: "zbook" });
 
     const cleanup = await setup(ctx);
     expect(calls.hookName).toBe("prompt");
-    expect(calls.types.sort()).toEqual(
-      [
-        "session.archived",
-        "session.created",
-        "session.deleted",
-        "session.skill.activated",
-        "session.step.ended",
-        "session.step.failed",
-        "session.step.started",
-        "session.text.ended",
-        "session.tool.called",
-        "session.tool.input.started",
-      ].sort(),
-    );
+    expect(calls.types.sort()).toEqual([...WATCHED_EVENTS].sort());
+    expect(calls.types).toContain("session.renamed");
     await cleanup();
   });
 

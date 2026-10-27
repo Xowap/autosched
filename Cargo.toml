@@ -51,6 +51,7 @@ wiremock = "0.6"
 proptest = "1"
 tempfile = "3"
 pretty_assertions = "1"
+async-trait = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

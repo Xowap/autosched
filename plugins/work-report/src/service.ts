@@ -11,6 +11,11 @@
  *    the step ends (or when the buffer goes stale), so a ticket matched by
  *    several tool calls yields exactly one marker;
  *  - markers are emitted into `live/<YYYY-MM-DD>.jsonl`;
+ *  - session titles arrive late (`session.created` / `session.renamed`, spec 05
+ *    §2 R5/R6): every user prompt is remembered, and when a title shows up the
+ *    prompts of that session are re-evaluated — the extra markers are written
+ *    with the **original message `ts`** and therefore the same deterministic id,
+ *    which ingestion resolves in favour of the highest confidence (spec 05 §5);
  *  - nothing ever throws out of a hook.
  */
 
@@ -18,6 +23,7 @@ import { detect } from "./detector.ts";
 import { makeActivity, makeEnd, makeMarker } from "./events.ts";
 import type { EventContext } from "./events.ts";
 import type { DetectorOptions, MessageInput, WorkEvent } from "./types.ts";
+import { KIND_MARKER } from "./types.ts";
 import { JsonlWriter, type EventSink } from "./writer.ts";
 
 /** Structural view of the events we consume (keeps `@opencode/client` out of our imports). */
@@ -38,6 +44,14 @@ export interface PromptInput {
 export interface SessionInfo {
   parentID: string | null;
   directory: string;
+  /** Session title when known (`session.created` / `session.renamed` / `session.get`). */
+  title?: string;
+  /**
+   * True when this plugin observed the session's creation, so the first prompt
+   * it sees really is the session's first message (R3/R5). Sessions resolved
+   * from `resolveSession` cannot know.
+   */
+  fromCreation?: boolean;
 }
 
 export interface ServiceOptions {
@@ -67,8 +81,25 @@ interface AssistantBuffer {
 /** Events older than this are flushed even without a step boundary. */
 const STALE_BUFFER_MS = 10 * 60 * 1000;
 
+/**
+ * User prompts kept per session so a late session title can be applied to them
+ * (R5/R6). Sessions are short (median 4 prompts); the cap only protects a
+ * long-lived plugin against pathological sessions.
+ */
+const MAX_REMEMBERED_PROMPTS = 64;
+
+/** A user prompt kept until the session title is known. */
+interface PromptRecord {
+  messageID: string;
+  ts: number;
+  text: string;
+  /** True when this is the session's first user message (R3/R5). */
+  firstInSession: boolean;
+}
+
 const EVENTS = {
   created: "session.created",
+  renamed: "session.renamed",
   archived: "session.archived",
   deleted: "session.deleted",
   stepStarted: "session.step.started",
@@ -102,7 +133,10 @@ export class WorkReportService {
   private readonly currentAssistant = new Map<string, string>();
   private readonly pendingSkills = new Map<string, string[]>();
   private readonly lastUserText = new Map<string, string>();
-  private readonly emitted = new Set<string>();
+  private readonly prompts = new Map<string, PromptRecord[]>();
+  private readonly firstPromptSeen = new Set<string>();
+  /** Best confidence already written per event id (see `emit`). */
+  private readonly emitted = new Map<string, number>();
 
   constructor(options: ServiceOptions) {
     this.machine = options.machine;
@@ -128,11 +162,34 @@ export class WorkReportService {
       // assistant turn, exactly like the backfill does).
       for (const skill of input.skills ?? []) this.rememberSkill(input.sessionID, skill);
 
-      const markers = detect({ role: "user", text: input.text, tools: [], skills: [] }, this.detector);
+      const firstInSession = session.fromCreation === true && !this.firstPromptSeen.has(input.sessionID);
+      this.firstPromptSeen.add(input.sessionID);
+      // Only a message evaluated while the title is unknown can still gain an
+      // R5/R6 marker: once the title is known there is nothing to remember.
+      if (session.title === undefined) {
+        const remembered = this.promptList(input.sessionID);
+        remembered.push({ messageID: input.messageID, ts, text: input.text, firstInSession });
+        if (remembered.length > MAX_REMEMBERED_PROMPTS) remembered.shift();
+      }
+
+      const markers = detect(this.userMessage(session, input.text, firstInSession), this.detector);
       for (const marker of markers) this.emit(makeMarker(ctx, ts, input.messageID, marker));
     } catch (error) {
       this.onError(error);
     }
+  }
+
+  /** The `MessageInput` of a user prompt, with the session context it needs. */
+  private userMessage(session: SessionInfo, text: string, firstInSession: boolean): MessageInput {
+    return {
+      role: "user",
+      text,
+      tools: [],
+      skills: [],
+      firstInSession,
+      sessionTitle: session.title,
+      subagent: session.parentID !== null,
+    };
   }
 
   /** One event from `ctx.event.subscribe(...)`. Never throws. */
@@ -149,7 +206,19 @@ export class WorkReportService {
           this.sessions.set(sessionID, {
             parentID: str(data.parentID) ?? null,
             directory: str(location.directory) ?? this.fallbackDirectory,
+            title: str(data.title),
+            fromCreation: true,
           });
+          return;
+        }
+        case EVENTS.renamed: {
+          // The title is generated from the conversation, so it usually arrives
+          // after the prompts: apply it retroactively (R5/R6, spec 05 §2).
+          const title = str(data.title);
+          if (!title) return;
+          const session = await this.sessionInfo(sessionID);
+          this.sessions.set(sessionID, { ...session, title });
+          this.emitTitleMarkers(sessionID);
           return;
         }
         case EVENTS.archived:
@@ -157,6 +226,8 @@ export class WorkReportService {
           this.flushSession(sessionID);
           const ctx = this.context(sessionID, await this.sessionInfo(sessionID));
           this.emit(makeEnd(ctx, ts));
+          this.prompts.delete(sessionID);
+          this.firstPromptSeen.delete(sessionID);
           return;
         }
         case EVENTS.stepStarted: {
@@ -233,6 +304,29 @@ export class WorkReportService {
 
   private key(sessionID: string, id: string): string {
     return `${sessionID}\u0000${id}`;
+  }
+
+  /** User prompts of a session, kept until its title is known (R5/R6). */
+  private promptList(sessionID: string): PromptRecord[] {
+    const existing = this.prompts.get(sessionID);
+    if (existing) return existing;
+    const created: PromptRecord[] = [];
+    this.prompts.set(sessionID, created);
+    return created;
+  }
+
+  /**
+   * Re-evaluate the remembered prompts of a session now that its title is known.
+   * Markers are written with the original message `ts` and id, so a title that
+   * arrives late produces exactly the events the backfill produces.
+   */
+  private emitTitleMarkers(sessionID: string): void {
+    const session = this.sessionOf(sessionID);
+    const ctx = this.context(sessionID, session);
+    for (const prompt of this.promptList(sessionID)) {
+      const markers = detect(this.userMessage(session, prompt.text, prompt.firstInSession), this.detector);
+      for (const marker of markers) this.emit(makeMarker(ctx, prompt.ts, prompt.messageID, marker));
+    }
   }
 
   /** Skills remembered for a session until the next assistant message consumes them. */
@@ -335,9 +429,20 @@ export class WorkReportService {
     }
   }
 
+  /**
+   * Write an event once. The only exception is a marker re-evaluated with a
+   * *better* source or confidence: the event id does not include either, so a
+   * message first captured as a low-confidence `user_mention` and later
+   * re-evaluated with a session title gets the same id — that upgrade is written
+   * so ingestion can keep the highest-confidence version of the id
+   * (spec 05 §5). Equal or weaker versions are dropped. Non-marker events have
+   * no confidence and are never rewritten.
+   */
   private emit(event: WorkEvent): void {
-    if (this.emitted.has(event.id)) return;
-    this.emitted.add(event.id);
+    const isMarker = event.kind === KIND_MARKER;
+    const written = this.emitted.get(event.id);
+    if (written !== undefined && (!isMarker || event.confidence <= written)) return;
+    this.emitted.set(event.id, isMarker ? event.confidence : 0);
     this.writer.append(event);
   }
 }
