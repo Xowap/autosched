@@ -1,10 +1,10 @@
 //! The Triage tab's view model: the triage set of `docs/spec/03` plus the
 //! bucket paths the "Assign to bucket…" picker offers (`docs/spec/08`).
 //!
-//! [`TriageData::load`] is the only part that touches the database; everything
+//! [`Snapshot::load`] is the only part that touches the database; everything
 //! else is pure and built from a [`Dataset`] that is already in memory, so the
-//! derivations the tab renders (row figures, flattened sequences, bucket
-//! paths) are tested without IO.
+//! derivations the tab renders — row figures, flattened sequences, bucket
+//! paths — run in tests without IO.
 
 use std::collections::{HashMap, HashSet};
 
@@ -153,11 +153,6 @@ pub struct TriageData {
 }
 
 impl TriageData {
-    /// Load the graph, the bucket tree and the discards, and derive the rows.
-    pub async fn load(db: &DatabaseConnection, config: &autosched_db::Config) -> Result<Self> {
-        Snapshot::load(db, config).await?.model()
-    }
-
     /// Derive the tab's model from data that is already loaded.
     ///
     /// `issues` must cover every node of the graph: the graph is built from the
@@ -499,9 +494,11 @@ mod tests {
     async fn demo_data() -> (DatabaseConnection, TriageData) {
         let db = autosched_db::testing::memory_db().await;
         demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
-        let data = TriageData::load(&db, &demo::config())
+        let data = Snapshot::load(&db, &demo::config())
             .await
-            .expect("the demo dataset loads");
+            .expect("the demo dataset loads")
+            .model()
+            .expect("the demo dataset derives its rows");
         (db, data)
     }
 
