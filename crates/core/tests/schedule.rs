@@ -5,7 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use autosched_core::schedule::{
-    FixedFocusHours, HeadInfo, SchedNode, SeqInfo, StrategyParams, StrategyPreset, schedule,
+    FixedFocusHours, HeadInfo, SchedNode, SeqInfo, StrategyParams, StrategyPreset,
+    insertion_position, schedule,
 };
 use autosched_core::sequence::Deadline;
 use chrono::NaiveDate;
@@ -194,104 +195,53 @@ fn killed_bucket_never_appears() {
     );
 }
 
+/// The required test of spec 04: "A nearly infeasible hard deadline gets the
+/// largest share of the first rounds' hours under all presets (but killed
+/// buckets stay excluded)."
+///
+/// Under the queue-order visit rule the deadline cannot be *rank 1* — the
+/// ticket at the head of the queue is — but its weight gives it the largest
+/// quantum, so it takes the largest share of the simulated hours, whatever
+/// the preset's exponents do.
 #[test]
-fn hard_deadline_dominates_under_every_preset() {
-    for preset in StrategyPreset::ALL {
-        let params = StrategyParams {
-            max_suggestions: 25,
-            horizon_hours: 1000.0,
-            ..preset.params()
-        };
-        let focus = FixedFocusHours::new(0.0).with(date(10), 5.0);
-        let soft = simple_seq("s", "S-1", 10_000.0);
-        let hard = seq(
-            "h",
-            10_000.0,
-            0.0,
-            3,
+fn hard_deadline_gets_the_largest_share_under_every_preset() {
+    // 10 000 h of work in 10 focus hours: r = 1000, so the hard urgency
+    // saturates at 100 under every preset (a nearly infeasible deadline).
+    let deadline_math = |root: &str, identifier: &str| {
+        (
             vec![Deadline {
                 date: date(10),
                 hard: true,
             }],
-            vec![head("h", "H-1", 10_000.0)],
-        );
-        let killed = bucket(
-            3,
-            "Killed",
-            0,
-            vec![seq(
-                "k",
-                10_000.0,
-                0.0,
-                3,
-                vec![Deadline {
-                    date: date(10),
-                    hard: true,
-                }],
-                vec![head("k", "K-1", 10_000.0)],
-            )],
-        );
-        let tree = root(vec![soft, hard, killed]);
-        let out = schedule(&tree, &params, &focus);
-
-        let hard_hours = hours_of(&out, "H-1");
-        let soft_hours = hours_of(&out, "S-1");
-        assert!(
-            hard_hours > soft_hours * 2.0,
-            "preset {}: hard {hard_hours} vs soft {soft_hours}",
-            preset.label()
-        );
-        let first_hard = out.iter().position(|s| s.identifier == "H-1");
-        assert!(
-            first_hard.is_some_and(|i| i < 3),
-            "preset {}: hard not near the top: {:?}",
-            preset.label(),
-            ids(&out)
-        );
-        assert!(
-            out.iter().all(|s| s.identifier != "K-1"),
-            "preset {}: killed deadline leaked",
-            preset.label()
-        );
-    }
-}
-
-/// The revised "Visit order" of spec 04: every round visits the active children
-/// of a bucket by descending current weight, so the first suggestion is the most
-/// deserving child — not the first one in position. A nearly infeasible hard
-/// deadline has to be rank 1 under every preset, whatever their exponents do to
-/// priority, urgency and size.
-#[test]
-fn nearly_infeasible_hard_deadline_is_rank_one_under_every_preset() {
-    // 9.9 h of work in 10 focus hours: r = 0.99, so the hard urgency saturates
-    // at 100 under every preset.
-    let hard = seq(
-        "h",
-        9.9,
-        0.0,
-        3,
-        vec![Deadline {
-            date: date(10),
-            hard: true,
-        }],
-        vec![head("h", "H-1", 9.9)],
-    );
+            vec![head(root, identifier, 10_000.0)],
+        )
+    };
+    let (deadlines, heads) = deadline_math("h", "H-1");
+    let hard = seq("h", 10_000.0, 0.0, 3, deadlines, heads);
     // Competitors: a more urgent ticket without a deadline (10 · 4² under
     // "Priority first"), a quick-win-sized one and a far-away soft deadline.
-    let urgent = simple_seq("u", "U-1", 20.0);
-    let small = seq("m", 3.0, 0.0, 2, Vec::new(), vec![head("m", "M-1", 3.0)]);
+    let urgent = simple_seq("u", "U-1", 10_000.0);
+    let small = seq(
+        "m",
+        10_000.0,
+        0.0,
+        2,
+        Vec::new(),
+        vec![head("m", "M-1", 10_000.0)],
+    );
     let soft = seq(
         "s",
-        10.0,
+        10_000.0,
         0.0,
         3,
         vec![Deadline {
             date: date(20),
             hard: false,
         }],
-        vec![head("s", "S-1", 10.0)],
+        vec![head("s", "S-1", 10_000.0)],
     );
-    // The tree is ordered so that position order alone would put H last.
+    // The queue puts the hard deadline last, so its share comes from the
+    // weights alone, never from the visit order.
     let tree = root(vec![urgent, small, soft, hard]);
     let focus = FixedFocusHours::new(0.0)
         .with(date(10), 10.0)
@@ -299,27 +249,188 @@ fn nearly_infeasible_hard_deadline_is_rank_one_under_every_preset() {
 
     for preset in StrategyPreset::ALL {
         let params = StrategyParams {
-            max_suggestions: 12,
+            max_suggestions: 25,
             horizon_hours: 1000.0,
             ..preset.params()
         };
         let out = schedule(&tree, &params, &focus);
+        let hard_hours = hours_of(&out, "H-1");
         println!(
-            "T14 {}: rank 1 = {} (weight {:.1}), order = {:?}",
+            "T23 {}: queue = {:?}, hard share = {hard_hours}h of {}h",
             preset.label(),
-            out[0].identifier,
-            out[0].weight,
-            ids(&out)
+            ids(&out),
+            out.iter().map(|s| s.slice_hours).sum::<f64>()
         );
-        assert_eq!(
-            out[0].identifier,
-            "H-1",
-            "preset {}: a nearly infeasible hard deadline must be rank 1, got {:?}",
-            preset.label(),
-            ids(&out)
-        );
-        assert_eq!(out[0].rank, 1);
+        for other in ["U-1", "M-1", "S-1"] {
+            let hours = hours_of(&out, other);
+            assert!(
+                hard_hours > hours,
+                "preset {}: hard {hard_hours} <= {other} {hours}",
+                preset.label()
+            );
+        }
     }
+}
+
+/// A killed bucket stays out even when its descendant carries the deadline
+/// (spec 04, same test).
+#[test]
+fn a_killed_bucket_leaves_the_deadline_out_of_the_shares() {
+    let deadline = |root: &str, identifier: &str| {
+        seq(
+            root,
+            10_000.0,
+            0.0,
+            3,
+            vec![Deadline {
+                date: date(10),
+                hard: true,
+            }],
+            vec![head(root, identifier, 10_000.0)],
+        )
+    };
+    let tree = root(vec![
+        simple_seq("s", "S-1", 10_000.0),
+        bucket(3, "Killed", 0, vec![deadline("k", "K-1")]),
+    ]);
+    let params = StrategyParams {
+        max_suggestions: 25,
+        horizon_hours: 1000.0,
+        ..StrategyParams::default()
+    };
+    let focus = FixedFocusHours::new(0.0).with(date(10), 5.0);
+    let out = schedule(&tree, &params, &focus);
+    assert!(!out.is_empty());
+    assert!(
+        out.iter().all(|s| s.identifier != "K-1"),
+        "killed deadline leaked: {:?}",
+        ids(&out)
+    );
+    assert!(hours_of(&out, "S-1") > 0.0);
+}
+
+/// The required test of spec 04: "Queue order: two equal sequences in a bucket,
+/// the one at the lower `position` is suggested first; swapping their positions
+/// swaps the order; Linear priority alone does not change the visit order."
+#[test]
+fn queue_order_is_the_visit_order() {
+    let params = StrategyParams {
+        max_suggestions: 6,
+        horizon_hours: 1000.0,
+        ..StrategyParams::default()
+    };
+    let focus = FixedFocusHours::new(0.0);
+    let one_bucket = |children| root(vec![bucket(1, "B", 10, children)]);
+
+    let in_queue_order = schedule(
+        &one_bucket(vec![
+            simple_seq("a", "A-1", 40.0),
+            simple_seq("b", "B-1", 40.0),
+        ]),
+        &params,
+        &focus,
+    );
+    assert_eq!(
+        ids(&in_queue_order),
+        vec!["A-1", "B-1", "A-1", "B-1", "A-1", "B-1"],
+        "the head of the queue is suggested first, then they alternate"
+    );
+
+    // Swapping the two children swaps the order: the schedule is the queue.
+    let swapped = schedule(
+        &one_bucket(vec![
+            simple_seq("b", "B-1", 40.0),
+            simple_seq("a", "A-1", 40.0),
+        ]),
+        &params,
+        &focus,
+    );
+    assert_eq!(
+        ids(&swapped),
+        vec!["B-1", "A-1", "B-1", "A-1", "B-1", "A-1"]
+    );
+
+    // Linear priority does not reorder the queue: an Urgent ticket *behind* a
+    // Medium one still yields to the Medium head.
+    let by_priority = schedule(
+        &one_bucket(vec![
+            seq("m", 40.0, 0.0, 3, Vec::new(), vec![head("m", "M-1", 40.0)]),
+            seq("u", 40.0, 0.0, 1, Vec::new(), vec![head("u", "U-1", 40.0)]),
+        ]),
+        &params,
+        &focus,
+    );
+    assert_eq!(
+        by_priority[0].identifier,
+        "M-1",
+        "priority is not the queue: got {:?}",
+        ids(&by_priority)
+    );
+    assert!(
+        hours_of(&by_priority, "U-1") > hours_of(&by_priority, "M-1"),
+        "the Urgent ticket still gets the larger share"
+    );
+
+    // A finished sequence leaves the rotation, so the queue moves up.
+    let head_then_next = schedule(
+        &one_bucket(vec![
+            seq(
+                "a",
+                40.0,
+                0.0,
+                3,
+                Vec::new(),
+                vec![head("a1", "A-1", 0.0), head("a2", "A-2", 40.0)],
+            ),
+            simple_seq("b", "B-1", 40.0),
+        ]),
+        &params,
+        &focus,
+    );
+    assert_eq!(
+        ids(&head_then_next),
+        vec!["A-2", "B-1", "A-2", "B-1", "A-2", "B-1"],
+        "a sequence whose head is done starts at its next head"
+    );
+}
+
+/// The required tests of spec 04 for `insertion_position` (§Placement order).
+#[test]
+fn insertion_positions_follow_the_priority_rule() {
+    // The children of a bucket in queue order: sequence priorities, `None`
+    // for a child bucket.
+    let place = |siblings: &[(f64, Option<u8>)], priority: u8| {
+        let position = insertion_position(siblings, priority);
+        let mut all: Vec<(f64, Option<u8>)> = siblings.to_vec();
+        all.push((position, Some(priority)));
+        all.sort_by(|left, right| left.0.total_cmp(&right.0));
+        all.into_iter()
+            .map(|(_, priority)| priority)
+            .collect::<Vec<_>>()
+    };
+
+    // Urgent into [High, Medium] → first.
+    assert_eq!(
+        place(&[(1.0, Some(2)), (2.0, Some(3))], 1),
+        vec![Some(1), Some(2), Some(3)]
+    );
+    // Medium into [Urgent, Medium, Low] → after the existing Medium.
+    assert_eq!(
+        place(&[(1.0, Some(1)), (2.0, Some(3)), (3.0, Some(4))], 3),
+        vec![Some(1), Some(3), Some(3), Some(4)]
+    );
+    // None → last.
+    assert_eq!(
+        place(&[(1.0, Some(1)), (2.0, Some(3))], 0),
+        vec![Some(1), Some(3), Some(0)]
+    );
+    // Empty → append.
+    assert_eq!(insertion_position(&[], 3), 1.0);
+    // Child buckets are ignored by the comparison.
+    assert_eq!(
+        place(&[(1.0, Some(2)), (2.0, None), (3.0, Some(4))], 1),
+        vec![Some(1), Some(2), None, Some(4)]
+    );
 }
 
 #[test]

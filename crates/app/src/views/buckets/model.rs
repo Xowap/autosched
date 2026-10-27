@@ -456,11 +456,14 @@ impl BucketModel {
     /// changes nothing — dropped on its own edge, on a row that is no longer
     /// there, or into a bucket [`BucketModel::can_hold`] refuses.
     ///
-    /// `Into` appends the row last among the children of the bucket (spec 08);
-    /// an `Order` drop takes the midpoint between the two neighbours it lands
-    /// between, and asks for a renumbering when they leave no room (spec 01).
+    /// A sequence dropped *on* a bucket row is inserted by priority in that
+    /// bucket's queue (spec 04 §Placement order); a bucket is appended last
+    /// (spec 08). An `Order` drop takes the midpoint between the two
+    /// neighbours it lands between, and asks for a renumbering when they leave
+    /// no room (spec 01).
     pub fn drop_placement(&self, source: &RowId, target: &DropTarget) -> Option<Drop> {
-        let parent = match target {
+        let target = self.priority_target(source, target)?;
+        let parent = match &target {
             DropTarget::Into(bucket) => *bucket,
             DropTarget::Order { row, .. } if row == source => return None,
             DropTarget::Order { row, .. } => self.parent_of(row)?,
@@ -476,7 +479,7 @@ impl BucketModel {
             .iter()
             .filter(|child| &child.row != source)
             .collect();
-        let index = match target {
+        let index = match &target {
             DropTarget::Into(_) => siblings.len(),
             DropTarget::Order { row, after } => {
                 let index = siblings.iter().position(|child| &child.row == row)?;
@@ -505,6 +508,49 @@ impl BucketModel {
                 None
             }
         }
+    }
+
+    /// The drop `target` means for `source`: a sequence dropped *on* a bucket
+    /// row lands in its priority slot (spec 04 §Placement order), which for the
+    /// rest of [`BucketModel::drop_placement`] is the row it goes before. A
+    /// bucket dropped there is appended last (spec 08).
+    fn priority_target(&self, source: &RowId, target: &DropTarget) -> Option<DropTarget> {
+        let (DropTarget::Into(bucket), RowId::Sequence(root_id)) = (target, source) else {
+            return Some(target.clone());
+        };
+        let priority = self.sequence(root_id)?.priority;
+        let insertion = data::insertion(
+            &self.buckets,
+            &self.placements,
+            |root_id| self.sequence(root_id).map(|sequence| sequence.priority),
+            *bucket,
+            Some(source),
+            priority,
+        )
+        .inspect_err(|error| tracing::error!(?error, "cannot tell where the row goes"))
+        .ok()?;
+        Some(match insertion.before {
+            Some(row) => DropTarget::Order { row, after: false },
+            None => DropTarget::Into(*bucket),
+        })
+    }
+
+    /// The drop that moves `row` one place up (`delta < 0`) or down
+    /// (`delta > 0`) among its siblings (spec 08 §Work buckets: `Alt+↑` /
+    /// `Alt+↓`), or `None` at the ends of the queue.
+    ///
+    /// The move is the same drop as a drag between two rows, so the position
+    /// it writes and the renumbering it may need are the tree's.
+    pub fn move_target(&self, row: &RowId, delta: isize) -> Option<DropTarget> {
+        let parent = self.parent_of(row)?;
+        let siblings = self.children_of(parent);
+        let index = siblings.iter().position(|child| &child.row == row)?;
+        let to = usize::try_from(index as isize + delta).ok()?;
+        let neighbour = siblings.get(to)?;
+        Some(DropTarget::Order {
+            row: neighbour.row.clone(),
+            after: delta > 0,
+        })
     }
 
     /// Number the children of `parent` as `order`, a position per slot
@@ -1019,6 +1065,8 @@ mod tests {
         let internal = bucket_id(&model, "Internal");
         let sequence = RowId::Sequence(demo::issue_id("REMY-5"));
 
+        // Internal holds the Kerfufoo bucket and no sequence: the placement goes
+        // after every child (spec 04 §Placement order).
         let drop = model
             .drop_placement(&sequence, &DropTarget::Into(Some(internal)))
             .expect("a sequence can be dropped into a bucket");
@@ -1036,6 +1084,87 @@ mod tests {
             }
             Drop::Renumber { .. } => panic!("there is room after the last child"),
         }
+    }
+
+    /// A sequence dropped on a bucket row takes its priority slot in that
+    /// bucket's queue, not the end of it (spec 04 §Placement order).
+    #[tokio::test]
+    async fn dropping_into_a_bucket_inserts_a_sequence_by_priority() {
+        let model = demo_model().await;
+        let someday = bucket_id(&model, "Someday");
+        let food = RowId::Sequence(demo::issue_id("FAH-61"));
+        // Kerfufoo is High (2), Someday's only sequence is Medium (3).
+        let kerfufoo = RowId::Sequence(demo::issue_id("KFF-300"));
+        assert_eq!(
+            model
+                .sequence(&demo::issue_id("FAH-61"))
+                .expect("placed")
+                .priority,
+            3
+        );
+
+        let drop = model
+            .drop_placement(&kerfufoo, &DropTarget::Into(Some(someday)))
+            .expect("a sequence can be dropped into a bucket");
+        match drop {
+            Drop::Between { parent, position } => {
+                assert_eq!(parent, Some(someday));
+                let food_position = model
+                    .children_of(Some(someday))
+                    .iter()
+                    .find(|child| child.row == food)
+                    .expect("Someday holds Food@Home")
+                    .position;
+                assert!(
+                    position < food_position,
+                    "High {position} must land above Medium {food_position}"
+                );
+            }
+            Drop::Renumber { .. } => panic!("the demo positions leave room"),
+        }
+    }
+
+    /// `Alt+↑`/`Alt+↓` move a row one place among its siblings, and stop at the
+    /// ends of the queue (spec 08 §Work buckets).
+    #[tokio::test]
+    async fn the_keyboard_move_steps_to_the_neighbour() {
+        let model = demo_model().await;
+        let clients = bucket_id(&model, "Clients");
+        // Clients holds Primagaz and Food@Home, in that order.
+        let order: Vec<RowId> = model
+            .children_of(Some(clients))
+            .iter()
+            .map(|child| child.row.clone())
+            .collect();
+        let primagaz = order[0].clone();
+        let food = order[1].clone();
+
+        assert_eq!(
+            model.move_target(&primagaz, 1),
+            Some(DropTarget::Order {
+                row: food.clone(),
+                after: true,
+            }),
+            "↓ moves past the next sibling"
+        );
+        assert_eq!(
+            model.move_target(&food, -1),
+            Some(DropTarget::Order {
+                row: primagaz.clone(),
+                after: false,
+            }),
+            "↑ moves before the previous one"
+        );
+        assert_eq!(
+            model.move_target(&primagaz, -1),
+            None,
+            "the first row does not move up"
+        );
+        assert_eq!(
+            model.move_target(&food, 1),
+            None,
+            "the last row does not move down"
+        );
     }
 
     #[tokio::test]

@@ -19,8 +19,9 @@ use crate::workhours::{WorkSchedule, available_focus_hours};
 ///
 /// The tree is assembled from buckets (user grouping) and work sequences
 /// (schedulable leaves). The order of `children` is significant: it is the
-/// "position order" the round robin follows (the caller must supply children
-/// already sorted by `(position, id)`).
+/// queue order the round robin visits (`position`, spec 04 §Inputs), so the
+/// caller must supply children already sorted by `position` — buckets and
+/// sequences interleaved, one shared position space.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchedNode {
     /// A bucket grouping other buckets and sequences.
@@ -31,7 +32,7 @@ pub enum SchedNode {
         name: String,
         /// User weight in `[0, 1000]`; `0` kills the bucket and its subtree.
         weight: u32,
-        /// Children in position order.
+        /// Children in queue order (`position`, spec 04 §Inputs).
         children: Vec<SchedNode>,
     },
     /// A schedulable work sequence.
@@ -163,7 +164,7 @@ pub struct BucketWeight {
     /// The bucket's own weight, as the user set it. It is never `0`: a killed
     /// bucket and its subtree are dropped before the simulation.
     pub user_weight: u32,
-    /// The weight the round ordered the bucket by:
+    /// The bucket's weight at the moment the packet was emitted:
     /// `user_weight · max(1, max_descendant_U)^(β · ρ)`.
     pub weight: f64,
 }

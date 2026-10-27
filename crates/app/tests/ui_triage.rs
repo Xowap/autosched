@@ -322,6 +322,86 @@ fn assigning_a_row_places_the_sequence(cx: &mut TestAppContext) {
     );
 }
 
+/// A ticket assigned from triage takes its priority slot in the bucket's
+/// queue: an Urgent one lands above a Medium one (spec 04 §Placement order,
+/// spec 08 §Triage).
+#[gpui_kit::test]
+fn assigning_an_urgent_row_places_it_above_a_medium_one(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    assert!(
+        identifiers.contains(&"FAH-60".to_owned()),
+        "the Urgent demo ticket is in triage: {identifiers:?}"
+    );
+    let someday = bucket_id(&services, "Someday");
+    let medium = placement_position(&services, "FAH-61").expect("FAH-61 is placed");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row("FAH-60"), cx);
+        window.render_frame(cx);
+        window.press("a", cx);
+    })
+    .expect("window update");
+    drive_until(cx, handle, |window, _| window.try_find("command").is_some());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.input("someday", cx);
+    })
+    .expect("window update");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row("FAH-60")).is_none()
+    });
+
+    let root_id = identifiers_root(&services, "FAH-60");
+    let urgent = wait_for_db(|| placement_position(&services, "FAH-60"), Option::is_some)
+        .expect("the placement was written");
+    assert!(
+        urgent < medium,
+        "Urgent {urgent} must land above Medium {medium} in Someday"
+    );
+    let bucket = wait_for_db(
+        || {
+            let database = services.database().clone();
+            let root = root_id.clone();
+            let receiver = services.spawn(async move { repo::placements::list(&database).await });
+            futures::executor::block_on(receiver)
+                .expect("the query task runs")
+                .expect("the placement list loads")
+                .into_iter()
+                .find(|placement| placement.issue_id == root)
+                .expect("the placement is there")
+                .bucket_id
+        },
+        |bucket_id| bucket_id == &Some(someday),
+    );
+    assert_eq!(bucket, Some(someday), "it went into Someday");
+}
+
+/// The position of a placement, if the sequence is placed at all.
+fn placement_position(services: &Services, identifier: &str) -> Option<f64> {
+    let database = services.database().clone();
+    let issue_id = autosched_app::demo::issue_id(identifier);
+    let receiver = services.spawn(async move {
+        Ok::<Option<f64>, anyhow::Error>(
+            repo::placements::list(&database)
+                .await?
+                .into_iter()
+                .find(|placement| placement.issue_id == issue_id)
+                .map(|placement| placement.position),
+        )
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the placement list loads")
+}
+
 /// The root issue id of `identifier`.
 fn identifiers_root(services: &Services, identifier: &str) -> String {
     let config = services.config().clone();

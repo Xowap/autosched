@@ -31,7 +31,7 @@ use crate::app_view::{AppView, MainTab};
 use crate::data::{Dataset, RowId};
 use crate::demo;
 use crate::services::Services;
-use crate::views::buckets::{TREE_ID, bucket_row_id, sequence_row_id};
+use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
 use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
@@ -122,6 +122,15 @@ pub fn scenarios() -> &'static [Scenario] {
             setup: Some(keep_placements),
             ready: Some(buckets_loaded),
             drive: show_buckets_drag_over,
+        },
+        // A drag on the lower quarter of a row: the insertion line that shows
+        // where the row lands in the queue (spec 08 §Work buckets).
+        Scenario {
+            name: "buckets-reorder",
+            tab: MainTab::Buckets,
+            setup: Some(keep_placements),
+            ready: Some(buckets_loaded),
+            drive: show_buckets_reorder,
         },
         Scenario {
             name: "buckets-inspector-bucket",
@@ -260,7 +269,7 @@ fn select_sequence(
 fn show_buckets_drag_over(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
     let from = window.find(sequence_row_id("KFF-300")).bounds().center();
     let to = window
-        .find(bucket_row_id(clients_id(cx, app_view)))
+        .find(bucket_row_id(bucket_id(cx, app_view, "Clients")))
         .bounds()
         .center();
 
@@ -282,8 +291,33 @@ fn show_buckets_drag_over(window: &mut Window, cx: &mut App, app_view: &Entity<A
     window.render_frame(cx);
 }
 
-/// The demo bucket called `Clients`.
-fn clients_id(cx: &mut App, app_view: &Entity<AppView>) -> i32 {
+/// Drag the first Kerfufoo sequence onto the *lower quarter* of the `Primagaz`
+/// row: the capture shows the insertion line that says where it lands in the
+/// queue (`Alt+↑`/`Alt+↓` move it without a pointer).
+fn show_buckets_reorder(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
+    let from = window.find(sequence_row_id("KFF-300")).bounds().center();
+    let row = window
+        .find(bucket_row_id(bucket_id(cx, app_view, "Primagaz")))
+        .bounds();
+    let to = quarter_point(row, true);
+
+    window.pointer_down(from, MouseButton::Left, cx);
+    for step in 1..=8 {
+        let fraction = step as f32 / 8.;
+        window.pointer_move(
+            point(
+                from.x + (to.x - from.x) * fraction,
+                from.y + (to.y - from.y) * fraction,
+            ),
+            Some(MouseButton::Left),
+            cx,
+        );
+    }
+    window.render_frame(cx);
+}
+
+/// The demo bucket called `name`.
+fn bucket_id(cx: &mut App, app_view: &Entity<AppView>, name: &str) -> i32 {
     app_view
         .read(cx)
         .buckets_view()
@@ -293,10 +327,10 @@ fn clients_id(cx: &mut App, app_view: &Entity<AppView>) -> i32 {
             model
                 .buckets()
                 .iter()
-                .find(|bucket| bucket.name == "Clients")
+                .find(|bucket| bucket.name == name)
                 .map(|bucket| bucket.id)
         })
-        .expect("the demo tree has a Clients bucket")
+        .unwrap_or_else(|| panic!("the demo tree has a {name} bucket"))
 }
 
 /// The rank of the suggestion `schedule-explain` opens.

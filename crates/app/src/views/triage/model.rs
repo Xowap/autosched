@@ -12,11 +12,11 @@ use anyhow::{Context as _, Result, bail};
 use autosched_core::issue::{IssueGraph, StateType};
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_db::repo;
-use autosched_db::row::{BucketRow, DiscardRow, IssueRow};
+use autosched_db::row::{BucketRow, DiscardRow, IssueRow, PlacementRow};
 use chrono::NaiveDate;
 use sea_orm::DatabaseConnection;
 
-use crate::data::Dataset;
+use crate::data::{self, Dataset};
 
 /// The parts of a cached issue the details pane shows that the issue graph
 /// does not carry (`docs/spec/01`): where the ticket lives in Linear, its team
@@ -209,6 +209,7 @@ pub struct Snapshot {
     issues: Vec<IssueRow>,
     discards: Vec<DiscardRow>,
     buckets: Vec<BucketRow>,
+    placements: Vec<PlacementRow>,
 }
 
 impl Snapshot {
@@ -219,7 +220,30 @@ impl Snapshot {
             issues: repo::issues::list(db).await?,
             discards: repo::discards::list(db).await?,
             buckets: repo::buckets::list(db).await?,
+            placements: repo::placements::list(db).await?,
         })
+    }
+
+    /// Where the sequence rooted at `root_id` lands in `bucket` (`None` = the
+    /// implicit root) when it is assigned from triage: inserted by its
+    /// priority among that bucket's sequences (spec 04 §Placement order).
+    pub fn insertion_position(&self, root_id: &str, bucket: Option<i32>) -> Result<f64> {
+        let graph = &self.dataset.graph;
+        let sequence = sequence::sequence_for_root(graph, root_id).with_context(|| {
+            format!("the assigned sequence {root_id} is not in the issue graph")
+        })?;
+        let insertion = data::insertion(
+            &self.buckets,
+            &self.placements,
+            |root_id| {
+                sequence::sequence_for_root(graph, root_id)
+                    .map(|seq| sequence::sequence_priority(graph, &seq))
+            },
+            bucket,
+            None,
+            sequence::sequence_priority(graph, &sequence),
+        )?;
+        Ok(insertion.position)
     }
 
     /// The rows of the tab.
