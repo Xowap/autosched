@@ -10,14 +10,18 @@
  *  - never throw out of a hook — catch, `console.error` with the `[autosched]`
  *    prefix, continue;
  *  - no network calls on the capture path.
+ *
+ * This module is the composition root for the live path: it resolves the OpenCode
+ * options, the host name and the data directory (the only place `process.env`
+ * and `os.hostname()` are read) and injects them into `WorkReportService`.
  */
 
 import { Plugin } from "@opencode/plugin";
 import { defaultMachine, defaultMachineDir } from "./events.ts";
-import { WorkReportService, type ServiceEvent, WATCHED_EVENTS } from "./service.ts";
+import { WorkReportService, WATCHED_EVENTS } from "./service.ts";
 import type { DetectorOptions } from "./types.ts";
 
-export const PLUGIN_ID = "autosched.work-report";
+const PLUGIN_ID = "autosched.work-report";
 
 interface PluginConfig {
   machine: string;
@@ -29,43 +33,26 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-function asNumber(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return undefined;
-}
-
+/** Option lists are JSON arrays; anything else is ignored (spec 05 §3). */
 function asStringArray(value: unknown): string[] | undefined {
-  if (Array.isArray(value)) {
-    const strings = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-    return strings.map((item) => item.trim());
-  }
-  if (typeof value === "string") {
-    const parts = value.split(",").map((part) => part.trim()).filter(Boolean);
-    return parts.length > 0 ? parts : undefined;
-  }
-  return undefined;
+  if (!Array.isArray(value)) return undefined;
+  const strings = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  return strings.length > 0 ? strings.map((item) => item.trim()) : undefined;
 }
 
 /** Options from `plugins: [{ package: …, options: {…} }]` (spec 05 §3). */
 export function readOptions(options: Readonly<Record<string, unknown>> | undefined): PluginConfig {
   const source = options ?? {};
   const machine = asString(source.machine) ?? defaultMachine();
-  const dir = asString(source.dir) ?? defaultMachineDir(machine);
   const detector: DetectorOptions = {};
-  const threshold = asNumber(source.threshold);
-  if (threshold !== undefined) detector.threshold = threshold;
+  const threshold = source.threshold;
+  if (typeof threshold === "number" && Number.isFinite(threshold)) detector.threshold = threshold;
   const teamKeys = asStringArray(source.teamKeys);
   if (teamKeys) detector.teamKeys = teamKeys;
   const featureSkills = asStringArray(source.featureSkills);
   if (featureSkills) detector.featureSkills = featureSkills;
-  return { machine, dir, detector };
+  return { machine, dir: asString(source.dir) ?? defaultMachineDir(machine), detector };
 }
-
-const WATCHED = [...WATCHED_EVENTS] as const;
 
 /** Skill ids selected on a prompt (`PromptInput.SkillAttachment.id`). */
 function promptSkills(prompt: unknown): string[] {
@@ -77,7 +64,7 @@ function promptSkills(prompt: unknown): string[] {
   });
 }
 
-export interface PromptPayload {
+interface PromptPayload {
   sessionID: string;
   messageID: string;
   text: string;
@@ -104,27 +91,23 @@ export function readPromptEvent(event: unknown): PromptPayload | undefined {
   };
 }
 
-export type Cleanup = () => Promise<void> | void;
-
 /**
  * Plugin setup. Exported (and dependency-free apart from `ctx`) so the hook
  * registration, the subscribed event types and the cleanup path can be tested
  * with a fake context.
  */
-export async function setup(ctx: Plugin.Context): Promise<Cleanup> {
+export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   const config = readOptions(ctx.options);
 
   const service = new WorkReportService({
     dir: config.dir,
     machine: config.machine,
     detector: config.detector,
+    now: () => Date.now(),
     fallbackDirectory: ctx.location?.directory ?? "",
     resolveSession: async (sessionID) => {
       const info = await ctx.session.get({ sessionID: sessionID as never });
-      return {
-        parentID: (info.parentID as string | undefined) ?? null,
-        directory: info.location?.directory ?? "",
-      };
+      return { parentID: info.parentID ?? null, directory: info.location?.directory ?? "" };
     },
   });
 
@@ -148,8 +131,8 @@ export async function setup(ctx: Plugin.Context): Promise<Cleanup> {
   const controller = new AbortController();
   void (async () => {
     try {
-      for await (const event of ctx.event.subscribe({ types: WATCHED, signal: controller.signal })) {
-        await service.onEvent(event as unknown as ServiceEvent);
+      for await (const event of ctx.event.subscribe({ types: WATCHED_EVENTS, signal: controller.signal })) {
+        await service.onEvent(event);
       }
     } catch (error) {
       if (!controller.signal.aborted) {

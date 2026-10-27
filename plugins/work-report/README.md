@@ -7,10 +7,10 @@ runs on [bun], targets the **OpenCode V2** plugin API.
 Spec: `docs/spec/05-work-reports.md` §1–§4.
 
 ```
-src/index.ts      OpenCode V2 server plugin (live capture)
+src/index.ts      OpenCode V2 server plugin (live capture; composition root)
 src/service.ts    live capture state machine (hook/event → events), testable without OpenCode
 src/detector.ts   pure marker detection, shared by the plugin and the backfill
-src/backfill.ts   history backfill CLI (read-only copy of the OpenCode DB)
+src/backfill.ts   history backfill orchestration + CLI (read-only copy of the OpenCode DB)
 src/opencode-db.ts  V2 (`session_v2`/`session_message`) + legacy (`session`/`message`/`part`) readers
 src/events.ts     event ids, timestamps, file layout, serialisation
 src/writer.ts     synchronous JSONL appender
@@ -21,16 +21,8 @@ schema/work-event.schema.json  the on-disk contract (validated by TS and Rust te
 
 OpenCode auto-discovers **immediate plugin package directories** under
 `.opencode/plugins/` in a project and, globally, under the config directory
-(verified against <https://opencode.ai/v2/docs/plugins>):
-
-```text
-~/.config/opencode/plugins/
-└── autosched-work-report/     # this directory (package.json + src/)
-```
-
-So no `opencode.json` edit is needed — copying this directory to
-`~/.config/opencode/plugins/autosched-work-report/` and installing its
-dependencies there is enough:
+(verified against <https://opencode.ai/v2/docs/plugins>), so copying this
+directory and installing its dependencies is enough:
 
 ```bash
 mkdir -p ~/.config/opencode/plugins
@@ -38,9 +30,8 @@ cp -r plugins/work-report ~/.config/opencode/plugins/autosched-work-report
 cd ~/.config/opencode/plugins/autosched-work-report && bun install
 ```
 
-(If you prefer to keep it elsewhere, add the absolute directory to the
-`plugins` array of `~/.config/opencode/opencode.jsonc` — that file is JSONC;
-the installer must preserve its content or print the line to add.)
+(Keeping it elsewhere works too: add the absolute directory to the `plugins`
+array of `~/.config/opencode/opencode.jsonc`.)
 
 Plugin options (`plugins: [{ "package": "…", "options": { … } }]`):
 
@@ -59,30 +50,23 @@ throw: any failure is logged as `[autosched] …` and capture continues.
 ## Backfill
 
 ```bash
-bun run src/backfill.ts [--db ~/.local/share/opencode/opencode.db] [--out <dir>] [--since <iso>] \
-                        [--machine <name>] [--team-keys a,b] [--feature-skills a,b] \
-                        [--threshold 0.6] [--temp-dir <dir>]
+bun run src/backfill.ts [--db ~/.local/share/opencode/opencode.db] [--out <dir>] \
+                        [--since <iso>] [--machine <name>] [--team-keys a,b] [--temp-dir <dir>]
 ```
 
 * the live database is **never** opened for writing: `.db`, `-wal` and `-shm`
   are copied into a private temp directory (default `$TMPDIR`, override with
-  `--temp-dir`) which is removed again, and the copy is opened `readonly: true`;
+  `--temp-dir`), which is removed again, and the copy is opened `readonly: true`;
 * prefers `session_v2` + `session_message`, falls back to the legacy
   `session`/`message`/`part` tables;
-* writes `backfill/<YYYY-MM-DD>.jsonl` (one file per day of the message),
+* feeds every message through the same `detect()` the live plugin uses and
+  writes `backfill/<YYYY-MM-DD>.jsonl` (one file per day of the message),
   regenerating the directory so repeated runs are idempotent;
 * emits an `end` event for sessions that are already archived;
 * a session whose rows cannot be read (damaged page in a 13 GB database) is
   reported and skipped instead of aborting the whole run;
-* prints a summary: sessions, messages, events, markers by source, files, and
-  the top 20 tickets.
-
-Example:
-
-```bash
-bun run src/backfill.ts --out /tmp/opencode/wr-test --temp-dir /var/tmp \
-  --team-keys FAH,ARC,HOR,MAZ,LOG,GAZ,DSP,IMA,CARPT,POW,KFF,BON,LEF,CAWLW,HRS,REMY
-```
+* prints a summary: sessions, messages, markers by source, files, and the top 20
+  tickets. Unknown options are rejected (exit 1).
 
 ## Event contract
 
@@ -129,7 +113,7 @@ markers.
 
 ```bash
 bun install
-bun test          # 100+ tests: detector table, event contract, live capture, backfill
+bun test          # detector table, event contract, live capture, backfill
 bun run typecheck # tsc --noEmit
 ```
 

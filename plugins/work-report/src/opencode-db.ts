@@ -2,8 +2,8 @@
  * Read-only access to an OpenCode history database (spec 05 §4).
  *
  * The user's live database is written by a running OpenCode server, so we never
- * touch it: `copyDatabaseToTemp` copies `.db`, `-wal` and `-shm` into a private
- * temp directory and the copy is opened with `readonly: true` (equivalent to
+ * touch it: `openDatabaseCopy` copies `.db`, `-wal` and `-shm` into a private
+ * temp directory and opens the copy `readonly: true` (equivalent to
  * `?mode=ro`).
  *
  * Two schemas are supported:
@@ -38,22 +38,22 @@ export interface MessageRow {
   skills: string[];
 }
 
-export interface ReadOptions {
+interface ReadOptions {
   /** Only messages with `ts >= since` (epoch ms). */
   since?: number;
 }
 
-export interface TempDatabase {
-  /** Path of the read-only copy. */
-  path: string;
-  dir: string;
-  cleanup(): void;
+export interface DatabaseCopy {
+  /** Read-only handle on the copy. */
+  db: Database;
+  /** Close the copy and delete the temp directory it lives in. */
+  dispose(): void;
 }
 
 const AUX_SUFFIXES = ["-wal", "-shm"];
 
-/** Copy `dbPath` (+ `-wal`, `-shm`) into a fresh temp dir; never mutates the source. */
-export function copyDatabaseToTemp(dbPath: string, tempRoot?: string): TempDatabase {
+/** Copy `dbPath` (+ `-wal`, `-shm`) into a fresh temp dir and open it read-only. */
+export function openDatabaseCopy(dbPath: string, tempRoot?: string): DatabaseCopy {
   if (!existsSync(dbPath)) throw new Error(`database not found: ${dbPath}`);
   const dir = mkdtempSync(join(tempRoot ?? tmpdir(), "autosched-backfill-"));
   const target = join(dir, basename(dbPath));
@@ -62,18 +62,14 @@ export function copyDatabaseToTemp(dbPath: string, tempRoot?: string): TempDatab
     const side = `${dbPath}${suffix}`;
     if (existsSync(side)) copyFileSync(side, `${target}${suffix}`);
   }
+  const db = new Database(target, { readonly: true, create: false });
   return {
-    path: target,
-    dir,
-    cleanup() {
+    db,
+    dispose() {
+      db.close();
       rmSync(dir, { recursive: true, force: true });
     },
   };
-}
-
-/** Open a copy read-only. */
-export function openReadOnly(path: string): Database {
-  return new Database(path, { readonly: true, create: false });
 }
 
 function tableNames(db: Database): Set<string> {
@@ -97,33 +93,20 @@ export function detectSource(db: Database): DbSource {
   return "none";
 }
 
-export function countSessions(db: Database, source: DbSource): number {
-  const table = source === "session_v2" ? "session_v2" : "session";
-  const row = db.query(`SELECT count(*) AS n FROM ${table}`).get() as { n: number } | null;
-  return row?.n ?? 0;
-}
-
 // ---------------------------------------------------------------------------
 // V2
 // ---------------------------------------------------------------------------
 
-interface V2Row {
+interface V2MessageRow {
   session_id: string;
   message_id: string;
   type: string;
   ts: number;
   data: string;
-  parent_id: string | null;
-  directory: string;
 }
 
 function parseJson(value: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(value);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
+  return JSON.parse(value) as Record<string, unknown>;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -135,7 +118,7 @@ function asRecord(value: unknown): Record<string, unknown> {
  * `{"id": "model-w-feature"}`; legacy rows and a few plugin paths use
  * `{"name": "model-w-feature"}` — prefer the id.
  */
-export function skillIdentifier(input: unknown): string | undefined {
+function skillIdentifier(input: unknown): string | undefined {
   const record = asRecord(input);
   for (const key of ["id", "name"]) {
     const value = record[key];
@@ -154,7 +137,7 @@ function v2ToolFromPart(part: Record<string, unknown>): { name: string; input: u
   return { name, input };
 }
 
-export function v2Message(row: V2Row): MessageRow {
+export function v2Message(row: V2MessageRow): MessageRow {
   const data = parseJson(row.data);
   const role = row.type === "user" ? "user" : "assistant";
   const text = typeof data.text === "string" ? data.text : "";
@@ -187,41 +170,36 @@ export function v2Message(row: V2Row): MessageRow {
   };
 }
 
-export function sessionFromV2(row: V2SessionRow): SessionRow {
-  return {
-    id: row.id,
-    parentId: row.parent_id ?? null,
-    directory: row.directory ?? "",
-    timeCreated: row.time_created,
-    timeArchived: row.time_archived ?? null,
-  };
-}
-
-interface V2SessionRow {
+/** Columns both `session_v2` and the legacy `session` table provide. */
+interface SessionColumns {
   id: string;
   parent_id: string | null;
-  directory: string | null;
+  directory: string;
   time_created: number;
   time_archived: number | null;
 }
 
-export function* readV2Sessions(db: Database): Generator<SessionRow> {
+function toSession(row: SessionColumns): SessionRow {
+  return {
+    id: row.id,
+    parentId: row.parent_id,
+    directory: row.directory,
+    timeCreated: row.time_created,
+    timeArchived: row.time_archived,
+  };
+}
+
+export function readV2Sessions(db: Database): SessionRow[] {
   const statement = db.query(
     `SELECT id, parent_id, directory, time_created, time_archived
      FROM session_v2
      ORDER BY time_created, id`,
   );
-  for (const row of statement.iterate() as IterableIterator<V2SessionRow>) {
-    yield sessionFromV2(row);
-  }
+  return (statement.all() as SessionColumns[]).map(toSession);
 }
 
 /** V2 messages of one session, in `seq` order. */
-export function* readV2SessionMessages(
-  db: Database,
-  sessionId: string,
-  options: ReadOptions = {},
-): Generator<MessageRow> {
+export function readV2SessionMessages(db: Database, sessionId: string, options: ReadOptions = {}): MessageRow[] {
   const since = options.since;
   const sql = `SELECT m.session_id AS session_id, m.id AS message_id, m.type AS type,
                       m.time_created AS ts, m.data AS data
@@ -229,13 +207,10 @@ export function* readV2SessionMessages(
                WHERE m.session_id = ? AND m.type IN ('user', 'assistant')
                  ${since !== undefined ? "AND m.time_created >= ?" : ""}
                ORDER BY m.seq`;
-  const statement = db.query(sql);
   const rows = (
-    since !== undefined ? statement.iterate(sessionId, since) : statement.iterate(sessionId)
-  ) as IterableIterator<Omit<V2Row, "parent_id" | "directory">>;
-  for (const row of rows) {
-    yield v2Message({ ...row, parent_id: null, directory: "" });
-  }
+    since !== undefined ? db.query(sql).all(sessionId, since) : db.query(sql).all(sessionId)
+  ) as V2MessageRow[];
+  return rows.map(v2Message);
 }
 
 // ---------------------------------------------------------------------------
@@ -253,31 +228,24 @@ interface LegacyPartRow extends LegacyMessageRow {
   pdata: string;
 }
 
-export function* readLegacySessions(db: Database): Generator<SessionRow> {
+export function readLegacySessions(db: Database): SessionRow[] {
   const statement = db.query(
     `SELECT id, parent_id, directory, time_created, time_archived
      FROM session
      ORDER BY time_created, id`,
   );
-  const rows = statement.iterate() as IterableIterator<{
-    id: string;
-    parent_id: string | null;
-    directory: string | null;
-    time_created: number;
-    time_archived: number | null;
-  }>;
-  for (const row of rows) yield sessionFromV2(row);
+  return (statement.all() as SessionColumns[]).map(toSession);
 }
 
 /**
  * Legacy messages of one session: one row per part, grouped back into messages
  * by `message_id` because `part` is where text and tool calls live.
  */
-export function* readLegacySessionMessages(
+export function readLegacySessionMessages(
   db: Database,
   sessionId: string,
   options: ReadOptions = {},
-): Generator<MessageRow> {
+): MessageRow[] {
   const sql = `SELECT p.message_id AS message_id, p.session_id AS session_id, m.time_created AS ts,
                       m.data AS mdata, p.data AS pdata
                FROM part p
@@ -287,15 +255,15 @@ export function* readLegacySessionMessages(
                  AND json_extract(p.data, '$.type') IN ('text', 'tool')
                  ${options.since !== undefined ? "AND m.time_created >= ?" : ""}
                ORDER BY m.time_created, m.id, p.id`;
-  const statement = db.query(sql);
   const rows = (
-    options.since !== undefined ? statement.iterate(sessionId, options.since) : statement.iterate(sessionId)
-  ) as IterableIterator<LegacyPartRow>;
+    options.since !== undefined ? db.query(sql).all(sessionId, options.since) : db.query(sql).all(sessionId)
+  ) as LegacyPartRow[];
 
+  const messages: MessageRow[] = [];
   let current: MessageRow | undefined;
   for (const row of rows) {
     if (!current || current.messageId !== row.message_id) {
-      if (current) yield current;
+      if (current) messages.push(current);
       const data = parseJson(row.mdata);
       current = {
         sessionId: row.session_id,
@@ -323,5 +291,6 @@ export function* readLegacySessionMessages(
       }
     }
   }
-  if (current) yield current;
+  if (current) messages.push(current);
+  return messages;
 }

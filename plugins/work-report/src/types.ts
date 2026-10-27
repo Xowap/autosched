@@ -7,7 +7,7 @@
  * (`src/backfill.ts`).
  */
 
-/** Marker provenance, in decreasing order of credibility (see `SOURCE_PRIORITY`). */
+/** Marker provenance, in decreasing order of credibility (this is also the tie-break order). */
 export type MarkerSource =
   | "linear_tool"
   | "skill"
@@ -17,7 +17,13 @@ export type MarkerSource =
   | "commit"
   | "user_mention";
 
-export const MARKER_SOURCES: readonly MarkerSource[] = [
+/**
+ * Tie-break order for equal-confidence signals. The event id is derived from
+ * `(session, message, kind, ticket, role)` and therefore does **not** include
+ * the source: one message can only ever contribute one marker per ticket, so a
+ * ticket matched by several rules must be resolved deterministically.
+ */
+export const SOURCE_PRIORITY: readonly MarkerSource[] = [
   "linear_tool",
   "skill",
   "git_branch",
@@ -25,15 +31,7 @@ export const MARKER_SOURCES: readonly MarkerSource[] = [
   "user_intent",
   "commit",
   "user_mention",
-] as const;
-
-/**
- * Tie-break order for equal-confidence signals. The event id is derived from
- * `(session, message, kind, ticket, role)` and therefore does **not** include
- * the source: one message can only ever contribute one marker per ticket, so a
- * ticket matched by several rules must be resolved deterministically.
- */
-export const SOURCE_PRIORITY: readonly MarkerSource[] = MARKER_SOURCES;
+];
 
 /** A detected (ticket, signal) pair for one message. */
 export interface Marker {
@@ -67,12 +65,6 @@ export interface DetectorOptions {
   teamKeys?: readonly string[];
   /** Skills that count as "this is a feature implementation" (default `["model-w-feature"]`). */
   featureSkills?: readonly string[];
-  /** Replaces the built-in deny list when provided. */
-  denyList?: readonly string[];
-  /** Tool names treated as shell executors. */
-  shellTools?: readonly string[];
-  /** Maximum evidence length (default 200, per spec). */
-  maxEvidence?: number;
 }
 
 export const KIND_ACTIVITY = "activity";
@@ -84,7 +76,8 @@ export type EventKind = typeof KIND_ACTIVITY | typeof KIND_MARKER | typeof KIND_
 /** Live events are written to `live/`, backfill events to `backfill/`. */
 export type EventStream = "live" | "backfill";
 
-interface WorkEventBase {
+/** Fields every event carries; `id` is `sha1(session_id|message_id|kind|ticket|role)`. */
+export interface WorkEventBase {
   /** Contract version. */
   v: 1;
   /** `sha1(session_id|message_id|kind|ticket|role)`, stable across live capture and backfill. */

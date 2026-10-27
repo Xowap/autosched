@@ -10,7 +10,6 @@ import { join } from "node:path";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 import type { WorkEvent } from "../src/types.ts";
-import type { EventSink } from "../src/writer.ts";
 
 const schemaUrl = new URL("../schema/work-event.schema.json", import.meta.url);
 export const workEventSchema = JSON.parse(readFileSync(schemaUrl, "utf8")) as object;
@@ -25,27 +24,6 @@ export function assertValidEvent(event: WorkEvent): void {
     throw new Error(
       `event does not match work-event.schema.json: ${JSON.stringify(validateWorkEvent.errors)}\n${JSON.stringify(event)}`,
     );
-  }
-}
-
-/** In-memory sink for service tests. */
-export class MemorySink implements EventSink {
-  readonly dir: string;
-  readonly events: WorkEvent[] = [];
-  fail = false;
-
-  constructor(dir = "/tmp/autosched-memory") {
-    this.dir = dir;
-  }
-
-  append(event: WorkEvent): boolean {
-    if (this.fail) return false;
-    this.events.push(event);
-    return true;
-  }
-
-  ofKind(kind: WorkEvent["kind"]): WorkEvent[] {
-    return this.events.filter((event) => event.kind === kind);
   }
 }
 

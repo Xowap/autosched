@@ -32,8 +32,11 @@ const TICKET_RE = /\b([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})\b/g;
 const LINEAR_URL_RE =
   /(?:^|[^A-Za-z0-9.-])linear\.app\/[^\s/]+\/issue\/([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})/gi;
 
+/** Evidence excerpt length cap (spec 05 §1: ≤ 200 chars). */
+const MAX_EVIDENCE = 200;
+
 /** Default deny list: version-ish and standards-ish words that look like tickets. */
-export const DEFAULT_DENY_LIST: readonly string[] = [
+const DENY_LIST: readonly string[] = [
   "UTF-8",
   "UTF-16",
   "UTF-32",
@@ -66,9 +69,10 @@ export const DEFAULT_DENY_LIST: readonly string[] = [
   "SHA-*",
 ];
 
-export const DEFAULT_FEATURE_SKILLS: readonly string[] = ["model-w-feature"];
+const FEATURE_SKILLS: readonly string[] = ["model-w-feature"];
 
-export const DEFAULT_SHELL_TOOLS: readonly string[] = [
+/** Shell tool names (`bash`, `tools.bash`, `terminal_shell`, …). */
+const SHELL_TOOLS: readonly string[] = [
   "bash",
   "shell",
   "sh",
@@ -80,7 +84,7 @@ export const DEFAULT_SHELL_TOOLS: readonly string[] = [
 ];
 
 /** Confidence per signal source (spec 05 §2 table). */
-export const CONFIDENCE: Readonly<Record<MarkerSource, number>> = {
+const CONFIDENCE: Readonly<Record<MarkerSource, number>> = {
   linear_tool: 0.9,
   skill: 0.9,
   git_branch: 0.85,
@@ -90,28 +94,9 @@ export const CONFIDENCE: Readonly<Record<MarkerSource, number>> = {
   user_mention: 0.4,
 };
 
-/** Intent words that turn a bare ticket mention into a statement of intent. */
-export const INTENT_WORDS: readonly string[] = [
-  "implement",
-  "work on",
-  "working on",
-  "fix",
-  "start",
-  "started",
-  "continue",
-  "let's do",
-  "lets do",
-  "tackle",
-  "linear id",
-  "ticket",
-  "issue",
-  // French / Spanish
-  "travailler sur",
-  "implémente",
-  "implemente",
-  "trabajar en",
-  "implementa",
-];
+/** Intent words that turn a bare ticket mention into a statement of intent (spec 05 §2). */
+const INTENT_RE =
+  /\b(?:implement|work on|working on|fix|start|started|continue|let's do|lets do|tackle|linear id|ticket|issue|travailler sur|implémente|implemente|trabajar en|implementa)\b/gi;
 
 interface TicketHit {
   ticket: string;
@@ -125,17 +110,16 @@ interface DenyRule {
   prefix: boolean;
 }
 
-function compileDenyList(list: readonly string[]): DenyRule[] {
-  return list.map((raw) => {
-    const entry = raw.trim().toUpperCase();
-    if (entry.endsWith("-*")) return { key: entry.slice(0, -2), prefix: true };
-    return { key: entry, prefix: false };
-  });
-}
+/** `RFC-*` becomes a prefix rule; everything else matches the whole key. */
+const DENY_RULES: readonly DenyRule[] = DENY_LIST.map((raw) => {
+  const entry = raw.trim().toUpperCase();
+  if (entry.endsWith("-*")) return { key: entry.slice(0, -2), prefix: true };
+  return { key: entry, prefix: false };
+});
 
-function isDenied(ticket: string, rules: readonly DenyRule[]): boolean {
+function isDenied(ticket: string): boolean {
   const key = ticket.toUpperCase();
-  for (const rule of rules) {
+  for (const rule of DENY_RULES) {
     if (rule.prefix) {
       if (key === rule.key || key.startsWith(`${rule.key}-`)) return true;
     } else if (key === rule.key) {
@@ -150,24 +134,17 @@ function normaliseKey(prefix: string, digits: string): string {
   return `${prefix.toUpperCase()}-${String(Number(digits))}`;
 }
 
-/** All tickets in `text`, after deny-list filtering. */
-export function findTickets(
-  text: string,
-  options: { denyList?: readonly string[]; teamKeys?: readonly string[] } = {},
-): TicketHit[] {
-  if (!text) return [];
-  const denyRules = compileDenyList(options.denyList ?? DEFAULT_DENY_LIST);
-  const teamKeys = (options.teamKeys ?? []).map((k) => k.trim().toUpperCase()).filter(Boolean);
-  const allowed = new Set(teamKeys);
+/** All tickets in `text`, after deny-list and team-key filtering. */
+export function findTickets(text: string, teamKeys?: readonly string[]): TicketHit[] {
+  const allowed = new Set((teamKeys ?? []).map((key) => key.trim().toUpperCase()).filter(Boolean));
   const hits: TicketHit[] = [];
   const seen = new Set<string>();
-  TICKET_RE.lastIndex = 0;
   for (const match of text.matchAll(TICKET_RE)) {
     const prefix = match[1] ?? "";
     const digits = match[2] ?? "";
     const ticket = normaliseKey(prefix, digits);
     const index = match.index ?? 0;
-    if (isDenied(ticket, denyRules)) continue;
+    if (isDenied(ticket)) continue;
     if (allowed.size > 0 && !allowed.has(ticket.split("-")[0] ?? "")) continue;
     // Keep the first occurrence of each ticket; later ones add no information.
     if (seen.has(ticket)) continue;
@@ -178,7 +155,7 @@ export function findTickets(
 }
 
 /** Collapse whitespace and cut a ≤ `max` char window around `[start, end)`. */
-export function excerpt(text: string, start: number, end: number, max = 200): string {
+function excerpt(text: string, start: number, end: number, max = MAX_EVIDENCE): string {
   const flat = text.replace(/\s+/g, " ").trim();
   // Recompute positions on the flattened string so the window is meaningful.
   const needle = text.slice(start, end).replace(/\s+/g, " ").trim();
@@ -195,15 +172,11 @@ export function excerpt(text: string, start: number, end: number, max = 200): st
 function toText(value: unknown): string {
   if (value === undefined || value === null) return "";
   if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value) ?? "";
-  } catch {
-    return String(value);
-  }
+  return JSON.stringify(value) ?? "";
 }
 
 /** Shell command carried by a tool input (`command`, `cmd`, `script`, …). */
-export function extractCommand(input: unknown): string {
+function extractCommand(input: unknown): string {
   if (input && typeof input === "object") {
     const record = input as Record<string, unknown>;
     for (const key of ["command", "cmd", "script", "shell", "terminal_command"]) {
@@ -249,8 +222,8 @@ const COMMIT_MESSAGE_FLAG_RE = /(?:^|[ \t])(?:-[A-Za-z]*m|--message)(?:=|[ \t]+)
 const COMMIT_FILE_FLAG_RE = /(?:^|[ \t])(?:-F|--file)(?:=|[ \t]+|$)/;
 const HEREDOC_RE = /<<-?[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\r?\n([\s\S]*?)(?:^|\n)[ \t]*\2[ \t]*(?:\r?\n|$)/g;
 
-/** Distinct tickets one tool call may name before it counts as a batch read. */
-export const MAX_TICKETS_PER_TOOL_CALL = 2;
+/** Distinct tickets one tool call may name before it counts as a batch read (R4). */
+const MAX_TICKETS_PER_TOOL_CALL = 2;
 
 function unquote(value: string): string {
   const trimmed = value.trim();
@@ -266,9 +239,8 @@ function unquote(value: string): string {
  * shell command. Only these regions are scanned for tickets: `git checkout main
  * && grep -rn FAH-84 src/` is a read of FAH-84, not work on it.
  */
-export function gitBranchRegions(command: string): string[] {
+function gitBranchRegions(command: string): string[] {
   const regions: string[] = [];
-  GIT_BRANCH_INVOCATION_RE.lastIndex = 0;
   for (const match of command.matchAll(GIT_BRANCH_INVOCATION_RE)) {
     const args = (match[1] ?? match[2] ?? "").trim();
     if (args.length > 0) regions.push(args);
@@ -282,16 +254,14 @@ export function gitBranchRegions(command: string): string[] {
  * contributes nothing — a trailing `&& echo FAH-84 >> CHANGELOG` must not turn
  * into a commit marker.
  */
-export function commitMessageRegions(command: string): string[] {
+function commitMessageRegions(command: string): string[] {
   if (!/\bgit[ \t]+commit\b/.test(command)) return [];
   const regions: string[] = [];
-  COMMIT_MESSAGE_FLAG_RE.lastIndex = 0;
   for (const match of command.matchAll(COMMIT_MESSAGE_FLAG_RE)) {
     const value = unquote(match[1] ?? "");
     if (value.length > 0) regions.push(value);
   }
   if (COMMIT_FILE_FLAG_RE.test(command)) {
-    HEREDOC_RE.lastIndex = 0;
     for (const match of command.matchAll(HEREDOC_RE)) {
       const body = (match[3] ?? "").trim();
       if (body.length > 0) regions.push(body);
@@ -307,12 +277,6 @@ interface Candidate {
   evidence: string;
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-const INTENT_RE = new RegExp(`\\b(?:${INTENT_WORDS.map(escapeRegExp).join("|")})\\b`, "gi");
-
 interface WordHit {
   index: number;
   length: number;
@@ -320,7 +284,6 @@ interface WordHit {
 
 function intentHits(text: string): WordHit[] {
   const hits: WordHit[] = [];
-  INTENT_RE.lastIndex = 0;
   for (const match of text.matchAll(INTENT_RE)) {
     hits.push({ index: match.index ?? 0, length: match[0].length });
   }
@@ -349,12 +312,9 @@ function ticketTextOf(msg: MessageInput): string {
  */
 export function detect(msg: MessageInput, options: DetectorOptions = {}): Marker[] {
   const threshold = options.threshold ?? 0.6;
-  const maxEvidence = options.maxEvidence ?? 200;
-  const shellTools = options.shellTools ?? DEFAULT_SHELL_TOOLS;
   const featureSkills = new Set(
-    (options.featureSkills ?? DEFAULT_FEATURE_SKILLS).map((s) => s.trim().toLowerCase()).filter(Boolean),
+    (options.featureSkills ?? FEATURE_SKILLS).map((skill) => skill.trim().toLowerCase()).filter(Boolean),
   );
-  const filter = { denyList: options.denyList, teamKeys: options.teamKeys };
 
   const candidates: Candidate[] = [];
   const push = (hit: TicketHit, source: MarkerSource, evidence: string) => {
@@ -362,69 +322,66 @@ export function detect(msg: MessageInput, options: DetectorOptions = {}): Marker
       ticket: hit.ticket,
       source,
       confidence: CONFIDENCE[source],
-      evidence: evidence.slice(0, maxEvidence),
+      evidence: evidence.slice(0, MAX_EVIDENCE),
     });
   };
 
-  for (const tool of msg.tools ?? []) {
-    const name = tool.name ?? "";
+  for (const tool of msg.tools) {
+    const name = tool.name;
     if (!name) continue;
     const inputText = toText(tool.input);
 
     if (isLinearIssueTool(name, tool.input)) {
-      const hits = findTickets(inputText, filter);
+      const hits = findTickets(inputText, options.teamKeys);
       // A single call naming more than MAX_TICKETS_PER_TOOL_CALL tickets (a
       // code-mode `execute` batch-reading issues) is a read, not the start of
       // work, and must not attribute the session to dozens of tickets.
       if (hits.length <= MAX_TICKETS_PER_TOOL_CALL) {
         for (const hit of hits) {
-          push(hit, "linear_tool", excerpt(inputText, hit.index, hit.index + hit.length, maxEvidence));
+          push(hit, "linear_tool", excerpt(inputText, hit.index, hit.index + hit.length));
         }
       }
     }
 
-    if (isShellTool(name, shellTools)) {
+    if (isShellTool(name, SHELL_TOOLS)) {
       const command = extractCommand(tool.input);
       for (const region of gitBranchRegions(command)) {
-        for (const hit of findTickets(region, filter)) {
-          push(hit, "git_branch", excerpt(region, hit.index, hit.index + hit.length, maxEvidence));
+        for (const hit of findTickets(region, options.teamKeys)) {
+          push(hit, "git_branch", excerpt(region, hit.index, hit.index + hit.length));
         }
       }
       for (const region of commitMessageRegions(command)) {
-        for (const hit of findTickets(region, filter)) {
-          push(hit, "commit", excerpt(region, hit.index, hit.index + hit.length, maxEvidence));
+        for (const hit of findTickets(region, options.teamKeys)) {
+          push(hit, "commit", excerpt(region, hit.index, hit.index + hit.length));
         }
       }
     }
   }
 
   // Skills: a feature skill activated while the user asked for a specific ticket.
-  const activated = (msg.skills ?? []).map((s) => s.trim().toLowerCase());
+  const activated = msg.skills.map((skill) => skill.trim().toLowerCase());
   if (activated.some((skill) => featureSkills.has(skill))) {
     const userText = ticketTextOf(msg);
-    const userHits = findTickets(userText, filter);
+    const userHits = findTickets(userText, options.teamKeys);
     if (userHits.length > 0) {
-      const evidence = excerpt(userText, 0, Math.min(userText.length, 120), maxEvidence);
+      const evidence = excerpt(userText, 0, Math.min(userText.length, 120));
       for (const hit of userHits) push(hit, "skill", evidence);
     }
   }
 
   if (msg.role === "user") {
-    const text = msg.text ?? "";
+    const text = msg.text;
     for (const match of text.matchAll(LINEAR_URL_RE)) {
       // Re-scan the URL with the shared ticket finder so the deny list and
       // teamKeys filter apply to URL markers too.
-      const hit = findTickets(match[0] ?? "", filter)[0];
+      const url = match[0] ?? "";
+      const hit = findTickets(url, options.teamKeys)[0];
       if (!hit) continue;
       const index = match.index ?? 0;
-      push(
-        { ticket: hit.ticket, index, length: (match[0] ?? "").length },
-        "linear_url",
-        excerpt(text, index, index + (match[0] ?? "").length, maxEvidence),
-      );
+      push({ ticket: hit.ticket, index, length: url.length }, "linear_url", excerpt(text, index, index + url.length));
     }
 
-    const userHits = findTickets(text, filter);
+    const userHits = findTickets(text, options.teamKeys);
     if (userHits.length > 0) {
       const intents = intentHits(text);
       const trimmedLength = text.trim().length;
@@ -432,11 +389,8 @@ export function detect(msg: MessageInput, options: DetectorOptions = {}): Marker
         const near = intents.some(
           (at) => gap(at.index, at.index + at.length, hit.index, hit.index + hit.length) <= 40,
         );
-        if (near || (trimmedLength <= 80 && userHits.length === 1)) {
-          push(hit, "user_intent", excerpt(text, hit.index, hit.index + hit.length, maxEvidence));
-        } else {
-          push(hit, "user_mention", excerpt(text, hit.index, hit.index + hit.length, maxEvidence));
-        }
+        const source = near || (trimmedLength <= 80 && userHits.length === 1) ? "user_intent" : "user_mention";
+        push(hit, source, excerpt(text, hit.index, hit.index + hit.length));
       }
     }
   }
@@ -467,7 +421,5 @@ export function detect(msg: MessageInput, options: DetectorOptions = {}): Marker
 
 function better(a: Candidate, b: Candidate): boolean {
   if (a.confidence !== b.confidence) return a.confidence > b.confidence;
-  const ai = SOURCE_PRIORITY.indexOf(a.source);
-  const bi = SOURCE_PRIORITY.indexOf(b.source);
-  return ai >= 0 && (bi < 0 || ai < bi);
+  return SOURCE_PRIORITY.indexOf(a.source) < SOURCE_PRIORITY.indexOf(b.source);
 }

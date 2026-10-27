@@ -51,7 +51,7 @@ export class JsonlWriter implements EventSink {
     return this.appendLine(serializeEvent(event), event.ts);
   }
 
-  appendLine(line: string, ts: string | number): boolean {
+  private appendLine(line: string, ts: string | number): boolean {
     const path = this.pathFor(ts);
     try {
       mkdirSync(dirname(path), { recursive: true });

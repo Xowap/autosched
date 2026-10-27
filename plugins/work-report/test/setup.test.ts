@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { Plugin } from "@opencode/plugin";
-import { setup, PLUGIN_ID, readPromptEvent } from "../src/index.ts";
+import { setup, readPromptEvent } from "../src/index.ts";
 import { cleanupDir, readJsonlFiles, tempDir } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -146,10 +146,6 @@ describe("setup()", () => {
     expect(events[0]).toMatchObject({ session_id: "ses_1", machine: "zbook", directory: "/repo", role: "user" });
     expect(events[1]).toMatchObject({ kind: "marker", ticket: "FAH-84", source: "user_intent" });
     await cleanup();
-  });
-
-  test("the plugin id is stable", () => {
-    expect(PLUGIN_ID).toBe("autosched.work-report");
   });
 });
 

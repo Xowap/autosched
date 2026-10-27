@@ -18,7 +18,7 @@ import {
   type V2Fixture,
 } from "./helpers.ts";
 import { formatSummary, main, runBackfill } from "../src/backfill.ts";
-import { skillIdentifier, v2Message } from "../src/opencode-db.ts";
+import { v2Message } from "../src/opencode-db.ts";
 import { eventId, formatTs, makeActivity } from "../src/events.ts";
 import type { MarkerEvent, WorkEvent } from "../src/types.ts";
 
@@ -142,14 +142,11 @@ describe("runBackfill (OpenCode V2)", () => {
     });
 
     expect(summary.source).toBe("session_v2");
-    expect(summary.fallbackUsed).toBe(false);
     expect(summary.sessions).toBe(2);
     expect(summary.totalSessions).toBe(3);
     expect(summary.messages).toBe(5);
-    expect(summary.userMessages).toBe(3);
-    expect(summary.assistantMessages).toBe(2);
-    expect(summary.activity).toBe(5);
-    expect(summary.ends).toBe(1);
+    expect(summary.markers).toBe(5);
+    expect(summary.skippedSessions).toEqual([]);
 
     const files = readJsonlFiles(out);
     expect(files.map((entry) => entry.file.replace(`${out}/`, "")).sort()).toEqual([
@@ -278,8 +275,9 @@ describe("runBackfill (OpenCode V2)", () => {
       tempRoot: root,
     });
     expect(summary.messages).toBe(2);
-    expect(summary.ends).toBe(1); // archive happened on DAY2
     const events = readJsonlFiles(out).flatMap((entry) => entry.events);
+    // The archived session still gets its `end` event (it happened on DAY2).
+    expect(events.filter((event) => event.kind === "end")).toHaveLength(1);
     expect(events.every((event) => event.ts >= formatTs(DAY2))).toBe(true);
     const messageIds = [
       ...new Set(events.map((event) => ("message_id" in event ? event.message_id : undefined)).filter(Boolean)),
@@ -382,7 +380,7 @@ describe("runBackfill (legacy schema)", () => {
 
     const summary = runBackfill({ dbPath, outDir: out, machine: "zbook", detector: {}, tempRoot: root });
     expect(summary.source).toBe("legacy");
-    expect(summary.fallbackUsed).toBe(true);
+    expect(formatSummary(summary)).toContain("legacy fallback");
     expect(summary.messages).toBe(3);
     // One marker per (message, ticket): on m2 the skill activation (0.9) wins
     // over the git branch signal (0.85) for FAH-84. m3 activates the same skill
@@ -443,34 +441,60 @@ describe("runBackfill (legacy schema)", () => {
     expect(events.some((event) => event.kind === "marker" && event.ticket === "KFF-129")).toBe(true);
     expect(formatSummary(summary)).toContain("skipped:       1 unreadable session(s): ses_bad");
   });
+
+  test("a session with unparseable message JSON is skipped, never fatal", () => {
+    const root = scratch();
+    const dbPath = join(root, "opencode.db");
+    makeV2Db(dbPath, {
+      sessions: [
+        { id: "ses_bad", directory: "/repo", time_created: DAY1 },
+        { id: "ses_good", directory: "/repo", time_created: DAY1 + 1_000 },
+      ],
+      messages: [
+        { id: "b1", session_id: "ses_bad", type: "user", seq: 1, time_created: DAY1, data: "{not json" },
+        { id: "g1", session_id: "ses_good", type: "user", seq: 1, time_created: DAY1 + 1_000, data: { text: "Implement KFF-129" } },
+      ],
+    });
+    const out = join(root, "wr");
+    const lines: string[] = [];
+
+    const summary = runBackfill({
+      dbPath,
+      outDir: out,
+      machine: "zbook",
+      detector: {},
+      tempRoot: root,
+      log: (line) => lines.push(line),
+    });
+
+    expect(summary.skippedSessions).toEqual(["ses_bad"]);
+    expect(lines.join("\n")).toContain("skipped session ses_bad");
+    expect(summary.sessions).toBe(1);
+    const events = readJsonlFiles(out).flatMap((entry) => entry.events);
+    for (const event of events) assertValidEvent(event);
+    expect(events.every((event) => event.session_id === "ses_good")).toBe(true);
+    expect(events.some((event) => event.kind === "marker" && event.ticket === "KFF-129")).toBe(true);
+  });
 });
 
-describe("skill identifiers (review R1)", () => {
-  test("prefers the id, falls back to the name", () => {
-    expect(skillIdentifier({ id: "model-w-feature", name: "Model W: Feature" })).toBe("model-w-feature");
-    expect(skillIdentifier({ name: "model-w-feature" })).toBe("model-w-feature");
-    expect(skillIdentifier({})).toBeUndefined();
-    expect(skillIdentifier(undefined)).toBeUndefined();
-    expect(skillIdentifier({ id: 7, name: "  " })).toBeUndefined();
-  });
-
-  test("a V2 assistant row with the real {id} shape detects the skill", () => {
+describe("skill tool parts", () => {
+  test("a V2 assistant row detects skills from both the {id} and the {name} shape", () => {
     const message = v2Message({
       session_id: "ses_1",
       message_id: "msg_a",
       type: "assistant",
       ts: DAY1,
-      parent_id: null,
-      directory: DB_DIR,
       data: JSON.stringify({
         content: [
           { type: "tool", id: "c1", name: "skill", state: { status: "completed", input: { id: "model-w-feature" } } },
-          { type: "tool", id: "c2", name: "bash", state: { input: { command: "ls" } } },
+          { type: "tool", id: "c2", name: "skill", state: { status: "completed", input: { name: "acme-feature" } } },
+          { type: "tool", id: "c3", name: "bash", state: { input: { command: "ls" } } },
+          { type: "tool", id: "c4", name: "skill", state: { input: {} } },
         ],
       }),
     });
-    expect(message.skills).toEqual(["model-w-feature"]);
-    expect(message.tools.map((tool) => tool.name)).toEqual(["skill", "bash"]);
+    expect(message.skills).toEqual(["model-w-feature", "acme-feature"]);
+    expect(message.tools.map((tool) => tool.name)).toEqual(["skill", "skill", "bash", "skill"]);
   });
 });
 
@@ -504,20 +528,21 @@ describe("backfill CLI", () => {
     expect(readdirSync(join(out, "backfill")).length).toBeGreaterThan(0);
   });
 
+  test("an unknown option is rejected without touching the database", () => {
+    const lines: string[] = [];
+    expect(main(["--db", "/tmp/x.db", "--typo", "1"], (line) => lines.push(line))).toBe(1);
+    expect(lines.join("\n")).toContain("unknown option(s): --typo");
+  });
+
   test("formatSummary lists every counter", () => {
     const text = formatSummary({
       db: "/db",
       source: "session_v2",
       out: "/out/backfill",
-      fallbackUsed: false,
       sessions: 1,
       totalSessions: 2,
       messages: 3,
-      userMessages: 1,
-      assistantMessages: 2,
-      activity: 3,
       markers: 4,
-      ends: 5,
       markersBySource: { linear_tool: 4 },
       topTickets: [{ ticket: "FAH-84", count: 4 }],
       files: 6,

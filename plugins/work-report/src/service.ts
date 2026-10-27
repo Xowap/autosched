@@ -24,7 +24,7 @@ import { JsonlWriter, type EventSink } from "./writer.ts";
 export interface ServiceEvent {
   type: string;
   created?: number;
-  data?: Record<string, unknown> | undefined;
+  data?: Record<string, unknown>;
 }
 
 export interface PromptInput {
@@ -62,14 +62,10 @@ interface AssistantBuffer {
   lastSeen: number;
   tools: { name: string; input: unknown }[];
   skills: string[];
-  flushed: boolean;
 }
 
 /** Events older than this are flushed even without a step boundary. */
 const STALE_BUFFER_MS = 10 * 60 * 1000;
-
-/** Skills remembered for a session that has no assistant message yet. */
-const MAX_PENDING_SKILLS = 32;
 
 const EVENTS = {
   created: "session.created",
@@ -85,18 +81,7 @@ const EVENTS = {
 } as const;
 
 /** Event types the live plugin subscribes to. */
-export const WATCHED_EVENTS = [
-  EVENTS.created,
-  EVENTS.archived,
-  EVENTS.deleted,
-  EVENTS.stepStarted,
-  EVENTS.stepEnded,
-  EVENTS.stepFailed,
-  EVENTS.textEnded,
-  EVENTS.toolInputStarted,
-  EVENTS.toolCalled,
-  EVENTS.skillActivated,
-] as const;
+export const WATCHED_EVENTS = Object.values(EVENTS);
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -129,11 +114,6 @@ export class WorkReportService {
     this.writer = options.writer ?? new JsonlWriter({ dir: options.dir, stream: "live", onError: this.onError });
   }
 
-  /** Machine directory the events are written to. */
-  get directory(): string {
-    return this.writer.dir;
-  }
-
   /** `ctx.session.hook("prompt", …)` — capture a user prompt, never mutate it. */
   async onPrompt(input: PromptInput): Promise<void> {
     try {
@@ -141,21 +121,14 @@ export class WorkReportService {
       const session = await this.sessionInfo(input.sessionID);
       const ctx = this.context(input.sessionID, session);
       this.emit(makeActivity(ctx, ts, "user", input.messageID));
-      this.lastUserText.set(input.sessionID, input.text ?? "");
+      this.lastUserText.set(input.sessionID, input.text);
 
       // Skills selected on the prompt are attached to the assistant message
       // that consumes them (the `skill` signal is emitted once, from the
       // assistant turn, exactly like the backfill does).
-      const skills = (input.skills ?? []).filter((skill) => typeof skill === "string" && skill.length > 0);
-      const pending = skills.length > 0 ? this.pendingSkillList(input.sessionID) : undefined;
-      for (const skill of skills) {
-        if (pending && pending.length < MAX_PENDING_SKILLS && !pending.includes(skill)) pending.push(skill);
-      }
+      for (const skill of input.skills ?? []) this.rememberSkill(input.sessionID, skill);
 
-      const markers = detect(
-        { role: "user", text: input.text ?? "", tools: [], skills: [] },
-        this.detector,
-      );
+      const markers = detect({ role: "user", text: input.text, tools: [], skills: [] }, this.detector);
       for (const marker of markers) this.emit(makeMarker(ctx, ts, input.messageID, marker));
     } catch (error) {
       this.onError(error);
@@ -226,10 +199,7 @@ export class WorkReportService {
           // `SkillID` is the stable identifier (`model-w-feature`); `SkillName`
           // is a display name.
           const skill = str(data.id) ?? str(data.name);
-          if (skill) {
-            const pending = this.pendingSkillList(sessionID);
-            if (pending.length < MAX_PENDING_SKILLS && !pending.includes(skill)) pending.push(skill);
-          }
+          if (skill) this.rememberSkill(sessionID, skill);
           return;
         }
         case EVENTS.textEnded: {
@@ -255,15 +225,17 @@ export class WorkReportService {
     this.buffers.clear();
   }
 
-  /** Number of events written (tests/diagnostics). */
-  get emittedCount(): number {
-    return this.emitted.size;
+  /** Remember a skill activation until the assistant turn that consumes it is flushed. */
+  private rememberSkill(sessionID: string, skill: string): void {
+    const pending = this.pendingSkillList(sessionID);
+    if (!pending.includes(skill)) pending.push(skill);
   }
 
   private key(sessionID: string, id: string): string {
     return `${sessionID}\u0000${id}`;
   }
 
+  /** Skills remembered for a session until the next assistant message consumes them. */
   private pendingSkillList(sessionID: string): string[] {
     const existing = this.pendingSkills.get(sessionID);
     if (existing) return existing;
@@ -301,8 +273,7 @@ export class WorkReportService {
   }
 
   private ensureActivity(sessionID: string, messageID: string, ts: number): void {
-    const session = this.sessions.get(sessionID) ?? { parentID: null, directory: this.fallbackDirectory };
-    this.emit(makeActivity(this.context(sessionID, session), ts, "assistant", messageID));
+    this.emit(makeActivity(this.context(sessionID, this.sessionOf(sessionID)), ts, "assistant", messageID));
   }
 
   private switchAssistant(sessionID: string, messageID: string, ts: number): void {
@@ -314,19 +285,16 @@ export class WorkReportService {
     this.buffer(sessionID, messageID, ts);
   }
 
+  /** Known location of a session, or the plugin's own directory. */
+  private sessionOf(sessionID: string): SessionInfo {
+    return this.sessions.get(sessionID) ?? { parentID: null, directory: this.fallbackDirectory };
+  }
+
   private buffer(sessionID: string, messageID: string, ts: number): AssistantBuffer {
     const key = this.key(sessionID, messageID);
     let buffer = this.buffers.get(key);
     if (!buffer) {
-      buffer = {
-        sessionID,
-        messageID,
-        ts,
-        lastSeen: ts,
-        tools: [],
-        skills: [],
-        flushed: false,
-      };
+      buffer = { sessionID, messageID, ts, lastSeen: ts, tools: [], skills: [] };
       this.buffers.set(key, buffer);
     }
     return buffer;
@@ -335,13 +303,11 @@ export class WorkReportService {
   private flushAssistant(sessionID: string, messageID: string): void {
     const key = this.key(sessionID, messageID);
     const buffer = this.buffers.get(key);
-    if (!buffer || buffer.flushed) return;
-    buffer.flushed = true;
+    if (!buffer) return;
     buffer.skills.push(...this.pendingSkillList(sessionID));
     this.pendingSkills.set(sessionID, []);
     this.buffers.delete(key);
 
-    const session = this.sessions.get(sessionID) ?? { parentID: null, directory: this.fallbackDirectory };
     const input: MessageInput = {
       role: "assistant",
       text: "",
@@ -349,7 +315,7 @@ export class WorkReportService {
       skills: buffer.skills,
       userText: this.lastUserText.get(sessionID) ?? "",
     };
-    const ctx = this.context(sessionID, session);
+    const ctx = this.context(sessionID, this.sessionOf(sessionID));
     for (const marker of detect(input, this.detector)) {
       this.emit(makeMarker(ctx, buffer.ts, messageID, marker));
     }

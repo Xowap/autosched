@@ -22,7 +22,7 @@ describe("readOptions", () => {
       dir: "/tmp/wr",
       threshold: 0.85,
       teamKeys: ["FAH", "LOG"],
-      featureSkills: "model-w-feature, acme-feature",
+      featureSkills: ["model-w-feature", "acme-feature"],
     });
     expect(options.machine).toBe("zbook");
     expect(options.dir).toBe("/tmp/wr");
@@ -47,10 +47,6 @@ describe("readOptions", () => {
     expect(options.detector.threshold).toBeUndefined();
     expect(options.detector.teamKeys).toEqual(["LOG"]);
     expect(options.detector.featureSkills).toBeUndefined();
-  });
-
-  test("accepts a numeric threshold given as a string", () => {
-    expect(readOptions({ threshold: "0.5" }).detector.threshold).toBe(0.5);
   });
 });
 

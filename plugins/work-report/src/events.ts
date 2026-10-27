@@ -8,19 +8,19 @@
 import { createHash } from "node:crypto";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
-import type { ActivityEvent, EndEvent, EventKind, EventStream, Marker, MarkerEvent, WorkEvent } from "./types.ts";
+import type { ActivityEvent, EndEvent, EventKind, EventStream, Marker, MarkerEvent, WorkEvent, WorkEventBase } from "./types.ts";
 import { KIND_ACTIVITY, KIND_END, KIND_MARKER } from "./types.ts";
 
 export const EVENT_VERSION = 1 as const;
 
-export interface EventIdentity {
+interface EventIdentity {
   sessionId: string;
   messageId?: string | null;
   ticket?: string | null;
   role?: "user" | "assistant" | null;
 }
 
-export function sha1Hex(input: string): string {
+function sha1Hex(input: string): string {
   return createHash("sha1").update(input, "utf8").digest("hex");
 }
 
@@ -47,8 +47,7 @@ export function formatTs(ms: number): string {
 
 /** UTC day (`YYYY-MM-DD`) an event belongs to; one file per day. */
 export function dayOf(ts: string | number): string {
-  const date = typeof ts === "number" ? new Date(ts) : new Date(ts);
-  return date.toISOString().slice(0, 10);
+  return new Date(ts).toISOString().slice(0, 10);
 }
 
 /** Absolute path of the JSONL file for an event: `<dir>/<stream>/<day>.jsonl`. */
@@ -78,15 +77,7 @@ export interface EventContext {
   directory: string;
 }
 
-function base(kind: EventKind, ts: number, ctx: EventContext, identity: EventIdentity): {
-  v: 1;
-  id: string;
-  ts: string;
-  machine: string;
-  session_id: string;
-  parent_session_id: string | null;
-  directory: string;
-} {
+function base(kind: EventKind, ts: number, ctx: EventContext, identity: EventIdentity): WorkEventBase {
   return {
     v: EVENT_VERSION,
     id: eventId(kind, identity),

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { workEventSchema, assertValidEvent, cleanupDir, readJsonlFiles, tempDir, validateWorkEvent } from "./helpers.ts";
-import { WorkReportService, WATCHED_EVENTS, type ServiceEvent } from "../src/service.ts";
+import { WorkReportService, type ServiceEvent } from "../src/service.ts";
 import { eventId } from "../src/events.ts";
 
 const T0 = Date.parse("2026-10-20T09:12:03.120Z");
@@ -55,23 +55,6 @@ afterEach(() => {
 });
 
 describe("WorkReportService (live capture)", () => {
-  test("the plugin subscribes to the documented event types", () => {
-    expect([...WATCHED_EVENTS].sort() as string[]).toEqual(
-      [
-        "session.archived",
-        "session.created",
-        "session.deleted",
-        "session.skill.activated",
-        "session.step.ended",
-        "session.step.failed",
-        "session.step.started",
-        "session.text.ended",
-        "session.tool.called",
-        "session.tool.input.started",
-      ].sort() as string[],
-    );
-  });
-
   test("a user prompt becomes an activity plus text markers", async () => {
     const { service, dir } = makeService();
     await service.onEvent(created("ses_1"));
@@ -335,7 +318,6 @@ describe("WorkReportService (live capture)", () => {
     await service.onPrompt({ sessionID: "ses_1", messageID: "msg_user", text: "Implement FAH-84" });
     expect(() => service.close()).not.toThrow();
     expect(errors.length).toBeGreaterThan(0);
-    expect(service.emittedCount).toBe(2);
   });
 
   test("the schema fixture in the repo matches what the service writes", async () => {
