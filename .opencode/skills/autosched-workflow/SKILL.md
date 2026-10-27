@@ -8,6 +8,14 @@ description: MANDATORY for every Autosched builder or reviewer task. Defines how
 You are a worker in an orchestrated team. An orchestrator gave you **one
 task** (an ID like `T07` from `docs/plan.md`). Work only on that task's scope.
 
+## 0. Move into your worktree (when your prompt names one)
+
+If your prompt says "Your worktree is <dir>", your **very first action** is a
+lone `execute` call: `return await tools.opencode.session_move({ directory: "<dir>" });`
+Do nothing else in that call. From the next tool call on, your working
+directory is the worktree; verify with `pwd && git branch --show-current`.
+Never edit files in `/home/remys/offworld-nexus/autosched` (main checkout).
+
 ## 1. Orient (keep it short)
 
 1. Read `AGENTS.md`, the task entry in `docs/plan.md`, and every spec section
