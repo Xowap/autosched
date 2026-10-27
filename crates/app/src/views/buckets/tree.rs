@@ -424,6 +424,9 @@ fn sequence_content(
                     .child(SharedString::from(head.identifier)),
             )
         })
+        .when_some(sequence.account.clone(), |this, account| {
+            this.child(crate::views::account_tag(&account))
+        })
         .when(sequence.hard_deadline().is_some(), |this| {
             this.child(Tag::danger().xsmall().child("Hard"))
         })
@@ -470,7 +473,11 @@ fn accessibility_label(model: &BucketModel, row: &RowId) -> SharedString {
         RowId::Sequence(root_id) => model
             .sequence(root_id)
             .map(|sequence| {
-                SharedString::from(format!("{} {}", sequence.identifier, sequence.title))
+                crate::views::ticket_label(
+                    &sequence.identifier,
+                    &sequence.title,
+                    sequence.account.as_deref(),
+                )
             })
             .unwrap_or_default(),
     }

@@ -26,6 +26,34 @@ pub use schedule::{SCHEDULE_VIEW_ID, ScheduleView};
 pub use triage::{TRIAGE_VIEW_ID, TriageView};
 pub use worklog::{WORKLOG_VIEW_ID, WorklogView};
 
+use gpui_kit::component::{Sizable as _, tag::Tag};
+use gpui_kit::{ParentElement as _, SharedString};
+
+/// The tag that tells which Linear account an issue row's ticket comes from.
+///
+/// `docs/spec/13-multi-account.md`: the account name is a small tag on issue
+/// rows while more than one account is configured; the model hands the name out
+/// only then ([`crate::data::Accounts::tag`]), so a single-account install
+/// renders nothing extra. Quiet and neutral: which workspace a ticket belongs to
+/// is metadata, not a state.
+pub fn account_tag(account: &str) -> Tag {
+    Tag::new()
+        .outline()
+        .xsmall()
+        .child(SharedString::from(account.to_owned()))
+}
+
+/// The accessible name of a row that shows a ticket: the identity its lines
+/// show (spec 08 §Triage), plus the account it comes from while more than one
+/// Linear account is configured (spec 13) — where the tag is the only thing
+/// that carries it for a reader who is not looking at pixels.
+pub fn ticket_label(identifier: &str, title: &str, account: Option<&str>) -> SharedString {
+    match account {
+        Some(account) => SharedString::from(format!("{identifier} {title} \u{b7} {account}")),
+        None => SharedString::from(format!("{identifier} {title}")),
+    }
+}
+
 /// The time zone the settings name, or UTC when the name is not one.
 ///
 /// The pages that show a local time resolve it here, so two pages can never

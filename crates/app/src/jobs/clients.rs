@@ -131,13 +131,16 @@ use autosched_estimate::{FakeEmbedder, FakeExtractor};
 
 /// A test double (only compiled for tests and the screenshot runs).
 ///
-/// It overrides *where* the clients point, not what the jobs do: Linear goes
-/// to the local mock server a test runs (spec 02 §Testability), the estimation
-/// pair is the deterministic offline one unless a test points at a local
-/// endpoint, and the backup is the fake shipper of [`crate::jobs::backup`].
+/// It overrides *where* the clients point, not what the jobs do: by default
+/// Linear goes to the local mock server a test runs (spec 02 §Testability) —
+/// [`FakeJobClients::own_linear_endpoints`] leaves each account on its own
+/// endpoint instead, so several accounts can run against several servers
+/// (spec 13) — the estimation pair is the deterministic offline one unless a
+/// test points at a local endpoint, and the backup is the fake shipper of
+/// [`crate::jobs::backup`].
 #[cfg(any(test, feature = "test-support"))]
 pub struct FakeJobClients {
-    linear_base_url: String,
+    linear_base_url: Option<String>,
     openrouter_base_url: Option<String>,
     backup: Arc<dyn Backup>,
 }
@@ -148,7 +151,18 @@ impl FakeJobClients {
     /// backup is `backup`.
     pub fn new(linear_base_url: impl Into<String>, backup: Arc<dyn Backup>) -> Self {
         Self {
-            linear_base_url: linear_base_url.into(),
+            linear_base_url: Some(linear_base_url.into()),
+            openrouter_base_url: None,
+            backup,
+        }
+    }
+
+    /// Clients that use each account's own `base_url`, with no redirect at all:
+    /// a test that runs several accounts against several local servers sets
+    /// every account's endpoint itself (spec 13: one client per account).
+    pub fn own_linear_endpoints(backup: Arc<dyn Backup>) -> Self {
+        Self {
+            linear_base_url: None,
             openrouter_base_url: None,
             backup,
         }
@@ -165,8 +179,11 @@ impl FakeJobClients {
 #[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl JobClients for FakeJobClients {
-    fn linear(&self, _base_url: &str, api_key: &str) -> Result<LinearClient> {
-        clients::linear(&self.linear_base_url, api_key)
+    fn linear(&self, base_url: &str, api_key: &str) -> Result<LinearClient> {
+        match &self.linear_base_url {
+            Some(redirect) => clients::linear(redirect, api_key),
+            None => clients::linear(base_url, api_key),
+        }
     }
 
     fn estimation(

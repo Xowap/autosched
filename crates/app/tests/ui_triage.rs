@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context as _;
 use autosched_app::app_view::AppView;
 use autosched_app::data::Dataset;
 use autosched_app::demo;
@@ -749,4 +750,102 @@ fn the_keyboard_keeps_the_selected_row_in_view(cx: &mut TestAppContext) {
         );
     })
     .expect("window update");
+}
+
+/// The name of the second Linear workspace the account-tag test connects
+/// (spec 13).
+const SECOND_ACCOUNT: &str = "Personal workspace";
+
+/// Connect a second Linear account and move the ticket of `identifier` to it,
+/// exactly as a sync of that workspace would (`docs/spec/12-application.md` §2:
+/// added in Settings, applied live).
+fn second_account_owns(services: &Services, identifier: &str) -> String {
+    let database = services.database().clone();
+    let identifier = identifier.to_owned();
+    let receiver = services.spawn(async move {
+        let account = repo::accounts::create_linear(
+            &database,
+            SECOND_ACCOUNT,
+            "https://api.linear.app/graphql",
+            demo::now(),
+        )
+        .await?;
+        let mut issue = repo::issues::get_by_identifier(&database, &identifier)
+            .await?
+            .with_context(|| format!("{identifier} is not cached"))?;
+        issue.account_id = Some(account.id);
+        repo::issues::upsert(&database, &issue).await?;
+        Ok::<String, anyhow::Error>(account.name)
+    });
+    futures::executor::block_on(receiver)
+        .expect("the write task runs")
+        .expect("the second account owns the ticket")
+}
+
+/// The accessible name of a triage row, which is the text it shows.
+fn row_label(cx: &mut TestAppContext, handle: AnyWindowHandle, identifier: &str) -> String {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .find(row(identifier))
+            .label()
+            .unwrap_or_default()
+            .to_owned()
+    })
+    .expect("window update")
+}
+
+/// Issue rows tag the workspace a ticket comes from while more than one Linear
+/// account is configured — and only then (spec 13).
+#[gpui_kit::test]
+fn issue_rows_tag_their_account_only_when_several_are_connected(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    let kept = identifiers[0].clone();
+    let moved = identifiers[1].clone();
+
+    // A single account says nothing: the tag would only repeat the identifier.
+    let label = row_label(cx, handle, &kept);
+    assert!(
+        !label.contains(demo::ACCOUNT_NAME),
+        "one account, no tag: {label:?}"
+    );
+
+    // A second workspace is connected and one of its tickets is cached from it.
+    second_account_owns(&services, &moved);
+    services.notify(DataChanged::Issues);
+
+    let moved_label = drive_until_label(cx, handle, &moved, SECOND_ACCOUNT);
+    assert!(
+        moved_label.contains(SECOND_ACCOUNT),
+        "the ticket of the second workspace is tagged with it: {moved_label:?}"
+    );
+    let kept_label = row_label(cx, handle, &kept);
+    assert!(
+        kept_label.contains(demo::ACCOUNT_NAME),
+        "the others are tagged with theirs: {kept_label:?}"
+    );
+}
+
+/// Render frames until the row of `identifier` shows `needle`, and return its
+/// label: the tab reloads on `DataChanged::Issues` on another thread, so the
+/// tag appears a frame or two after the write.
+fn drive_until_label(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    identifier: &str,
+    needle: &str,
+) -> String {
+    let mut label = String::new();
+    drive_until(cx, handle, |window, _| {
+        let current = window
+            .find(row(identifier))
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        let found = current.contains(needle);
+        label = current;
+        found
+    });
+    label
 }

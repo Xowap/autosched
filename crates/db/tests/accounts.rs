@@ -190,6 +190,102 @@ async fn an_identifier_is_unique_per_account_not_globally() {
         matches!(error, autosched_db::Error::Db(_)),
         "error was {error:?}"
     );
+
+    // A lookup by identifier cannot pick one of the two: it says so instead
+    // (spec 13: an identifier names one issue per account, never globally).
+    let error = issues::get_by_identifier(&db, "KFF-1")
+        .await
+        .expect_err("two accounts claim KFF-1");
+    assert!(
+        matches!(
+            error,
+            autosched_db::Error::AmbiguousIdentifier { ref identifier, accounts: 2 }
+                if identifier == "KFF-1"
+        ),
+        "error was {error:?}"
+    );
+    assert_eq!(
+        issues::get_by_identifier(&db, "LOG-7")
+            .await
+            .expect("no account has LOG-7"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_identifier_two_accounts_claim_is_ambiguous_never_guessed() {
+    let db = memory_db().await;
+    let work = accounts::create_linear(&db, "Work", "https://a", now())
+        .await
+        .expect("create");
+    let personal = accounts::create_linear(&db, "Personal", "https://b", now())
+        .await
+        .expect("create");
+
+    let mut shared_work = issue("issue-1", "KFF-1");
+    shared_work.account_id = Some(work.id);
+    let mut shared_personal = issue("issue-2", "KFF-1");
+    shared_personal.account_id = Some(personal.id);
+    let mut alone = issue("issue-3", "LOG-7");
+    alone.account_id = Some(work.id);
+    issues::upsert_many(&db, &[shared_work, shared_personal, alone])
+        .await
+        .expect("issues");
+
+    let index = issues::IdentifierIndex::load(&db).await.expect("index");
+
+    // Exactly one account has LOG-7: it is what the marker names.
+    assert_eq!(
+        index.unique("LOG-7").map(|issue| issue.id.as_str()),
+        Some("issue-3")
+    );
+    // Two accounts have KFF-1: nothing is picked (spec 13).
+    assert_eq!(index.unique("KFF-1"), None);
+    assert_eq!(index.unique("NOPE-1"), None);
+    assert_eq!(
+        index
+            .issues("KFF-1")
+            .iter()
+            .map(|issue| issue.account_id)
+            .collect::<Vec<_>>(),
+        vec![Some(work.id), Some(personal.id)],
+        "the candidates are every account that has it, in issue id order"
+    );
+
+    // `known_tickets` (spec 05 §6 rule 1) is exactly the unambiguous set.
+    let mut known: Vec<&str> = index.known().collect();
+    known.sort_unstable();
+    assert_eq!(known, vec!["LOG-7"]);
+
+    let ambiguous: Vec<(&str, Vec<Option<&str>>)> = index
+        .ambiguous()
+        .map(|(identifier, candidates)| {
+            (
+                identifier,
+                candidates
+                    .iter()
+                    .map(|issue| index.account_name(issue))
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ambiguous,
+        vec![("KFF-1", vec![Some("Work"), Some("Personal")])],
+        "an ambiguity names the accounts it is between"
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_without_an_account_has_no_name() {
+    let db = memory_db().await;
+    issues::upsert(&db, &issue("issue-1", "KFF-1"))
+        .await
+        .expect("issue");
+
+    let index = issues::IdentifierIndex::load(&db).await.expect("index");
+    let row = index.unique("KFF-1").expect("one issue");
+    assert_eq!(index.account_name(row), None);
 }
 
 #[tokio::test]

@@ -16,11 +16,12 @@ use autosched_db::row::{BucketRow, DiscardRow, IssueRow, PlacementRow};
 use chrono::NaiveDate;
 use sea_orm::DatabaseConnection;
 
-use crate::data::{self, Dataset};
+use crate::data::{self, Accounts, Dataset};
 
 /// The parts of a cached issue the details pane shows that the issue graph
 /// does not carry (`docs/spec/01`): where the ticket lives in Linear, its team
-/// key and its Markdown description.
+/// key, its Markdown description and the account it was synced from when
+/// several accounts are configured (`docs/spec/13`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueDetail {
     /// Linear web URL of the ticket.
@@ -29,15 +30,19 @@ pub struct IssueDetail {
     pub team_key: String,
     /// Markdown body.
     pub description: Option<String>,
+    /// Name of the Linear account the ticket comes from, for the row tag
+    /// (spec 13); `None` while at most one account is configured.
+    pub account: Option<String>,
 }
 
 impl IssueDetail {
     /// The detail of a cached issue row.
-    pub fn of(row: &IssueRow) -> Self {
+    pub fn of(row: &IssueRow, accounts: &Accounts) -> Self {
         Self {
             url: row.url.clone(),
             team_key: row.team_key.clone(),
             description: row.description.clone(),
+            account: accounts.tag(&row.id).map(str::to_owned),
         }
     }
 }
@@ -88,6 +93,9 @@ pub struct Sequence {
     pub title: String,
     /// Team key of the root.
     pub team_key: String,
+    /// Name of the Linear account the sequence comes from, shown as a row tag
+    /// when several accounts are configured (spec 13); `None` otherwise.
+    pub account: Option<String>,
     /// Linear web URL of the root, for the details pane's link.
     pub url: String,
     /// Markdown description of the root.
@@ -146,19 +154,16 @@ pub struct TriageData {
 
 impl TriageData {
     /// Derive the tab's model from data that is already loaded.
-    ///
-    /// `issues` must cover every node of the graph: the graph is built from the
-    /// same table, so a root without a row is a bug, not an empty value.
     pub fn build(
         dataset: &Dataset,
-        issues: &[IssueRow],
         discards: &[DiscardRow],
         buckets: &[BucketRow],
     ) -> Result<Self> {
         let graph = &dataset.graph;
-        let details: HashMap<&str, IssueDetail> = issues
+        let details: HashMap<&str, IssueDetail> = dataset
+            .issues
             .iter()
-            .map(|row| (row.id.as_str(), IssueDetail::of(row)))
+            .map(|row| (row.id.as_str(), IssueDetail::of(row, &dataset.accounts)))
             .collect();
 
         let rows = Rows {
@@ -190,7 +195,7 @@ impl TriageData {
             sequences,
             discarded,
             buckets: bucket_paths(buckets)?,
-            has_linear_account: dataset.linear_accounts > 0,
+            has_linear_account: dataset.accounts.any(),
         })
     }
 
@@ -211,7 +216,6 @@ impl TriageData {
 /// order (`docs/spec/03`) and never an approximation of it.
 pub struct Snapshot {
     dataset: Dataset,
-    issues: Vec<IssueRow>,
     discards: Vec<DiscardRow>,
     buckets: Vec<BucketRow>,
     placements: Vec<PlacementRow>,
@@ -222,7 +226,6 @@ impl Snapshot {
     pub async fn load(db: &DatabaseConnection, settings: &autosched_db::Settings) -> Result<Self> {
         Ok(Self {
             dataset: Dataset::load(db, settings).await?,
-            issues: repo::issues::list(db).await?,
             discards: repo::discards::list(db).await?,
             buckets: repo::buckets::list(db).await?,
             placements: repo::placements::list(db).await?,
@@ -247,7 +250,7 @@ impl Snapshot {
 
     /// The rows of the tab.
     pub fn model(&self) -> Result<TriageData> {
-        TriageData::build(&self.dataset, &self.issues, &self.discards, &self.buckets)
+        TriageData::build(&self.dataset, &self.discards, &self.buckets)
     }
 
     /// The sequence takes a placement, so it leaves triage.
@@ -308,6 +311,7 @@ impl Rows<'_> {
             identifier: root.identifier.clone(),
             title: root.title.clone(),
             team_key: detail.team_key.clone(),
+            account: detail.account.clone(),
             url: detail.url.clone(),
             description: detail.description.clone(),
             priority: root.priority,
@@ -503,10 +507,9 @@ mod tests {
 
     /// The tab's model over a dataset a test has adjusted.
     async fn build(db: &DatabaseConnection, dataset: &Dataset) -> TriageData {
-        let issues = repo::issues::list(db).await.expect("issues");
         let discards = repo::discards::list(db).await.expect("discards");
         let buckets = repo::buckets::list(db).await.expect("buckets");
-        TriageData::build(dataset, &issues, &discards, &buckets).expect("build")
+        TriageData::build(dataset, &discards, &buckets).expect("build")
     }
 
     /// The head of a row, the way the details pane highlights it.

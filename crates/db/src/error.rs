@@ -92,6 +92,17 @@ pub enum Error {
     /// multiple of 4.
     #[error("{bytes} bytes is not a multiple of 4 (f32 little-endian vector)")]
     InvalidVector { bytes: usize },
+
+    /// A lookup by identifier matched several cached issues: the identifier is
+    /// unique *per account* (`docs/spec/13-multi-account.md`), so a caller that
+    /// cannot say which account must not pick one.
+    #[error("the identifier {identifier} is cached for {accounts} accounts: say which one")]
+    AmbiguousIdentifier {
+        /// The identifier as it was looked up, e.g. `KFF-1`.
+        identifier: String,
+        /// How many cached issues carry it.
+        accounts: usize,
+    },
 }
 
 impl From<sea_orm::TransactionError<Error>> for Error {

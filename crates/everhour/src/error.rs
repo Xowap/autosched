@@ -30,4 +30,8 @@ pub enum Error {
     /// The answer was not the JSON the endpoint documents.
     #[error("Everhour answered something unexpected: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// The cache or the settings could not be read.
+    #[error(transparent)]
+    Db(#[from] autosched_db::Error),
 }

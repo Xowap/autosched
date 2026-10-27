@@ -263,6 +263,11 @@ impl TriageView {
         v_flex()
             .id(row_id(&row.identifier))
             .role(Role::ListItem)
+            .aria_label(crate::views::ticket_label(
+                &row.identifier,
+                &row.title,
+                row.account.as_deref(),
+            ))
             .aria_selected(is_selected)
             .test_support()
             .w_full()
@@ -325,6 +330,9 @@ impl TriageView {
                             .xsmall()
                             .child(SharedString::from(row.team_key.clone())),
                     )
+                    .when_some(row.account.clone(), |this, account| {
+                        this.child(crate::views::account_tag(&account))
+                    })
                     .when_some(row.due, |this, due| this.child(due_badge(due, cx)))
                     .when(row.sub_issues > 0, |this| {
                         this.child(SharedString::from(format!(
