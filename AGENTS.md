@@ -29,7 +29,8 @@ all state including configuration is in SQLite, secrets in the OS keyring.
   (with a message).
 - DB: sea-orm 2.x entities in `crates/db/src/entity/`, migrations in
   `crates/migration/src/` — never edit a committed migration, add a new one.
-- Secrets only via env vars / config (never in code, fixtures or logs).
+- Secrets only in the OS keyring through the `Secrets` trait (never in code,
+  SQLite, fixtures or logs).
 - **Never drive the user's real desktop** (no computer-use MCP, no real
   pointer/keyboard, no screen capture): the user works on this machine. Live
   UI checks run on the private display of `scripts/isolated-app.sh`.
