@@ -869,6 +869,7 @@ dependencies = [
  "autosched-core",
  "autosched-db",
  "chrono",
+ "chrono-tz",
  "sea-orm",
  "serde",
  "serde_json",

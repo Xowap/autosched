@@ -117,6 +117,8 @@ pub struct RemoteWorklogConfig {
     pub ssh: String,
     /// Directory holding the work reports on that machine.
     pub path: String,
+    /// Extra arguments for the `ssh` binary, e.g. `["-p", "2222"]`.
+    pub ssh_args: Vec<String>,
 }
 
 /// `[replication]`.
