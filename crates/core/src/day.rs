@@ -53,7 +53,8 @@ impl DayBoundary {
     }
 }
 
-/// The `[start, end)` instants of one day.
+/// A half-open `[start, end)` span of instants: one day for [`window`], one
+/// piece of an interval for [`intersect`].
 pub type Window = (DateTime<Utc>, DateTime<Utc>);
 
 /// The date of the window that contains `instant`.
@@ -96,6 +97,18 @@ pub fn range_window(
     Some((start, end))
 }
 
+/// The part of `range` that falls inside `window`, or `None` when it only
+/// touches it.
+///
+/// The one place the cut rule lives, for the Work log and the Everhour export
+/// alike: touching a boundary is not being in the window (`[start, end)`), so
+/// an interval ending at `04:00` belongs to the day that starts at `04:00`.
+pub fn intersect(range: Window, window: Window) -> Option<Window> {
+    let start = range.0.max(window.0);
+    let end = range.1.min(window.1);
+    (start < end).then_some((start, end))
+}
+
 /// Cut `intervals` at the day boundaries of `from …= to` and group the pieces
 /// by the date of the window they belong to.
 ///
@@ -122,20 +135,17 @@ pub fn split_by_day(
 
     let mut split: BTreeMap<NaiveDate, Vec<WorkInterval>> = BTreeMap::new();
     for interval in intervals {
-        for (date, (start, end)) in &days {
-            let piece_start = interval.start.max(*start);
-            let piece_end = interval.end.min(*end);
-            // Touching a boundary is not being in the window: an interval
-            // ending at 04:00 belongs to the day that started at 04:00.
-            if piece_start < piece_end {
-                split.entry(*date).or_default().push(WorkInterval {
-                    ticket: interval.ticket.clone(),
-                    start: piece_start,
-                    end: piece_end,
-                    session_id: interval.session_id.clone(),
-                    machine: interval.machine.clone(),
-                });
-            }
+        for (date, window) in &days {
+            let Some((start, end)) = intersect((interval.start, interval.end), *window) else {
+                continue;
+            };
+            split.entry(*date).or_default().push(WorkInterval {
+                ticket: interval.ticket.clone(),
+                start,
+                end,
+                session_id: interval.session_id.clone(),
+                machine: interval.machine.clone(),
+            });
         }
     }
     Some(split)

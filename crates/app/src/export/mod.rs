@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use autosched_everhour::{Choices, DayStatus, DropReason, ExportPlan, PlanDay};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::NaiveDate;
 use chrono_tz::Tz;
 use gpui_kit::base::{Disableable as _, TestSupportExt as _};
 use gpui_kit::component::{
@@ -54,6 +54,7 @@ use crate::jobs::{JobId, Outcome};
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::space;
+use crate::text::{clock, day_label, days_text, muted};
 use crate::views::range::{RangeControl, RangeEvent, RangePreset};
 use crate::views::timeline::{DayTimeline, TimelineBar, TimelineLane, ticket_color};
 use crate::views::timezone;
@@ -116,6 +117,12 @@ pub fn timeline_id(date: NaiveDate) -> ElementId {
 /// Element id of the lane of one segment of a day.
 pub fn lane_id(date: NaiveDate, index: usize) -> ElementId {
     (ElementId::from("export-lane"), format!("{date}/{index}")).into()
+}
+
+/// Element id of one row of the selected day's legend: a ticket and the minutes
+/// the day's allocation gives it (spec 11 §3b).
+pub fn legend_id(date: NaiveDate, ticket: &str) -> ElementId {
+    (ElementId::from("export-legend"), format!("{date}/{ticket}")).into()
 }
 
 /// Element id of the toggle that exports a ticket to one account
@@ -848,14 +855,14 @@ impl ExportWindow {
             return div()
                 .flex_none()
                 .p(rems(space::PANE_PAD))
-                .child(note("Select a day to see when the work happened.", cx))
+                .child(muted("Select a day to see when the work happened.", cx))
                 .into_any_element();
         };
         let Some(day) = data.plan.days.iter().find(|day| day.date == date) else {
             return div()
                 .flex_none()
                 .p(rems(space::PANE_PAD))
-                .child(note("Select a day to see when the work happened.", cx))
+                .child(muted("Select a day to see when the work happened.", cx))
                 .into_any_element();
         };
 
@@ -863,7 +870,7 @@ impl ExportWindow {
         let colors: BTreeMap<&str, gpui_kit::Hsla> = tickets
             .iter()
             .enumerate()
-            .map(|(index, ticket)| (ticket.as_str(), ticket_color(index, tickets.len(), cx)))
+            .map(|(index, (ticket, _))| (ticket.as_str(), ticket_color(index, tickets.len(), cx)))
             .collect();
 
         let timeline = match data.timeline(date) {
@@ -897,28 +904,20 @@ impl ExportWindow {
                     .lanes(lanes)
                     .into_any_element()
             }
-            None => note("This day has no window.", cx).into_any_element(),
+            None => muted("This day has no window.", cx).into_any_element(),
         };
 
         let legend: Vec<AnyElement> = tickets
             .iter()
             .enumerate()
-            .map(|(index, ticket)| {
-                let minutes = day
-                    .accounts
-                    .iter()
-                    .flat_map(|account| account.entries.iter())
-                    .filter(|entry| &entry.ticket == ticket)
-                    .map(|entry| entry.minutes)
-                    .next()
-                    .or_else(|| {
-                        day.dropped
-                            .iter()
-                            .find(|dropped| &dropped.ticket == ticket)
-                            .map(|dropped| dropped.minutes)
-                    })
-                    .unwrap_or_default();
+            .map(|(index, (ticket, minutes))| {
                 h_flex()
+                    .id(legend_id(date, ticket))
+                    .aria_label(SharedString::from(format!(
+                        "{ticket} {}",
+                        format_minutes(*minutes)
+                    )))
+                    .test_support()
                     .items_center()
                     .gap(rems(space::GROUP_GAP))
                     .child(
@@ -933,7 +932,7 @@ impl ExportWindow {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from(format_minutes(minutes))),
+                            .child(SharedString::from(format_minutes(*minutes))),
                     )
                     .into_any_element()
             })
@@ -1107,35 +1106,9 @@ fn status_text(day: &PlanDay) -> String {
     parts.join(" · ")
 }
 
-/// `Tue 27 Oct`.
-fn day_label(date: NaiveDate) -> String {
-    date.format("%a %d %b").to_string()
-}
-
-/// `09:12` in `tz`.
-fn clock(at: DateTime<Utc>, tz: Tz) -> String {
-    at.with_timezone(&tz).format("%H:%M").to_string()
-}
-
-/// `1 day`, `3 days`.
-fn days_text(days: usize) -> String {
-    match days {
-        1 => "1 day".to_owned(),
-        days => format!("{days} days"),
-    }
-}
-
 /// `1h45m`: the same shape the Work log and the report lines use (spec 05 §6).
 fn format_minutes(minutes: u32) -> String {
     autosched_core::worklog::format_minutes(i64::from(minutes))
-}
-
-/// What the day detail says when nothing is selected.
-fn note(text: &str, cx: &App) -> impl IntoElement {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(SharedString::from(text.to_owned()))
 }
 
 #[cfg(test)]

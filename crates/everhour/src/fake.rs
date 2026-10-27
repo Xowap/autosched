@@ -75,18 +75,19 @@ impl FakeEverhour {
     pub fn with_linear_tasks(tickets: impl IntoIterator<Item = (String, String)>) -> Self {
         let fake = Self::new();
         for (identifier, issue_id) in tickets {
-            fake.add_task(&task_id_of(&issue_id), &identifier);
+            fake.add_task(&task_id_of(&issue_id), Some(identifier.as_str()));
         }
         fake
     }
 
-    /// Add a task to the account: `task_id` exists from now on, named `name`
-    /// and carrying the issue key `number`.
+    /// Add a task to the account: `task_id` exists from now on, with the issue
+    /// key `number` when the account has one.
     ///
     /// The issue key is what the search fallback matches a ticket identifier
     /// against (spec 11 §2), so a task added without one is only found by its
-    /// id.
-    pub fn add_task(&self, task_id: &str, number: &str) -> &Self {
+    /// id. Everhour's Linear import always carries one; a task with none is
+    /// what another integration leaves behind.
+    pub fn add_task(&self, task_id: &str, number: Option<&str>) -> &Self {
         self.state
             .lock()
             .expect("the fake account is not poisoned")
@@ -95,8 +96,11 @@ impl FakeEverhour {
                 task_id.to_owned(),
                 Task {
                     id: task_id.to_owned(),
-                    name: format!("Task {number}"),
-                    number: Some(number.to_owned()),
+                    name: match number {
+                        Some(number) => format!("Task {number}"),
+                        None => format!("Task {task_id}"),
+                    },
+                    number: number.map(str::to_owned),
                 },
             );
         self

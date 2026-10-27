@@ -47,6 +47,7 @@ use crate::jobs::status::{JobEvent, JobState, JobStatus, Outcome, StatusSnapshot
 use crate::jobs::timer::Timer;
 use crate::services::{DataChanged, SettingsStore};
 use crate::settings::SettingsSection;
+use crate::text::days_text;
 
 /// How often Linear is synced (spec 12 §5).
 pub const LINEAR_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -1300,14 +1301,6 @@ pub(crate) fn error_chain(error: &anyhow::Error) -> String {
         out.push_str(&cause.to_string());
     }
     out
-}
-
-/// `1 day`, `3 days`.
-fn days_text(days: usize) -> String {
-    match days {
-        1 => "1 day".to_owned(),
-        days => format!("{days} days"),
-    }
 }
 
 /// `1 Everhour account`, `2 Everhour accounts`.

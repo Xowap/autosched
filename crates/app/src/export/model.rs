@@ -173,19 +173,18 @@ impl ExportData {
         Some((start, end, segments))
     }
 
-    /// The tickets of `date`, heaviest first: the colours of the timeline are
-    /// indexed by this order, so one day's tickets are always told apart the
-    /// same way (see [`crate::views::timeline::ticket_color`]).
-    pub fn tickets_of_day(&self, date: NaiveDate) -> Vec<String> {
+    /// The tickets of `date` with the minutes allocated to them, heaviest
+    /// first.
+    ///
+    /// This is the day's allocation itself, so what the detail pane says a
+    /// ticket cost is the ticket's real time whatever the plan does with it — a
+    /// day Everhour already holds still reads its own work. The colours of the
+    /// timeline are indexed by this order, so one day's tickets are always told
+    /// apart the same way (see [`crate::views::timeline::ticket_color`]).
+    pub fn tickets_of_day(&self, date: NaiveDate) -> &[(String, u32)] {
         self.allocations
             .get(&date)
-            .map(|allocation| {
-                allocation
-                    .entries
-                    .iter()
-                    .map(|(ticket, _)| ticket.clone())
-                    .collect()
-            })
+            .map(|allocation| allocation.entries.as_slice())
             .unwrap_or_default()
     }
 }

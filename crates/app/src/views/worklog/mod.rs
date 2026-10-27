@@ -15,7 +15,7 @@
 mod model;
 
 use autosched_core::worklog::{MarkerSource, format_minutes, format_report_line};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::NaiveDate;
 use chrono_tz::Tz;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
@@ -39,6 +39,7 @@ use gpui_kit::{
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::{Page, PageHeader, space};
+use crate::text::{clock, day_label, days_text, muted};
 use crate::views::range::{DateRange, RangeControl, RangeEvent, RangePreset};
 use crate::views::timeline::{DayTimeline, lane_of, ticket_color};
 use crate::views::timezone;
@@ -488,14 +489,14 @@ impl WorklogView {
                 h_flex()
                     .items_center()
                     .gap(rems(space::GROUP_GAP))
-                    .child(field_label("Range", cx))
+                    .child(muted("Range", cx))
                     .child(div().w(px(150.)).child(self.range_control.clone())),
             )
             .child(
                 h_flex()
                     .items_center()
                     .gap(rems(space::GROUP_GAP))
-                    .child(field_label("Machine", cx))
+                    .child(muted("Machine", cx))
                     .child(
                         h_flex()
                             .flex_wrap()
@@ -507,7 +508,7 @@ impl WorklogView {
                 h_flex()
                     .items_center()
                     .gap(rems(space::GROUP_GAP))
-                    .child(field_label("Ticket", cx))
+                    .child(muted("Ticket", cx))
                     .child(
                         div()
                             .w(px(220.))
@@ -890,7 +891,7 @@ impl WorklogView {
             return div()
                 .flex_none()
                 .p(rems(space::PANE_PAD))
-                .child(note(
+                .child(muted(
                     "Select a ticket of a day to see where its time came from.",
                     cx,
                 ))
@@ -900,7 +901,7 @@ impl WorklogView {
             return div()
                 .flex_none()
                 .p(rems(space::PANE_PAD))
-                .child(note(
+                .child(muted(
                     "Select a ticket of a day to see where its time came from.",
                     cx,
                 ))
@@ -996,7 +997,7 @@ impl WorklogView {
                                 ))
                                 .children(if interval.sessions.is_empty() {
                                     vec![
-                                        note("no session is stored for this interval", cx)
+                                        muted("no session is stored for this interval", cx)
                                             .into_any_element(),
                                     ]
                                 } else {
@@ -1008,7 +1009,7 @@ impl WorklogView {
             )
             .child(
                 section("Markers", cx).children(if detail.markers.is_empty() {
-                    vec![note("No marker of this day started this ticket.", cx).into_any_element()]
+                    vec![muted("No marker of this day started this ticket.", cx).into_any_element()]
                 } else {
                     detail
                         .markers
@@ -1034,7 +1035,7 @@ impl WorklogView {
             )
             .child(
                 section("Ignored signals", cx).children(if detail.ignored.is_empty() {
-                    vec![note("No signal of this ticket was ignored.", cx).into_any_element()]
+                    vec![muted("No signal of this ticket was ignored.", cx).into_any_element()]
                 } else {
                     detail
                         .ignored
@@ -1072,27 +1073,9 @@ fn report_line(detail: &TicketDetail, tz: Tz) -> String {
     format_report_line(&detail.ticket, &detail.range_intervals, tz)
 }
 
-/// `09:12` in `tz`.
-fn clock(at: DateTime<Utc>, tz: Tz) -> String {
-    at.with_timezone(&tz).format("%H:%M").to_string()
-}
-
-/// `Tue 27 Oct`.
-fn day_label(date: NaiveDate) -> String {
-    date.format("%a %d %b").to_string()
-}
-
 /// The day's window as its header shows it: `04:00 → 04:00`.
 fn window_label(day: &model::WorklogDay, tz: Tz) -> String {
     format!("{} → {}", clock(day.start, tz), clock(day.end, tz))
-}
-
-/// `1 day`, `3 days`: how many days carry work.
-fn days_text(days: usize) -> String {
-    match days {
-        1 => "1 day".to_owned(),
-        days => format!("{days} days"),
-    }
 }
 
 /// `1h45m`, `45m`, `0m`: the time the report lines use (spec 05 §6).
@@ -1167,22 +1150,6 @@ fn section(title: &str, cx: &App) -> gpui_kit::Div {
             .text_color(cx.theme().muted_foreground)
             .child(SharedString::from(title.to_owned())),
     )
-}
-
-/// What a section says when it has nothing to show.
-fn note(text: &str, cx: &App) -> impl IntoElement {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(SharedString::from(text.to_owned()))
-}
-
-/// A small muted label in front of a filter control.
-fn field_label(text: &str, cx: &App) -> impl IntoElement {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(SharedString::from(text.to_owned()))
 }
 
 /// A machine filter chip; `None` is the "All machines" chip.

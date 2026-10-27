@@ -19,6 +19,8 @@
 //!   runner, its clients, its status and the log layer.
 //! - [`settings`]: the Settings window of `docs/spec/12-application.md` §2.
 //! - [`secrets`]: the OS keyring behind the `Secrets` seam.
+//! - [`text`]: the short text the pages and the job summaries share (a day
+//!   count, a day's name, a local time).
 //! - [`clients`]: the one place the clients of every service are built.
 //! - [`connections`]: the clients the Settings window tests.
 //! - [`testing`]: the composition root of the UI integration tests.
@@ -35,6 +37,7 @@ pub mod secrets;
 pub mod services;
 pub mod settings;
 pub mod shell;
+pub mod text;
 pub mod views;
 pub mod window;
 

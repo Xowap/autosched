@@ -252,11 +252,13 @@ pub fn plan(
 
     let mut days = Vec::new();
     for date in day::days_between(from, last) {
-        let empty: Vec<(String, u32)> = Vec::new();
-        let (entries, wall_minutes) = match allocations.get(&date) {
-            Some(allocation) => (allocation.entries.as_slice(), allocation.wall_minutes),
-            None => (empty.as_slice(), 0),
-        };
+        let allocation = allocations.get(&date);
+        let entries = allocation
+            .map(|allocation| allocation.entries.as_slice())
+            .unwrap_or_default();
+        let wall_minutes = allocation
+            .map(|allocation| allocation.wall_minutes)
+            .unwrap_or(0);
 
         // Who holds each ticket of the date, in account order.
         let mut holders: BTreeMap<&str, Vec<&AccountData>> = BTreeMap::new();
@@ -279,13 +281,20 @@ pub fn plan(
         let mut dropped: Vec<Dropped> = Vec::new();
 
         for (ticket, minutes) in entries {
-            let holders = holders.get(ticket.as_str()).cloned().unwrap_or_default();
-            let ticked = choices.get(ticket).cloned().unwrap_or_default();
-            // One account holding the ticket needs no decision; several need
-            // the user's ticks (spec 13).
+            // Who holds the ticket, and which accounts the user ticked for it
+            // when several do (spec 13).
+            let holders = holders
+                .get(ticket.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let ticked = choices.get(ticket);
             let mut posted = false;
-            for account in &holders {
-                if holders.len() > 1 && !ticked.contains(&account.account_id) {
+            for account in holders {
+                // One account holding the ticket needs no decision; several need
+                // the user's ticks (spec 13).
+                if holders.len() > 1
+                    && !ticked.is_some_and(|ticked| ticked.contains(&account.account_id))
+                {
                     continue;
                 }
                 let task_id = account
@@ -365,8 +374,9 @@ pub fn plan(
 
     let mut weekly: BTreeMap<(i32, u32), WeekTotals> = BTreeMap::new();
     for day in days.iter().filter(|day| day.wall_minutes > 0) {
-        let entry = weekly.entry(day::iso_week(day.date)).or_insert(WeekTotals {
-            week: day::iso_week(day.date),
+        let week = day::iso_week(day.date);
+        let entry = weekly.entry(week).or_insert(WeekTotals {
+            week,
             minutes: 0,
             days: 0,
         });
@@ -457,13 +467,24 @@ pub async fn account_data(
 /// The task id of `identifier` in one account, or `None` when the account does
 /// not hold it (spec 11 §2).
 ///
-/// Everhour's Linear tasks are named `li:<issue id>` ([`task_id_of`]); a task
-/// missing under that id is looked up by the ticket's identifier, and only an
-/// exact, single match on it counts — a search that answers several tasks says
-/// nothing about which of them the work belongs to, and the export never
-/// guesses.
+/// Everhour's Linear tasks are named `li:<issue id>` ([`task_id_of`]), and the
+/// answer to that id is taken only when it really is this ticket: the task's
+/// `number` must be the identifier. A task that carries no number at all is
+/// taken on its id — the id is then the only fact there is (Everhour reports
+/// the Linear identifier as the task's `number`, verified against the real
+/// account: spec 11 §2).
+///
+/// A task missing under that id is looked up by the ticket's identifier, and
+/// only an exact, single match on it counts — a search that answers several
+/// tasks says nothing about which of them the work belongs to, and the export
+/// never guesses.
 async fn resolve(api: &dyn ExportApi, identifier: &str, issue_id: &str) -> Result<Option<String>> {
-    if let Some(task) = api.task(&task_id_of(issue_id)).await? {
+    if let Some(task) = api.task(&task_id_of(issue_id)).await?
+        && task
+            .number
+            .as_deref()
+            .is_none_or(|number| number == identifier)
+    {
         return Ok(Some(task.id));
     }
     let matches: Vec<String> = api

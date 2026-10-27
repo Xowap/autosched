@@ -8,7 +8,7 @@
 //!
 //! 1. Every interval is cut at the day boundary (`04:00` local by default,
 //!    [`crate::day`]), so work between midnight and the boundary belongs to the
-//!    day it started on.
+//!    day it started on ([`day::intersect`]).
 //! 2. Per date, the intervals of every ticket are unioned into **continuous
 //!    work segments**: intervals that overlap or touch chain into one segment
 //!    ([`merge_ranges`]).
@@ -104,21 +104,16 @@ pub fn allocate(
     let mut allocations = Vec::new();
 
     for date in day::days_between(from, to) {
-        let (day_start, day_end) = day::window(date, boundary, tz)?;
+        let window = day::window(date, boundary, tz)?;
 
         // The pieces of the date, per ticket: the part of every merged interval
-        // that falls inside the day window. Touching the window's start is
-        // being in it; touching its end is not (`[start, end)`).
+        // that falls inside the day window ([`day::intersect`]: touching the
+        // window's start is being in it, touching its end is not).
         let mut by_ticket: BTreeMap<&str, Ranges> = BTreeMap::new();
         for (ticket, ranges) in intervals {
-            for (start, end) in ranges {
-                let piece_start = (*start).max(day_start);
-                let piece_end = (*end).min(day_end);
-                if piece_start < piece_end {
-                    by_ticket
-                        .entry(ticket.as_str())
-                        .or_default()
-                        .push((piece_start, piece_end));
+            for range in ranges {
+                if let Some(piece) = day::intersect(*range, window) {
+                    by_ticket.entry(ticket.as_str()).or_default().push(piece);
                 }
             }
         }

@@ -22,11 +22,11 @@ use std::sync::Arc;
 use autosched_app::app_view::{AppView, EXPORT_ID};
 use autosched_app::demo;
 use autosched_app::export::{
-    APPLY_ID, DAYS_ID, DETAIL_ID, EXPORT_WINDOW_ID, ExportWindow, RANGE_ID, day_id, lane_id,
-    timeline_id,
+    APPLY_ID, DAYS_ID, DETAIL_ID, EXPORT_WINDOW_ID, ExportWindow, RANGE_ID, account_toggle_id,
+    day_id, lane_id, legend_id, timeline_id,
 };
 use autosched_app::jobs::{FakeBackup, FakeJobClients, JobId};
-use autosched_app::services::Services;
+use autosched_app::services::{DataChanged, Services};
 use autosched_app::shell::status_row_id;
 use autosched_app::testing::{demo_services_with, wait_for_ui};
 use autosched_app::views::range::{DateRange, RangePreset};
@@ -94,7 +94,24 @@ fn open_preview(
     Entity<AppView>,
     Entity<ExportWindow>,
 ) {
+    open_preview_with(cx, everhour, |_| {})
+}
+
+/// The same, with `stage` run once the shell is up and before the preview
+/// opens: a test that needs more than the demo's own accounts gives them to the
+/// running app here.
+fn open_preview_with(
+    cx: &mut TestAppContext,
+    everhour: Arc<dyn ExportApi>,
+    stage: impl FnOnce(&Services),
+) -> (
+    AnyWindowHandle,
+    AnyWindowHandle,
+    Entity<AppView>,
+    Entity<ExportWindow>,
+) {
     let (handle, app_view) = autosched_app::testing::open_app(demo_with(everhour), cx);
+    stage(&cx.read_entity(&app_view, |view, _| view.services().clone()));
 
     // The action exists only while an Everhour account is configured
     // (spec 12 §1): the runner publishes the job set on its own task, so the
@@ -127,15 +144,19 @@ fn plan_of(
     })
 }
 
-/// The days of the demo's last week that carry work, with their tickets, read
-/// from the work intervals the pipeline stored (spec 11 §1).
-fn worked_days(services: &Services) -> BTreeMap<NaiveDate, Vec<String>> {
+/// The days of the demo's last week that carry work, with their tickets and
+/// the minutes the allocation gives them, read from the work intervals the
+/// pipeline stored (spec 11 §1).
+fn worked_days(services: &Services) -> BTreeMap<NaiveDate, Vec<(String, u32)>> {
     let range = RangePreset::LastWeek.dates(demo::now(), tz());
     allocate_range(services, range)
 }
 
-/// The days of `range` that carry work, with their tickets.
-fn allocate_range(services: &Services, range: DateRange) -> BTreeMap<NaiveDate, Vec<String>> {
+/// The days of `range` that carry work, with their tickets and minutes.
+fn allocate_range(
+    services: &Services,
+    range: DateRange,
+) -> BTreeMap<NaiveDate, Vec<(String, u32)>> {
     let boundary = DayBoundary::default();
     let tz = tz();
     let (start, end) = day::range_window(range.from, range.to, boundary, tz)
@@ -155,16 +176,7 @@ fn allocate_range(services: &Services, range: DateRange) -> BTreeMap<NaiveDate, 
     )
     .expect("the range has a window at 04:00")
     .into_iter()
-    .map(|allocation| {
-        (
-            allocation.date,
-            allocation
-                .entries
-                .into_iter()
-                .map(|(ticket, _)| ticket)
-                .collect(),
-        )
-    })
+    .map(|allocation| (allocation.date, allocation.entries))
     .collect()
 }
 
@@ -309,9 +321,9 @@ fn every_day_says_what_will_happen_to_it(cx: &mut TestAppContext) {
             assert_eq!(dropped.reason, DropReason::NotInEverhour);
             assert!(dropped.minutes > 0, "only time that exists is dropped");
             assert!(
-                worked
-                    .get(&day.date)
-                    .is_some_and(|tickets| tickets.contains(&dropped.ticket)),
+                worked.get(&day.date).is_some_and(|tickets| tickets
+                    .iter()
+                    .any(|(ticket, _)| ticket == &dropped.ticket)),
                 "{} was dropped on {} but carries no work there",
                 dropped.ticket,
                 day.date
@@ -438,6 +450,181 @@ fn selecting_a_day_shows_its_timeline(cx: &mut TestAppContext) {
     assert!(
         shows(cx, export, DETAIL_ID) && !shows(cx, export, lane_id(empty.date, 0)),
         "a day without work has no segment"
+    );
+}
+
+/// A day Everhour already holds says what was done on it: the detail pane reads
+/// the day's own allocation, so a ticket never reads `0m` because the day will
+/// not be posted (spec 11 §3b, AGENTS.md "No fake UI").
+#[gpui_kit::test]
+fn a_day_already_in_everhour_still_shows_what_was_done(cx: &mut TestAppContext) {
+    let everhour = Arc::new(demo::everhour());
+    let (_handle, export, app_view, preview) = open_preview(cx, everhour);
+    let plan = plan_of(cx, export, &preview);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+
+    let filled = plan
+        .days
+        .iter()
+        .find(|day| {
+            day.accounts
+                .iter()
+                .any(|account| account.status == DayStatus::AlreadyFilled)
+        })
+        .expect("the demo filled days of last week");
+    assert!(
+        filled
+            .accounts
+            .iter()
+            .all(|account| account.entries.is_empty()),
+        "a day that is not exported lists no entry to post"
+    );
+
+    let allocated = worked_days(&services);
+    let expected = allocated
+        .get(&filled.date)
+        .expect("the day Everhour holds carries work");
+
+    cx.update_window(export, |_, window, cx| {
+        window.click(day_id(filled.date), cx);
+    })
+    .expect("window update");
+
+    let mut total = 0;
+    for (ticket, minutes) in expected {
+        assert_eq!(
+            label_of(cx, export, legend_id(filled.date, ticket)),
+            format!("{ticket} {}", format_minutes(i64::from(*minutes))),
+            "the day's timeline legend reads the ticket's real time"
+        );
+        total += minutes;
+    }
+    assert_eq!(
+        total, filled.wall_minutes,
+        "and the tickets add up to the day's wall clock (spec 11 §1 step 5)"
+    );
+}
+
+/// A ticket that several Everhour accounts hold is exported only to the account
+/// the user ticked for it, and to none by default
+/// (`docs/spec/13-multi-account.md`, spec 11 §3b) — the days are grouped by
+/// account, the ticket is flagged, and ticking one posts it there.
+#[gpui_kit::test]
+fn a_ticket_of_several_accounts_is_exported_where_it_is_ticked(cx: &mut TestAppContext) {
+    // A second Everhour account with a key of its own, staged before the preview
+    // opens: the fake answers for both, so every ticket of the demo is held by
+    // the two of them.
+    let mut second = 0;
+    let (_handle, export, _app_view, preview) =
+        open_preview_with(cx, Arc::new(demo::everhour()), |services| {
+            second = on_db(services, {
+                let db = services.database().clone();
+                async move {
+                    let account = repo::accounts::create_everhour(
+                        &db,
+                        "Second Everhour",
+                        autosched_db::settings::DEFAULT_EVERHOUR_BASE_URL,
+                        demo::now(),
+                    )
+                    .await
+                    .expect("a second Everhour account");
+                    repo::accounts::set_everhour_user(
+                        &db,
+                        account.id,
+                        demo::EVERHOUR_USER_ID,
+                        "Rémy",
+                    )
+                    .await
+                    .expect("its user is stored");
+                    account.id
+                }
+            });
+            futures::executor::block_on(services.secrets().set(
+                &autosched_db::settings::secret::everhour(second),
+                "demo-key",
+            ))
+            .expect("the in-memory store accepts a secret");
+            // The account is part of the running app: the runner rebuilds its
+            // job set on a settings change (spec 12 §2), which is also what the
+            // title-bar action follows from.
+            services.notify(DataChanged::Settings);
+        });
+    let plan = plan_of(cx, export, &preview);
+    assert_eq!(plan.accounts.len(), 2, "both accounts are planned");
+
+    // A day the two accounts hold and that will not be exported: its ticket is
+    // flagged, not posted anywhere, and the accounts it could go to are there to
+    // tick.
+    let (date, ticket) = plan
+        .days
+        .iter()
+        .filter(|day| {
+            day.accounts
+                .iter()
+                .all(|account| account.status == DayStatus::NothingHere)
+        })
+        .find_map(|day| {
+            day.dropped
+                .iter()
+                .find(|dropped| dropped.reason == DropReason::SeveralAccounts)
+                .map(|dropped| (day.date, dropped.ticket.clone()))
+        })
+        .expect("the demo works on tickets both accounts hold");
+    assert!(
+        shows(cx, export, account_toggle_id(&ticket, second)),
+        "the account a ticket could go to is tickable"
+    );
+
+    // Ticking one account exports the ticket there, and nowhere else.
+    cx.update_window(export, |_, window, cx| {
+        window.click(account_toggle_id(&ticket, second), cx);
+    })
+    .expect("window update");
+    wait_for_ui(
+        cx,
+        export,
+        "the plan of the ticked account",
+        |window, cx| {
+            window.render_frame(cx);
+            preview.read(cx).export_plan().is_some_and(|plan| {
+                plan.days.iter().any(|day| {
+                    day.accounts.iter().any(|account| {
+                        account.account_id == second && account.status == DayStatus::WillExport
+                    })
+                })
+            })
+        },
+    );
+
+    let plan = cx
+        .read_entity(&preview, |view, _| view.export_plan().cloned())
+        .expect("the plan is loaded");
+    let day = plan
+        .days
+        .iter()
+        .find(|candidate| candidate.date == date)
+        .expect("the day is still in the plan");
+    let ticked = day
+        .accounts
+        .iter()
+        .find(|account| account.account_id == second)
+        .expect("the second account is planned");
+    assert_eq!(ticked.status, DayStatus::WillExport);
+    assert!(
+        ticked.entries.iter().any(|entry| entry.ticket == ticket),
+        "the ticked account posts the ticket: {:?}",
+        ticked.entries
+    );
+    assert!(
+        day.dropped.iter().all(|dropped| dropped.ticket != ticket),
+        "the ticket that was ticked is posted, not flagged"
+    );
+    assert!(
+        day.accounts
+            .iter()
+            .filter(|account| account.account_id != second)
+            .all(|account| account.status == DayStatus::NothingHere),
+        "the account that was not ticked exports nothing"
     );
 }
 

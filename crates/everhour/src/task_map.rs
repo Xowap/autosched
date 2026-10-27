@@ -26,23 +26,11 @@ const LINEAR_TASK_PREFIX: &str = "li:";
 
 /// The Everhour task id of the Linear issue `issue_id` (spec 11 §2).
 ///
-/// The **one** place the scheme lives. Everhour does not document how its
-/// Linear integration names the tasks it imports, so the scheme is a single
-/// function to change: nothing else in the workspace spells `li:`.
-///
-/// T18's manual check against a real account — the orchestrator holds the key —
-/// is:
-///
-/// ```text
-/// # the Linear issue uuid of a ticket that exists in Everhour, from the app's
-/// # own database (`select id, identifier from issue where identifier = 'KFF-129'`)
-/// curl -s -H "X-Api-Key: $EVERHOUR_KEY" https://api.everhour.com/tasks/li:<uuid>
-/// # 200 → the scheme holds; 404 → list what the account really holds:
-/// curl -s -H "X-Api-Key: $EVERHOUR_KEY" \
-///   'https://api.everhour.com/tasks/search?query=KFF-129&searchInClosed=true'
-/// # the `id` of the task that answers the ticket is what this function must
-/// # return, prefix included.
-/// ```
+/// The **one** place the scheme lives: nothing else in the workspace spells
+/// `li:`. Verified against the real account on 2026-10-27 (spec 11 §2):
+/// `GET /tasks/li:<issue uuid>` resolves, and the task's `number` is the Linear
+/// identifier — which is why [`crate::plan`] checks the number before it posts
+/// to a task found by this id.
 pub fn task_id_of(issue_id: &str) -> String {
     format!("{LINEAR_TASK_PREFIX}{issue_id}")
 }

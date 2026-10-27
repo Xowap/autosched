@@ -126,7 +126,7 @@ async fn a_ticket_is_resolved_by_its_identifier_when_the_task_id_does_not_exist(
     // An account whose Linear import named the task something else, with the
     // ticket's identifier on it: the search fallback finds it (spec 11 §2).
     let fake = FakeEverhour::new();
-    fake.add_task("li:whatever", "KFF-129");
+    fake.add_task("li:whatever", Some("KFF-129"));
 
     let data = account_data(&db, &fake, &account, &tickets(), date(19), date(25))
         .await
@@ -135,6 +135,47 @@ async fn a_ticket_is_resolved_by_its_identifier_when_the_task_id_does_not_exist(
     assert_eq!(
         data.tasks.get("KFF-129").map(String::as_str),
         Some("li:whatever")
+    );
+}
+
+#[tokio::test]
+async fn a_task_under_the_id_scheme_that_names_another_ticket_is_not_this_ticket() {
+    let (db, account, _) = fixture().await;
+    // The id `li:<issue id>` exists, but its issue key is another ticket's: the
+    // scheme would then post this ticket's time on someone else's task, so the
+    // answer is not taken and the identifier search decides instead (spec 11
+    // §2 — the account really names a Linear task `li:<issue id>` *with* the
+    // ticket's own identifier).
+    let fake = FakeEverhour::new();
+    fake.add_task(&autosched_everhour::task_id_of(ISSUE_ID), Some("GAZ-207"));
+
+    let data = account_data(&db, &fake, &account, &tickets(), date(19), date(25))
+        .await
+        .expect("the account data");
+
+    assert!(
+        data.tasks.is_empty(),
+        "a task that is not this ticket is not posted to: {:?}",
+        data.tasks
+    );
+}
+
+#[tokio::test]
+async fn a_task_that_carries_no_issue_key_is_taken_on_its_id() {
+    let (db, account, _) = fixture().await;
+    // An account whose tasks carry no issue key at all: the id derived from the
+    // Linear issue uuid is the only fact there is, and it is the fact the
+    // scheme is built on (spec 11 §2).
+    let fake = FakeEverhour::new();
+    fake.add_task(&autosched_everhour::task_id_of(ISSUE_ID), None);
+
+    let data = account_data(&db, &fake, &account, &tickets(), date(19), date(25))
+        .await
+        .expect("the account data");
+
+    assert_eq!(
+        data.tasks.get("KFF-129"),
+        Some(&autosched_everhour::task_id_of(ISSUE_ID))
     );
 }
 
