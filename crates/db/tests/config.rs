@@ -17,6 +17,7 @@ timezone = "Europe/Madrid"
 database = "~/.local/share/autosched/autosched.db"   # env AUTOSCHED_DB overrides
 
 [linear]
+base_url = "https://api.linear.app/graphql"
 api_key_env = "LINEAR_API_KEY"
 hard_deadline_label = "Hard Deadline"
 review_state_names = ["In Review", "Review", "To be tested", "QA"]
@@ -60,6 +61,7 @@ fn parses_the_spec_example() {
         config.paths.database,
         "~/.local/share/autosched/autosched.db"
     );
+    assert_eq!(config.linear.base_url, "https://api.linear.app/graphql");
     assert_eq!(config.linear.api_key_env, "LINEAR_API_KEY");
     assert_eq!(config.linear.hard_deadline_label, "Hard Deadline");
     assert_eq!(
@@ -107,6 +109,7 @@ fn empty_toml_gives_the_spec_defaults() {
         default.paths.database,
         "~/.local/share/autosched/autosched.db"
     );
+    assert_eq!(default.linear.base_url, "https://api.linear.app/graphql");
     assert_eq!(default.linear.hard_deadline_label, "Hard Deadline");
     assert_eq!(
         default.linear.review_state_names,

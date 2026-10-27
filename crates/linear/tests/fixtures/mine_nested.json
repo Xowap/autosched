@@ -1,0 +1,79 @@
+{
+  "data": {
+    "issues": {
+      "pageInfo": {
+        "hasNextPage": false,
+        "hasPreviousPage": false,
+        "startCursor": null,
+        "endCursor": "cursor-page-1"
+      },
+      "nodes": [
+        {
+          "id": "bbbbbbbb-0000-4000-8000-000000000001",
+          "identifier": "KFF-301",
+          "title": "A parent with more than one page",
+          "description": "A parent with more than one page — see the linked design doc.",
+          "url": "https://linear.app/kff/issue/KFF-301/kff-301-title",
+          "priority": 2,
+          "estimate": null,
+          "dueDate": null,
+          "sortOrder": 1.0,
+          "subIssueSortOrder": null,
+          "createdAt": "2026-12-01T08:00:00.000Z",
+          "updatedAt": "2027-01-09T09:30:00.000Z",
+          "startedAt": null,
+          "completedAt": null,
+          "canceledAt": null,
+          "archivedAt": null,
+          "team": {
+            "key": "KFF"
+          },
+          "project": null,
+          "state": {
+            "name": "In Progress",
+            "type": "started"
+          },
+          "labels": {
+            "nodes": []
+          },
+          "parent": null,
+          "creator": null,
+          "assignee": {
+            "id": "00000000-0000-4000-8000-000000000001"
+          },
+          "children": {
+            "pageInfo": {
+              "hasNextPage": true,
+              "hasPreviousPage": false,
+              "startCursor": null,
+              "endCursor": "children-cursor-1"
+            },
+            "nodes": [
+              {
+                "id": "cccccccc-0000-4000-8000-000000000001"
+              }
+            ]
+          },
+          "relations": {
+            "pageInfo": {
+              "hasNextPage": true,
+              "hasPreviousPage": false,
+              "startCursor": null,
+              "endCursor": "relations-cursor-1"
+            },
+            "nodes": []
+          },
+          "inverseRelations": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "hasPreviousPage": false,
+              "startCursor": null,
+              "endCursor": null
+            },
+            "nodes": []
+          }
+        }
+      ]
+    }
+  }
+}

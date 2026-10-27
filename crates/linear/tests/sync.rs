@@ -1,0 +1,613 @@
+//! `sync` / `fetch_by_identifiers` against the recorded fixtures of
+//! `tests/fixtures/` (spec 02 §Testability).
+//!
+//! Every mock asserts it is hit exactly once, so a test that makes an extra
+//! request fails instead of passing quietly.
+
+mod common;
+
+use std::collections::HashMap;
+
+use autosched_db::repo::{issues, relations, settings};
+use autosched_linear::{
+    Error, LAST_SYNC_KEY, SyncMode, UNKNOWN_IDENTIFIERS_KEY, VIEWER_KEY, Viewer,
+    fetch_by_identifiers, sync,
+};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use common::*;
+use serde_json::{Value, json};
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, ResponseTemplate};
+
+/// The viewer, both mine pages and the two closure levels of the recorded
+/// workspace — the mocks shared by the pagination tests.
+async fn mount_full_workspace(server: &wiremock::MockServer) {
+    mount_graphql(server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        server,
+        json!({ "after": null, "filter": full_filter() }),
+        fixture("mine_page1.json"),
+    )
+    .await;
+    mount_graphql(
+        server,
+        json!({ "after": "cursor-page-2", "filter": full_filter() }),
+        fixture("mine_page2.json"),
+    )
+    .await;
+    mount_graphql(
+        server,
+        json!({ "i0": P, "i1": C, "i2": B }),
+        fixture("closure_level1.json"),
+    )
+    .await;
+    mount_graphql(
+        server,
+        json!({ "i0": GP, "i1": GC }),
+        fixture("closure_level2.json"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn full_sync_pages_mine_and_follows_the_structure_closure() {
+    let server = server().await;
+    mount_full_workspace(&server).await;
+    let db = db().await;
+
+    let report = sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect("sync");
+
+    assert_eq!(
+        report.viewer,
+        Viewer {
+            id: ME.to_owned(),
+            name: "Rémy".to_owned()
+        }
+    );
+    assert_eq!(report.issues, 7, "mine (2) + closure (5)");
+    assert_eq!(report.relations, 2);
+    assert_eq!(report.last_sync, Some(instant("2027-01-12T11:00:00Z")));
+
+    let mut identifiers: Vec<String> = issues::list(&db)
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|row| row.identifier)
+        .collect();
+    identifiers.sort();
+    assert_eq!(
+        identifiers,
+        [
+            "KFF-0", "KFF-1", "KFF-101", "KFF-102", "KFF-103", "KFF-201", "KFF-90"
+        ]
+    );
+    assert_eq!(
+        issues::get(&db, OTHER).await.expect("get"),
+        None,
+        "only a `blocks` relation pulls its target into the closure"
+    );
+
+    let a = issues::get(&db, A).await.expect("get").expect("cached");
+    assert!(a.is_mine);
+    assert_eq!(a.parent_id.as_deref(), Some(P));
+    assert_eq!(a.state_type, "started");
+    assert_eq!(a.state_name, "In Progress");
+    assert_eq!(a.priority, 1);
+    assert_eq!(a.linear_estimate, Some(3.0));
+    assert_eq!(
+        a.due_date,
+        Some(NaiveDate::from_ymd_opt(2027, 1, 20).expect("date"))
+    );
+    assert_eq!(a.project_name.as_deref(), Some("Autosched"));
+    assert_eq!(a.team_key, "KFF");
+    assert_eq!(a.labels_json, r#"["Hard Deadline"]"#);
+    assert_eq!(a.synced_at, now());
+    assert_eq!(
+        serde_json::from_str::<Value>(&a.raw_json).expect("raw json")["id"],
+        json!(A)
+    );
+
+    let p = issues::get(&db, P).await.expect("get").expect("cached");
+    assert!(!p.is_mine, "an ancestor that is not mine is context only");
+    assert_eq!(p.parent_id.as_deref(), Some(GP));
+
+    let rows = relations::list(&db).await.expect("relations");
+    let blocks = rows
+        .iter()
+        .find(|row| row.id == "rel-1")
+        .expect("the blocks relation");
+    assert_eq!(blocks.issue_id, B, "B blocks A");
+    assert_eq!(blocks.related_issue_id, A);
+    assert_eq!(blocks.relation_type, "blocks");
+
+    assert_eq!(
+        settings::get::<Viewer>(&db, VIEWER_KEY)
+            .await
+            .expect("viewer"),
+        Some(Viewer {
+            id: ME.to_owned(),
+            name: "Rémy".to_owned()
+        })
+    );
+    assert_eq!(
+        settings::get::<DateTime<Utc>>(&db, LAST_SYNC_KEY)
+            .await
+            .expect("cursor"),
+        Some(instant("2027-01-12T11:00:00Z")),
+        "the cursor is the greatest updatedAt seen"
+    );
+}
+
+#[tokio::test]
+async fn a_full_sync_ignores_the_cursor() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "after": null }),
+        fixture("mine_page1.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "after": "cursor-page-2" }),
+        fixture("mine_page2.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "i0": P, "i1": C, "i2": B }),
+        fixture("closure_level1.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "i0": GP, "i1": GC }),
+        fixture("closure_level2.json"),
+    )
+    .await;
+
+    let db = db().await;
+    settings::set(&db, LAST_SYNC_KEY, &instant("2027-01-14T00:00:00Z"))
+        .await
+        .expect("seed the cursor");
+
+    sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect("sync");
+
+    let filters: Vec<Value> = received_variables(&server)
+        .await
+        .into_iter()
+        .filter_map(|variables| variables.get("filter").cloned())
+        .collect();
+    assert_eq!(filters.len(), 2, "one filter per mine page");
+    for filter in filters {
+        assert_eq!(filter, full_filter(), "a full sync sends no updatedAt");
+    }
+}
+
+#[tokio::test]
+async fn an_incremental_sync_overlaps_the_cursor_by_five_minutes() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    let mut filter = full_filter();
+    // The cursor is 2027-01-11T00:00:00Z; the overlap is five minutes.
+    filter["updatedAt"] = json!({ "gt": "2027-01-10T23:55:00.000Z" });
+    mount_graphql(
+        &server,
+        json!({ "after": null, "filter": filter }),
+        fixture("mine_page1.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "after": "cursor-page-2", "filter": filter }),
+        fixture("mine_page2.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "i0": P, "i1": C, "i2": B }),
+        fixture("closure_level1.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "i0": GP, "i1": GC }),
+        fixture("closure_level2.json"),
+    )
+    .await;
+
+    let db = db().await;
+    settings::set(&db, LAST_SYNC_KEY, &instant("2027-01-11T00:00:00Z"))
+        .await
+        .expect("seed the cursor");
+
+    let report = sync(&db, &client(&server), SyncMode::Incremental, now())
+        .await
+        .expect("sync");
+
+    assert_eq!(report.last_sync, Some(instant("2027-01-12T11:00:00Z")));
+}
+
+#[tokio::test]
+async fn sync_follows_the_nested_pages_of_children_and_relations() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "after": null }),
+        fixture("mine_nested.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "id": N, "after": "children-cursor-1" }),
+        fixture("children_page2.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "id": N, "after": "relations-cursor-1" }),
+        fixture("relations_page2.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "i0": C1, "i1": C2, "i2": X }),
+        fixture("closure_nested.json"),
+    )
+    .await;
+
+    let db = db().await;
+    let report = sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect("sync");
+
+    assert_eq!(
+        report.issues, 4,
+        "the parent plus both child pages plus the blocker"
+    );
+    assert_eq!(
+        report.relations, 1,
+        "the relation that came on the second page"
+    );
+
+    let n = issues::get(&db, N).await.expect("get").expect("cached");
+    let raw: Value = serde_json::from_str(&n.raw_json).expect("raw json");
+    assert_eq!(
+        raw["children"]["nodes"].as_array().expect("children").len(),
+        2,
+        "raw_json keeps every child page"
+    );
+
+    let rows = relations::list(&db).await.expect("relations");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].issue_id, N);
+    assert_eq!(rows[0].related_issue_id, X);
+    assert_eq!(rows[0].relation_type, "blocks");
+    assert!(
+        issues::get(&db, C2).await.expect("get").is_some(),
+        "the child of the second page joins the closure"
+    );
+}
+
+#[tokio::test]
+async fn http_429_is_retried_with_the_injected_backoff() {
+    let server = server().await;
+    Mock::given(method("POST"))
+        .and(path(GRAPHQL_PATH))
+        .respond_with(ResponseTemplate::new(429).set_body_json(fixture("rate_limited.json")))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_full_workspace(&server).await;
+
+    let db = db().await;
+    let started = std::time::Instant::now();
+    let report = sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect("the retried requests must succeed");
+    assert_eq!(report.issues, 7);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the test backoff (1ms) must be used, not the 1s default"
+    );
+}
+
+#[tokio::test]
+async fn a_ratelimited_graphql_error_is_retried() {
+    let server = server().await;
+    Mock::given(method("POST"))
+        .and(path(GRAPHQL_PATH))
+        .and(body_partial_json(json!({ "variables": null })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("rate_limited.json")))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_full_workspace(&server).await;
+
+    let db = db().await;
+    let started = std::time::Instant::now();
+    let report = sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect("the retried requests must succeed");
+    assert_eq!(report.issues, 7);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn graphql_errors_fail_the_sync() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "after": null }),
+        fixture("mine_error.json"),
+    )
+    .await;
+
+    let db = db().await;
+    let error = sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect_err("an authentication error must not pass");
+
+    assert!(
+        matches!(
+            error,
+            Error::GraphQl {
+                operation: "Mine",
+                ..
+            }
+        ),
+        "got {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_closure_issue_linear_cannot_return_fails_the_sync() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    let mut page = fixture("mine_page1.json");
+    page["data"]["issues"]["pageInfo"]["hasNextPage"] = json!(false);
+    mount_graphql(&server, json!({ "after": null }), page).await;
+    mount_graphql(
+        &server,
+        json!({ "i0": P, "i1": C, "i2": B }),
+        fixture("closure_missing.json"),
+    )
+    .await;
+
+    let db = db().await;
+    let error = sync(&db, &client(&server), SyncMode::Full, now())
+        .await
+        .expect_err("a missing ancestor must fail the sync");
+
+    assert!(
+        matches!(&error, Error::MissingIssue { id, .. } if id == P),
+        "got {error}"
+    );
+}
+
+#[tokio::test]
+async fn nodes_that_cannot_be_cached_fail_the_sync() {
+    let mut broken = fixture("mine_page1.json");
+    broken["data"]["issues"]["nodes"][0]["priority"] = json!(9.0);
+    let error = sync_one_mine_page(broken).await.expect_err("priority");
+    assert!(error.to_string().contains("priority 9"), "got {error}");
+
+    let mut broken = fixture("mine_page1.json");
+    broken["data"]["issues"]["nodes"][0]["dueDate"] = json!("tomorrow");
+    let error = sync_one_mine_page(broken).await.expect_err("due date");
+    assert!(error.to_string().contains("dueDate"), "got {error}");
+
+    let mut broken = fixture("mine_page1.json");
+    broken["data"]["issues"]["nodes"][0]["state"]["type"] = json!("frozen");
+    let error = sync_one_mine_page(broken).await.expect_err("state type");
+    assert!(error.to_string().contains("frozen"), "got {error}");
+
+    let mut broken = fixture("mine_page1.json");
+    broken["data"]["issues"]["nodes"][0]
+        .as_object_mut()
+        .expect("an issue object")
+        .remove("url");
+    let error = sync_one_mine_page(broken).await.expect_err("missing url");
+    assert!(
+        matches!(
+            error,
+            Error::Decode {
+                operation: "Mine",
+                ..
+            }
+        ),
+        "got {error}"
+    );
+}
+
+#[tokio::test]
+async fn fetch_by_identifiers_records_the_unknown_ones() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-1", "i1": "KFF-404", "i2": "KFF-2" }),
+        fixture("identifiers_partial.json"),
+    )
+    .await;
+
+    let db = db().await;
+    let identifiers = ["KFF-1", "KFF-404", "KFF-2"].map(str::to_owned);
+    let report = fetch_by_identifiers(&db, &client(&server), &identifiers, now())
+        .await
+        .expect("fetch");
+
+    assert_eq!(report.issues, 2);
+    assert_eq!(report.unknown, ["KFF-404"]);
+    assert!(report.skipped.is_empty());
+    assert_eq!(
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, UNKNOWN_IDENTIFIERS_KEY)
+            .await
+            .expect("unknowns"),
+        Some(HashMap::from([("KFF-404".to_owned(), now())]))
+    );
+
+    let kff1 = issues::get_by_identifier(&db, "KFF-1")
+        .await
+        .expect("get")
+        .expect("cached");
+    assert!(
+        !kff1.is_mine,
+        "is_mine is computed for backfilled issues too"
+    );
+    assert!(
+        issues::get_by_identifier(&db, "KFF-404")
+            .await
+            .expect("get")
+            .is_none()
+    );
+    assert_eq!(
+        settings::get::<DateTime<Utc>>(&db, LAST_SYNC_KEY)
+            .await
+            .expect("cursor"),
+        None,
+        "a backfill is not a sync pass"
+    );
+}
+
+#[tokio::test]
+async fn an_all_or_nothing_batch_error_is_isolated_per_identifier() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-1", "i1": "KFF-404", "i2": "KFF-2" }),
+        fixture("identifiers_all_or_nothing.json"),
+    )
+    .await;
+    // `issue(id:): Issue!`, so the missing identifier nulls the whole
+    // response: the siblings are re-requested on their own.
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-1" }),
+        fixture("identifier_kff1.json"),
+    )
+    .await;
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-2" }),
+        fixture("identifier_kff2.json"),
+    )
+    .await;
+
+    let db = db().await;
+    let identifiers = ["KFF-1", "KFF-404", "KFF-2"].map(str::to_owned);
+    let report = fetch_by_identifiers(&db, &client(&server), &identifiers, now())
+        .await
+        .expect("fetch");
+
+    assert_eq!(report.issues, 2);
+    assert_eq!(report.unknown, ["KFF-404"]);
+}
+
+#[tokio::test]
+async fn fetch_by_identifiers_records_a_single_unknown_identifier() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-404" }),
+        fixture("identifier_error.json"),
+    )
+    .await;
+
+    let db = db().await;
+    let report = fetch_by_identifiers(&db, &client(&server), &["KFF-404".to_owned()], now())
+        .await
+        .expect("fetch");
+
+    assert_eq!(report.issues, 0);
+    assert_eq!(report.unknown, ["KFF-404"]);
+    assert_eq!(
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, UNKNOWN_IDENTIFIERS_KEY)
+            .await
+            .expect("unknowns"),
+        Some(HashMap::from([("KFF-404".to_owned(), now())]))
+    );
+}
+
+#[tokio::test]
+async fn unknown_identifiers_are_not_retried_within_seven_days() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-1" }),
+        fixture("identifier_kff1.json"),
+    )
+    .await;
+
+    let db = db().await;
+    let yesterday = now() - TimeDelta::days(1);
+    settings::set(
+        &db,
+        UNKNOWN_IDENTIFIERS_KEY,
+        &HashMap::from([("kff-404".to_owned(), yesterday)]),
+    )
+    .await
+    .expect("seed the unknown identifiers");
+
+    let identifiers = ["KFF-1", "KFF-404"].map(str::to_owned);
+    let report = fetch_by_identifiers(&db, &client(&server), &identifiers, now())
+        .await
+        .expect("fetch");
+
+    assert_eq!(report.issues, 1);
+    assert!(report.unknown.is_empty());
+    assert_eq!(report.skipped, ["KFF-404"]);
+    assert_eq!(
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, UNKNOWN_IDENTIFIERS_KEY)
+            .await
+            .expect("unknowns"),
+        Some(HashMap::from([("KFF-404".to_owned(), yesterday)])),
+        "the record keeps its original instant, normalised"
+    );
+}
+
+#[tokio::test]
+async fn unknown_identifiers_are_retried_after_seven_days() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_graphql(
+        &server,
+        json!({ "i0": "KFF-404" }),
+        fixture("identifier_error.json"),
+    )
+    .await;
+
+    let db = db().await;
+    settings::set(
+        &db,
+        UNKNOWN_IDENTIFIERS_KEY,
+        &HashMap::from([("KFF-404".to_owned(), now() - TimeDelta::days(8))]),
+    )
+    .await
+    .expect("seed the unknown identifiers");
+
+    let report = fetch_by_identifiers(&db, &client(&server), &["KFF-404".to_owned()], now())
+        .await
+        .expect("fetch");
+
+    assert_eq!(report.unknown, ["KFF-404"]);
+    assert_eq!(
+        settings::get::<HashMap<String, DateTime<Utc>>>(&db, UNKNOWN_IDENTIFIERS_KEY)
+            .await
+            .expect("unknowns"),
+        Some(HashMap::from([("KFF-404".to_owned(), now())])),
+        "the expired record is replaced by the new instant"
+    );
+}
