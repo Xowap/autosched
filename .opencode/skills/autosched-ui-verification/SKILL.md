@@ -52,15 +52,25 @@ Describe concretely what you see (positions, texts) in your report. If the
 renderer fails (no GPU adapter), retry with `WGPU_BACKEND=vulkan`, and on
 failure fall back to section 3 and report it.
 
-## 3. Live app (real window, real input)
+## 3. Live app — ONLY on the private invisible display
+
+**Never use the `computer-use-linux` MCP or anything that moves the real
+pointer/keyboard or captures the user's screen**: the user is working on this
+machine. Run the real window on a private Xvfb display with its own D-Bus
+session instead:
 
 ```bash
-cargo build -p autosched-app && (target/debug/autosched --demo &> /tmp/opencode/autosched-live.log &)
+cargo build -p autosched-app
+scripts/isolated-app.sh start               # or: start -- --db /path/to.db
+scripts/isolated-app.sh shot /tmp/opencode/live-01.png   # then READ the PNG
+scripts/isolated-app.sh click 118 49        # window-relative pixels (1280x800 window)
+scripts/isolated-app.sh drag 200 300 200 120
+scripts/isolated-app.sh key ctrl+3          # xdotool keysyms: Return, Down, ctrl+1 …
+scripts/isolated-app.sh type "primagaz"
+eval "$(scripts/isolated-app.sh env)"        # DISPLAY + private DBUS for pyatspi if needed
+scripts/isolated-app.sh stop
 ```
 
-Then use the `computer-use-linux` MCP through `execute`: call
-`get_app_state` first, `list_windows` to find the "Autosched" window,
-`screenshot` with the window as target (bounded size), `click` / `type_text`
-/ `press_key` / `drag` with coordinates from the screenshot. Close the app
-when done (`pkill -f 'autosched --demo'`). Use this for drag & drop feel,
-hover states, and anything headless rendering cannot show.
+Find coordinates by reading a screenshot first. Use `STATE_DIR=/tmp/opencode/iso-<task>`
+to run several instances in parallel. Use this for drag & drop feel, hover
+and focus states, and anything headless rendering cannot show.

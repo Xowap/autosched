@@ -29,7 +29,11 @@ all state including configuration is in SQLite, secrets in the OS keyring.
   (with a message).
 - DB: sea-orm 2.x entities in `crates/db/src/entity/`, migrations in
   `crates/migration/src/` — never edit a committed migration, add a new one.
-- Secrets only via env vars / config (never in code, fixtures or logs).
+- Secrets only in the OS keyring through the `Secrets` trait (never in code,
+  SQLite, fixtures or logs).
+- **Never drive the user's real desktop** (no computer-use MCP, no real
+  pointer/keyboard, no screen capture): the user works on this machine. Live
+  UI checks run on the private display of `scripts/isolated-app.sh`.
 - Never touch `.reference/` (read-only vendored docs) and never modify the
   user's real OpenCode DB or config except through the documented installer.
 - Keep `cargo clippy --workspace --all-targets -- -D warnings` and
@@ -85,7 +89,7 @@ all state including configuration is in SQLite, secrets in the OS keyring.
 cargo build -p autosched-app                       # build the app
 cargo test -p <crate>                              # test one crate (fast loop)
 scripts/check.sh                                   # full gate: fmt, clippy, tests, plugin tests
-cargo run -p autosched-app -- --demo               # live app on seeded demo data
+scripts/isolated-app.sh start                      # live app (demo data) on a private invisible display
 scripts/e2e.sh                                     # end-to-end scenarios (spec 10)
 cargo run -p autosched-app --features test-support --bin autosched-shots -- --out target/shots
 cd plugins/work-report && bun test                 # plugin tests
