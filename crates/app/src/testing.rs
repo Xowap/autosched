@@ -7,8 +7,10 @@
 //! here is compiled unless the `test-support` feature is on.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
 
 use autosched_core::clock::FixedClock;
 
@@ -16,6 +18,7 @@ use crate::app_view::{self, AppView};
 use crate::demo;
 use crate::runtime;
 use crate::services::Services;
+use crate::shell::{Page, nav_id};
 use crate::window;
 
 /// Open the production shell on a freshly seeded demo database.
@@ -32,7 +35,7 @@ pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVie
 /// This is the whole ceremony of the shell's composition root, so a test that
 /// needs its own dataset only builds the services.
 pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
-    // The shell's tabs load from the database on their own tokio runtime
+    // The shell's pages load from the database on their own tokio runtime
     // (spec 00 §Runtime model), so their tasks finish on another thread and
     // wake the GPUI task from there; the test scheduler only accepts that when
     // the test allows parking (gpui-kit, "External I/O Testing").
@@ -63,4 +66,46 @@ pub fn demo_services() -> Services {
     });
     let clock = Arc::new(FixedClock::new(demo::now()));
     Services::new(runtime, database, clock, Arc::new(demo::config()))
+}
+
+/// Show `page` the way a user does: click its row in the sidebar (spec 12 §1).
+///
+/// The row dispatches the page's action and GPUI answers it in the next effect
+/// cycle, so this returns once a frame has drawn the page the click asked for.
+pub fn click_page(handle: AnyWindowHandle, page: Page, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| window.click(nav_id(page), cx))
+        .expect("window update");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window update");
+}
+
+/// Render frames — and let the tokio runtime finish its work — until the window
+/// satisfies `ready`.
+///
+/// The shell and its pages read the database on the app's own tokio runtime, a
+/// real thread the deterministic test executor cannot wait for, so the budget
+/// here is real time. A state that is never reached fails the test: a UI test
+/// that waits forever hides the bug it was written for.
+pub fn wait_for_ui(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    what: &str,
+    mut ready: impl FnMut(&mut Window, &mut App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let done = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                ready(window, cx)
+            })
+            .expect("the test window is open");
+        if done {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the UI never reached: {what}");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

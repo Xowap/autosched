@@ -71,10 +71,10 @@ Spec 05 §5 (upsert keeps highest confidence) and §6 rule 0 (excluded directori
 ### T23 — Bucket queue order — status: done — deps T13, T14
 Spec 04 §Hierarchical SRR (visit order = `position`, the user's queue) + §Placement order + 08 §Work buckets (queue order, drag up/down with insertion line, Alt+↑/↓) + 08 §Triage (assign inserts by priority). Core: SRR visits children in position order (replace T14's weight-desc order), pure `insertion_position`; update the required tests of 04. App: triage assign and drop-on-bucket-row use `insertion_position`; tree shows buckets and sequences interleaved in position order. UI tests: reorder by drag and by Alt+↑/↓ changes the Scheduling order; an Urgent ticket assigned from triage lands above Medium ones.
 
-### T25 — Complete DataChanged publishers + one position space — status: todo — deps T23
+### T25 — Complete DataChanged publishers + one position space — status: wip — deps T23
 Every bucket mutation (weight, rename, create, delete, move) publishes `DataChanged::Buckets` so Scheduling never shows a stale list (UI test: change a weight on Work buckets → Scheduling list changes). Number buckets and placements of a bucket in one position space in `repo::tree` for every write (`buckets::create`/`move_bucket`/`delete` re-parent, `placements::append`/`place`), plus a migration renumbering existing rows; then delete the tie walk in `data::insertion_position`.
 
-### T24 — Top pick per strategy — status: todo — deps T23
+### T24 — Top pick per strategy — status: wip — deps T23
 Spec 08 §Scheduling "Top pick per strategy" (`top-picks`): rank-1 per preset, agreeing strategies grouped, current one highlighted, click selects the row (switching strategy only if needed). UI test + screenshots.
 
 ### T19 — Settings in SQLite + keyring + Settings window — status: todo — deps T10
@@ -83,7 +83,7 @@ Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` 
 ### T15 — JobRunner, status panel, notifications, Activity page — status: todo — deps T19, T07, T08, T09, T11
 Spec 12 §1 (status panel, title bar actions), §3, §4, §5: `job_run` and `log_entry` tables, tracing layer into SQLite, JobRunner with periodic + manual jobs (Linear sync per account, ingestion local+remotes, estimation, replication), status watch channels, DataChanged, Notifications with Details, diagnose() hints, Activity page with job runs, error chains, log viewer, health cards. Restore from Settings › Backup (reopen on the restored DB) and on first start.
 
-### T20 — Application shell v2 (sidebar) — status: wip — deps T12, T13, T14
+### T20 — Application shell v2 (sidebar) — status: done — deps T12, T13, T14
 Spec 12 §1 now, with only what works today (no fake UI): replace the tab bar by the GPUI Kit `Sidebar` navigation (`("nav", page)`: Triage with its real count badge, Work buckets, Scheduling), `secondary-1…3` shortcuts, last page persisted in `setting["ui.last_page"]`, title bar in the spec's style, page headers (title + page-level actions) per the design guides, first-start welcome only if it can state real facts. Cross-page navigation ("Show in buckets") keeps working. Later tasks add their own pieces to this shell: T15 adds the status panel, Activity nav item + badge, Sync now and the Settings button (with T19); T21 adds Work log; T18 adds Export to Everhour.
 
 ### T21 — Work log page — status: todo — deps T15, T10c

@@ -1,110 +1,49 @@
-//! The application shell: window title bar, main tab bar and the active view
-//! (spec 08, "Shell").
+//! The application shell of `docs/spec/12-application.md` §1: the window's
+//! title bar, the sidebar that navigates between the pages of spec 08, and the
+//! current page.
 //!
-//! The shell owns only navigation and chrome. Each tab's content is an
-//! `Entity` created here once and kept alive across tab switches, so a view
-//! keeps its selection, scroll position and component state while the user
-//! moves between tabs.
+//! The shell owns only navigation and chrome ([`crate::shell`] holds the pieces
+//! and the extension points). Each page's content is an `Entity` created here
+//! once and kept alive across navigation, so a page keeps its selection, scroll
+//! position and component state while the user moves between pages.
 //!
-//! The status bar and the triage badge of spec 08 are not drawn yet: they
-//! describe Linear sync, ingestion and replication state that no code can
-//! produce, and nothing may appear in the UI unless it works.
+//! The status panel, the title-bar actions and the Activity page of spec 12 §1
+//! are not drawn yet: they describe Linear sync, ingestion and replication state
+//! that no code can produce, and nothing may appear in the UI unless it works.
 
-use std::rc::Rc;
-
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, ThemeStyled as _, TitleBar,
-    tab::{Tab, TabBar},
+    ActiveTheme as _, TitleBar,
+    sidebar::{Sidebar, SidebarCollapsible},
 };
 use gpui_kit::{
-    Action, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
+    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, base::TestSupportExt as _, div,
+    Subscription, Window, div,
 };
+
+use autosched_db::repo;
 
 use crate::data::RowId;
 use crate::services::Services;
+use crate::shell::{
+    KEY_CONTEXT, LAST_PAGE_KEY, NavItem, Page, ShowBuckets, ShowSchedule, ShowTriage,
+};
 use crate::views::schedule::ScheduleEvent;
 use crate::views::{BucketsView, ScheduleView, TriageView};
-
-gpui_kit::actions!(autosched, [ShowTriage, ShowBuckets, ShowSchedule]);
 
 /// Element id of the shell root.
 pub const APP_VIEW_ID: &str = "app-view";
 
-/// Element id of the main tab bar.
-pub const MAIN_TABS_ID: &str = "main-tabs";
+/// Element id of the sidebar that navigates between the pages.
+const SIDEBAR_ID: &str = "sidebar";
 
-/// Key context of the app body.
-///
-/// The tab shortcuts are bound to this context and the app body is focused on
-/// startup, so `secondary-1/2/3` reach the shell without stealing focus from a
-/// view that owns the keyboard.
-pub const KEY_CONTEXT: &str = "Autosched";
-
-/// The three destinations of the main tab bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MainTab {
-    /// Tickets of mine that are not in a bucket yet.
-    Triage,
-    /// The bucket tree and its inspector.
-    Buckets,
-    /// The ordered work suggestions.
-    Schedule,
-}
-
-impl MainTab {
-    /// Every tab, in tab-bar order; a tab's position is its selection index.
-    pub const ALL: [MainTab; 3] = [MainTab::Triage, MainTab::Buckets, MainTab::Schedule];
-
-    /// The tab's position in the tab bar, as used by the tab shortcuts.
-    pub fn index(self) -> usize {
-        match self {
-            MainTab::Triage => 0,
-            MainTab::Buckets => 1,
-            MainTab::Schedule => 2,
-        }
-    }
-
-    /// The tab's label.
-    pub fn label(self) -> &'static str {
-        match self {
-            MainTab::Triage => "Triage",
-            MainTab::Buckets => "Work buckets",
-            MainTab::Schedule => "Scheduling",
-        }
-    }
-}
-
-/// Bind the shell's tab shortcuts. Call once during startup, after
-/// `gpui_kit::init`.
-///
-/// The shortcuts are spelled `secondary-1/2/3` (⌘1 on macOS, Ctrl 1 elsewhere).
-/// GPUI resolves that alias against the host platform rather than at parse
-/// time, so the bindings go through `KeyBinding::load`; a binding that cannot
-/// be resolved is a bug in the static definitions below and panics.
+/// Bind the pages' shortcuts. Call once during startup, after `gpui_kit::init`.
 pub fn bind_keys(cx: &mut App) {
-    let context = Some(Rc::new(
-        KeyBindingContextPredicate::parse(KEY_CONTEXT)
-            .expect("the shell's key context is a valid predicate"),
-    ));
+    Page::bind_keys(cx);
 
-    let mut bindings = Vec::with_capacity(3);
-    for (keystrokes, action) in [
-        ("secondary-1", Box::new(ShowTriage) as Box<dyn Action>),
-        ("secondary-2", Box::new(ShowBuckets) as Box<dyn Action>),
-        ("secondary-3", Box::new(ShowSchedule) as Box<dyn Action>),
-    ] {
-        bindings.push(
-            KeyBinding::load(keystrokes, action, context.clone(), false, None, cx)
-                .expect("the shell's tab shortcuts are valid keystrokes"),
-        );
-    }
-
-    cx.bind_keys(bindings);
-
-    // A tab binds the shortcuts of the commands it owns; the shell only calls
+    // A page binds the shortcuts of the commands it owns; the shell only calls
     // them, so one place still owns the key map.
     crate::views::triage::bind_keys(cx);
 }
@@ -112,34 +51,39 @@ pub fn bind_keys(cx: &mut App) {
 /// The application root view rendered inside the window's `Root`.
 pub struct AppView {
     focus_handle: FocusHandle,
-    active_tab: MainTab,
+    /// The page the sidebar shows.
+    page: Page,
+    /// Whether the page the settings remember may still replace the one on
+    /// screen: it is read while the first frames are drawn, and a page the user
+    /// picks before the answer arrives wins over it.
+    page_settled: bool,
     /// The services injected by the composition root (spec 00, "Runtime
-    /// model"): the shell keeps them and hands a clone to every tab view.
+    /// model"): the shell keeps them and hands a clone to every page view.
     services: Services,
     triage_view: Entity<TriageView>,
     buckets_view: Entity<BucketsView>,
     schedule_view: Entity<ScheduleView>,
     /// Keeps the shell's subscriptions alive for as long as it lives: the
-    /// Triage tab's count is drawn in the tab bar (spec 08 §Shell), and the
-    /// Scheduling tab asks the shell to reveal a sequence in the bucket tree.
+    /// Triage count is drawn in the sidebar (spec 12 §1), and the Scheduling
+    /// page asks the shell to reveal a sequence in the bucket tree.
     _subscriptions: Vec<Subscription>,
 }
 
 impl AppView {
-    /// Build the shell and its tab views on the given services.
+    /// Build the shell and its page views on the given services.
     ///
-    /// The app body takes focus so the tab shortcuts work immediately; views
+    /// The app body takes focus so the pages' shortcuts work immediately; views
     /// move focus inside themselves when they need it.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let triage_view = cx.new(|cx| TriageView::new(services.clone(), window, cx));
-        // Both tab views build component states of their own, so they need the
-        // window the shell is opening in.
+        // Both other views build component states of their own, so they need
+        // the window the shell is opening in.
         let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), window, cx));
         let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), window, cx));
 
         let subscriptions = vec![
-            // The Triage tab's count is drawn in the tab bar (spec 08 §Shell),
-            // so the shell re-renders when the tab view changes what it shows.
+            // The Triage count is drawn in the sidebar (spec 12 §1), so the
+            // shell re-renders when the page changes what it shows.
             cx.observe(&triage_view, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &schedule_view,
@@ -155,21 +99,24 @@ impl AppView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        Self {
+        let mut view = Self {
             focus_handle,
-            active_tab: MainTab::Triage,
+            page: Page::Triage,
+            page_settled: false,
             services,
             triage_view,
             buckets_view,
             schedule_view,
             _subscriptions: subscriptions,
-        }
+        };
+        view.restore_page(cx);
+        view
     }
 
-    /// Show the Work buckets tab and select `sequence_root_id` in its tree
+    /// Show the Work buckets page and select `sequence_root_id` in its tree
     /// (spec 08, the explanation panel's "Show in buckets").
     ///
-    /// The two tabs are separate views that never talk to each other; the shell
+    /// The pages are separate views that never talk to each other; the shell
     /// owns both, so it is the one that can answer the request.
     fn show_sequence_in_buckets(
         &mut self,
@@ -180,7 +127,7 @@ impl AppView {
         let selection = RowId::Sequence(sequence_root_id.to_owned());
         self.buckets_view
             .update(cx, |view, cx| view.select(Some(selection), window, cx));
-        self.select_tab(MainTab::Buckets, cx);
+        self.select_page(Page::Buckets, cx);
     }
 
     /// The services this shell and its views run on.
@@ -188,26 +135,97 @@ impl AppView {
         &self.services
     }
 
-    /// The Work buckets tab. The screenshot driver reaches into it to set a
-    /// scenario up; the tab itself does not.
+    /// The Work buckets page. The screenshot driver reaches into it to set a
+    /// scenario up; the page itself does not.
     pub fn buckets_view(&self) -> &Entity<BucketsView> {
         &self.buckets_view
     }
 
-    /// The tab currently shown.
-    pub fn active_tab(&self) -> MainTab {
-        self.active_tab
-    }
-
-    /// Show `tab`, keeping the rest of the shell as it is.
-    pub fn select_tab(&mut self, tab: MainTab, cx: &mut Context<Self>) {
-        if self.active_tab == tab {
+    /// Show `page`, keeping the rest of the shell as it is, and remember the
+    /// choice for the next start (spec 12 §1: `setting["ui.last_page"]`).
+    pub fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        // The choice settles the page: an answer that arrives late must not
+        // navigate away from what the user asked for.
+        self.page_settled = true;
+        if self.page == page {
             return;
         }
-        self.active_tab = tab;
+        self.page = page;
+        self.persist_page(page);
         cx.notify();
     }
 
+    /// Open on the page the settings remember (spec 12 §1).
+    ///
+    /// The setting lives in the database, which is read on the runtime, so the
+    /// first frames show the default page and this replaces it when the answer
+    /// arrives.
+    fn restore_page(&mut self, cx: &mut Context<Self>) {
+        let db = self.services.database().clone();
+        let receiver = self.services.spawn(async move {
+            match repo::settings::get::<String>(&db, LAST_PAGE_KEY).await? {
+                Some(key) => match Page::from_key(&key) {
+                    Some(page) => Ok(Some(page)),
+                    // A key that names no page is a corrupted setting, not a
+                    // page to guess at.
+                    None => Err(anyhow::anyhow!("{LAST_PAGE_KEY} names no page: {key:?}")),
+                },
+                None => Ok(None),
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let restored = match receiver.await {
+                Ok(Ok(page)) => page,
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "cannot open the last page");
+                    None
+                }
+                Err(_) => {
+                    tracing::error!("the task that reads {LAST_PAGE_KEY} stopped");
+                    None
+                }
+            };
+            let _ = this.update(cx, |view, cx| view.apply_restored_page(restored, cx));
+        })
+        .detach();
+    }
+
+    /// Show the page the settings named, unless the user already chose one.
+    fn apply_restored_page(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
+        if self.page_settled {
+            return;
+        }
+        self.page_settled = true;
+        let Some(page) = page else {
+            return;
+        };
+        self.page = page;
+        cx.notify();
+    }
+
+    /// Write the shown page to the settings.
+    ///
+    /// Best effort: the shell already shows the page, and a failed settings
+    /// write only costs the remembered one.
+    fn persist_page(&self, page: Page) {
+        let db = self.services.database().clone();
+        let key = page.key().to_owned();
+        // Nothing waits for the settings write.
+        drop(self.services.spawn(async move {
+            if let Err(error) = repo::settings::set(&db, LAST_PAGE_KEY, &key).await {
+                tracing::error!(%error, "cannot save {LAST_PAGE_KEY}");
+            }
+        }));
+    }
+
+    /// The window's title bar (spec 12 §1).
+    ///
+    /// Title bar actions belong to the jobs that back them, so they arrive with
+    /// those tasks: *Sync now* with the JobRunner (T15), *Export to Everhour…*
+    /// with the export (T18) and the settings button with the Settings window
+    /// (T19). The bar lays its children out with `justify_between`, so the
+    /// first of them is one more child on the right.
     fn render_title_bar(&self) -> impl IntoElement + use<> {
         TitleBar::new().child(
             div()
@@ -215,58 +233,53 @@ impl AppView {
                 .items_center()
                 .gap_2()
                 .text_sm()
-                .child(SharedString::from("Autosched")),
+                .font_medium()
+                .child(SharedString::from(crate::window::TITLE)),
         )
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        // The Triage tab carries the real number of waiting sequences
-        // (spec 08 §Shell). Nothing is drawn while they load — a count is a
-        // claim about data — and nothing is drawn for an empty list, where a
-        // permanent "0" would only be noise.
-        let triage = Tab::new().label(MainTab::Triage.label());
-        let triage = match self.triage_view.read(cx).count() {
-            Some(0) | None => triage,
-            Some(count) => triage.suffix(count_pill(count, cx)),
-        };
-
-        TabBar::new(MAIN_TABS_ID)
-            .selected_index(self.active_tab.index())
-            .child(triage)
-            .child(Tab::new().label(MainTab::Buckets.label()))
-            .child(Tab::new().label(MainTab::Schedule.label()))
-            .on_click(cx.listener(|this, index: &usize, _window, cx| {
-                if let Some(tab) = MainTab::ALL.get(*index) {
-                    this.select_tab(*tab, cx);
-                }
-            }))
+    /// The sidebar: the navigation block of spec 12 §1.
+    ///
+    /// The status panel of spec 12 §1 goes into this element's footer, one row
+    /// per background job, once the JobRunner reports them (T15).
+    fn render_sidebar(&self, cx: &App) -> impl IntoElement + use<> {
+        Sidebar::new(SIDEBAR_ID)
+            // Nothing collapses the sidebar yet: it carries labelled
+            // destinations and no icons to fall back on.
+            .collapsible(SidebarCollapsible::None)
+            .children(
+                Page::ALL
+                    .map(|page| NavItem::new(page, page == self.page, self.page_badge(page, cx))),
+            )
     }
 
-    fn render_content(&self) -> AnyElement {
-        match self.active_tab {
-            MainTab::Triage => self.triage_view.clone().into_any_element(),
-            MainTab::Buckets => self.buckets_view.clone().into_any_element(),
-            MainTab::Schedule => self.schedule_view.clone().into_any_element(),
+    /// The count a page carries in the sidebar, once it has one loaded.
+    ///
+    /// Nothing is drawn while the rows load — a count is a claim about data —
+    /// and an empty page carries no badge, where a permanent "0" would only be
+    /// noise (spec 08 §Shell).
+    fn page_badge(&self, page: Page, cx: &App) -> Option<usize> {
+        match page {
+            Page::Triage => self.triage_view.read(cx).count().filter(|count| *count > 0),
+            Page::Buckets | Page::Schedule => None,
+        }
+    }
+
+    /// The current page, drawn from the view the shell keeps alive for it.
+    fn render_content(&self) -> impl IntoElement + use<> {
+        match self.page {
+            Page::Triage => self.triage_view.clone().into_any_element(),
+            Page::Buckets => self.buckets_view.clone().into_any_element(),
+            Page::Schedule => self.schedule_view.clone().into_any_element(),
         }
     }
 }
 
-/// The count a tab carries (spec 08 §Shell: "Triage (badge = count)").
-fn count_pill(count: usize, cx: &Context<AppView>) -> impl IntoElement + use<> {
-    div()
-        .px_1p5()
-        .rounded_full_style(cx)
-        .bg(cx.theme().muted)
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(SharedString::from(count.to_string()))
-}
-
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = self.render_content();
         let title_bar = self.render_title_bar();
-        let tabs = self.render_tabs(cx);
+        let sidebar = self.render_sidebar(cx);
+        let content = self.render_content();
 
         div()
             .id(APP_VIEW_ID)
@@ -277,13 +290,13 @@ impl Render for AppView {
             .test_support()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &ShowTriage, _window, cx| {
-                this.select_tab(MainTab::Triage, cx);
+                this.select_page(Page::Triage, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowBuckets, _window, cx| {
-                this.select_tab(MainTab::Buckets, cx);
+                this.select_page(Page::Buckets, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowSchedule, _window, cx| {
-                this.select_tab(MainTab::Schedule, cx);
+                this.select_page(Page::Schedule, cx);
             }))
             .flex()
             .flex_col()
@@ -292,7 +305,15 @@ impl Render for AppView {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(title_bar)
-            .child(tabs)
-            .child(div().flex_1().min_h_0().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(sidebar)
+                    // The page takes the surplus and may shrink around its own
+                    // content (Design Guides §Layout patterns).
+                    .child(div().flex_1().min_w_0().min_h_0().child(content)),
+            )
     }
 }
