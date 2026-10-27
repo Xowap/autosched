@@ -1,0 +1,17 @@
+//! Repositories: the only place that knows SQL.
+//!
+//! Every function is an async free function taking a connection, and every
+//! one returns [`crate::error::Result`]. Rules that the database cannot
+//! express (bucket cycles, positions with no room) are enforced here and
+//! reported as typed [`crate::error::Error`] variants.
+
+pub mod buckets;
+pub mod cursors;
+pub mod discards;
+pub mod estimates;
+pub mod issues;
+pub mod placements;
+pub mod relations;
+pub mod settings;
+pub(crate) mod util;
+pub mod worklog;
