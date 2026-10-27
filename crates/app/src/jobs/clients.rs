@@ -100,8 +100,8 @@ impl JobClients for LiveJobClients {
         let settings = request.spec.settings();
         let store = Arc::new(clients::s3(
             settings,
-            &request.spec.access_key(),
-            &request.spec.secret_key(),
+            request.spec.access_key(),
+            request.spec.secret_key(),
         )?);
         Ok(Arc::new(LiveBackup::new(
             request.database_path.to_path_buf(),

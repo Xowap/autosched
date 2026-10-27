@@ -34,6 +34,7 @@ use crate::services::Services;
 use crate::settings::window::AccountKind;
 use crate::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
 use crate::shell::{Page, nav_id};
+use crate::views::activity;
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
 use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
@@ -212,6 +213,27 @@ pub fn scenarios() -> &'static [Scenario] {
             ready: Some(|window, _, _| window.try_find(EMPTY_ID).is_some()),
             drive: nothing,
         },
+        // The Activity page of spec 12 §3 over the runs the demo dataset
+        // recorded: the health cards, the run list, and the log.
+        Scenario {
+            name: "activity",
+            page: Page::Activity,
+            setup: None,
+            ready: Some(activity_loaded),
+            drive: nothing,
+        },
+        // A failed run: its error chain, its hint and the log lines it
+        // emitted (spec 12 §3, §4).
+        Scenario {
+            name: "activity-run",
+            page: Page::Activity,
+            setup: None,
+            ready: Some(activity_loaded),
+            drive: |window, cx, app_view| {
+                let services = app_view.read(cx).services().clone();
+                window.click(activity::run_id(failed_run_id(&services)), cx);
+            },
+        },
     ];
     SCENARIOS
 }
@@ -326,6 +348,30 @@ const FIRST_TRIAGE: &str = "FAH-60";
 /// The sequence `triage-nested` puts back in triage: three levels deep, with a
 /// hard deadline (`docs/spec/09` §Demo dataset).
 const NESTED_TRIAGE: &str = "FAH-50";
+
+/// Whether the Activity page has loaded: the demo dataset's first run is one of
+/// the rows it draws, so its presence means the list is there.
+fn activity_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
+    window.try_find(activity::run_id(FIRST_RUN)).is_some()
+}
+
+/// The oldest run of the demo dataset (`demo::seed_activity` writes them in
+/// order, into a fresh database).
+const FIRST_RUN: i32 = 1;
+
+/// The failed run of the demo dataset (`demo::seed_activity`): the one run a
+/// scenario selects to show an error chain and its hint.
+fn failed_run_id(services: &Services) -> i32 {
+    let db = services.database().clone();
+    blocking(services, async move {
+        let runs =
+            repo::jobs::list(&db, &repo::jobs::RunFilter::new().status(repo::jobs::ERROR)).await?;
+        runs.first()
+            .map(|run| run.id)
+            .context("the demo dataset has a failed run")
+    })
+    .expect("the failed run of the demo dataset")
+}
 
 /// Whether the Triage page shows its rows. Every scenario's window opens after
 /// its setup ran, so the first load already carries the rows it drives.

@@ -349,13 +349,22 @@ impl JobDeps {
         let machine = settings.work_reports.machine_name.trim().to_owned();
         let root = autosched_worklog::work_reports_root(&self.data_dir, &machine);
 
-        let local = autosched_worklog::ingest_local(database, &root, now)
-            .await
-            .with_context(|| format!("ingesting {}", root.display()))?;
-
-        let mut events = local.events;
-        let mut invalid = local.invalid;
-        let mut machines = 1;
+        // A machine that has never written a report has no directory at all
+        // (the plugin creates it, spec 05 §1): that is "nothing to ingest
+        // yet", not a failure — the job would otherwise fail every two
+        // minutes on a fresh install. A root that exists but cannot be read is
+        // still an error, and comes back from `ingest_local`.
+        let mut events = 0;
+        let mut invalid = 0;
+        let mut machines = 0;
+        if root.is_dir() {
+            let local = autosched_worklog::ingest_local(database, &root, now)
+                .await
+                .with_context(|| format!("ingesting {}", root.display()))?;
+            events = local.events;
+            invalid = local.invalid;
+            machines = 1;
+        }
         let mut failed = 0;
         for remote in &settings.work_reports.remote {
             let shell = autosched_worklog::SshShell::for_remote(remote);
@@ -372,7 +381,10 @@ impl JobDeps {
             .await
             .context("recomputing the work intervals")?;
 
-        let mut text = format!("ingested {events} events from {machines} machines");
+        let mut text = match (machines, events) {
+            (0, 0) => "no work reports to ingest yet".to_owned(),
+            _ => format!("ingested {events} events from {machines} machines"),
+        };
         if failed > 0 {
             text.push_str(&format!(", {failed} remote failed"));
         }
@@ -551,8 +563,7 @@ impl JobDeps {
         self.secrets
             .get(name)
             .await
-            .with_context(|| format!("reading the secret {name}"))
-            .map_err(anyhow::Error::from)?
+            .with_context(|| format!("reading the secret {name}"))?
             .ok_or_else(|| anyhow!("no secret is stored under {name}"))
     }
 }
@@ -816,11 +827,10 @@ impl Runner {
                     // Spec 06 §6: the estimation runs after a sync that
                     // changed issues.
                     if let Some(index) = self.jobs.iter().position(|job| job.id == JobId::Estimates)
+                        && self.jobs[index].unconfigured.is_none()
                     {
-                        if self.jobs[index].unconfigured.is_none() {
-                            self.jobs[index].next_due = Some(self.deps.clock.now());
-                            self.jobs[index].requested = Some(Trigger::Schedule);
-                        }
+                        self.jobs[index].next_due = Some(self.deps.clock.now());
+                        self.jobs[index].requested = Some(Trigger::Schedule);
                     }
                 }
             }

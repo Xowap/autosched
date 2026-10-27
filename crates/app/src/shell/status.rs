@@ -95,7 +95,10 @@ fn status_row(
         .id(status_row_id(job))
         .test_support()
         .role(Role::Button)
-        .aria_label(SharedString::from(format!("{label}: {text}")))
+        .aria_label(SharedString::from(format!(
+            "{label}: {}",
+            state_description(state, now)
+        )))
         .flex()
         .items_center()
         .gap_2()
@@ -144,7 +147,12 @@ fn dot(state: &JobState, cx: &App) -> impl IntoElement {
 }
 
 /// The trailing text of a row: when it last succeeded, what it is doing, or
-/// why it cannot run.
+/// the state it is in (spec 12 §1: "ok / running / failing / not configured").
+///
+/// The *reason* a job is failing is not a status: it belongs to the run, in
+/// Activity, which the row opens (and it is the notification's message when
+/// the run fails). The row keeps it in its accessible name, so the state is
+/// available in words as well as in colour.
 pub fn state_text(state: &JobState, now: DateTime<Utc>) -> String {
     match state {
         JobState::NotConfigured { .. } => "not configured".to_owned(),
@@ -153,7 +161,19 @@ pub fn state_text(state: &JobState, now: DateTime<Utc>) -> String {
             None => "not run yet".to_owned(),
         },
         JobState::Running { .. } => "running…".to_owned(),
-        JobState::Failing { message, .. } => message.clone(),
+        JobState::Failing { .. } => "failing".to_owned(),
+    }
+}
+
+/// The whole state, in words, for the row's accessible name: the panel's
+/// trailing text is short, and a screen reader deserves the reason.
+pub fn state_description(state: &JobState, now: DateTime<Utc>) -> String {
+    match state {
+        JobState::Failing { message, .. } => format!("failing: {message}"),
+        JobState::NotConfigured { section } => {
+            format!("not configured: open Settings › {}", section.label())
+        }
+        other => state_text(other, now),
     }
 }
 
@@ -217,15 +237,19 @@ mod tests {
             state_text(&JobState::Running { since: now }, now),
             "running…"
         );
+        let failing = JobState::Failing {
+            since: now,
+            message: "linear api http 401".to_owned(),
+        };
         assert_eq!(
-            state_text(
-                &JobState::Failing {
-                    since: now,
-                    message: "linear api http 401".to_owned()
-                },
-                now
-            ),
-            "linear api http 401"
+            state_text(&failing, now),
+            "failing",
+            "the word, not the log"
+        );
+        assert_eq!(
+            state_description(&failing, now),
+            "failing: linear api http 401",
+            "the reason is still available"
         );
         assert_eq!(
             state_text(

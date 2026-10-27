@@ -524,8 +524,8 @@ async fn sync_now_runs_the_accounts_and_the_work_reports() {
     assert_eq!(reports.status, repo::jobs::OK, "{reports:?}");
     assert_eq!(
         reports.summary().as_deref(),
-        Some("ingested 0 events from 1 machines"),
-        "this machine has written no report yet (spec 05 §5)"
+        Some("no work reports to ingest yet"),
+        "this machine has written no report yet (spec 05 §1)"
     );
 
     let runs = harness.runs().await;

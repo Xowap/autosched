@@ -18,13 +18,14 @@
 
 use std::collections::HashMap;
 
+use crate::jobs::JobId;
 use anyhow::{Context as _, Result, bail};
 use autosched_core::worklog::{
     EventKind, IntervalTuning, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent,
 };
 use autosched_db::Settings;
 use autosched_db::repo::{
-    accounts, buckets, discards, estimates, issues, placements, relations, worklog,
+    self as repo, accounts, buckets, discards, estimates, issues, placements, relations, worklog,
 };
 use autosched_db::row::{EstimateRow, IssueRelationRow, IssueRow};
 use autosched_db::settings::DEFAULT_LINEAR_BASE_URL;
@@ -719,6 +720,10 @@ pub struct Summary {
     pub work_events: usize,
     /// Derived work intervals.
     pub work_intervals: usize,
+    /// Recorded job runs (the Activity page of spec 12 §3).
+    pub job_runs: usize,
+    /// Recorded log lines.
+    pub log_lines: usize,
 }
 
 impl Summary {
@@ -733,8 +738,152 @@ impl Summary {
             format!("estimates={}", self.estimates),
             format!("work_events={}", self.work_events),
             format!("work_intervals={}", self.work_intervals),
+            format!("job_runs={}", self.job_runs),
+            format!("log_lines={}", self.log_lines),
         ]
     }
+}
+
+/// The runs and log lines the demo dataset holds: a day of the application's
+/// own history (spec 12 §3), stamped around the demo's `now`.
+///
+/// Returns `(runs, log lines)`.
+async fn seed_activity(db: &DatabaseConnection, now: DateTime<Utc>) -> Result<(usize, usize)> {
+    use autosched_db::repo::logs::Level;
+    use chrono::TimeDelta;
+
+    let account = JobId::LinearSync {
+        account_id: ACCOUNT_ID,
+    };
+    let sync =
+        repo::jobs::start(db, &account.key(), "schedule", now - TimeDelta::minutes(6)).await?;
+    repo::jobs::finish_ok(
+        db,
+        sync,
+        now - TimeDelta::minutes(5),
+        Some(r#"{"text":"synced 42 issues, 6 relations","issues":42,"relations":6}"#),
+    )
+    .await?;
+
+    let reports = repo::jobs::start(
+        db,
+        &JobId::WorkReports.key(),
+        "schedule",
+        now - TimeDelta::minutes(3),
+    )
+    .await?;
+    repo::jobs::finish_ok(
+        db,
+        reports,
+        now - TimeDelta::minutes(2),
+        Some(
+            r#"{"text":"ingested 120 events from 2 machines","events":120,"machines":2,"invalid":0,"remote_failures":0}"#,
+        ),
+    )
+    .await?;
+
+    let estimates = repo::jobs::start(
+        db,
+        &JobId::Estimates.key(),
+        "schedule",
+        now - TimeDelta::minutes(2),
+    )
+    .await?;
+    repo::jobs::finish_ok(
+        db,
+        estimates,
+        now - TimeDelta::minutes(1),
+        Some(
+            r#"{"text":"estimated 28 issues (6 calls, 22 cached), model knn","chat_calls":4,"chat_calls_cached":24,"embedding_calls":2,"embeddings_cached":6,"predicted":28,"predictions_cached":0,"trained":false,"n_samples":32,"model_version":"demo","method":"knn","mae_ln":0.42,"median_ape":0.31}"#,
+        ),
+    )
+    .await?;
+
+    let backup = repo::jobs::start(
+        db,
+        &JobId::Backup.key(),
+        "schedule",
+        now - TimeDelta::seconds(40),
+    )
+    .await?;
+    repo::jobs::finish_ok(
+        db,
+        backup,
+        now - TimeDelta::seconds(39),
+        Some(r#"{"text":"shipped generation 20261027T085500-1a2b3c4d","generation":"20261027T085500-1a2b3c4d"}"#),
+    )
+    .await?;
+
+    // One failure the user has to act on, with the hint of spec 12 §4, and the
+    // log lines of the runs around it.
+    let failed =
+        repo::jobs::start(db, &account.key(), "manual", now - TimeDelta::minutes(31)).await?;
+    repo::jobs::finish_error(
+        db,
+        failed,
+        now - TimeDelta::minutes(30),
+        "Linear sync of Primagaz\ncaused by: linear api http 401: {\"errors\":[{\"message\":\"Unauthorized\"}]}",
+        Some(r#"{"hint":"Linear refused the API key: check it in Settings › Linear."}"#),
+    )
+    .await?;
+
+    let lines = [
+        (
+            sync,
+            Level::Info,
+            "autosched_app::jobs",
+            "the run finished summary=synced 42 issues, 6 relations",
+        ),
+        (
+            reports,
+            Level::Info,
+            "autosched_worklog",
+            "ingested the work reports files=4 invalid=0",
+        ),
+        (
+            estimates,
+            Level::Info,
+            "autosched_estimate",
+            "the run finished summary=estimated 28 issues",
+        ),
+        (
+            backup,
+            Level::Info,
+            "autosched_replicate",
+            "shipped the snapshot of generation 20261027T085500-1a2b3c4d",
+        ),
+        (
+            failed,
+            Level::Warn,
+            "autosched_linear",
+            "linear answered 401 Unauthorized",
+        ),
+    ];
+    let entries: Vec<_> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, (run, level, target, message))| {
+            autosched_db::repo::logs::NewEntry::new(
+                now - TimeDelta::minutes(6) + TimeDelta::seconds(index as i64),
+                level,
+                target,
+                message,
+                Some(run),
+            )
+        })
+        .collect();
+    // A line no run emitted, so the log's own filter has something to show.
+    let mut entries = entries;
+    entries.push(autosched_db::repo::logs::NewEntry::new(
+        now - TimeDelta::seconds(10),
+        Level::Info,
+        "autosched_app",
+        "the window opened",
+        None,
+    ));
+    let log_lines = repo::logs::insert(db, &entries).await? as usize;
+
+    Ok((5, log_lines))
 }
 
 // ----------------------------------------------------------------- seeding
@@ -844,6 +993,11 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
     let recomputed =
         autosched_worklog::recompute_intervals(db, IntervalTuning::default(), now).await?;
 
+    // What the application did while it ran (spec 12 §3): the Activity page is
+    // part of the demo dataset, so the page a screenshot shows is the page the
+    // app records — only its timestamps come from `now`.
+    let (job_runs, log_lines) = seed_activity(db, now).await?;
+
     Ok(Summary {
         issues: rows.len(),
         relations: relation_rows.len(),
@@ -853,6 +1007,8 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
         estimates: estimate_rows.len(),
         work_events: events.len(),
         work_intervals: recomputed.intervals,
+        job_runs,
+        log_lines,
     })
 }
 
@@ -1224,6 +1380,8 @@ mod tests {
         assert_eq!(summary.estimates, 28, "estimates for most open issues");
         assert!(summary.work_events > 100);
         assert!(summary.work_intervals >= 20);
+        assert_eq!(summary.job_runs, 5, "the Activity page has a history");
+        assert!(summary.log_lines >= 5);
 
         assert_eq!(
             autosched_db::repo::issues::list(&db)

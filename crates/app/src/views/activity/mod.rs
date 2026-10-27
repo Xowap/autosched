@@ -55,6 +55,9 @@ pub const LOG_ID: &str = "activity-log";
 /// Element id of the log search field.
 pub const SEARCH_ID: &str = "activity-search";
 
+/// Element id of the error chain of the selected run.
+pub const CHAIN_ID: &str = "activity-run-chain";
+
 /// Element id of the row of a run.
 pub fn run_id(id: i32) -> ElementId {
     (ElementId::from("activity-run"), id.to_string()).into()
@@ -132,6 +135,10 @@ pub struct ActivityView {
     min_level: Level,
     /// What the user typed in the log search.
     search: String,
+    /// Which load is the current one: a load started before a filter or a
+    /// selection changed must not put its answer on screen (it would clear
+    /// the selection it did not know about).
+    load: u64,
     search_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -165,6 +172,7 @@ impl ActivityView {
             runs: RunSelection::default(),
             min_level: Level::Info,
             search: String::new(),
+            load: 0,
             search_input,
             _subscriptions: subscriptions,
         };
@@ -208,6 +216,8 @@ impl ActivityView {
     /// Load the page again, keeping what is on screen until the answer
     /// arrives.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load = self.load.wrapping_add(1);
+        let load = self.load;
         let database = self.services.database().clone();
         let settings = self.services.settings();
         let runs = self.runs.filter();
@@ -236,13 +246,16 @@ impl ActivityView {
                 Ok(result) => result,
                 Err(_) => Err(anyhow::anyhow!("the database task was cancelled")),
             };
-            let _ = this.update(cx, |view, cx| view.apply(result, cx));
+            let _ = this.update(cx, |view, cx| view.apply(load, result, cx));
         })
         .detach();
     }
 
-    /// Store the result of a load.
-    fn apply(&mut self, result: anyhow::Result<ActivityData>, cx: &mut Context<Self>) {
+    /// Store the result of a load, when it is still the current one.
+    fn apply(&mut self, load: u64, result: anyhow::Result<ActivityData>, cx: &mut Context<Self>) {
+        if load != self.load {
+            return;
+        }
         self.state = match result {
             Ok(data) => {
                 // A run that the filter does not hold any more is not
@@ -392,11 +405,19 @@ impl ActivityView {
             count => format!("{count} machines"),
         };
 
+        // The generation id is `<UTC stamp>-<8 hex random>`: the stamp is what
+        // identifies it in a card this narrow (the whole id is in the run's
+        // summary, in Activity).
         let backup = match (&health.generation, health.wal_bytes) {
-            (Some(generation), Some(size)) => {
-                format!("generation {generation} · WAL {}", file_size(size))
-            }
-            (Some(generation), None) => format!("generation {generation}"),
+            (Some(generation), Some(size)) => format!(
+                "{} · WAL {}",
+                generation.split('-').next().unwrap_or(generation),
+                file_size(size)
+            ),
+            (Some(generation), None) => format!(
+                "generation {}",
+                generation.split('-').next().unwrap_or(generation)
+            ),
             (None, Some(size)) => format!("WAL {}", file_size(size)),
             (None, None) => "not configured".to_owned(),
         };
@@ -412,12 +433,7 @@ impl ActivityView {
                     .mae_ln
                     .map(|mae| format!(" · MAE {mae:.2}"))
                     .unwrap_or_default();
-                let calls = match (estimates.calls, estimates.cached) {
-                    (Some(calls), Some(cached)) => format!(" · {calls} calls, {cached} cached"),
-                    (Some(calls), None) => format!(" · {calls} calls"),
-                    _ => String::new(),
-                };
-                format!("{method}{samples}{mae}{calls}")
+                format!("{method}{samples}{mae}")
             }
             None => "no run yet".to_owned(),
         };
@@ -560,7 +576,7 @@ impl ActivityView {
             .child(status_dot(&run.status, cx))
             .child(
                 div()
-                    .w_40()
+                    .w_24()
                     .flex_none()
                     .truncate()
                     .text_sm()
@@ -568,7 +584,7 @@ impl ActivityView {
             )
             .child(
                 div()
-                    .w_16()
+                    .w_12()
                     .flex_none()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -576,7 +592,7 @@ impl ActivityView {
             )
             .child(
                 div()
-                    .w_32()
+                    .w_20()
                     .flex_none()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -584,7 +600,7 @@ impl ActivityView {
             )
             .child(
                 div()
-                    .w_16()
+                    .w_12()
                     .flex_none()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -657,6 +673,11 @@ impl ActivityView {
         if let Some(chain) = &run.error_chain {
             body = body.child(
                 div()
+                    .id(CHAIN_ID)
+                    .test_support()
+                    // The chain is one block for a screen reader, not a
+                    // paragraph of English (spec 12 §3).
+                    .aria_label(SharedString::from(chain.clone()))
                     .p_3()
                     .rounded_md()
                     .bg(cx.theme().group_box)
@@ -738,7 +759,7 @@ impl ActivityView {
                     .child(
                         div()
                             .flex_none()
-                            .w_24()
+                            .w_16()
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .child(SharedString::from(clock_time_fine(
@@ -755,7 +776,7 @@ impl ActivityView {
                     .child(
                         div()
                             .flex_none()
-                            .w_48()
+                            .w_24()
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .child(SharedString::from(line.target.clone())),
@@ -796,15 +817,23 @@ impl ActivityView {
                     .test_support()
                     .flex_1()
                     .min_h_0()
-                    .track_scroll(&self.log_scroll)
-                    .overflow_y_scrollbar()
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded_lg()
-                    .children(match empty {
-                        true => vec![empty_note("No log line matches.", cx).into_any_element()],
-                        false => lines,
-                    }),
+                    .child(
+                        div()
+                            .id("activity-log-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .track_scroll(&self.log_scroll)
+                            .overflow_y_scrollbar()
+                            .children(match empty {
+                                true => {
+                                    vec![empty_note("No log line matches.", cx).into_any_element()]
+                                }
+                                false => lines,
+                            }),
+                    ),
             )
     }
 }
