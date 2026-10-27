@@ -76,13 +76,40 @@ default `EVERHOUR_API_KEY`, read in the composition root), JSON. Rate limit
    With `--apply`: post the entries date by date and print what was posted.
    Re-running is safe: a posted date is no longer empty.
 
-UI (later, once wired for real): an "Export to Everhour" dialog showing the
-same plan with a date range picker and an Apply button.
+## 3b. Export preview window (UI)
+
+An **Export to Everhour…** button (id `everhour-export`, in the title bar
+area, present only when an Everhour key is configured) opens a separate
+window (GPUI multi-window, ~1000×700, id root `everhour-preview`):
+
+- **Range**: a date range picker (id `export-range`, presets: last week,
+  this month, last month, custom). Changing it recomputes the plan (spec §1
+  allocation + Everhour emptiness check + task resolution) in the background
+  with a spinner, never blocking the UI.
+- **Summary strip**: total hours of the range, hours per **ISO week** (one
+  row per week: `W43  32h10m  ·  5 days`), average per worked day, number of
+  days to export vs skipped.
+- **Day-by-day list** (scrollable, id `("export-day", date)`): per day the
+  date + weekday, wall-clock total, a status tag (`Will export`, `Already in
+  Everhour`, `Nothing in Everhour`, `Today — not exported`), and the entries
+  `KFF-129  Seminal: on-demand OpenCode…  1h45m` with dropped tickets shown
+  dimmed with "not in Everhour". Selecting a day shows its timeline (the
+  continuous segments as horizontal bars over the 04:00–04:00 window, each
+  ticket a colour) so the user sees what was done and when.
+- **Apply** (id `export-apply`, label "Export N days to Everhour"): posts the
+  "Will export" days, shows progress per day, then refreshes the plan (those
+  days now show `Already in Everhour`). Disabled-looking or fake states are
+  not allowed: the button exists only when there is at least one day to export.
+
+The CLI and the window share the same planning function (one `ExportPlan`
+type in the everhour crate: per-day status, entries, dropped tickets, weekly
+totals).
 
 ## 4. Tests
 
 - Core: §1 tests.
 - Client: wiremock tests for the calls above (incl. 429 + Retry-After).
+- UI: headless UI test opening the preview on the demo DB with a mocked Everhour, changing the range, scrolling to a day, applying; screenshots `everhour-preview` and `everhour-preview-day`.
 - E2E: E2E-1 ends by exporting its work report to a local `FakeEverhour`
   (allowed fake, like Linear): first run posts the empty days, second run
   posts nothing, a pre-filled day is skipped.
