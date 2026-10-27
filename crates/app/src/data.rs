@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context as _, Result, bail};
 use autosched_core::issue::{GraphConfig, IssueGraph};
 use autosched_core::schedule::{
-    HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams, Suggestion, schedule,
-    served_hours_decayed,
+    HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams, StrategyPreset, Suggestion,
+    schedule, served_hours_decayed,
 };
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
@@ -156,6 +156,9 @@ const WORKING_NOW_MINUTES: i64 = 10;
 pub struct Scheduling {
     /// The suggestions of `docs/spec/04`, in rank order.
     pub suggestions: Vec<Suggestion>,
+    /// The rank-1 suggestion of every strategy (spec 08, "Top pick per
+    /// strategy"), in the order the strategies are offered.
+    pub top_picks: Vec<TopPick>,
     /// Linear url per issue id, for "Open in Linear".
     pub urls: HashMap<String, String>,
     /// The work interval that just ended, when the user is probably still on
@@ -163,6 +166,20 @@ pub struct Scheduling {
     pub working_now: Option<WorkingNow>,
     /// Why nothing is schedulable; `None` whenever `suggestions` is not empty.
     pub unschedulable: Option<Unschedulable>,
+}
+
+/// What one strategy would suggest first (spec 08, "Top pick per strategy").
+///
+/// One per preset, plus the user's tuned parameters when they are the ones on
+/// screen: strategies that agree on this pick are grouped by the UI, so this
+/// stays the raw rank 1 of each strategy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopPick {
+    /// The preset this pick comes from; `None` for the tuned parameters, which
+    /// match no preset (spec 04 §Strategies: "Custom").
+    pub strategy: Option<StrategyPreset>,
+    /// The suggestion this strategy would rank first.
+    pub suggestion: Suggestion,
 }
 
 /// A work interval that ended less than ten minutes ago.
@@ -217,6 +234,7 @@ pub async fn scheduling(
     let data = BucketData::load(db, settings, now).await?;
     let focus = ScheduleFocusHours::new(now, &data.schedule);
     let suggestions = schedule(&data.sched_tree(params)?, params, &focus);
+    let top_picks = top_picks(&data, &focus, params)?;
 
     let unschedulable = if suggestions.is_empty() {
         Some(unschedulable_reason(&data)?)
@@ -226,10 +244,50 @@ pub async fn scheduling(
 
     Ok(Scheduling {
         suggestions,
+        top_picks,
         urls: issue_urls(db).await?,
         working_now: working_now(&data.intervals, &data.graph, now),
         unschedulable,
     })
+}
+
+/// The rank-1 suggestion of every strategy the Scheduling tab offers
+/// (spec 08, "Top pick per strategy").
+///
+/// The tree is rebuilt per strategy because the history it carries depends on
+/// the parameters (the half-life and lookback of spec 04 §Strategies differ per
+/// preset); the database is read once, by the caller, and each strategy is one
+/// `schedule` call on the data already in memory.
+///
+/// A strategy with nothing to suggest contributes no pick: there is no rank 1
+/// to show.
+fn top_picks(
+    data: &BucketData,
+    focus: &ScheduleFocusHours,
+    params: &StrategyParams,
+) -> Result<Vec<TopPick>> {
+    let mut strategies: Vec<(Option<StrategyPreset>, StrategyParams)> = StrategyPreset::ALL
+        .into_iter()
+        .map(|preset| (Some(preset), preset.params()))
+        .collect();
+    // The tuned parameters are a strategy of their own while they are the ones
+    // on screen: they match no preset, so nothing else would show what they
+    // pick first.
+    if StrategyPreset::detect(params).is_none() {
+        strategies.push((None, params.clone()));
+    }
+
+    let mut picks = Vec::with_capacity(strategies.len());
+    for (strategy, params) in strategies {
+        let tree = data.sched_tree(&params)?;
+        if let Some(suggestion) = schedule(&tree, &params, focus).into_iter().next() {
+            picks.push(TopPick {
+                strategy,
+                suggestion,
+            });
+        }
+    }
+    Ok(picks)
 }
 
 /// Why no sequence is schedulable, for the empty state of spec 08.
@@ -1224,6 +1282,117 @@ mod tests {
         assert_eq!(
             unschedulable_reason(&bucket_data(&db).await).expect("a reason"),
             Unschedulable::AllIdle
+        );
+    }
+
+    #[tokio::test]
+    async fn a_strategy_is_computed_with_its_own_parameters() {
+        let params = StrategyParams::default();
+        let (db, _, _) = demo_tree(&params).await;
+
+        // The ticket the queue leads with needs most of the horizon: what each
+        // strategy would suggest first grows further apart than the order of
+        // the current strategy's list, so a pick copied from it would show.
+        let issue = repo::issues::get_by_identifier(&db, "LOG-22")
+            .await
+            .expect("the issue row")
+            .expect("the cached issue");
+        let mut estimate = repo::estimates::get_estimate(&db, &issue.id)
+            .await
+            .expect("the estimate row")
+            .expect("LOG-22 has an estimate");
+        estimate.hours = 40.0;
+        repo::estimates::upsert_estimate(&db, &estimate)
+            .await
+            .expect("the estimate is written");
+
+        let scheduling = scheduling(&db, &fresh_settings(), &params, demo::now())
+            .await
+            .expect("the tab");
+
+        let picks: Vec<_> = scheduling
+            .top_picks
+            .iter()
+            .map(|pick| pick.suggestion.identifier.clone())
+            .collect();
+        assert_eq!(picks[0], "LOG-22", "the strategy on screen leads here");
+        assert!(
+            picks.iter().any(|identifier| identifier != "LOG-22"),
+            "another strategy suggests another ticket first: {picks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_strategy_shows_the_pick_it_would_make_first() {
+        let params = StrategyParams::default();
+        let (db, _, _) = demo_tree(&params).await;
+        let scheduling = scheduling(&db, &fresh_settings(), &params, demo::now())
+            .await
+            .expect("the tab");
+
+        // One pick per preset — "Custom" is not among them while the parameters
+        // are a preset — and each pick is that strategy's rank 1.
+        let strategies: Vec<_> = scheduling
+            .top_picks
+            .iter()
+            .map(|pick| pick.strategy)
+            .collect();
+        assert_eq!(
+            strategies,
+            StrategyPreset::ALL.map(Some).to_vec(),
+            "the balanced parameters add no Custom pick"
+        );
+        for pick in &scheduling.top_picks {
+            assert_eq!(pick.suggestion.rank, 1, "a top pick is the rank 1");
+        }
+        assert_eq!(
+            scheduling.top_picks[0].suggestion.issue_id, scheduling.suggestions[0].issue_id,
+            "the pick of the strategy on screen is its first row"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tuned_parameters_are_a_strategy_of_their_own() {
+        let params = StrategyParams {
+            alpha: 1.234,
+            ..StrategyParams::default()
+        };
+        let (db, _, _) = demo_tree(&params).await;
+        let scheduling = scheduling(&db, &fresh_settings(), &params, demo::now())
+            .await
+            .expect("the tab");
+
+        let last = scheduling.top_picks.last().expect("a pick");
+        assert_eq!(
+            last.strategy, None,
+            "the tuned parameters match no preset and are shown as their own strategy"
+        );
+        assert_eq!(last.suggestion.issue_id, scheduling.suggestions[0].issue_id);
+    }
+
+    #[tokio::test]
+    async fn a_strategy_with_nothing_to_suggest_makes_no_pick() {
+        let db = autosched_db::testing::memory_db().await;
+        demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
+        for placement in repo::placements::list(&db).await.expect("placements") {
+            repo::placements::remove(&db, &placement.issue_id)
+                .await
+                .expect("remove");
+        }
+
+        let scheduling = scheduling(
+            &db,
+            &fresh_settings(),
+            &StrategyParams::default(),
+            demo::now(),
+        )
+        .await
+        .expect("the tab");
+
+        assert!(scheduling.suggestions.is_empty());
+        assert!(
+            scheduling.top_picks.is_empty(),
+            "an empty schedule has no rank 1 to show"
         );
     }
 
