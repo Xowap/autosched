@@ -77,7 +77,7 @@ Every bucket mutation (weight, rename, create, delete, move) publishes `DataChan
 ### T24 — Top pick per strategy — status: done — deps T23
 Spec 08 §Scheduling "Top pick per strategy" (`top-picks`): rank-1 per preset, agreeing strategies grouped, current one highlighted, click selects the row (switching strategy only if needed). UI test + screenshots.
 
-### T26 — Layout balance + resizable panes (all pages) — status: wip — deps T24, T19
+### T26 — Layout balance + resizable panes (all pages) — status: done — deps T24, T19
 Spec 08 §Layout & balance. User feedback: "the panels/columns don't feel very balanced visually (the different options are super tight); it would be nice to have them resizable". Audit every page + Settings against the design guides (screenshots at 1280×800 / 1600×1000, light/dark), define one spacing scale in one place (shell module), apply it; resizable panes with persisted sizes everywhere; collapsible top-picks pane; "Working now" banner copy shortened so the title survives. UI tests: drag a handle → size persisted and restored; minimums respected.
 
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
