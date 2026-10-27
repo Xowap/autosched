@@ -76,7 +76,7 @@ impl TriageView {
     ) -> impl IntoElement + use<> {
         h_resizable(PANES_ID)
             .with_state(self.panes.state())
-            .on_resize(self.panes.on_resize(&self.services))
+            .on_resize(self.panes.on_resize())
             .child(
                 self.panes
                     .panel(0, window)

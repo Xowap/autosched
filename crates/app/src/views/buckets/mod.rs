@@ -97,9 +97,13 @@ pub const SPLIT_ID: &str = "buckets-split";
 /// what is left of the window. The inspector opens at a comfortable reading
 /// width — it carries label/value rows and one line per sequence member — and
 /// keeps it when the window grows.
+///
+/// The tree's minimum is the width at which a row still reads: its indent, the
+/// identifier, a title and the head it continues with. Narrower than that a
+/// bucket list is a column of ellipses.
 pub fn buckets_panes() -> Vec<Pane> {
     vec![
-        Pane::new("tree", Opening::Rest).min(17.).max(50.),
+        Pane::new("tree", Opening::Rest).min(22.).max(50.),
         Pane::new("inspector", 30.).min(20.).max(34.).keep(),
     ]
 }
@@ -202,6 +206,7 @@ impl BucketsView {
         ];
 
         let watch = services.clone();
+        let panes = Panes::new(&services, Screen::Buckets, buckets_panes(), cx);
         let mut view = Self {
             services,
             focus_handle: cx.focus_handle().tab_stop(true),
@@ -215,7 +220,7 @@ impl BucketsView {
             weight_input,
             load_generation: 0,
             edit_new_bucket_name: false,
-            panes: Panes::new(Screen::Buckets, buckets_panes(), cx),
+            panes,
             _subscriptions: subscriptions,
         };
         Self::watch_changes(&watch, window, cx);
@@ -1042,7 +1047,7 @@ impl BucketsView {
         let inspector = inspector::render_inspector(self, model, cx);
         h_resizable(SPLIT_ID)
             .with_state(self.panes.state())
-            .on_resize(self.panes.on_resize(&self.services))
+            .on_resize(self.panes.on_resize())
             .child(self.panes.panel(0, window).child(tree))
             .child(self.panes.panel(1, window).child(inspector))
             .into_any_element()

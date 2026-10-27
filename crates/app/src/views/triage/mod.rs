@@ -185,7 +185,7 @@ impl TriageView {
     /// Build the tab and start loading its rows.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let picker = cx.new(|cx| CommandState::new(window, cx));
-        let panes = Panes::new(Screen::Triage, triage_panes(), cx);
+        let panes = Panes::new(&services, Screen::Triage, triage_panes(), cx);
 
         let mut view = Self {
             services,

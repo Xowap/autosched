@@ -29,7 +29,9 @@ use gpui_kit::{
 use crate::data::TopPick;
 use crate::shell::space;
 
-use super::{HIDE_PICKS_ID, Row, SHOW_PICKS_ID, ScheduleView, bucket_path, same_ticket};
+use super::{
+    HIDE_PICKS_ID, PICKS_PANE, Row, SHOW_PICKS_ID, ScheduleView, bucket_path, same_ticket,
+};
 
 /// Element id of the column of cards (spec 08: `top-picks`).
 pub const TOP_PICKS_ID: &str = "top-picks";
@@ -136,8 +138,7 @@ impl ScheduleView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let width = self.panes.current(0, window, cx);
-        let rail = self.panes.is_collapsed(0, width).unwrap_or(false);
+        let rail = self.panes.is_rail(PICKS_PANE, window, cx);
         match !rail && !self.picks.is_empty() {
             true => self.render_picks(cx),
             false => self.render_picks_rail(window, !self.picks.is_empty(), cx),

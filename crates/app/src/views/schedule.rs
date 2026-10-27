@@ -274,6 +274,7 @@ impl ScheduleView {
             },
         ));
 
+        let panes = Panes::new(&services, Screen::Schedule, schedule_panes(), cx);
         let mut view = Self {
             services,
             focus_handle: cx.focus_handle(),
@@ -292,7 +293,7 @@ impl ScheduleView {
             loading: true,
             error: None,
             recompute: None,
-            panes: Panes::new(Screen::Schedule, schedule_panes(), cx),
+            panes,
             _subscriptions: subscriptions,
         };
         view.observe_changes(window, cx);
@@ -315,15 +316,7 @@ impl ScheduleView {
     /// button means both things: a rail opens the pane at its own width, and a
     /// pane showing its cards collapses back to the rail.
     fn toggle_picks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let width = self.panes.current(0, window, cx);
-        let rail = self.panes.is_collapsed(0, width).unwrap_or(false);
-        let width = match rail {
-            true => self.panes.opened(0),
-            false => self.panes.collapsed(0),
-        };
-        if let Some(width) = width {
-            self.panes.set(0, width, window, cx);
-        }
+        self.panes.toggle(PICKS_PANE, window, cx);
     }
 
     // ----- selection -----------------------------------------------------
@@ -823,9 +816,13 @@ impl ScheduleView {
                     .min_w_0()
                     .v_flex()
                     .gap_1()
+                    // The identity, and the numbers: `(cont.)` and the slice
+                    // before the accumulated start, all in one trailing lane so
+                    // their right edges line up down the whole list.
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .h_flex()
                             .items_center()
                             .gap(rems(space::GROUP_GAP))
@@ -845,12 +842,61 @@ impl ScheduleView {
                                     .truncate()
                                     .text_sm()
                                     .child(suggestion.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(rems(space::GROUP_GAP))
+                                    .child(
+                                        div()
+                                            .w(rems(2.75))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(match row.continuation {
+                                                true => "(cont.)",
+                                                false => "",
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(rems(2.5))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_sm()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(cx.theme().mono_font_size)
+                                            .child(hours(suggestion.slice_hours)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(rems(3.5))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(cx.theme().mono_font_size)
+                                            .child(start(suggestion.cumulative_hours)),
+                                    ),
                             ),
                     )
+                    // Where the ticket lives, and the weight: this line spans
+                    // the whole row, so the bucket and the tags keep their room
+                    // in a pane dragged narrow — the tags wrap onto their own
+                    // line there instead of painting over the numbers
+                    // (spec 08 §Layout & balance: "content never clipped ...
+                    // at the minimum").
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(rems(space::GROUP_GAP))
                             .child(
@@ -862,72 +908,24 @@ impl ScheduleView {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(bucket),
                             )
-                            .children(row.tags.iter().map(|tag| tag.element().into_any_element())),
-                    ),
-            )
-            // The numbers of both lines share one trailing column, so their
-            // right edges line up down the whole list (spec 08's lanes).
-            .child(
-                div()
-                    // The numbers of both lines share one trailing column, so
-                    // their right edges line up down the whole list: 2.75 rem
-                    // for `(cont.)`, 2.5 for the slice, 3.5 for the start.
-                    .w(rems(10.5))
-                    .flex_none()
-                    .v_flex()
-                    .gap(rems(space::LABEL_GAP))
-                    .child(
-                        div()
-                            .w_full()
-                            .h_flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(rems(space::GROUP_GAP))
+                            .children(row.tags.iter().map(|tag| tag.element().into_any_element()))
+                            // The weight sits at the row's trailing edge, under
+                            // the start it adds up into. Its lane is as wide as
+                            // the figure, so the tags beside it never run under
+                            // it; when the pane is at its minimum it is the lane
+                            // that wraps onto a line of its own.
                             .child(
-                                div()
-                                    .w(rems(2.75))
-                                    .flex_none()
-                                    .text_right()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(match row.continuation {
-                                        true => "(cont.)",
-                                        false => "",
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w(rems(2.5))
-                                    .flex_none()
-                                    .text_right()
-                                    .text_sm()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(cx.theme().mono_font_size)
-                                    .child(hours(suggestion.slice_hours)),
-                            )
-                            .child(
-                                div()
-                                    .w(rems(3.5))
-                                    .flex_none()
-                                    .text_right()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(cx.theme().mono_font_size)
-                                    .child(start(suggestion.cumulative_hours)),
+                                div().flex_1().min_w(rems(5.)).h_flex().justify_end().child(
+                                    div()
+                                        .w_20()
+                                        .flex_none()
+                                        .text_right()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .child(format!("w {:.1}", suggestion.weight)),
+                                ),
                             ),
-                    )
-                    .child(
-                        div().w_full().h_flex().justify_end().child(
-                            div()
-                                .w_20()
-                                .flex_none()
-                                .text_right()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .child(format!("w {:.1}", suggestion.weight)),
-                        ),
                     ),
             )
             .into_any_element()
@@ -1068,7 +1066,7 @@ impl Render for ScheduleView {
                 // left of the window.
                 h_resizable(PANES_ID)
                     .with_state(self.panes.state())
-                    .on_resize(self.panes.on_resize(&self.services))
+                    .on_resize(self.panes.on_resize())
                     .child(self.panes.panel(0, window).child(picks))
                     .child(self.panes.panel(1, window).child(list))
                     .child(self.panes.panel(2, window).child(explanation)),
@@ -1121,6 +1119,10 @@ const PICKS_COLUMN_FROM: f32 = 1240.;
 /// The width of the top picks as a rail, in rem: the collapsed pane
 /// (spec 08: "a collapsed pane keeps a slim rail to reopen it").
 const PICKS_RAIL: f32 = 2.5;
+
+/// The index of the top picks among the page's panes ([`schedule_panes`]): the
+/// pane the rail's button collapses and opens.
+pub(super) const PICKS_PANE: usize = 0;
 
 /// The width the top picks open with, in rem.
 const PICKS_WIDTH: f32 = 12.5;

@@ -23,7 +23,9 @@ use autosched_app::settings::{SettingsSection, SettingsWindow};
 use autosched_app::shell::panes::{SIDEBAR_WIDTH, Screen, handle_id, setting_key};
 use autosched_app::testing::{open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::buckets::{BUCKET_NAME_ID, TREE_ID, bucket_row_id};
-use autosched_app::views::schedule::{EXPLAIN_ID, RAIL_ID, SHOW_PICKS_ID, TOP_PICKS_ID};
+use autosched_app::views::schedule::{
+    EXPLAIN_ID, HIDE_PICKS_ID, RAIL_ID, SHOW_PICKS_ID, TOP_PICKS_ID,
+};
 use autosched_app::views::triage::{DETAILS_ID, LIST_ID, row_id, triage_panes};
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
@@ -129,15 +131,25 @@ fn remembered(
     services: &Services,
     screen: Screen,
 ) -> BTreeMap<String, f32> {
+    remembered_when(cx, services, screen, |widths| !widths.is_empty())
+}
+
+/// The widths a screen remembers, once they satisfy `holds`.
+fn remembered_when(
+    cx: &mut TestAppContext,
+    services: &Services,
+    screen: Screen,
+    holds: impl Fn(&BTreeMap<String, f32>) -> bool,
+) -> BTreeMap<String, f32> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let widths = stored_widths(services, screen);
-        if !widths.is_empty() {
+        if holds(&widths) {
             return widths;
         }
         assert!(
             Instant::now() < deadline,
-            "the dragged widths were never written to {}",
+            "the widths the user left in {} were never written: {widths:?}",
             setting_key(screen)
         );
         cx.run_until_parked();
@@ -416,6 +428,65 @@ async fn the_settings_split_is_resizable_and_remembered(cx: &mut TestAppContext)
         (widths["sections"] - moved.as_f32() / 16.).abs() < 1.,
         "the sections pane remembers {} rem, the user dragged it to {moved:?}",
         widths["sections"]
+    );
+}
+
+/// The top picks the user collapsed stay collapsed: a width the toggle gives a
+/// pane is a width like any other, and comes back on the next start
+/// (spec 08 §Layout & balance).
+#[gpui_kit::test]
+async fn a_collapsed_top_picks_pane_is_remembered(cx: &mut TestAppContext) {
+    let services = autosched_app::testing::demo_services();
+    let (handle, app_view) = open_app(services.clone(), cx);
+    cx.update_window(handle, |_, window, cx| {
+        app_view.update(cx, |view, cx| {
+            view.select_page(autosched_app::shell::Page::Schedule, cx)
+        });
+        window.render_frame(cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the top picks", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(id(HIDE_PICKS_ID)).is_some()
+    });
+
+    // Hiding the picks leaves the rail behind, and the rail is the width the
+    // database now remembers for the pane.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(id(HIDE_PICKS_ID), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(id(RAIL_ID)).is_some(),
+            "hiding the top picks left something other than their rail"
+        );
+    })
+    .expect("window update");
+    let widths = remembered_when(cx, &services, Screen::Schedule, |widths| {
+        widths.get("picks").is_some_and(|rem| *rem < 5.)
+    });
+    assert!(
+        (widths["picks"] - 2.5).abs() < 1.,
+        "the collapsed picks remember {} rem",
+        widths["picks"]
+    );
+
+    // Reopening them is the other width the pane is remembered at.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(id(SHOW_PICKS_ID), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(id(TOP_PICKS_ID)).is_some(),
+            "the button on the rail did not open the top picks"
+        );
+    })
+    .expect("window update");
+    let widths = remembered_when(cx, &services, Screen::Schedule, |widths| {
+        widths.get("picks").is_some_and(|rem| *rem > 10.)
+    });
+    assert!(
+        (widths["picks"] - 12.5).abs() < 1.,
+        "the open picks remember {} rem",
+        widths["picks"]
     );
 }
 

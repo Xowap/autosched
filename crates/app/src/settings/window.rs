@@ -463,6 +463,7 @@ impl SettingsWindow {
         let stored = services.settings();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let panes = Panes::new(&services, Screen::Settings, settings_panes(), cx);
 
         let mut state = Self {
             focus_handle,
@@ -484,7 +485,7 @@ impl SettingsWindow {
             cache: None,
             strategy: None,
             form_scroll: ScrollHandle::new(),
-            panes: Panes::new(Screen::Settings, settings_panes(), cx),
+            panes,
             _subscriptions: Vec::new(),
         };
         // The panes' widths are a preference, not data: the window draws its

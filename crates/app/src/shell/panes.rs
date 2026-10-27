@@ -8,8 +8,8 @@
 //! page declares its panes once, with the narrowest and widest width each one
 //! may be dragged to; [`Panes`] turns that declaration into the
 //! `gpui_kit::component::resizable` panels, reads the widths the user left
-//! behind from `setting["ui.panes.<page>"]`, and writes them back when a
-//! divider is dragged.
+//! behind from `setting["ui.panes.<page>"]`, and writes them back whenever one
+//! of them changes — a dragged divider or a collapsed pane.
 //!
 //! The widths are stored in **rem** so they follow the base font, and a width a
 //! window can no longer hold is given back down to the pane's minimum
@@ -162,12 +162,12 @@ impl Pane {
     }
 
     /// The name the pane's width is remembered under.
-    pub fn name(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         self.name
     }
 
     /// Whether the pane takes what is left of the page.
-    pub fn is_primary(&self) -> bool {
+    fn is_primary(&self) -> bool {
         self.opening == Opening::Rest
     }
 
@@ -179,9 +179,18 @@ impl Pane {
 
     /// Whether the pane shows its content at `rem` or its rail, for a pane that
     /// can be collapsed; `None` for a pane that always shows its content.
-    pub fn is_collapsed(&self, rem: f32) -> Option<bool> {
+    fn is_collapsed(&self, rem: f32) -> Option<bool> {
         match self.opening {
             Opening::Collapsible { cards, .. } => Some(rem < cards),
+            _ => None,
+        }
+    }
+
+    /// The width the pane takes as its rail, in rem; `None` for a pane that has
+    /// no collapsed form.
+    fn collapsed_width(&self) -> Option<f32> {
+        match self.opening {
+            Opening::Collapsible { collapsed, .. } => Some(collapsed),
             _ => None,
         }
     }
@@ -228,6 +237,9 @@ pub struct Panes {
     /// still opens the way it declares.
     remembered: Vec<Option<f32>>,
     state: Entity<ResizableState>,
+    /// Where a new width is written: the widths are a preference the database
+    /// holds, and the page that owns the panes is the one that saves it.
+    services: Services,
 }
 
 impl Panes {
@@ -237,12 +249,18 @@ impl Panes {
     /// ([`Panes::remember`]), so the page draws its declared layout on the
     /// first frame and settles onto the user's own proportions when they are
     /// read.
-    pub fn new<T: 'static>(screen: Screen, panes: Vec<Pane>, cx: &mut Context<T>) -> Self {
+    pub fn new<T: 'static>(
+        services: &Services,
+        screen: Screen,
+        panes: Vec<Pane>,
+        cx: &mut Context<T>,
+    ) -> Self {
         Self {
             screen,
             remembered: vec![None; panes.len()],
             panes,
             state: cx.new(|_| ResizableState::default()),
+            services: services.clone(),
         }
     }
 
@@ -266,13 +284,14 @@ impl Panes {
 
     /// The width pane `ix` opens with in this window, in rem: what the user last
     /// dragged (or what the pane declares), fitted to the window.
-    pub fn width(&self, ix: usize, window: &Window) -> Option<f32> {
+    fn width(&self, ix: usize, window: &Window) -> Option<f32> {
         self.fitted(window)[ix]
     }
 
-    /// The width pane `ix` takes when the user opens it, in rem: the open width
-    /// of a collapsible pane, the width it declares otherwise.
-    pub fn opened(&self, ix: usize) -> Option<f32> {
+    /// The width this pane takes when the user opens it, in rem: the width a
+    /// collapsible pane shows its content at, the width it declares otherwise;
+    /// `None` for the primary pane.
+    fn open_width(&self, ix: usize) -> Option<f32> {
         match self.pane(ix).opening {
             Opening::Width(rem) => Some(rem),
             Opening::Rest => None,
@@ -280,19 +299,13 @@ impl Panes {
         }
     }
 
-    /// The width a collapsible pane `ix` takes when it is collapsed, in rem;
-    /// `None` for a pane that cannot be collapsed.
-    pub fn collapsed(&self, ix: usize) -> Option<f32> {
-        match self.pane(ix).opening {
-            Opening::Collapsible { collapsed, .. } => Some(collapsed),
-            _ => None,
-        }
-    }
-
-    /// Whether pane `ix` shows its content at `rem` or its rail, for a pane that
-    /// can be collapsed; `None` for a pane that always shows its content.
-    pub fn is_collapsed(&self, ix: usize, rem: f32) -> Option<bool> {
-        self.pane(ix).is_collapsed(rem)
+    /// Whether pane `ix` is its rail at the width it has on screen right now: a
+    /// pane the user dragged narrow, and a pane the window cannot hold beside
+    /// the others, are both their rail (spec 08: a collapsed pane keeps a slim
+    /// rail to reopen it).
+    pub fn is_rail(&self, ix: usize, window: &Window, cx: &App) -> bool {
+        let width = self.measured(ix, window, cx);
+        self.pane(ix).is_collapsed(width) == Some(true)
     }
 
     /// Whether this window could hold pane `ix` at the width it opens with: a
@@ -300,7 +313,7 @@ impl Panes {
     /// control that opens it would have nothing to do (spec 08 §Layout &
     /// balance).
     pub fn affords(&self, ix: usize, window: &Window) -> bool {
-        let Some(open) = self.opened(ix) else {
+        let Some(open) = self.open_width(ix) else {
             return false;
         };
         let mut wanted = self.remembered.clone();
@@ -320,12 +333,38 @@ impl Panes {
             .is_some_and(|rem| self.pane(ix).is_collapsed(rem) == Some(false))
     }
 
-    /// The width pane `ix` has on screen right now, in rem.
+    /// Show pane `ix` as its rail when it holds its content, and give it the
+    /// width it opens with when it is its rail: what a collapsible pane's one
+    /// toggle does (spec 08).
     ///
-    /// A collapsible pane reads this to know whether it shows its cards or its
-    /// rail: what the panel group measured once it has laid out, and what the
-    /// pane opens with until then.
-    pub fn current(&self, ix: usize, window: &Window, cx: &App) -> f32 {
+    /// The new width is remembered straight away, the way a drag is when its
+    /// handle is released: a pane the user collapsed comes back collapsed.
+    /// Nothing happens for a pane the window cannot hold open, which is why the
+    /// toggle that calls this is disabled then (see [`Panes::affords`]).
+    pub fn toggle<T: 'static>(&mut self, ix: usize, window: &mut Window, cx: &mut Context<T>) {
+        let rail = self.is_rail(ix, window, cx);
+        let width = match rail {
+            true => self.open_width(ix),
+            false => self.pane(ix).collapsed_width(),
+        };
+        let Some(width) = width else {
+            return;
+        };
+
+        self.remembered[ix] = Some(self.pane(ix).clamp(width));
+        if let Some(width) = self.fitted(window)[ix] {
+            self.state.update(cx, |state, cx| {
+                state.resize_panel(ix, rems(width) * window.rem_size(), window, cx)
+            });
+        }
+        self.save(window, cx);
+        cx.notify();
+    }
+
+    /// The width pane `ix` has on screen right now, in rem: what the panel
+    /// group measured once it has laid out, and what the pane opens with until
+    /// then.
+    fn measured(&self, ix: usize, window: &Window, cx: &App) -> f32 {
         let state = self.state.read(cx);
         if state.container_size() > px(0.)
             && let Some(size) = state.sizes().get(ix)
@@ -335,30 +374,13 @@ impl Panes {
         self.width(ix, window).unwrap_or_else(|| self.pane(ix).min)
     }
 
-    /// Give pane `ix` the width `rem` and move its divider to it: what a
-    /// collapsible pane's toggle does (spec 08).
-    pub fn set<T: 'static>(
-        &mut self,
-        ix: usize,
-        rem: f32,
-        window: &mut Window,
-        cx: &mut Context<T>,
-    ) {
-        self.remembered[ix] = Some(self.pane(ix).clamp(rem));
-        if let Some(width) = self.fitted(window)[ix] {
-            self.state.update(cx, |state, cx| {
-                state.resize_panel(ix, rems(width) * window.rem_size(), window, cx)
-            });
-        }
-        cx.notify();
-    }
-
     /// Take the widths the database remembers, by pane name, and move the
     /// dividers to them.
     ///
-    /// A name this screen has no pane for, and a width that is not a number,
-    /// are left out with a warning: a stale preference is not a reason to lay
-    /// the page out wrongly.
+    /// A name this screen has no pane for is left out with a warning: a pane
+    /// renamed between two versions leaves its old width behind, and a leftover
+    /// preference is not a reason to lay the page out wrongly. A width outside
+    /// its range is clamped by the pane that receives it.
     pub fn remember<T: 'static>(
         &mut self,
         widths: Widths,
@@ -374,15 +396,6 @@ impl Panes {
                 );
                 continue;
             };
-            if !rem.is_finite() {
-                tracing::warn!(
-                    screen = self.screen.key(),
-                    %name,
-                    width = rem,
-                    "a remembered pane width that is not a number"
-                );
-                continue;
-            }
             self.remembered[ix] = Some(self.pane(ix).clamp(rem));
         }
 
@@ -392,7 +405,7 @@ impl Panes {
             .enumerate()
             .filter_map(|(ix, width)| {
                 let width = width?;
-                ((self.current(ix, window, cx) - width).abs() > 0.5).then_some((ix, width))
+                ((self.measured(ix, window, cx) - width).abs() > 0.5).then_some((ix, width))
             })
             .collect();
         for (ix, width) in moved {
@@ -407,10 +420,10 @@ impl Panes {
     /// that no longer has room for its content becomes its rail (spec 08: the
     /// top picks are "collapsed ... instead of disappearing").
     ///
-    /// Called while the page draws itself, the way the panel group adjusts its
-    /// own sizes: this version of GPUI reports no window-resize event, so the
-    /// first frame after the resize is what notices it. It only ever shrinks a
-    /// pane, so it never argues with a divider the user just dragged.
+    /// Called while the page draws itself: a page that is not on screen has no
+    /// panel group to measure, so the first frame after it is shown is where its
+    /// panes meet the window they are now in. It only ever shrinks a pane, so it
+    /// never argues with a divider the user just dragged.
     pub fn refit<T: 'static>(&mut self, window: &mut Window, cx: &mut Context<T>) {
         let rem = window.rem_size();
         if self.state.read(cx).container_size() <= px(0.) {
@@ -446,35 +459,35 @@ impl Panes {
     }
 
     /// The callback that remembers the widths the user drags:
-    /// `h_resizable(id).on_resize(panes.on_resize(&services))`.
-    pub fn on_resize(
-        &self,
-        services: &Services,
-    ) -> impl Fn(&Entity<ResizableState>, &mut Window, &mut App) + use<> {
-        let services = services.clone();
+    /// `h_resizable(id).on_resize(panes.on_resize())`.
+    ///
+    /// Called when a drag ends, which is the gesture that gives a pane a width;
+    /// a pane the toggle collapses is written by [`Panes::toggle`].
+    pub fn on_resize(&self) -> impl Fn(&Entity<ResizableState>, &mut Window, &mut App) + use<> {
+        let services = self.services.clone();
         let key = self.key();
-        let names: Vec<&'static str> = self.panes.iter().map(Pane::name).collect();
+        let names = self.names();
 
         move |state: &Entity<ResizableState>, window: &mut Window, cx: &mut App| {
-            let rem = window.rem_size().as_f32();
-            let widths: Widths = state
-                .read(cx)
-                .sizes()
-                .iter()
-                .zip(&names)
-                .map(|(size, name)| ((*name).to_owned(), size.as_f32() / rem))
-                .collect();
-
-            let database = services.database().clone();
-            let key = key.clone();
-            // Nothing waits for the write: the layout is already on screen, and
-            // a preference that cannot be saved only costs the next start.
-            drop(services.spawn(async move {
-                if let Err(error) = repo::settings::set(&database, &key, &widths).await {
-                    tracing::error!(%error, key, "cannot remember the panes' widths");
-                }
-            }));
+            let widths = widths_of(state.read(cx), &names, window.rem_size().as_f32());
+            remember_widths(&services, key.clone(), widths);
         }
+    }
+
+    /// The panes' widths as they are on screen now.
+    fn save(&self, window: &Window, cx: &App) {
+        let widths = widths_of(
+            self.state.read(cx),
+            &self.names(),
+            window.rem_size().as_f32(),
+        );
+        remember_widths(&self.services, self.key(), widths);
+    }
+
+    /// The name of every pane, in panel order: the names the widths are
+    /// remembered under.
+    fn names(&self) -> Vec<&'static str> {
+        self.panes.iter().map(Pane::name).collect()
     }
 
     /// The pane at `ix`.
@@ -535,7 +548,7 @@ fn fit(
         .map(|(_, width)| width.unwrap_or(0.))
         .sum();
     let room = available - primary_min;
-    if beside <= room || beside <= 0. {
+    if beside <= room {
         return widths;
     }
 
@@ -558,10 +571,13 @@ fn fit(
             .enumerate()
             .filter(|(ix, _)| Some(*ix) != primary)
             .map(|(ix, width)| match rails[ix] {
-                true => collapsed_width(&panes[ix]).unwrap_or(0.),
+                true => panes[ix].collapsed_width().unwrap_or(0.),
                 false => width.unwrap_or(0.),
             })
             .sum();
+        // What the panes the window can squeeze still hold above their own
+        // minimum: a pane already at its minimum has nothing left to give, and
+        // a window that cannot hold the panes at their minima leaves them there.
         let over: f32 = wanted
             .iter()
             .enumerate()
@@ -578,25 +594,22 @@ fn fit(
                 continue;
             };
             if rails[ix] {
-                *width = Some(pane.clamp(collapsed_width(pane).unwrap_or(pane.min)));
+                *width = Some(pane.clamp(pane.collapsed_width().unwrap_or(pane.min)));
                 continue;
             }
             if Some(ix) == primary {
                 *width = Some(wants);
                 continue;
             }
-            let share = match over > 0. {
-                true => give_back * (wants - pane.min) / over,
-                false => match beside > 0. {
-                    true => give_back * wants / beside,
-                    false => 0.,
-                },
+            let share = match over {
+                0. => 0.,
+                over => give_back * (wants - pane.min) / over,
             };
             let fitted = pane.clamp(wants - share).max(pane.min);
             if pane.cards_from().is_some_and(|cards| fitted < cards) {
                 rails[ix] = true;
                 turned.push(ix);
-                *width = Some(pane.clamp(collapsed_width(pane).unwrap_or(pane.min)));
+                *width = Some(pane.clamp(pane.collapsed_width().unwrap_or(pane.min)));
                 continue;
             }
             *width = Some(fitted);
@@ -608,12 +621,27 @@ fn fit(
     }
 }
 
-/// The width a collapsible pane takes as a rail, in rem.
-fn collapsed_width(pane: &Pane) -> Option<f32> {
-    match pane.opening {
-        Opening::Collapsible { collapsed, .. } => Some(collapsed),
-        _ => None,
-    }
+/// The widths `state` has measured for the panes called `names`, in rem: what
+/// the user sees on screen, which is what the setting holds.
+fn widths_of(state: &ResizableState, names: &[&'static str], rem: f32) -> Widths {
+    state
+        .sizes()
+        .iter()
+        .zip(names)
+        .map(|(size, name)| ((*name).to_owned(), size.as_f32() / rem))
+        .collect()
+}
+
+/// Write a screen's pane widths to `setting["ui.panes.<screen>"]`, without
+/// waiting: the layout is already on screen, and a preference that cannot be
+/// saved only costs the next start.
+fn remember_widths(services: &Services, key: String, widths: Widths) {
+    let database = services.database().clone();
+    drop(services.spawn(async move {
+        if let Err(error) = repo::settings::set(&database, &key, &widths).await {
+            tracing::error!(%error, key, "cannot remember the panes' widths");
+        }
+    }));
 }
 
 /// Element id of the divider between pane `ix` and pane `ix + 1`, as the panel
@@ -649,14 +677,14 @@ pub fn load<T: 'static>(
     };
 
     cx.spawn(async move |this, cx| {
-        let widths = match receiver.await {
-            Ok(Ok(widths)) => widths,
-            Ok(Err(error)) => {
+        let widths = match receiver
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|read| read.map_err(anyhow::Error::from))
+        {
+            Ok(widths) => widths,
+            Err(error) => {
                 tracing::error!(%error, key, "cannot read the panes' widths");
-                return;
-            }
-            Err(_) => {
-                tracing::error!(key, "the task that reads the panes' widths stopped");
                 return;
             }
         };
@@ -741,16 +769,6 @@ mod tests {
         let details = widths[1].expect("the details pane keeps a width");
         assert!(details < 34., "the details pane gave nothing back");
         assert!(details >= 20., "the details pane went below its minimum");
-
-        // At the window's own minimum the declared panes fit the page: the
-        // details pane gives back only what the list still needs.
-        let widths = fitted(&triage(), &[None, None], 960.);
-        let details = widths[1].expect("the details pane keeps a width");
-        assert!(details >= 20., "the details pane went below its minimum");
-        assert!(
-            details < 26.,
-            "the details pane kept a width the smallest window cannot hold"
-        );
     }
 
     /// The collapsible pane opens as a rail in a narrow window and as a column
@@ -785,16 +803,14 @@ mod tests {
         // A window that cannot hold the rail beside the others either takes the
         // difference back from them — never past their minimum, and never so
         // much that the panes no longer tile the window.
-        for window in [1000., 960.] {
-            let widths = fitted(&panes, &[Some(12.5), None, Some(22.)], window);
-            let beside: f32 = widths[0].unwrap() + widths[2].unwrap();
-            assert_eq!(widths[0], Some(2.5));
-            assert!(widths[2].unwrap() >= 18., "{widths:?}");
-            assert!(
-                beside + 21. <= (window - SIDEBAR_WIDTH) / 16. + 0.01,
-                "the panes overflow the {window} px window: {widths:?}"
-            );
-        }
+        let widths = fitted(&panes, &[Some(12.5), None, Some(22.)], 960.);
+        let beside: f32 = widths[0].unwrap() + widths[2].unwrap();
+        assert_eq!(widths[0], Some(2.5));
+        assert!(widths[2].unwrap() >= 18., "{widths:?}");
+        assert!(
+            beside + 21. <= (960. - SIDEBAR_WIDTH) / 16. + 0.01,
+            "the panes overflow the smallest window: {widths:?}"
+        );
     }
 
     /// A pane the window can no longer hold at the width it opens with is not

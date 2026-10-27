@@ -12,6 +12,7 @@
 //! scene into the corner of a 2560×1600 image), so each PNG covers the
 //! 1280×800 window at 2560×1600 device pixels.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use crate::demo;
 use crate::services::Services;
 use crate::settings::window::AccountKind;
 use crate::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
+use crate::shell::panes::Screen;
 use crate::shell::{Page, nav_id};
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
 use crate::views::schedule::{HIDE_PICKS_ID, LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
@@ -640,6 +642,32 @@ fn blocking<T: Send + 'static>(
     futures::executor::block_on(services.spawn(work)).context("a scenario setup task stopped")?
 }
 
+/// Forget the pane widths an earlier scenario left behind.
+///
+/// A pane width is a preference the scenarios themselves change — the collapsed
+/// top picks write their rail — and a preference is not data: every scenario
+/// opens its window on the widths the pages declare, so a screenshot never
+/// photographs the scenario before it.
+fn declared_panes(services: &Services) -> Result<()> {
+    let database = services.database().clone();
+    blocking(services, async move {
+        for screen in [
+            Screen::Triage,
+            Screen::Buckets,
+            Screen::Schedule,
+            Screen::Settings,
+        ] {
+            repo::settings::set(
+                &database,
+                &crate::shell::panes::setting_key(screen),
+                &BTreeMap::<String, f32>::new(),
+            )
+            .await?;
+        }
+        Ok(())
+    })
+}
+
 // ----- rendering ----------------------------------------------------------
 
 /// How long a scenario waits for the view it drives.
@@ -716,6 +744,7 @@ fn run_scenario(
     options: &Options,
 ) -> Result<()> {
     let undo = scenario.setup.map(|setup| setup(services));
+    declared_panes(services)?;
 
     let (handle, app_view) = cx
         .update(|cx| {
@@ -797,6 +826,7 @@ fn run_settings(
     size: (f32, f32),
     options: &Options,
 ) -> Result<()> {
+    declared_panes(services)?;
     let (handle, view) = cx
         .update(|cx| {
             gpui_kit::open_window(crate::settings::options_at(size), cx, |window, cx| {

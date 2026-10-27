@@ -65,7 +65,7 @@ impl Render for SettingsWindow {
         let body = self.render_active_section(cx);
         let scroll = self.form_scroll.clone();
         let sections = self.panes.panel(0, window).child(nav);
-        let on_resize = self.panes.on_resize(&self.services);
+        let on_resize = self.panes.on_resize();
         let form = self.panes.panel(1, window).child(
             div()
                 .id(FORM_ID)

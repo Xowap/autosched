@@ -2,25 +2,18 @@
 //! balance: "one spacing scale for the whole app ... from the design guides").
 //!
 //! The scale is the ecosystem's own (GPUI Kit Design Guides §Radius, spacing,
-//! and density): 2, 4, 8, 12, 16, 24 and 32 px at the default rem. It is
+//! and density): 4, 8, 12, 16, 24 and 32 px at the default rem. It is
 //! *relative*, so it zooms with the base font: every value here is in rem and
 //! call sites resolve it with `rems(...)`.
 //!
 //! What this module adds to the raw numbers is the naming. A view asks for the
 //! *relationship* it needs — "these are two parts of one control", "this is a
 //! separate section" — instead of picking a number, which is how four pages
-//! ended up with four different insets for the same job. The GPUI helpers
-//! (`gap_1`, `gap_2`, `gap_3`, …) are these same steps; the constants below are
-//! for the layout (page, pane, row, section) that the scale is *for*.
-
-use gpui_kit::Rems;
-use gpui_kit::rems;
+//! ended up with four different insets for the same job.
 
 /// The steps of the scale, named by the relationship the design guides give
-/// each one (`2, 4, 8, 12, 16, 24, 32` px at the default 16 px rem).
+/// each one (`4, 8, 12, 16, 24, 32` px at the default 16 px rem).
 pub mod step {
-    /// 2 px: an optical correction (icon baseline, a compact separator).
-    pub const OPTICAL: f32 = 0.125;
     /// 4 px: parts of one control (icon/label, title/description).
     pub const PARTS: f32 = 0.25;
     /// 8 px: closely related controls (the items of one row).
@@ -63,35 +56,6 @@ pub const ROW_PAD_Y: f32 = step::CONTROLS;
 /// §Density tiers: compact for repeated professional data).
 pub const TREE_ROW: f32 = step::REGION;
 
-/// [`PAGE_PAD`] as a length.
-pub fn page_pad() -> Rems {
-    rems(PAGE_PAD)
-}
-
-/// [`PANE_PAD`] as a length.
-pub fn pane_pad() -> Rems {
-    rems(PANE_PAD)
-}
-
-/// [`LABEL_GAP`] as a length.
-pub fn label_gap() -> Rems {
-    rems(LABEL_GAP)
-}
-
-/// [`GROUP_GAP`] as a length.
-pub fn group_gap() -> Rems {
-    rems(GROUP_GAP)
-}
-
-/// [`BLOCK_GAP`] as a length.
-pub fn block_gap() -> Rems {
-    rems(BLOCK_GAP)
-}
-
-/// [`SECTION_GAP`] as a length.
-pub fn section_gap() -> Rems {
-    rems(SECTION_GAP)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,7 +65,6 @@ mod tests {
     #[test]
     fn the_steps_are_the_designed_scale() {
         let steps = [
-            step::OPTICAL,
             step::PARTS,
             step::CONTROLS,
             step::GROUP,
@@ -110,7 +73,7 @@ mod tests {
             step::REGION,
         ];
         let pxs: Vec<f32> = steps.iter().map(|step| step * 16.).collect();
-        assert_eq!(pxs, [2., 4., 8., 12., 16., 24., 32.]);
+        assert_eq!(pxs, [4., 8., 12., 16., 24., 32.]);
         assert!(steps.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
