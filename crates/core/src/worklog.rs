@@ -148,13 +148,11 @@ pub struct IntervalTuning {
     /// on them (default 3).
     pub max_tickets_per_message: usize,
     /// Sessions whose `directory` is one of these or under one of them are
-    /// ignored whole (spec 05 §6 rule 0): agents working *on* a repository
-    /// mention its tickets without working on them. Empty by default — the
-    /// excluded trees are a configuration, not a built-in guess. Paths are
-    /// compared component-wise, so a sibling directory that merely shares a
-    /// prefix is not excluded. They are taken as given: `~` (or anything else
-    /// user-specific) is expanded by the caller, this pure crate never looks at
-    /// the environment.
+    /// ignored whole (spec 05 §6 rule 0). Paths are compared component-wise,
+    /// so a sibling that merely shares a prefix is not excluded, and taken as
+    /// given: `~` is expanded by the caller, this pure crate never looks at
+    /// the environment. Empty by default; the configuration
+    /// (docs/spec/00-overview.md §Configuration) sets it.
     pub exclude_directories: Vec<PathBuf>,
 }
 
@@ -364,6 +362,7 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
         {
             acc.parent = Some(parent.clone());
         }
+        // Rule 0 only looks at the directories when a tree is excluded.
         if !p.exclude_directories.is_empty()
             && let Some(directory) = &e.directory
         {
@@ -404,11 +403,8 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
 
     // Rule 0: a session that ran inside an excluded tree is dropped whole —
     // its markers would attribute work that never happened, and its children
-    // must not inherit its tickets. Empty exclusion lists cost nothing, so the
-    // common case never walks the sessions.
-    if !p.exclude_directories.is_empty() {
-        sessions.retain(|_, acc| !acc.excluded(&p.exclude_directories));
-    }
+    // must not inherit its tickets.
+    sessions.retain(|_, acc| !acc.excluded(&p.exclude_directories));
 
     // Sort and fold per-session data; merge batches that share a timestamp.
     for acc in sessions.values_mut() {
@@ -1087,6 +1083,43 @@ mod tests {
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].ticket, "KFF-129");
         assert_eq!(out[0].session_id, "ses_agent");
+    }
+
+    #[test]
+    fn a_session_that_left_an_excluded_tree_stays_ignored() {
+        // Its first event ran in the excluded tree; rule 0 ignores the session
+        // whole, so the later events elsewhere do not bring it back.
+        let events = vec![
+            in_directory(
+                activity(
+                    "zbook",
+                    "ses_moved",
+                    "2026-10-20T09:00:00Z",
+                    Role::User,
+                    "m1",
+                ),
+                Some("/home/remys/offworld-nexus/autosched"),
+            ),
+            in_directory(
+                marker(
+                    "zbook",
+                    "ses_moved",
+                    None,
+                    "2026-10-20T09:00:00Z",
+                    "KFF-129",
+                    MarkerSource::UserIntent,
+                    0.9,
+                    "m1",
+                ),
+                Some("/home/remys/dev/kerfufoo"),
+            ),
+        ];
+        let tuning = tuning_excluding(&["/home/remys/offworld-nexus/autosched"]);
+        assert_eq!(derive_intervals(&events, &params(&["KFF-129"])).len(), 1);
+        assert!(
+            derive_intervals(&events, &params_with(tuning, &["KFF-129"])).is_empty(),
+            "the exclusion is per session, not per event"
+        );
     }
 
     #[test]

@@ -60,20 +60,13 @@ pub async fn insert_events(db: &DatabaseConnection, events: &[WorkEvent]) -> Res
 /// with an equal or lower confidence change nothing at all.
 fn confidence_upgrade() -> OnConflict {
     use entity::work_event::Column;
+    use sea_orm::Iterable as _;
 
     let mut conflict = OnConflict::column(Column::Id);
-    conflict.update_columns([
-        Column::Machine,
-        Column::Kind,
-        Column::Ts,
-        Column::SessionId,
-        Column::ParentSessionId,
-        Column::Ticket,
-        Column::Role,
-        Column::Source,
-        Column::Confidence,
-        Column::PayloadJson,
-    ]);
+    // Every other column is a copy of the incoming event (spec 05 §1), so an
+    // upgrade rewrites the whole row. The list comes from the entity, not from
+    // a hand-written copy of it: a new column cannot be forgotten here.
+    conflict.update_columns(Column::iter().filter(|column| !matches!(column, Column::Id)));
     conflict.action_and_where(
         Expr::col((entity::work_event::Entity, Column::Confidence))
             .lt(Expr::col((Alias::new("excluded"), Column::Confidence))),

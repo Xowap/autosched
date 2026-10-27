@@ -36,7 +36,7 @@ meeting_fraction = 0.5
 [worklog]
 idle_gap_minutes = 20
 trailing_pad_minutes = 5
-exclude_directories = ["~/offworld-nexus/autosched"]   # sessions under these dirs are not work on tickets
+exclude_directories = ["~/offworld-nexus/autosched", "~/dev/scratch"]   # sessions under these dirs are not work on tickets
 [[worklog.remote]]             # zero or more
 name = "laptop"
 ssh = "remys@laptop.local"     # passed to the `ssh` binary
@@ -84,7 +84,7 @@ fn parses_the_spec_example() {
     assert_eq!(config.worklog.trailing_pad_minutes, 5);
     assert_eq!(
         config.worklog.exclude_directories,
-        vec!["~/offworld-nexus/autosched"]
+        vec!["~/offworld-nexus/autosched", "~/dev/scratch"]
     );
     assert_eq!(config.worklog.remote.len(), 1);
     assert_eq!(config.worklog.remote[0].name, "laptop");
@@ -133,9 +133,10 @@ fn empty_toml_gives_the_spec_defaults() {
     assert_eq!(default.work_hours.meeting_fraction, 0.5);
     assert_eq!(default.worklog.idle_gap_minutes, 20);
     assert_eq!(default.worklog.trailing_pad_minutes, 5);
-    assert!(
-        default.worklog.exclude_directories.is_empty(),
-        "no tree is excluded by default"
+    assert_eq!(
+        default.worklog.exclude_directories,
+        vec!["~/offworld-nexus/autosched"],
+        "the Autosched checkout is excluded by default (spec 00 §Configuration)"
     );
     assert!(default.worklog.remote.is_empty());
     assert!(!default.replication.enabled);

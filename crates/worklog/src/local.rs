@@ -46,7 +46,7 @@ pub struct IngestSummary {
     pub events: usize,
     /// Rows written: new events plus the ones whose confidence was upgraded
     /// (already-known events with an equal or lower confidence write nothing).
-    pub inserted: usize,
+    pub written: usize,
 }
 
 /// Ingest every new byte of the `*.jsonl` files anywhere under `root`
@@ -91,7 +91,7 @@ pub async fn ingest_local(
 
     summary.events = events.len();
     if !events.is_empty() {
-        summary.inserted = autosched_db::repo::worklog::insert_events(db, &events).await?;
+        summary.written = autosched_db::repo::worklog::insert_events(db, &events).await?;
     }
     if summary.files > 0 {
         cursor::save(db, LOCAL_SOURCE, &position, now).await?;
