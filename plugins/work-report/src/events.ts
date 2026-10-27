@@ -1,0 +1,141 @@
+/**
+ * Event construction: ids, timestamps, paths and serialisation.
+ *
+ * Pure helpers for the JSONL contract of spec 05 §1 — shared by live capture
+ * and backfill so that the two produce byte-identical lines for the same input.
+ */
+
+import { createHash } from "node:crypto";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
+import type { ActivityEvent, EndEvent, EventKind, EventStream, Marker, MarkerEvent, WorkEvent } from "./types.ts";
+import { KIND_ACTIVITY, KIND_END, KIND_MARKER } from "./types.ts";
+
+export const EVENT_VERSION = 1 as const;
+
+export interface EventIdentity {
+  sessionId: string;
+  messageId?: string | null;
+  ticket?: string | null;
+  role?: "user" | "assistant" | null;
+}
+
+export function sha1Hex(input: string): string {
+  return createHash("sha1").update(input, "utf8").digest("hex");
+}
+
+/**
+ * `id = sha1(session_id + "|" + (message_id ?? "") + "|" + kind + "|" +
+ * (ticket ?? "") + "|" + (role ?? ""))` (spec 05 §1).
+ */
+export function eventId(kind: EventKind, identity: EventIdentity): string {
+  return sha1Hex(
+    [
+      identity.sessionId,
+      identity.messageId ?? "",
+      kind,
+      identity.ticket ?? "",
+      identity.role ?? "",
+    ].join("|"),
+  );
+}
+
+/** `2026-10-20T09:12:03.120Z` — `toISOString()` already has exactly 3 decimals. */
+export function formatTs(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+/** UTC day (`YYYY-MM-DD`) an event belongs to; one file per day. */
+export function dayOf(ts: string | number): string {
+  const date = typeof ts === "number" ? new Date(ts) : new Date(ts);
+  return date.toISOString().slice(0, 10);
+}
+
+/** Absolute path of the JSONL file for an event: `<dir>/<stream>/<day>.jsonl`. */
+export function eventPath(dir: string, stream: EventStream, ts: string | number): string {
+  return join(dir, stream, `${dayOf(ts)}.jsonl`);
+}
+
+export function defaultMachine(): string {
+  return hostname() || "unknown";
+}
+
+/**
+ * `$XDG_DATA_HOME/autosched/work-reports/<machine>` (default
+ * `~/.local/share/autosched/work-reports/<machine>`), spec 05 §1.
+ */
+export function defaultMachineDir(machine: string): string {
+  const base = process.env.XDG_DATA_HOME?.trim()
+    ? process.env.XDG_DATA_HOME.trim()
+    : join(homedir(), ".local", "share");
+  return join(base, "autosched", "work-reports", machine);
+}
+
+export interface EventContext {
+  machine: string;
+  sessionId: string;
+  parentSessionId: string | null;
+  directory: string;
+}
+
+function base(kind: EventKind, ts: number, ctx: EventContext, identity: EventIdentity): {
+  v: 1;
+  id: string;
+  ts: string;
+  machine: string;
+  session_id: string;
+  parent_session_id: string | null;
+  directory: string;
+} {
+  return {
+    v: EVENT_VERSION,
+    id: eventId(kind, identity),
+    ts: formatTs(ts),
+    machine: ctx.machine,
+    session_id: ctx.sessionId,
+    parent_session_id: ctx.parentSessionId,
+    directory: ctx.directory,
+  };
+}
+
+export function makeActivity(
+  ctx: EventContext,
+  ts: number,
+  role: "user" | "assistant",
+  messageId: string,
+): ActivityEvent {
+  return {
+    ...base(KIND_ACTIVITY, ts, ctx, { sessionId: ctx.sessionId, messageId, role }),
+    kind: KIND_ACTIVITY,
+    role,
+    message_id: messageId,
+  };
+}
+
+export function makeMarker(ctx: EventContext, ts: number, messageId: string, marker: Marker): MarkerEvent {
+  return {
+    ...base(KIND_MARKER, ts, ctx, {
+      sessionId: ctx.sessionId,
+      messageId,
+      ticket: marker.ticket,
+    }),
+    kind: KIND_MARKER,
+    ticket: marker.ticket,
+    source: marker.source,
+    confidence: marker.confidence,
+    evidence: marker.evidence,
+    message_id: messageId,
+  };
+}
+
+export function makeEnd(ctx: EventContext, ts: number): EndEvent {
+  return {
+    ...base(KIND_END, ts, ctx, { sessionId: ctx.sessionId }),
+    kind: KIND_END,
+  };
+}
+
+/** One JSON object per line, `\n` terminated (spec 05 §1). */
+export function serializeEvent(event: WorkEvent): string {
+  return `${JSON.stringify(event)}\n`;
+}
