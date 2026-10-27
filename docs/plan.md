@@ -47,10 +47,10 @@ Spec 05 §2 (revised) + `docs/research/work-start-patterns.md` §7. AC: rules R1
 ### T07 — Replication (WAL shipping + restore) — `crates/replicate` — status: todo — deps T05
 Specs: 07. AC: all tests of 07 §Tests with InMemory store; library `restore(...)` entry point (CLI wiring in T10); shipper task API `Replicator::start(db_path, store, cfg) -> handle` with status watch channel.
 
-### T08 — Linear sync — `crates/linear` — status: todo — deps T05
+### T08 — Linear sync — `crates/linear` — status: done — deps T05
 Specs: 02. AC: wiremock tests (pagination, incremental cursor, closure fetch of ancestors/children/blockers, rate-limit backoff, fetch by identifiers); library `sync(...)` entry point returning counts (CLI wiring in T10); `[linear] base_url` config.
 
-### T09 — Work-report ingestion + report CLI — `crates/worklog` — status: todo — deps T04, T05
+### T09 — Work-report ingestion + report CLI — `crates/worklog` — status: done — deps T04, T05
 Specs: 05 §5, §6 output. AC: local ingestion with cursors and dedupe (tests with temp dirs); ssh path implemented via `ssh` subprocess behind a `RemoteShell` trait with a fake for tests; `ssh_args`; `max_tickets_per_message` rule in core (05 §6.1); library entry points for ingest / report / backfill (CLI wiring in T10).
 
 ### T10 — Demo seed + app data wiring + CLI — `crates/app` — status: wip (split: T10a now = seed, composition root, DB, `triage`/`place`/`schedule`/`dev seed` CLI, SchedNode assembly, `--demo`; T10b after T07–T09 = `sync`, `worklog *`, `restore` CLI) — deps T01, T05 (T10b: T07, T08, T09; T10b also implements `[worklog] exclude_directories`, spec 05 §6 rule 0)
