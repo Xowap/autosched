@@ -139,6 +139,35 @@ impl FocusHours for FixedFocusHours {
     }
 }
 
+/// One sequence deadline with the numbers behind its urgency.
+///
+/// The Scheduling tab's explanation panel shows this as the "deadline math":
+/// how much focus time is left before the deadline against what the sequence
+/// still needs (spec 08, "Scheduling tab").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeadlineMath {
+    /// The deadline date.
+    pub date: NaiveDate,
+    /// Whether the deadline is hard (spec 03 §Deadline).
+    pub hard: bool,
+    /// Focus hours left between "now" and `date`; `0.0` when it is past.
+    pub available_focus_hours: f64,
+    /// Remaining hours of the sequence at the moment of the suggestion.
+    pub remaining_hours: f64,
+}
+
+/// One bucket on a [`Suggestion::bucket_path`], with the weight it had in the
+/// round the suggestion was emitted from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BucketWeight {
+    /// The bucket's own weight, as the user set it. It is never `0`: a killed
+    /// bucket and its subtree are dropped before the simulation.
+    pub user_weight: u32,
+    /// The weight the round ordered the bucket by:
+    /// `user_weight · max(1, max_descendant_U)^(β · ρ)`.
+    pub weight: f64,
+}
+
 /// One scheduled slice in the suggestion list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Suggestion {
@@ -154,6 +183,8 @@ pub struct Suggestion {
     pub sequence_root_id: String,
     /// Bucket names from the top-level bucket down to the sequence.
     pub bucket_path: Vec<String>,
+    /// The weights of the buckets on [`Self::bucket_path`], in the same order.
+    pub bucket_weights: Vec<BucketWeight>,
     /// Length of this slice in hours.
     pub slice_hours: f64,
     /// Simulated start offset of this slice in hours.
@@ -164,6 +195,12 @@ pub struct Suggestion {
     pub priority_factor: f64,
     /// Raw urgency `U` of the sequence (before the `β` exponent).
     pub urgency: f64,
+    /// Size factor `S` of the sequence (spec 04 §Node weights; `1.0` when the
+    /// `δ` exponent is `0`).
+    pub size_factor: f64,
+    /// Deadline math of the sequence at emission time (spec 08, explanation
+    /// panel); empty when the sequence has no deadline.
+    pub deadline_math: Vec<DeadlineMath>,
     /// Surplus counter of the sequence in its parent bucket at simulation start.
     pub initial_surplus: f64,
     /// Human-readable explanations (deadline, overlooked, priority, …).

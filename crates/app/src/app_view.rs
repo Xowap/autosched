@@ -23,7 +23,9 @@ use gpui_kit::{
     Subscription, Window, base::TestSupportExt as _, div,
 };
 
+use crate::data::RowId;
 use crate::services::Services;
+use crate::views::schedule::ScheduleEvent;
 use crate::views::{BucketsView, ScheduleView, TriageView};
 
 gpui_kit::actions!(autosched, [ShowTriage, ShowBuckets, ShowSchedule]);
@@ -117,9 +119,10 @@ pub struct AppView {
     triage_view: Entity<TriageView>,
     buckets_view: Entity<BucketsView>,
     schedule_view: Entity<ScheduleView>,
-    /// Keeps the shell rendering when a tab view changes what it shows — the
-    /// Triage tab's count is drawn in the tab bar (spec 08 §Shell).
-    _observers: Vec<Subscription>,
+    /// Keeps the shell's subscriptions alive for as long as it lives: the
+    /// Triage tab's count is drawn in the tab bar (spec 08 §Shell), and the
+    /// Scheduling tab asks the shell to reveal a sequence in the bucket tree.
+    _subscriptions: Vec<Subscription>,
 }
 
 impl AppView {
@@ -129,10 +132,25 @@ impl AppView {
     /// move focus inside themselves when they need it.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let triage_view = cx.new(|cx| TriageView::new(services.clone(), window, cx));
+        // Both tab views build component states of their own, so they need the
+        // window the shell is opening in.
         let buckets_view = cx.new(|cx| BucketsView::new(services.clone(), window, cx));
-        let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), cx));
+        let schedule_view = cx.new(|cx| ScheduleView::new(services.clone(), window, cx));
 
-        let observers = vec![cx.observe(&triage_view, |_, _, cx| cx.notify())];
+        let subscriptions = vec![
+            // The Triage tab's count is drawn in the tab bar (spec 08 §Shell),
+            // so the shell re-renders when the tab view changes what it shows.
+            cx.observe(&triage_view, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &schedule_view,
+                window,
+                |this, _, event: &ScheduleEvent, window, cx| match event {
+                    ScheduleEvent::ShowInBuckets { sequence_root_id } => {
+                        this.show_sequence_in_buckets(sequence_root_id, window, cx);
+                    }
+                },
+            ),
+        ];
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -144,8 +162,25 @@ impl AppView {
             triage_view,
             buckets_view,
             schedule_view,
-            _observers: observers,
+            _subscriptions: subscriptions,
         }
+    }
+
+    /// Show the Work buckets tab and select `sequence_root_id` in its tree
+    /// (spec 08, the explanation panel's "Show in buckets").
+    ///
+    /// The two tabs are separate views that never talk to each other; the shell
+    /// owns both, so it is the one that can answer the request.
+    fn show_sequence_in_buckets(
+        &mut self,
+        sequence_root_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = RowId::Sequence(sequence_root_id.to_owned());
+        self.buckets_view
+            .update(cx, |view, cx| view.select(Some(selection), window, cx));
+        self.select_tab(MainTab::Buckets, cx);
     }
 
     /// The services this shell and its views run on.

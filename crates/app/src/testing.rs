@@ -23,18 +23,21 @@ use crate::window;
 /// The returned services run on their own tokio runtime and freeze the clock
 /// at the demo instant, so a test can assert both what the UI shows and what
 /// the views would persist.
-///
-/// The shell's tabs load from the database on that runtime (spec 00 §Runtime
-/// model), so their tasks finish on another thread and wake the GPUI task from
-/// there; GPUI's test scheduler only accepts that when the test allows
-/// parking (gpui-kit, "External I/O Testing").
 pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
-    cx.dispatcher.allow_parking();
+    open_app(demo_services(), cx)
+}
 
-    let services = demo_services();
-    // The views load their rows on the tokio runtime, outside the test
-    // executor: parking has to be allowed for the wake-up that comes back.
+/// Open the production shell on `services`, in a test window.
+///
+/// This is the whole ceremony of the shell's composition root, so a test that
+/// needs its own dataset only builds the services.
+pub fn open_app(services: Services, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    // The shell's tabs load from the database on their own tokio runtime
+    // (spec 00 §Runtime model), so their tasks finish on another thread and
+    // wake the GPUI task from there; the test scheduler only accepts that when
+    // the test allows parking (gpui-kit, "External I/O Testing").
     cx.executor().allow_parking();
+
     cx.update(gpui_kit::init);
     cx.update(app_view::bind_keys);
 
@@ -44,7 +47,7 @@ pub fn open_demo_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVie
             cx.new(|cx| AppView::new(services, window, cx))
         })
     })
-    .expect("open the shell window on the demo dataset")
+    .expect("open the shell window")
 }
 
 /// The services of a seeded demo database, as `main.rs` builds them for

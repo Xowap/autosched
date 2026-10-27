@@ -415,6 +415,14 @@ impl BucketsView {
         }
     }
 
+    /// The root issue id of the selected sequence, when a sequence is selected.
+    pub fn selected_sequence(&self) -> Option<&str> {
+        match self.selection.as_ref() {
+            Some(RowId::Sequence(root_id)) => Some(root_id),
+            _ => None,
+        }
+    }
+
     /// Expand or collapse a bucket, and remember it (spec 08: the state lives in
     /// `setting["ui.expanded_buckets"]`).
     pub(super) fn toggle_expanded(&mut self, id: i32, cx: &mut Context<Self>) {

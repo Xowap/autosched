@@ -126,14 +126,28 @@ pub struct Suggestion {
     pub issue_id: String, pub identifier: String, pub title: String,
     pub sequence_root_id: String,
     pub bucket_path: Vec<String>,   // names from top-level bucket down
+    pub bucket_weights: Vec<BucketWeight>,  // same order as bucket_path: { user_weight: u32, weight: f64 }
     pub slice_hours: f64,
     pub cumulative_hours: f64,      // simulated start offset of this slice
     pub weight: f64, pub priority_factor: f64, pub urgency: f64,
+    pub size_factor: f64,           // S of this packet (1.0 while δ = 0)
+    pub deadline_math: Vec<DeadlineMath>,   // {} per sequence deadline, emitted with the packet:
+                                            // { date: NaiveDate, hard: bool,
+                                            //   available_focus_hours: f64, remaining_hours: f64 }
     pub initial_surplus: f64,
     pub reasons: Vec<String>,       // human readable, e.g. "Hard deadline in 6.5 focus hours (needs 5h)",
                                     // "Overlooked: 0.4h in 14d vs 3.1h fair share", "Priority: Urgent"
 }
 ```
+
+`size_factor`, `bucket_weights` and `deadline_math` exist for the explanation
+panel of 08 ("weight breakdown (P^α, U^β, S, bucket weights along the path,
+initial surplus), deadline math (available focus hours vs remaining)"):
+`weight` is `10 · P^α · U^β · S` of that packet — `size_factor` is the `S` it
+was built with, so the panel shows the multiplicands rather than inverting the
+weight formula — and the bucket weights and remaining hours are the values *at
+the moment the packet was emitted*, which the simulation has already changed by
+the time the list is on screen.
 
 `schedule(root: &SchedNode, params: &StrategyParams, now, &WorkSchedule) -> Vec<Suggestion>`.
 

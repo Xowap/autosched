@@ -12,12 +12,14 @@
 //! scene into the corner of a 2560×1600 image), so each PNG covers the
 //! 1280×800 window at 2560×1600 device pixels.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use autosched_core::sequence;
+use autosched_core::worklog::WorkInterval;
 use autosched_db::repo;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
@@ -30,28 +32,33 @@ use crate::data::{Dataset, RowId};
 use crate::demo;
 use crate::services::Services;
 use crate::views::buckets::{TREE_ID, bucket_row_id, sequence_row_id};
+use crate::views::schedule::{LOADING_ID, TUNE_ID, WORKING_NOW_ID};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::window;
 
-/// What a scenario waits for before it is driven: whether the window already
+/// What a scenario waits for before it is driven: whether the tab already
 /// shows what `drive` acts on.
 type Ready = fn(&mut Window, &mut App, &Entity<AppView>) -> bool;
 
-/// One screenshot: a name, and the function that drives the shell into the
-/// state to capture.
+/// Undoes the [`Scenario::setup`] it came from.
+type Undo = Box<dyn FnOnce(&Services)>;
+
+/// One screenshot: the tab it shows, what it needs staged, and what it does to
+/// that tab before the capture.
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario {
     name: &'static str,
-    /// Database setup the scenario needs before its window opens, when the
-    /// demo dataset does not already describe the state.
-    setup: Option<fn(&Services)>,
-    /// Whether the window already shows what `drive` acts on. Leaving this
-    /// `None` means the window is ready as soon as it is open.
-    ///
-    /// The shell renders only the active tab (spec 08 §Shell), so a scenario
-    /// that acts on another tab shows it here and, with `false`, is asked
-    /// again until its view has loaded.
+    /// The tab the shot is about. The run shows it before waiting for `ready`,
+    /// so `drive` only acts on what is already on screen.
+    tab: MainTab,
+    /// Writes the dataset the shot needs, and returns how to undo it: the
+    /// scenarios of a run share one demo database, so a shot that stages data
+    /// puts it back for the ones that follow.
+    setup: Option<fn(&Services) -> Undo>,
+    /// Whether the tab already shows what `drive` acts on. Leaving this `None`
+    /// means it is ready as soon as it is shown.
     ready: Option<Ready>,
+    /// What the scenario does to the tab, once it is ready.
     drive: fn(&mut Window, &mut App, &Entity<AppView>),
 }
 
@@ -62,93 +69,119 @@ impl Scenario {
     }
 }
 
+/// A scenario whose shot is its tab exactly as it opens needs no interaction.
+fn nothing(_: &mut Window, _: &mut App, _: &Entity<AppView>) {}
+
 /// Every scenario, in output order.
 ///
 /// T01 renders one scenario per tab while the tab views are empty shells; the
-/// tab tasks add the interaction scenarios (`triage-assign-open`,
-/// `buckets-drag-over`, …) beside them.
-///
-/// A scenario that leaves the database in a state the others do not expect
-/// (`triage-nested` unplaces a sequence, `empty-triage` places everything)
-/// comes after the ones that need the demo dataset untouched.
+/// tab tasks add the interaction scenarios of their own tab beside them.
 pub fn scenarios() -> &'static [Scenario] {
     static SCENARIOS: &[Scenario] = &[
         Scenario {
             name: "triage",
+            tab: MainTab::Triage,
             setup: None,
             ready: Some(triage_loaded),
-            drive: show_triage,
+            drive: nothing,
         },
         Scenario {
             name: "triage-assign-open",
+            tab: MainTab::Triage,
             setup: None,
             ready: Some(triage_loaded),
-            drive: |window, cx, app_view| {
-                show_triage(window, cx, app_view);
+            drive: |window, cx, _| {
                 window.click(ASSIGN_BUCKET_ID, cx);
-                window.render_frame(cx);
             },
         },
         // A sequence with sub-issues and a hard deadline, selected in the
         // details pane (spec 08: the flattened sequence, the `Hard` badge).
         Scenario {
             name: "triage-nested",
+            tab: MainTab::Triage,
             setup: Some(unplace_food_home),
             ready: Some(triage_loaded),
-            drive: |window, cx, app_view| {
-                show_triage(window, cx, app_view);
+            drive: |window, cx, _| {
                 window.click(row_id(NESTED_TRIAGE), cx);
-                window.render_frame(cx);
             },
         },
         // The Work buckets tree, its drag highlight and its two inspectors
         // (spec 09 §Screenshots).
         Scenario {
             name: "buckets",
-            setup: Some(place_food_home),
+            tab: MainTab::Buckets,
+            setup: None,
             ready: Some(buckets_loaded),
-            drive: show_buckets,
+            drive: nothing,
         },
         Scenario {
             name: "buckets-drag-over",
-            setup: Some(place_food_home),
+            tab: MainTab::Buckets,
+            // Holding a drag for the capture ends with a drop when the run
+            // releases the pointer; the placements go back afterwards.
+            setup: Some(keep_placements),
             ready: Some(buckets_loaded),
             drive: show_buckets_drag_over,
         },
         Scenario {
             name: "buckets-inspector-bucket",
-            setup: Some(place_food_home),
+            tab: MainTab::Buckets,
+            setup: None,
             ready: Some(buckets_loaded),
-            drive: |window, cx, app_view| {
-                show_buckets(window, cx, app_view);
-                select_bucket(window, cx, app_view, "Clients");
-            },
+            drive: |window, cx, app_view| select_bucket(window, cx, app_view, "Clients"),
         },
         Scenario {
             name: "buckets-inspector-sequence",
-            setup: Some(place_food_home),
+            tab: MainTab::Buckets,
+            setup: None,
             ready: Some(buckets_loaded),
-            drive: |window, cx, app_view| {
-                show_buckets(window, cx, app_view);
-                select_sequence(window, cx, app_view, "KFF-300");
-            },
+            drive: |window, cx, app_view| select_sequence(window, cx, app_view, "KFF-300"),
         },
         Scenario {
             name: "schedule",
+            tab: MainTab::Schedule,
             setup: None,
-            ready: None,
-            drive: |window, cx, app_view| show_tab(MainTab::Schedule, window, cx, app_view),
+            ready: Some(schedule_loaded),
+            drive: nothing,
+        },
+        Scenario {
+            name: "schedule-explain",
+            tab: MainTab::Schedule,
+            setup: None,
+            ready: Some(schedule_loaded),
+            drive: |window, cx, _| {
+                window.click(("suggestion", EXPLAINED_RANK), cx);
+            },
+        },
+        Scenario {
+            name: "schedule-tune",
+            tab: MainTab::Schedule,
+            setup: None,
+            ready: Some(schedule_loaded),
+            drive: |window, cx, _| {
+                window.click(TUNE_ID, cx);
+            },
+        },
+        Scenario {
+            name: "schedule-working-now",
+            tab: MainTab::Schedule,
+            setup: Some(work_just_ended),
+            ready: Some(|window, _, _| window.try_find(WORKING_NOW_ID).is_some()),
+            drive: nothing,
         },
         // Everything placed: the tab's empty state (spec 09).
         Scenario {
             name: "empty-triage",
+            tab: MainTab::Triage,
             setup: Some(place_every_sequence),
             ready: Some(|window, _, _| window.try_find(EMPTY_ID).is_some()),
-            drive: show_triage,
+            drive: nothing,
         },
     ];
     SCENARIOS
 }
+
+// ----- the tabs -----------------------------------------------------------
 
 /// Show `tab` and settle the layout.
 ///
@@ -160,22 +193,23 @@ fn show_tab(tab: MainTab, window: &mut Window, cx: &mut App, app_view: &Entity<A
     window.render_frame(cx);
 }
 
-/// Show the Triage tab.
-fn show_triage(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
-    show_tab(MainTab::Triage, window, cx, app_view);
+/// The first row of the demo triage set (`docs/spec/09` §Demo dataset), which
+/// the `triage` scenarios select to show a filled details pane.
+const FIRST_TRIAGE: &str = "FAH-60";
+
+/// The sequence `triage-nested` puts back in triage: three levels deep, with a
+/// hard deadline (`docs/spec/09` §Demo dataset).
+const NESTED_TRIAGE: &str = "FAH-50";
+
+/// Whether the Triage tab shows its rows. Every scenario's window opens after
+/// its setup ran, so the first load already carries the rows it drives.
+fn triage_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
+    window.try_find(row_id(FIRST_TRIAGE)).is_some()
 }
 
-/// Show the Work buckets tab.
-fn show_buckets(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
-    show_tab(MainTab::Buckets, window, cx, app_view);
-}
-
-/// Whether the Work buckets tree has its rows.
-///
-/// The shell renders only the active tab, so this shows it and then waits for
-/// the rows: a scenario must never drag a row that is not there yet.
-fn buckets_loaded(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) -> bool {
-    show_buckets(window, cx, app_view);
+/// Whether the Work buckets tree has its rows: a scenario must never drag or
+/// select a row that is not there yet.
+fn buckets_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
     window.try_find(TREE_ID).is_some()
 }
 
@@ -224,8 +258,6 @@ fn select_sequence(
 /// Hold a drag of the first Kerfufoo sequence over the `Clients` bucket, so the
 /// capture shows the drop highlight (spec 08 §Work buckets).
 fn show_buckets_drag_over(window: &mut Window, cx: &mut App, app_view: &Entity<AppView>) {
-    show_buckets(window, cx, app_view);
-
     let from = window.find(sequence_row_id("KFF-300")).bounds().center();
     let to = window
         .find(bucket_row_id(clients_id(cx, app_view)))
@@ -267,71 +299,144 @@ fn clients_id(cx: &mut App, app_view: &Entity<AppView>) -> i32 {
         .expect("the demo tree has a Clients bucket")
 }
 
-/// The first row of the demo triage set (`docs/spec/09` §Demo dataset), which
-/// the `triage` scenarios select to show a filled details pane.
-const FIRST_TRIAGE: &str = "FAH-60";
+/// The rank of the suggestion `schedule-explain` opens.
+///
+/// On the demo dataset this is the sequence with the hard deadline, so the
+/// explanation shows the deadline math next to the weight breakdown.
+const EXPLAINED_RANK: usize = 7;
 
-/// The sequence `triage-nested` puts back in triage: three levels deep, with a
-/// hard deadline (`docs/spec/09` §Demo dataset).
-const NESTED_TRIAGE: &str = "FAH-50";
-
-/// Whether the Triage tab shows its rows. Every scenario's window opens after
-/// its setup ran, so the first load already carries the rows it drives.
-fn triage_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
-    window.try_find(row_id(FIRST_TRIAGE)).is_some()
+/// Whether the Scheduling tab shows its suggestion list.
+fn schedule_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
+    window.try_find(LOADING_ID).is_none() && window.try_find(("suggestion", 1usize)).is_some()
 }
+
+// ----- staged datasets ----------------------------------------------------
+
+/// The placements of the demo database, as `(issue, bucket, position)`.
+type Placements = Vec<(String, Option<i32>, f64)>;
 
 /// Put `FAH-50` back in triage, so a scenario can show a nested sequence with
 /// a hard deadline (the demo dataset places it in `Clients / Food@Home`).
-fn unplace_food_home(services: &Services) {
-    let database = services.database().clone();
+fn unplace_food_home(services: &Services) -> Undo {
+    let previous = placements_snapshot(services).expect("the shot cannot read the placements");
+    let db = services.database().clone();
     let root = demo::issue_id(NESTED_TRIAGE);
-    let receiver = services.spawn(async move { repo::placements::remove(&database, &root).await });
+    blocking(services, async move {
+        repo::placements::remove(&db, &root).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("FAH-50 is back in triage");
 
-    futures::executor::block_on(receiver)
-        .expect("the setup task runs")
-        .expect("FAH-50 is back in triage");
+    restore_placements(previous)
 }
 
-/// Put `FAH-50` back in `Clients / Food@Home`, where the demo dataset places
-/// it: `triage-nested` above unplaces it, and the Work buckets scenarios show
-/// a sequence with a hard deadline.
-fn place_food_home(services: &Services) {
-    let database = services.database().clone();
-    let root = demo::issue_id(NESTED_TRIAGE);
-    let now = services.now();
-    let receiver = services.spawn(async move {
-        let bucket = repo::buckets::list(&database)
-            .await?
-            .into_iter()
-            .find(|bucket| bucket.name == "Food@Home")
-            .context("the demo dataset has a Food@Home bucket")?;
-        repo::placements::append(&database, &root, Some(bucket.id), now).await?;
-        Ok::<(), anyhow::Error>(())
-    });
-
-    futures::executor::block_on(receiver)
-        .expect("the setup task runs")
-        .expect("FAH-50 is placed in Food@Home");
+/// Keep the placements as they are: a scenario that moves a sequence as a side
+/// effect of its capture (the drag of spec 08 §Work buckets) puts the demo
+/// dataset back for the scenarios that follow.
+fn keep_placements(services: &Services) -> Undo {
+    let previous = placements_snapshot(services).expect("the shot cannot read the placements");
+    restore_placements(previous)
 }
 
 /// Put every triage sequence in the root of the tree, so triage is empty.
-fn place_every_sequence(services: &Services) {
-    let database = services.database().clone();
+fn place_every_sequence(services: &Services) -> Undo {
+    let previous = placements_snapshot(services).expect("the shot cannot read the placements");
+    let db = services.database().clone();
     let config = services.config().clone();
     let now = services.now();
-    let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &config).await?;
+    blocking(services, async move {
+        let dataset = Dataset::load(&db, &config).await?;
         for sequence in sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded) {
-            repo::placements::append(&database, &sequence.root_id, None, now).await?;
+            repo::placements::append(&db, &sequence.root_id, None, now).await?;
         }
-        Ok::<(), anyhow::Error>(())
-    });
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("every sequence is placed");
 
-    futures::executor::block_on(receiver)
-        .expect("the setup task runs")
-        .expect("every sequence is placed");
+    restore_placements(previous)
 }
+
+/// Add a work interval that ended three minutes before the demo "now", so the
+/// "Working now" banner of spec 08 has real history to describe.
+fn work_just_ended(services: &Services) -> Undo {
+    let previous = stored_intervals(services).expect("the shot cannot read the work history");
+    let now = services.now();
+    let mut staged = previous.clone();
+    staged.push(WorkInterval {
+        ticket: "GAZ-103".to_owned(),
+        start: now - Duration::from_secs(45 * 60),
+        end: now - Duration::from_secs(3 * 60),
+        session_id: "ses-shots".to_owned(),
+        machine: "laptop".to_owned(),
+    });
+    store_intervals(services, staged).expect("the shot cannot stage the work history");
+
+    Box::new(move |services: &Services| {
+        store_intervals(services, previous).expect("the shot cannot restore the work history");
+    })
+}
+
+/// The undo of a [`placements_snapshot`], putting every placement back where
+/// it was — position included, so the next scenario sees the demo dataset.
+fn restore_placements(previous: Placements) -> Undo {
+    Box::new(move |services: &Services| {
+        let db = services.database().clone();
+        let now = services.now();
+        blocking(services, async move {
+            for placement in repo::placements::list(&db).await? {
+                repo::placements::remove(&db, &placement.issue_id).await?;
+            }
+            for (issue_id, bucket_id, position) in previous {
+                repo::placements::place(&db, &issue_id, bucket_id, position, now).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("the shot cannot restore the placements");
+    })
+}
+
+/// The placements the demo database holds.
+fn placements_snapshot(services: &Services) -> Result<Placements> {
+    let db = services.database().clone();
+    blocking(services, async move {
+        Ok::<_, anyhow::Error>(
+            repo::placements::list(&db)
+                .await?
+                .into_iter()
+                .map(|placement| (placement.issue_id, placement.bucket_id, placement.position))
+                .collect(),
+        )
+    })
+}
+
+/// The work intervals the demo database holds.
+fn stored_intervals(services: &Services) -> Result<Vec<WorkInterval>> {
+    let db = services.database().clone();
+    blocking(services, async move {
+        let intervals = repo::worklog::intervals(&db).await?;
+        Ok::<_, anyhow::Error>(intervals)
+    })
+}
+
+/// Replace the work intervals of the demo database.
+fn store_intervals(services: &Services, intervals: Vec<WorkInterval>) -> Result<()> {
+    let db = services.database().clone();
+    let now = services.now();
+    blocking(services, async move {
+        repo::worklog::replace_intervals(&db, &intervals, now).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+}
+
+/// Run the database work of a scenario setup and wait for its result.
+fn blocking<T: Send + 'static>(
+    services: &Services,
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    futures::executor::block_on(services.spawn(work)).context("a scenario setup task stopped")?
+}
+
+// ----- rendering ----------------------------------------------------------
 
 /// How long a scenario waits for the view it drives.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -357,8 +462,10 @@ pub struct Options {
 /// binary receives them.
 ///
 /// Each scenario gets its own window over its own database state: a scenario
-/// that needs something the demo dataset does not have prepares it first, and
-/// no scenario ever captures what another one left behind.
+/// that needs something the demo dataset does not have prepares it first and
+/// puts it back afterwards, so no scenario ever captures what another one left
+/// behind — and the shell's views, which keep their selection, scroll position
+/// and controls alive, start clean every time.
 pub fn run(services: Services, options: &Options) -> Result<()> {
     let selected = select_scenarios(&options.scenarios)?;
 
@@ -368,9 +475,7 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
     let mut cx = headless_context();
 
     for scenario in &selected {
-        if let Some(setup) = scenario.setup {
-            setup(&services);
-        }
+        let undo = scenario.setup.map(|setup| setup(&services));
 
         let (handle, app_view) = cx
             .update(|cx| {
@@ -381,9 +486,16 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
             })
             .with_context(|| format!("cannot open the window of {}", scenario.name()))?;
 
+        // The shell renders only the active tab (spec 08 §Shell), so the run
+        // shows the scenario's tab before waiting for what it drives.
+        cx.update_window(handle, |_, window, cx| {
+            show_tab(scenario.tab, window, cx, &app_view);
+        })
+        .with_context(|| format!("cannot show the tab of {}", scenario.name()))?;
+
         // The views load from the database on their own task and this context
         // runs a task only when it is pumped, so the scenario waits for its
-        // window to show what it drives before driving it.
+        // tab to show what it drives before driving it.
         if let Some(ready) = scenario.ready {
             pump_until(
                 &mut cx,
@@ -412,21 +524,45 @@ pub fn run(services: Services, options: &Options) -> Result<()> {
             })
             .context("cannot repaint the scenario's window")?;
 
-            let image = cx
-                .capture_screenshot(handle)
-                .context("the headless renderer produced no image")?;
-            let (width, height) = image.dimensions();
-            let path = options
-                .out
-                .join(format!("{}-{}.png", scenario.name(), theme_name(*theme)));
-            image
-                .save(&path)
-                .with_context(|| format!("cannot write {}", path.display()))?;
+            capture(&mut cx, handle, scenario.name(), *theme, &options.out)?;
+        }
 
-            println!("{} ({width}×{height})", display_path(&path));
+        // A scenario may hold a drag for its capture (the drop highlight of the
+        // Work buckets): releasing it here keeps the next scenario's clicks
+        // real clicks instead of the end of a drag — and any drop it performs
+        // is undone by the scenario's own setup below.
+        cx.update_window(handle, |_, window, cx| {
+            let position = window.mouse_position();
+            window.pointer_up(position, MouseButton::Left, cx);
+        })
+        .context("cannot release the scenario's pointer")?;
+
+        if let Some(undo) = undo {
+            undo(&services);
         }
     }
 
+    Ok(())
+}
+
+/// Capture `scenario` in `theme` and write it to `out`.
+fn capture(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    scenario: &str,
+    theme: ThemeMode,
+    out: &Path,
+) -> Result<()> {
+    let image = cx
+        .capture_screenshot(handle)
+        .context("the headless renderer produced no image")?;
+    let (width, height) = image.dimensions();
+    let path = out.join(format!("{scenario}-{}.png", theme_name(theme)));
+    image
+        .save(&path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+
+    println!("{} ({width}×{height})", display_path(&path));
     Ok(())
 }
 
@@ -487,11 +623,7 @@ fn select_scenarios(requested: &[String]) -> Result<Vec<&'static Scenario>> {
 fn headless_context() -> HeadlessAppContext {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        // The full Lucide catalog: the default bundle misses icons the pages
-        // use (sequence check marks, issue state circles, menu actions), and a
-        // missing icon renders as nothing at all (Design Guides §Visual
-        // language).
-        Arc::new(gpui_kit::assets::AllAssets),
+        Arc::new(gpui_kit::assets::Assets),
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(gpui_kit::init);

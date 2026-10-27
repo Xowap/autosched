@@ -256,6 +256,72 @@ fn hard_deadline_dominates_under_every_preset() {
     }
 }
 
+/// The revised "Visit order" of spec 04: every round visits the active children
+/// of a bucket by descending current weight, so the first suggestion is the most
+/// deserving child — not the first one in position. A nearly infeasible hard
+/// deadline has to be rank 1 under every preset, whatever their exponents do to
+/// priority, urgency and size.
+#[test]
+fn nearly_infeasible_hard_deadline_is_rank_one_under_every_preset() {
+    // 9.9 h of work in 10 focus hours: r = 0.99, so the hard urgency saturates
+    // at 100 under every preset.
+    let hard = seq(
+        "h",
+        9.9,
+        0.0,
+        3,
+        vec![Deadline {
+            date: date(10),
+            hard: true,
+        }],
+        vec![head("h", "H-1", 9.9)],
+    );
+    // Competitors: a more urgent ticket without a deadline (10 · 4² under
+    // "Priority first"), a quick-win-sized one and a far-away soft deadline.
+    let urgent = simple_seq("u", "U-1", 20.0);
+    let small = seq("m", 3.0, 0.0, 2, Vec::new(), vec![head("m", "M-1", 3.0)]);
+    let soft = seq(
+        "s",
+        10.0,
+        0.0,
+        3,
+        vec![Deadline {
+            date: date(20),
+            hard: false,
+        }],
+        vec![head("s", "S-1", 10.0)],
+    );
+    // The tree is ordered so that position order alone would put H last.
+    let tree = root(vec![urgent, small, soft, hard]);
+    let focus = FixedFocusHours::new(0.0)
+        .with(date(10), 10.0)
+        .with(date(20), 100.0);
+
+    for preset in StrategyPreset::ALL {
+        let params = StrategyParams {
+            max_suggestions: 12,
+            horizon_hours: 1000.0,
+            ..preset.params()
+        };
+        let out = schedule(&tree, &params, &focus);
+        println!(
+            "T14 {}: rank 1 = {} (weight {:.1}), order = {:?}",
+            preset.label(),
+            out[0].identifier,
+            out[0].weight,
+            ids(&out)
+        );
+        assert_eq!(
+            out[0].identifier,
+            "H-1",
+            "preset {}: a nearly infeasible hard deadline must be rank 1, got {:?}",
+            preset.label(),
+            ids(&out)
+        );
+        assert_eq!(out[0].rank, 1);
+    }
+}
+
 #[test]
 fn overlooked_sequence_goes_first() {
     let tree = root(vec![
