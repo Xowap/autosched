@@ -12,10 +12,10 @@ satisfy; acceptance criteria (AC) are checked by the reviewer.
 
 ## Phase 1 — independent foundations (parallel)
 
-### T01 — App shell + headless screenshot harness — `crates/app` — status: todo
+### T01 — App shell + headless screenshot harness — `crates/app` — status: done
 Specs: 00 (runtime model), 08 §Shell, 09 §Screenshots. Skills: gpui-kit, gpui-kit-design-guides, autosched-rust-patterns, autosched-ui-verification.
 - `autosched` binary: clap CLI skeleton (no subcommand ⇒ UI; `--db`, `--demo` flags parsed, may be no-ops for now), tokio runtime on its own thread, `Services` global (db optional for now), `Clock` from `AUTOSCHED_NOW`.
-- `AppView` root: TitleBar, TabBar `main-tabs` with Triage / Work buckets / Scheduling (placeholder views with empty states), status bar `status-bar`, `secondary-1/2/3` shortcuts, wrapped in `Root`.
+- `AppView` root: TitleBar, TabBar `main-tabs` with Triage / Work buckets / Scheduling (bare tab panels — no fake UI), `secondary-1/2/3` shortcuts, wrapped in `Root`.
 - `autosched-shots` bin (feature `test-support`) rendering `AppView` scenarios `triage`, `buckets`, `schedule` in light+dark to `target/shots/*.png` via headless GPU rendering (see `.reference/gpui-kit/crates/kit/tests/rendering.rs`).
 - One UI integration test `crates/app/tests/ui_shell.rs`: clicking each tab shows its view (by ElementId).
 - `[profile.dev.package]` opt-levels per GPUI Kit installation docs in root Cargo.toml.
