@@ -124,7 +124,7 @@ B. Hard deadlines use the p90 estimate for R in U and in the feasibility pass (s
 D. Calendar floor: within the last `hard_floor_days` (default 2) working days before a hard deadline, U ≥ `hard_floor_urgency` (default 10).
 Pure core, spec 04 updated, table-driven tests incl. the REMY-454 tree reproduced as a fixture (asserts it lands in the first slots needed to finish by Fri with margin), existing SRR tests kept green; Tune exposes the new params; top picks per strategy follow.
 
-### T35 — Quick actions on any selected issue (user, 2026-10-28) — status: todo — deps T28
+### T35 — Quick actions on any selected issue (user, 2026-10-28) — status: done — deps T28
 One shared quick-action set on the selected issue in Triage, Work buckets, Scheduling (and Work log where it makes sense): buttons in the details/inspector/explanation + context menu + keyboard shortcuts (listed in the UI, spec 08):
 1. **Hard deadline** toggle: adds/removes the `Hard Deadline` label (the configured `hard_deadline_label`) in Linear (`issueUpdate` labelIds or `issueAddLabel`/`issueRemoveLabel`; label id looked up by name for the issue's team/workspace and cached; create nothing silently — if the label does not exist, say so). If the issue has no due date, ask for one (date picker) and set `dueDate` in the same action. Undoable.
 2. **Start / Stop working** (declarative): writes a `manual` marker (confidence 1.0) / an `end` event into this machine's own work-report JSONL (same schema, spec 05 §1) so the ordinary pipeline derives the interval; the app shows which issue is being worked on now (status panel + row tag) and Stop ends it; starting another issue switches. Manual markers never suppressed by S1–S4. Does not touch Linear.
