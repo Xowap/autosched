@@ -18,6 +18,8 @@
 //!   OpenRouter, the bucket), so a test runs the real pipeline against local
 //!   fakes;
 //! * [`backup`] — the WAL shipper behind the *Backup* job (spec 07);
+//! * [`restore`] — what the process that opens a restored database does to
+//!   finish the **Restore…** of the previous one (spec 07 §Restore);
 //! * [`timer`] — waiting, injected, so a five-minute period is testable;
 //! * [`logs`] — the `tracing` layer that writes the app's events to
 //!   `log_entry` for the Activity page;
@@ -28,6 +30,7 @@ pub mod clients;
 pub mod diagnose;
 pub mod id;
 pub mod logs;
+pub mod restore;
 pub mod runner;
 pub mod status;
 pub mod timer;
@@ -37,6 +40,7 @@ pub use clients::{Estimation, JobClients, LiveJobClients};
 pub use diagnose::{Hint, diagnose};
 pub use id::{JobId, Trigger};
 pub use logs::{LogWriter, SqliteLogs};
+pub use restore::finish_pending_restore;
 pub use runner::{JobDeps, JobRunner, LINEAR_SYNC_INTERVAL, ReopenRequest, WORK_REPORTS_INTERVAL};
 pub use status::{JobEvent, JobState, JobStatus, Outcome, StatusSnapshot};
 pub use timer::{SystemTimer, Timer};

@@ -32,18 +32,26 @@ pub struct App {
 }
 
 impl App {
-    /// Launch `binary` with `env` and `args` on `session`, and wait for the
-    /// window titled `title`.
+    /// Launch `binary` with `env` and `args` on `session`, writing everything
+    /// the process prints to `log`, and wait for the window titled `title`.
+    ///
+    /// The log is a path of its own: a scenario that runs the app twice (the
+    /// crash and the recovery of `docs/spec/10-e2e.md` §E2E-3) keeps the two
+    /// processes' logs apart. A restore *replaces* the process (`exec`), so the
+    /// second half of a run keeps writing to the same file.
     pub fn launch(
         session: Rc<Session>,
-        dir: &Path,
+        log: &Path,
         binary: &Path,
         args: &[String],
         env: &[(String, String)],
         title: &str,
     ) -> Result<Self> {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let log = dir.join("app.log");
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let log = log.to_path_buf();
         let out =
             std::fs::File::create(&log).with_context(|| format!("creating {}", log.display()))?;
         let err = out.try_clone().context("cloning the log file")?;
@@ -74,11 +82,6 @@ impl App {
             .window_titled(title, WINDOW_TIMEOUT)
             .with_context(|| format!("the window {title:?} of pid {pid} never appeared"))?;
         Ok(app)
-    }
-
-    /// The process id.
-    fn pid(&self) -> u32 {
-        self.child.id()
     }
 
     /// The window the application opened first.
@@ -228,12 +231,22 @@ impl App {
 
     /// Kill the process (only ever the PID this fixture started) and reap it,
     /// so a failed scenario leaves neither a window nor a zombie behind.
-    fn kill(&mut self) {
+    ///
+    /// `SIGKILL`: exactly what the `kill -9` of
+    /// `docs/spec/10-e2e.md` §E2E-3 does to a crashed application. The
+    /// database it had open keeps its WAL, and nothing of it is flushed.
+    pub fn kill(&mut self) {
         if self.exited.is_some() {
             return;
         }
         let _ = self.child.kill();
         self.exited = self.child.wait().ok();
+    }
+
+    /// The process id of the application (the one [`App::kill`] kills and the
+    /// windows of [`App::window_titled`] belong to).
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Everything the process wrote to stdout and stderr so far.
@@ -250,6 +263,32 @@ impl App {
             .filter(|line| line.contains(&format!(" {level} ")))
             .map(str::to_owned)
             .collect())
+    }
+
+    /// Scroll the wheel `steps` notches down inside `window` at `(x, y)`, in
+    /// window-relative pixels: the wheel is what moves a form taller than its
+    /// window (the Backup section of `docs/spec/12-application.md` §2 keeps its
+    /// **Back up now** and **Restore…** below the fold).
+    ///
+    /// `docs/spec/10-e2e.md` sends what AT-SPI cannot carry through `xdotool`,
+    /// and a wheel event is one of those: the accessibility tree says where a
+    /// control is, not that a pointer has to reach it.
+    pub fn scroll(&self, window: u32, x: i32, y: i32, steps: u32) -> Result<()> {
+        self.xdotool(&[
+            "mousemove",
+            "--window",
+            &window.to_string(),
+            &x.to_string(),
+            &y.to_string(),
+        ])?;
+        self.xdotool(&[
+            "click",
+            "--repeat",
+            &steps.to_string(),
+            // Button 5 is the wheel's "down" notch.
+            "5",
+        ])?;
+        Ok(())
     }
 
     /// Save a screenshot of `window` as PNG.

@@ -90,9 +90,24 @@ impl Scenario {
     /// A scenario uses it *outside* the app's lifetime: to set state up before
     /// the app starts, and to assert what the app wrote after it exited.
     pub fn database(&self) -> Result<DatabaseConnection> {
+        self.database_at(&self.db)
+    }
+
+    /// A database file of this scenario, migrated and ready to be written or
+    /// read.
+    ///
+    /// A scenario that runs the app on a second database (the fresh path of
+    /// `docs/spec/10-e2e.md` §E2E-3 step 3, and the restored file the app
+    /// reopens on) reads that one here.
+    pub fn database_at(&self, path: &std::path::Path) -> Result<DatabaseConnection> {
         self.runtime
-            .block_on(autosched_db::connect(&self.db))
-            .with_context(|| format!("opening {}", self.db.display()))
+            .block_on(autosched_db::connect(path))
+            .with_context(|| format!("opening {}", path.display()))
+    }
+
+    /// The database file the app is launched on by default.
+    pub fn db_path(&self) -> &std::path::Path {
+        &self.db
     }
 
     /// Seed the demo dataset — the same workspace `--demo` opens — so the
@@ -141,6 +156,45 @@ impl Scenario {
     /// it accepts.
     pub fn use_fake_linear(&self, fake: &FakeLinear) -> Result<i32> {
         self.use_linear(&fake.base_url(), LINEAR_KEY)
+    }
+
+    /// Configure the backup of the database at `path` — what `Settings ›
+    /// Backup` stores — and store its two keys in the test keyring
+    /// (`docs/spec/12-application.md` §2: the credentials are secrets, the rest
+    /// is settings).
+    ///
+    /// The app ships into that configuration as soon as it runs on `path`, so
+    /// a scenario can configure the backup of a database it will launch the app
+    /// on (the fresh one of a disaster recovery).
+    pub fn use_backup(
+        &self,
+        path: &std::path::Path,
+        backup: &autosched_db::settings::Backup,
+        access_key: &str,
+        secret_key: &str,
+    ) -> Result<()> {
+        let database = self.database_at(path)?;
+        let mut settings = self
+            .runtime
+            .block_on(repo::settings::load_settings(&database))
+            .context("reading the settings")?;
+        settings.backup = backup.clone();
+        self.runtime
+            .block_on(repo::settings::save_section(
+                &database,
+                autosched_db::settings::Section::Backup,
+                &settings,
+            ))
+            .context("writing the backup settings")?;
+        self.keyring.set(
+            autosched_db::settings::secret::BACKUP_ACCESS_KEY,
+            access_key,
+        )?;
+        self.keyring.set(
+            autosched_db::settings::secret::BACKUP_SECRET_KEY,
+            secret_key,
+        )?;
+        Ok(())
     }
 
     /// Create a Linear account named `name` pointing at `base_url` with
@@ -237,20 +291,90 @@ impl Scenario {
             .context("writing the work-report settings")
     }
 
+    /// Wait until the database at `path` holds a successful run of `job`
+    /// recorded **after** run `after` (`None`: the newest one, whatever it is)
+    /// and return it (`docs/spec/12-application.md` §3, §4).
+    ///
+    /// A scenario waits on what the app *recorded* rather than on its window:
+    /// the pages reload when a run announces what it changed, and a run that
+    /// has not been recorded yet is a change nobody has seen. The baseline
+    /// exists because a seeded database carries runs of its own
+    /// (`docs/spec/09-testing.md`): a scenario that clicked something names the
+    /// run *that click* produced, and a run that was already there never
+    /// answers for it.
+    pub fn wait_for_run(
+        &self,
+        path: &std::path::Path,
+        job: &str,
+        after: Option<i32>,
+        timeout: std::time::Duration,
+    ) -> Result<autosched_db::row::JobRunRow> {
+        let database = self.database_at(path)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let latest = self
+                .block_on(repo::jobs::latest(&database, job))
+                .with_context(|| format!("reading the runs of {job}"))?;
+            match latest {
+                Some(run)
+                    if run.status == repo::jobs::OK && after.is_none_or(|after| run.id > after) =>
+                {
+                    return Ok(run);
+                }
+                // Only the last run decides: a failed one is the failure the
+                // scenario has to see, not something to wait away.
+                Some(run) if !run.is_running() && after.is_none_or(|after| run.id > after) => {
+                    bail!("the {job} run failed: {run:?}")
+                }
+                _ => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("the {job} job did not succeed within {timeout:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
     /// Launch the real `autosched` binary with `--db <scenario database>` plus
     /// `args`, and wait for its window.
     pub fn launch(&self, args: &[&str]) -> Result<App> {
+        self.launch_at(&self.db, args)
+    }
+
+    /// Launch the real `autosched` binary on the database at `db`, plus `args`,
+    /// and wait for its window.
+    ///
+    /// `docs/spec/10-e2e.md` §E2E-3 starts the app on a **new** database path
+    /// after the crash — the fresh database of a disaster recovery — and the
+    /// restore replaces that file (the start that follows swaps the restored one
+    /// in, spec 07 §Restore); the scenario reads the path again afterwards, as
+    /// the restored database the app reopened on.
+    pub fn launch_at(&self, db: &std::path::Path, args: &[&str]) -> Result<App> {
         let binary = prereq::built_binary()?;
-        let mut all = vec!["--db".to_owned(), self.db.display().to_string()];
+        let mut all = vec!["--db".to_owned(), db.display().to_string()];
         all.extend(args.iter().map(|arg| (*arg).to_owned()));
         App::launch(
             Rc::clone(&self.session),
-            &self.dir,
+            &self.log_path(db),
             &binary,
             &all,
             &self.env(&self.now)?,
             autosched_app::window::TITLE,
         )
+    }
+
+    /// The log file of an app launched on `db`: the scenario keeps the log of
+    /// the app it starts by default under the name the other scenarios use, and
+    /// names the others after their database, so two processes of one scenario
+    /// never mix their lines.
+    fn log_path(&self, db: &std::path::Path) -> PathBuf {
+        if db == self.db.as_path() {
+            return self.dir.join(LOG);
+        }
+        self.dir.join(format!(
+            "app-{}.log",
+            db.file_stem().unwrap_or_default().to_string_lossy()
+        ))
     }
 
     /// The accessibility driver of the application this scenario launched: it
@@ -295,6 +419,10 @@ impl Scenario {
 
 /// The application name of the AT-SPI tree (the window's `app_id`).
 const APP_NAME: &str = "autosched";
+
+/// The log file of the application a scenario launches by default
+/// (`target/e2e/<scenario>/app.log`).
+const LOG: &str = "app.log";
 
 /// The API key a fake Linear endpoint accepts: none — the endpoint is local,
 /// and the app only has to have *a* key stored for the sync job to count as

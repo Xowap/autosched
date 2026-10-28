@@ -68,6 +68,16 @@ Settings › Backup › **Restore…** (choose a generation; restores into a new
 4. `PRAGMA integrity_check` must return `ok`; then atomically rename to `<to>`
    (refuse to overwrite an existing DB without `--force`; keep a `.bak`).
 
+The app runs this in two halves, because the database it restores *into* is the
+one it has open: **Restore…** downloads the generation into `<db>.restored`
+beside it (the database in use is left alone: a file replaced under a live
+connection pool keeps the WAL its path names, and the restored file would then
+recover that WAL — another database's rows, under an `ok` integrity check), and
+the process that reopens on it swaps the file in **before it opens it**, keeping
+the database that was in use (with its WAL) as `<db>.bak`. That process records
+the restore in the restored database, which is where Activity reads it (spec 12
+§3).
+
 The app offers *Restore from backup…* on first start when no local DB exists
 and replication is configured.
 

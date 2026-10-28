@@ -365,7 +365,7 @@ impl JobDeps {
             Kind::InstallPlugin { machine } => self.install_plugin(&machine).await,
             Kind::ImportHistory => self.import_history(now).await,
             Kind::TrainOnHistory => self.train_on_history(now).await,
-            Kind::Restore { generation } => self.restore(generation, backup).await,
+            Kind::Restore { generation } => self.restore(generation, backup, now).await,
         }
     }
 
@@ -769,22 +769,27 @@ impl JobDeps {
         .fact("minutes", serde_json::json!(applied.seconds / 60)))
     }
 
-    /// Restore one generation over the current database and ask the process to
-    /// reopen it (spec 12 §2).
+    /// Restore one generation of the backup and ask the process to reopen its
+    /// database (spec 12 §2).
+    ///
+    /// The generation is downloaded and staged *beside* the database in use; the
+    /// process that reopens finishes the restore
+    /// ([`crate::jobs::finish_pending_restore`]), which is also where the run is
+    /// recorded in the restored database.
     async fn restore(
         &self,
         generation: Option<String>,
         backup: Option<Arc<dyn Backup>>,
+        started: DateTime<Utc>,
     ) -> Result<Report> {
         let backup = backup.ok_or_else(|| anyhow!("the WAL shipper is not running"))?;
-        let report = backup.restore(generation).await?;
-        // The database in use is now the restored one: the file was replaced
-        // under it, so the process has to open it again (spec 12 §2: "reopens").
+        let report = backup.restore(generation, started).await?;
+        // The database in use is about to be replaced by the restored one: the
+        // process has to open it again (spec 12 §2: "reopens").
         self.reopen.request();
-        Ok(Report::new(format!(
-            "restored generation {} into {}",
-            report.generation,
-            report.path.display()
+        Ok(Report::new(crate::jobs::restore::restored_text(
+            &report.generation,
+            &report.path,
         ))
         .fact("generation", serde_json::json!(report.generation))
         .fact("wal_objects", serde_json::json!(report.wal_objects)))

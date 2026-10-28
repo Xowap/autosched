@@ -494,8 +494,10 @@ fn day_boundary(scenario: &Scenario) -> Result<autosched_core::day::DayBoundary>
 /// A run that is still running republishes `DataChanged::Work` when it
 /// finishes, and the pages reload on that; a scenario that wants the window to
 /// settle waits for the runs, not just for one of them.
+///
+/// The run itself comes from the harness (`Scenario::wait_for_run`).
 fn wait_for_idle(scenario: &Scenario, job: &str, timeout: Duration) -> Result<()> {
-    wait_for_run(scenario, job, timeout)?;
+    scenario.wait_for_run(scenario.db_path(), job, None, timeout)?;
     let database = scenario.database()?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -513,28 +515,6 @@ fn wait_for_idle(scenario: &Scenario, job: &str, timeout: Duration) -> Result<()
             bail!("the {job} job still has {} runs in flight", running.len());
         }
         std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-/// Wait until the latest run of `job` is a success (`docs/spec/12` §4).
-fn wait_for_run(scenario: &Scenario, job: &str, timeout: Duration) -> Result<()> {
-    let database = scenario.database()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let latest = scenario
-            .block_on(repo::jobs::latest(&database, job))
-            .with_context(|| format!("reading the runs of {job}"))?;
-        match latest {
-            Some(run) if run.status == "ok" => return Ok(()),
-            Some(run) if run.status != "running" => {
-                bail!("the {job} run failed: {run:?}")
-            }
-            _ => {}
-        }
-        if Instant::now() >= deadline {
-            bail!("the {job} job did not succeed within {timeout:?}");
-        }
-        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
