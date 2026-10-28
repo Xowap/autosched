@@ -29,6 +29,7 @@ pub use schedule::{SCHEDULE_VIEW_ID, ScheduleView};
 pub use triage::{TRIAGE_VIEW_ID, TriageView};
 pub use worklog::{WORKLOG_VIEW_ID, WorklogView};
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Sizable as _, tag::Tag, tooltip::Tooltip};
 use gpui_kit::{
     AnyView, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Role,
@@ -94,6 +95,8 @@ pub fn project_tag(surface: &'static str, row_id: &str, project: &str) -> Tag {
 /// a tag that carries information of its own says it in a node of its own:
 /// `Role::Label` with what the tag *means*, which is not always what it shows
 /// (`Kerfufoo` → "Project Kerfufoo", `×10` → "weight 10", `killed` → "killed").
+/// The recorded value is what the UI tests read back, so the tag stays
+/// assertable without reading pixels.
 ///
 /// The text of a `Label` node is its **value**, not its label: that is how
 /// AccessKit models a label, and what an AT-SPI client reads as its name.
@@ -106,6 +109,7 @@ pub fn tag_text(
         .id(id)
         .role(Role::Label)
         .aria_value(announced.into())
+        .test_support()
         .child(visible.into())
 }
 

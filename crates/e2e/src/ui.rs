@@ -6,13 +6,18 @@
 //! ([`crate::session::Session`]) with roles, names, supported actions and
 //! desktop-coordinate bounds — `docs/spec/10-e2e.md` asks for the spike and the
 //! fallback to `xdotool` only if AT-SPI cannot reach the widgets. It can, so
-//! this driver speaks AT-SPI only: it reads the role, the accessible name and
-//! the states of every node ([`Node`], what the strict lookups need) and
+//! this driver speaks AT-SPI: it reads the role, the accessible name, the states
+//! and the bounds of every node ([`Node`], what the strict lookups need) and
 //! [`UiDriver::click`] performs the node's own `click` action, which is the same
-//! action a screen reader would invoke. The fallback was therefore not needed
-//! and is not implemented; `xdotool` is used only for what AT-SPI does not
-//! cover here (finding the window id and screenshots, see
-//! [`crate::app::App`]).
+//! action a screen reader would invoke.
+//!
+//! **The fallback carries what AT-SPI cannot do or name** (the E2 finding of
+//! `docs/spec/10-e2e.md` §Harness): a *gesture* — a click on a control of the
+//! kit that registers no action at all, a drag and drop, the text a field
+//! needs — is sent with `xdotool` at the bounds the tree reports, on the
+//! scenario's own display ([`crate::app::App::click_at`],
+//! [`crate::app::App::drag`], [`crate::app::App::type_text`]); `xdotool` also
+//! finds the X window id and takes the screenshots.
 //!
 //! The lookups are deliberately strict: a name that matches no node, or more
 //! than one, is an error naming what was found. A scenario must never click

@@ -296,34 +296,27 @@ impl App {
     /// window (the Backup section of `docs/spec/12-application.md` §2 keeps its
     /// **Back up now** and **Restore…** below the fold).
     ///
+    /// A form, not a node of the accessibility tree, is the target here — hence
+    /// the pane's own coordinates, where [`App::click_at`] and [`App::drag`]
+    /// take the desktop ones the node bounds are reported in.
+    ///
     /// `docs/spec/10-e2e.md` sends what AT-SPI cannot carry through `xdotool`,
     /// and a wheel event is one of those: the accessibility tree says where a
     /// control is, not that a pointer has to reach it.
     pub fn scroll(&self, window: u32, x: i32, y: i32, steps: u32) -> Result<()> {
-        self.point_inside(window, x, y)?;
-        self.xdotool(&[
-            "click",
-            "--repeat",
-            &steps.to_string(),
-            // Button 5 is the wheel's "down" notch.
-            "5",
-        ])?;
-        Ok(())
-    }
-
-    /// Move the pointer to `(x, y)` inside `window`, in window-relative pixels.
-    ///
-    /// The wheel is aimed at a *form* rather than at a node the accessibility
-    /// tree knows (`App::scroll`), so this one takes the pane's own
-    /// coordinates; [`App::click_at`] and [`App::drag`] take the desktop ones
-    /// the node bounds are reported in.
-    fn point_inside(&self, window: u32, x: i32, y: i32) -> Result<()> {
         self.xdotool(&[
             "mousemove",
             "--window",
             &window.to_string(),
             &x.to_string(),
             &y.to_string(),
+        ])?;
+        self.xdotool(&[
+            "click",
+            "--repeat",
+            &steps.to_string(),
+            // Button 5 is the wheel's "down" notch.
+            "5",
         ])?;
         Ok(())
     }

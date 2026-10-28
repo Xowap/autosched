@@ -59,6 +59,12 @@ pub fn restore_id(identifier: &str) -> ElementId {
     (ElementId::from("restore-sequence"), identifier.to_owned()).into()
 }
 
+/// Element id of the estimate tag of the triage row of `identifier`: the
+/// figure the estimation job produced (spec 06 §6, spec 08 §Triage).
+pub fn estimate_id(identifier: &str) -> ElementId {
+    (ElementId::from("triage-estimate"), identifier.to_owned()).into()
+}
+
 /// Element id of the row of a discarded sequence.
 fn discarded_row_id(identifier: &str) -> ElementId {
     (ElementId::from("discarded-row"), identifier.to_owned()).into()
@@ -352,7 +358,7 @@ impl TriageView {
                     })
                     .when_some(row.estimate_hours, |this, hours| {
                         this.child(crate::views::tag_text(
-                            (ElementId::from("triage-estimate"), row.identifier.clone()),
+                            estimate_id(&row.identifier),
                             format!("~{}", format_hours(hours)),
                             format!("estimate {}", format_hours(hours)),
                         ))

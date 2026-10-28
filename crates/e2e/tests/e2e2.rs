@@ -91,18 +91,22 @@ fn planning_the_work_through_the_pages() -> Result<()> {
         account_id: account,
     }
     .key();
-    let before = latest_run(&scenario, &sync_job)?;
+    let before = scenario.latest_run(scenario.db_path(), &sync_job)?;
 
     let mut app = scenario.launch(&[])?;
     let ui = scenario.ui();
     let window = app.window();
     let frame = ui.wait_for("frame", autosched_app::window::TITLE, STEP)?;
     assert!(frame.is_showing(), "the window is not shown: {frame:?}");
-    scenario.screenshot(&app, 1, "shell", window)?;
 
     // The startup sync ran against the fake before the scenario reads a page:
-    // the demo workspace the fake serves is what the pages then show.
+    // the demo workspace the fake serves is what the pages then show, and the
+    // status panel says so.
     scenario.wait_for_run(scenario.db_path(), &sync_job, Some(before), JOB)?;
+    ui.wait_for_name("push button", "the Linear status row", STEP, |name| {
+        name.starts_with("Linear · Demo workspace:") && !name.contains("not configured")
+    })?;
+    scenario.screenshot(&app, 1, "shell", window)?;
 
     // ------------------------------------------------------------- 1. triage
     ui.click("tree item", "Triage")?;
@@ -338,8 +342,8 @@ fn planning_the_work_through_the_pages() -> Result<()> {
 
     // **Sync now** runs the Linear sync, and the issues it changed make the
     // estimation job due (spec 06 §6).
-    let syncs = latest_run(&scenario, &sync_job)?;
-    let estimates = latest_run(&scenario, &JobId::Estimates.key())?;
+    let syncs = scenario.latest_run(scenario.db_path(), &sync_job)?;
+    let estimates = scenario.latest_run(scenario.db_path(), &JobId::Estimates.key())?;
     ui.click("push button", "Sync now")?;
     scenario.wait_for_run(scenario.db_path(), &sync_job, Some(syncs), JOB)?;
     let run = scenario.wait_for_run(
@@ -577,12 +581,15 @@ fn identifier(row: &str) -> &str {
     row.split_whitespace().next().unwrap_or(row)
 }
 
-/// Whether the Triage list holds the sequence `identifier`.
+/// Whether the Triage list holds the sequence `identifier`: the rows name their
+/// ticket first (spec 08), so a prefix with the space never matches a longer
+/// identifier (`KFF-31` is not `KFF-310`).
 fn triages(ui: &UiDriver, identifier: &str) -> Result<bool> {
+    let prefix = format!("{identifier} ");
     Ok(ui
         .nodes()?
-        .into_iter()
-        .any(|node| node.role == "list item" && node.name.starts_with(&format!("{identifier} "))))
+        .iter()
+        .any(|node| node.role == "list item" && node.name.starts_with(&prefix)))
 }
 
 /// Wait until the Triage list holds the sequence `identifier` (`true`) or no
@@ -700,7 +707,12 @@ fn wait_for_tree_order(
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let rows = tree_rows(ui)?;
+        let rows: Vec<String> = ui
+            .nodes()?
+            .into_iter()
+            .filter(|node| node.role == "tree item")
+            .map(|node| node.name)
+            .collect();
         let position = |needle: &str| {
             rows.iter()
                 .position(|row| row == needle || row.starts_with(&format!("{needle} ")))
@@ -740,16 +752,6 @@ fn wait_for_estimate_tag(ui: &UiDriver, row: &str, timeout: Duration) -> Result<
     }
 }
 
-/// The order of the tree's rows, as the page draws them.
-fn tree_rows(ui: &UiDriver) -> Result<Vec<String>> {
-    Ok(ui
-        .nodes()?
-        .into_iter()
-        .filter(|node| node.role == "tree item")
-        .map(|node| node.name)
-        .collect())
-}
-
 /// Wait until a tree row named `<identifier> …` is selected, and answer it.
 fn wait_for_selected_row(ui: &UiDriver, identifier: &str, timeout: Duration) -> Result<Node> {
     let deadline = Instant::now() + timeout;
@@ -775,32 +777,13 @@ fn wait_for_selected_row(ui: &UiDriver, identifier: &str, timeout: Duration) -> 
     }
 }
 
-/// The latest run of `job`, or `0` when the job never ran.
-fn latest_run(scenario: &Scenario, job: &str) -> Result<i32> {
-    let database = scenario.database()?;
-    Ok(scenario
-        .block_on(repo::jobs::latest(&database, job))?
-        .map(|run| run.id)
-        .unwrap_or(0))
-}
-
 /// Poll the database until `check` answers, or fail naming what was waited for.
 fn wait_until<T>(
     scenario: &Scenario,
     what: &str,
-    mut check: impl FnMut(&DatabaseConnection) -> Result<Option<T>>,
+    check: impl FnMut(&DatabaseConnection) -> Result<Option<T>>,
 ) -> Result<T> {
-    let database = scenario.database()?;
-    let deadline = Instant::now() + WRITE;
-    loop {
-        if let Some(value) = check(&database)? {
-            return Ok(value);
-        }
-        if Instant::now() >= deadline {
-            bail!("{what} did not happen within {WRITE:?}");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    scenario.wait_for(scenario.db_path(), what, WRITE, check)
 }
 
 /// Wait until the sequence `identifier` is placed, and answer the bucket it is

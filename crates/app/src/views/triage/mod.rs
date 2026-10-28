@@ -19,7 +19,8 @@ mod model;
 mod picker;
 
 pub use list::{
-    ASSIGN_BUCKET_ID, CONNECT_LINEAR_ID, DISCARD_ID, EMPTY_ID, LIST_ID, restore_id, row_id,
+    ASSIGN_BUCKET_ID, CONNECT_LINEAR_ID, DISCARD_ID, EMPTY_ID, LIST_ID, estimate_id, restore_id,
+    row_id,
 };
 
 use std::future::Future;
