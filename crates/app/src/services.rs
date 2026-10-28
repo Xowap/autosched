@@ -244,6 +244,10 @@ pub struct Services {
     /// The XDG config directory: OpenCode keeps its plugins under it
     /// (spec 05 §3).
     config_dir: PathBuf,
+    /// The XDG data directory: the work reports live under it (spec 05 §1).
+    /// The **Start working** command appends this machine's own manual events
+    /// there (spec 08 §Quick actions).
+    data_dir: PathBuf,
     events: broadcast::Sender<DataChanged>,
     /// The configuration generation the background jobs watch (spec 12 §2).
     config: watch::Sender<u64>,
@@ -305,6 +309,7 @@ impl Services {
             database_path: process.database_path,
             home: process.home,
             config_dir: process.config_dir,
+            data_dir: process.data_dir,
             events,
             config,
             demo: process.demo,
@@ -336,6 +341,11 @@ impl Services {
     /// The XDG config directory OpenCode's plugins live under (spec 05 §3).
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    /// The XDG data directory the work reports live under (spec 05 §1).
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     /// The background jobs of spec 12 §5.
