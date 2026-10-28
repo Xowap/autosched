@@ -22,7 +22,8 @@
 //! * [`backfill_command`] builds the `bun run backfill.ts …` argument vector of
 //!   spec 05 §4 and [`run_backfill`] runs it on a machine.
 //! * [`plugin`] carries the OpenCode plugin this build installs (spec 05 §3):
-//!   its files, the directory it goes to, and the installer.
+//!   its files, the directory it goes to, the installer, and the heartbeat the
+//!   loaded plugin writes — the two files that tell "installed" from "loaded".
 //!
 //! Everything the crate touches — the database, the filesystem root, the shells
 //! and the clock — is passed in by the caller (the composition root); nothing
@@ -50,8 +51,10 @@ pub use error::{Error, Result};
 pub use intervals::{RecomputeSummary, recompute_intervals};
 pub use local::{IngestSummary, LOCAL_SOURCE, covered_sessions, ingest_local, work_reports_root};
 pub use plugin::{
-    InstallReport, NO_PLUGIN_MARKER, PLUGIN_DIR_NAME, PluginSource, REMOTE_PLUGIN_BACKUP_ROOT,
+    HEARTBEAT_FILE, Heartbeat, InstallReport, LoadedPlugin, NO_HEARTBEAT_MARKER, NO_PLUGIN_MARKER,
+    PLUGIN_DIR_NAME, PLUGIN_GONE_MARKER, PluginSource, PluginStatus, REMOTE_PLUGIN_BACKUP_ROOT,
     REMOTE_PLUGIN_DIR, install_plugin, installed_plugin_version, plugin_backup_root, plugin_dir,
+    plugin_running, read_heartbeat, read_plugin,
 };
 pub use reimport::{ReplaceSummary, forget_reports};
 pub use remote::{

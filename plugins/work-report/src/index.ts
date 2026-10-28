@@ -11,13 +11,18 @@
  *    prefix, continue;
  *  - no network calls on the capture path.
  *
+ * It also writes the heartbeat the app reads to tell "the plugin is installed"
+ * from "OpenCode actually loaded it" (spec 05 §3, `src/heartbeat.ts`).
+ *
  * This module is the composition root for the live path: it resolves the OpenCode
  * options, the host name and the data directory (the only place `process.env`
  * and `os.hostname()` are read) and injects them into `WorkReportService`.
  */
 
+import { readFileSync } from "node:fs";
 import { Plugin } from "@opencode/plugin";
 import { defaultMachine, defaultMachineDir } from "./events.ts";
+import { HeartbeatWriter } from "./heartbeat.ts";
 import { WorkReportService, WATCHED_EVENTS } from "./service.ts";
 import type { DetectorOptions } from "./types.ts";
 
@@ -64,6 +69,28 @@ function promptSkills(prompt: unknown): string[] {
   });
 }
 
+/**
+ * The version of the plugin this module belongs to (`package.json`, spec 05 §3).
+ *
+ * The heartbeat says which version the running OpenCode loaded, so the app can
+ * tell "the new version is installed but the old one is still running" from
+ * "installed and loaded". A plugin whose own version cannot be read writes no
+ * heartbeat at all (the app then reports the plugin as not loaded) and says so
+ * once in the log: guessing a version would be worse than the missing file.
+ */
+export function pluginVersion(): string | undefined {
+  try {
+    const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8");
+    const version = (JSON.parse(raw) as { version?: unknown }).version;
+    if (typeof version === "string" && version.trim().length > 0) return version.trim();
+    console.error("[autosched] work-report plugin: package.json has no version");
+    return undefined;
+  } catch (error) {
+    console.error("[autosched] work-report plugin: cannot read its version", error);
+    return undefined;
+  }
+}
+
 interface PromptPayload {
   sessionID: string;
   messageID: string;
@@ -99,10 +126,19 @@ export function readPromptEvent(event: unknown): PromptPayload | undefined {
 export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   const config = readOptions(ctx.options);
 
+  // The heartbeat (spec 05 §3): written the moment OpenCode loads this plugin,
+  // so the app can tell an installation that is really running from one that
+  // landed after the running `opencode serve` had already discovered its
+  // plugins. Refreshed by the service while events flow.
+  const version = pluginVersion();
+  const heartbeat = version ? new HeartbeatWriter({ dir: config.dir, version }) : undefined;
+  heartbeat?.loaded();
+
   const service = new WorkReportService({
     dir: config.dir,
     machine: config.machine,
     detector: config.detector,
+    heartbeat,
     now: () => Date.now(),
     fallbackDirectory: ctx.location?.directory ?? "",
     resolveSession: async (sessionID) => {

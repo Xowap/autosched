@@ -177,7 +177,16 @@ The time the pipeline detected, so you can trust it or question it.
 Every machine running OpenCode with the work-report plugin (Settings › Work
 reports › *Install plugin*) writes one JSONL file per day: one event per user
 prompt and per assistant message, plus a **marker** whenever a message starts
-work on a ticket. Markers come from:
+work on a ticket. The plugin also writes a small heartbeat (`plugin.json` in
+that machine's reports directory) when OpenCode loads it, and refreshes it while
+events flow: the *Plugin* row of Settings › Work reports reads it, so the row
+says *loaded 2 min ago · v0.1.0* only when the machine really captures,
+*OpenCode is not running — loaded 3 d ago · v0.1.0* when nothing is capturing
+right now, and
+*installed, not loaded by OpenCode yet — restart OpenCode on that machine* when
+it does not. **OpenCode discovers plugins when it starts**: installing the
+plugin under a long-running `opencode serve` changes nothing until that
+OpenCode is restarted. Markers come from:
 
 - a Linear **read** tool call (`get`/`list`/`search`) naming at most two tickets;
 - a skill like `model-w-feature` with a ticket in your text;
@@ -311,8 +320,16 @@ Common cases:
 - **The Work log is empty** — install and import: Settings › Work reports ›
   *Install plugin*, then *Import history* (this machine and every remote
   machine), and check that the directories you work in are not in the excluded
-  list. The status panel's *Work reports* row and Activity name what failed
-  (`ssh: exit status 255` → check the ssh destination).
+  list. **Then restart OpenCode on that machine** (and check the *Plugin* row
+  there): a running `opencode serve` keeps running without the plugin until it
+  is restarted, and the row says *installed, not loaded by OpenCode yet* while
+  that is the case — the plugin also writes a heartbeat the moment it is loaded,
+  so *loaded 2 min ago · v0.1.0* is the row's proof that capture is working,
+  *OpenCode is not running — loaded 3 d ago · v0.1.0* says the process that
+  loaded it is gone (nothing captures until an OpenCode runs there again), and
+  *installed v0.2.0, OpenCode runs v0.1.0* means a restart is needed to pick up a
+  newer plugin. The status panel's *Work reports* row and Activity name what
+  failed (`ssh: exit status 255` → check the ssh destination).
 - **Time is attributed to the wrong ticket, or to nothing** — the ticket's detail
   pane lists the markers that produced its intervals and, under *Ignored
   signals*, the ones the rules refused with the reason (low confidence, unknown

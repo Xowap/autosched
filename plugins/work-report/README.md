@@ -17,6 +17,7 @@ src/backfill.ts     history backfill orchestration + CLI (read-only copy of the 
 src/opencode-db.ts  V2 (`session_v2`/`session_message`) + legacy (`session`/`message`/`part`) readers
 src/events.ts       event ids, timestamps, file layout, serialisation
 src/writer.ts       synchronous JSONL appender
+src/heartbeat.ts    `plugin.json`: proof that OpenCode loaded the plugin
 schema/work-event.schema.json  the on-disk contract (validated by TS and Rust tests)
 ```
 
@@ -32,7 +33,9 @@ there, keeping the installation it replaces under
 Manually, OpenCode auto-discovers **immediate plugin package directories** under
 `.opencode/plugins/` in a project and, globally, under the config directory
 (verified against <https://opencode.ai/v2/docs/plugins>), so copying this
-directory and installing its dependencies is enough:
+directory and installing its dependencies is enough — but **OpenCode has to be
+restarted** afterwards: a running `opencode serve` only discovers plugins when it
+starts.
 
 ```bash
 mkdir -p ~/.config/opencode/plugins
@@ -56,6 +59,38 @@ Plugin options (`plugins: [{ "package": "…", "options": { … } }]`):
 Events are appended to `live/<YYYY-MM-DD>.jsonl` with `fs.appendFileSync`
 (nothing is buffered across days, no network, < 5 ms per event). Hooks never
 throw: any failure is logged as `[autosched] …` and capture continues.
+
+## Heartbeat
+
+OpenCode discovers plugins when it **starts**, so a plugin installed while an
+`opencode serve` is already running is never loaded by it — the machine looks
+installed and captures nothing. The plugin therefore writes
+`<machine dir>/plugin.json` the moment it is loaded (option `dir`, default
+`$XDG_DATA_HOME/autosched/work-reports/<machine>`):
+
+```json
+{"version":"0.1.0","loaded_at":"2026-10-28T08:51:00.000Z",
+ "last_seen":"2026-10-28T09:12:03.120Z","pid":12345}
+```
+
+* `version` is this plugin's own `package.json` version, `pid` the OpenCode
+  process that loaded it (the `opencode serve` the interface talks to) — the app
+  asks that machine whether it still runs, which is how it tells *loaded* from
+  *capturing*;
+* `last_seen` is refreshed while events flow, at most once every 2 minutes
+  (a busy session does not rewrite it per event);
+* the write is atomic (a pid-private temporary file, then a rename), so the app
+  never reads half a record, and a failure is an `[autosched]` log line — never
+  a thrown hook.
+
+The Autosched app reads it to say, per machine: *not installed* / *installed,
+not loaded by OpenCode yet — restart OpenCode on `<machine>`* / *loaded
+`<ago>` · v`<version>`* / *OpenCode is not running — loaded `<ago>` ·
+v`<version>`* (the process the heartbeat names is gone: nothing captures until
+an OpenCode runs there again) / a version mismatch, which means the installed
+files are newer than the ones OpenCode is running. Ingestion ignores it: report
+files are `*.jsonl` only. `test/heartbeat.test.ts` covers the write, the refresh
+throttle and the failure path.
 
 ## Backfill
 

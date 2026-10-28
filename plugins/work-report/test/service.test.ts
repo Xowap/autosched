@@ -387,6 +387,29 @@ describe("WorkReportService (live capture)", () => {
     expect(JSON.stringify(input)).toBe(before);
   });
 
+  test("every event refreshes the heartbeat the app reads (spec 05 §3)", async () => {
+    const touched: (number | undefined)[] = [];
+    const { service } = makeService({ heartbeat: { touch: (ts) => touched.push(ts) } });
+
+    await service.onPrompt({ sessionID: "ses_1", messageID: "msg_user", text: "Implement FAH-84" });
+    await service.onEvent(created("ses_1"));
+    await service.onEvent({
+      type: "session.step.started",
+      created: T0,
+      data: { sessionID: "ses_1", assistantMessageID: "msg_a1" },
+    });
+    await service.onEvent({
+      type: "session.tool.called",
+      created: T1,
+      data: { sessionID: "ses_1", assistantMessageID: "msg_a1", id: "call_1", input: { command: "ls" } },
+    });
+
+    // One touch per event written: the prompt's activity and marker, then the
+    // assistant activity the tool call opens. `session.created` and
+    // `step.started` write no event and do not touch it.
+    expect(touched).toEqual([T0, T0, T0]);
+  });
+
   test("write failures are reported and never thrown", async () => {
     const root = tempDir("autosched-live-");
     dirs.push(root);

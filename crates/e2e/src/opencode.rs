@@ -84,6 +84,16 @@ impl OpenCode {
         &self.repo
     }
 
+    /// The plugin's heartbeat (`plugin.json`, spec 05 §3): what the **real**
+    /// OpenCode wrote in the machine directory when it loaded the plugin. A run
+    /// that leaves none did not load the plugin, whatever the files on disk say.
+    pub fn heartbeat(&self) -> Result<serde_json::Value> {
+        let path = self.reports.join("plugin.json");
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}: was the plugin loaded?", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("{}: {text:?}", path.display()))
+    }
+
     /// Every line the plugin wrote, as the JSONL contract of spec 05 §1.
     pub fn events(&self) -> Result<Vec<serde_json::Value>> {
         let mut events = Vec::new();

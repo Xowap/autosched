@@ -198,7 +198,33 @@ fn tree() -> (TempDir, PathBuf) {
         ]),
         at("2026-10-26T10:00:00Z"),
     );
+    // The heartbeat of the loaded plugin lives in the same tree (spec 05 §3):
+    // the remote listing looks for `*.jsonl` only, so it is not a report file.
+    write_file(
+        &root.join("plugin.json"),
+        &heartbeat(std::process::id()),
+        at("2026-10-26T10:00:00Z"),
+    );
     (dir, root)
+}
+
+/// A heartbeat as the plugin writes it (`plugins/work-report/src/heartbeat.ts`,
+/// spec 05 §3), naming the process `pid`.
+fn heartbeat(pid: u32) -> String {
+    format!(
+        "{{\"version\":\"0.1.0\",\"loaded_at\":\"2026-10-26T09:00:00Z\",\
+         \"last_seen\":\"2026-10-26T10:00:00Z\",\"pid\":{pid}}}\n"
+    )
+}
+
+/// A process id nothing runs under any more: a child that has been reaped.
+fn reaped_pid() -> u32 {
+    let mut child = std::process::Command::new("true")
+        .spawn()
+        .expect("`true` starts");
+    let pid = child.id();
+    child.wait().expect("`true` ends");
+    pid
 }
 
 #[tokio::test]
@@ -260,6 +286,86 @@ async fn ssh_ingests_a_remote_tree_and_resumes_at_the_cursor() {
             .len(),
         3
     );
+}
+
+#[tokio::test]
+async fn ssh_reads_the_plugin_state_of_a_remote_machine() {
+    let Some(sshd) = Sshd::start() else {
+        return;
+    };
+    let (_dir, root) = tree();
+    let entry = sshd.entry("laptop", &root);
+    let dir = root.join("plugins/autosched-work-report");
+    write_file(
+        &dir.join("package.json"),
+        "{\"version\":\"0.1.0\"}\n",
+        at("2026-10-26T10:00:00Z"),
+    );
+
+    // The heartbeat the running OpenCode wrote (spec 05 §3): read through the
+    // real transport, so the POSIX chain of the probe survives the login shell.
+    let written = autosched_worklog::read_heartbeat(
+        &SshShell::for_remote(&entry),
+        root.to_str().expect("a UTF-8 path"),
+    )
+    .await
+    .expect("the heartbeat read over ssh")
+    .expect("the machine has one");
+    assert_eq!(written.version, "0.1.0");
+    assert_eq!(written.pid, i64::from(std::process::id()));
+
+    // The liveness probe over the same port (spec 05 §3): the heartbeat names
+    // this test's own process, which that machine — the same host, the same
+    // user, another session — can see.
+    let shell = SshShell::for_remote(&entry);
+    assert!(
+        autosched_worklog::plugin_running(&shell, i64::from(std::process::id()))
+            .await
+            .expect("the probe over ssh")
+    );
+
+    let status = autosched_worklog::read_plugin(
+        &shell,
+        dir.to_str().expect("a UTF-8 path"),
+        root.to_str().expect("a UTF-8 path"),
+    )
+    .await
+    .expect("the plugin state read over ssh");
+    assert_eq!(status.version.as_deref(), Some("0.1.0"));
+    let loaded = status.loaded.expect("the machine loaded the plugin");
+    assert_eq!(loaded.heartbeat.pid, i64::from(std::process::id()));
+    assert!(loaded.running, "this test's process is right there");
+
+    // An OpenCode that stopped keeps its heartbeat: the same read says so.
+    write_file(
+        &root.join("plugin.json"),
+        &heartbeat(reaped_pid()),
+        at("2026-10-26T10:00:00Z"),
+    );
+    let status = autosched_worklog::read_plugin(
+        &shell,
+        dir.to_str().expect("a UTF-8 path"),
+        root.to_str().expect("a UTF-8 path"),
+    )
+    .await
+    .expect("the plugin state read over ssh");
+    assert!(
+        !status.loaded.expect("the heartbeat is still there").running,
+        "a process that is gone is the one thing the probe can prove"
+    );
+
+    // A machine with no OpenCode loaded and no plugin installed: two facts, in
+    // one read (spec 05 §3).
+    let empty = root.join("nothing-here");
+    let status = autosched_worklog::read_plugin(
+        &SshShell::for_remote(&entry),
+        empty.to_str().expect("a UTF-8 path"),
+        empty.to_str().expect("a UTF-8 path"),
+    )
+    .await
+    .expect("the plugin state of a machine that holds nothing");
+    assert_eq!(status.version, None);
+    assert_eq!(status.loaded, None);
 }
 
 #[tokio::test]
