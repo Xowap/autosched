@@ -236,7 +236,7 @@ async fn declared_working(db: &DatabaseConnection, machine: &str) -> Result<Opti
     if machine.is_empty() {
         return Ok(None);
     }
-    Ok(crate::quick_actions::working_now(db, machine).await?)
+    crate::quick_actions::working_now(db, machine).await
 }
 
 /// The estimated hours of every issue, keyed by issue id, at the estimate's

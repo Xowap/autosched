@@ -32,20 +32,20 @@ use autosched_worklog::ManualEvent;
 use chrono::{DateTime, NaiveDate, Utc};
 use gpui_kit::base::Date as PickerDate;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::date_picker::{
-    DatePicker, DatePickerState, DateRangePreset,
-};
+use gpui_kit::component::date_picker::{DatePicker, DatePickerState, DateRangePreset};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, tag::Tag, v_flex,
+    h_flex,
+    tag::Tag,
+    v_flex,
 };
 use gpui_kit::{
-    Action, AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId, Entity,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate, ParentElement as _,
-    SharedString, Styled as _, WeakEntity, Window, div, rems,
+    Action, AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId,
+    Entity, InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
+    ParentElement as _, SharedString, Styled as _, WeakEntity, Window, div, rems,
 };
 use sea_orm::DatabaseConnection;
 
@@ -158,10 +158,9 @@ impl From<CloseKind> for QuickAction {
 /// not start work on a ticket or close one. `secondary-c` carries the same
 /// exclusion, because copying out of a field is that field's business.
 pub fn bind_keys(cx: &mut App, context: &str) {
-    let predicate = KeyBindingContextPredicate::parse(&format!(
-        "{context} && !(Input || NumberInput)"
-    ))
-    .expect("the quick-action key predicate parses");
+    let predicate =
+        KeyBindingContextPredicate::parse(&format!("{context} && !(Input || NumberInput)"))
+            .expect("the quick-action key predicate parses");
 
     let bindings = QuickAction::ALL
         .into_iter()
@@ -445,29 +444,26 @@ fn ask_due_date<H: QuickHost>(
                             .label("Cancel")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(
-                        Button::new("ok")
-                            .primary()
-                            .label("Set deadline")
-                            .on_click(move |_, window, cx| {
-                                let Some(due) = picked_date(&ok_picker, cx) else {
-                                    window.push_notification(
-                                        Notification::warning("Pick a due date, or cancel."),
-                                        cx,
-                                    );
-                                    return;
-                                };
-                                let _ = ok_view.update(cx, |host, cx| {
-                                    run(
-                                        host,
-                                        QuickCommand::HardDeadline { due: Some(due) },
-                                        window,
-                                        cx,
-                                    );
-                                });
-                                window.close_dialog(cx);
-                            }),
-                    ),
+                    .child(Button::new("ok").primary().label("Set deadline").on_click(
+                        move |_, window, cx| {
+                            let Some(due) = picked_date(&ok_picker, cx) else {
+                                window.push_notification(
+                                    Notification::warning("Pick a due date, or cancel."),
+                                    cx,
+                                );
+                                return;
+                            };
+                            let _ = ok_view.update(cx, |host, cx| {
+                                run(
+                                    host,
+                                    QuickCommand::HardDeadline { due: Some(due) },
+                                    window,
+                                    cx,
+                                );
+                            });
+                            window.close_dialog(cx);
+                        },
+                    )),
             )
     });
 }
@@ -485,7 +481,12 @@ fn due_date_presets(today: NaiveDate) -> Vec<DateRangePreset> {
 /// The one entry point of every path: the button, the context-menu item and the
 /// keyboard shortcut all end here, so a page cannot make a command mean
 /// something else.
-pub fn run<H: QuickHost>(host: &mut H, command: QuickCommand, window: &mut Window, cx: &mut Context<H>) {
+pub fn run<H: QuickHost>(
+    host: &mut H,
+    command: QuickCommand,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
     let Some(issue) = host.quick_issue() else {
         return;
     };
@@ -531,11 +532,7 @@ pub fn action_row<H: QuickHost>(
 }
 
 /// The controls themselves, in reading order.
-fn controls<H: QuickHost>(
-    issue: &QuickIssue,
-    label: &str,
-    view: WeakEntity<H>,
-) -> Vec<AnyElement> {
+fn controls<H: QuickHost>(issue: &QuickIssue, label: &str, view: WeakEntity<H>) -> Vec<AnyElement> {
     let mut out: Vec<AnyElement> = Vec::new();
 
     // The Hard deadline toggle shows its state (`toggled`) rather than changing
@@ -708,11 +705,7 @@ pub fn hard_deadline_label(services: &Services) -> String {
 ///
 /// The identifier is not decoration: it is the tag's own [`ElementId`], so the
 /// UI tests (and a screen reader) name the ticket the tag belongs to.
-pub fn working_tag(
-    identifier: &str,
-    started: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> AnyElement {
+pub fn working_tag(identifier: &str, started: DateTime<Utc>, now: DateTime<Utc>) -> AnyElement {
     let ago = crate::shell::ago(started, now);
     // The tag itself carries no `ElementId` (a kit `Tag` is a styled chip), so
     // the ticket is named by a node of its own, like every other tag of a row
@@ -828,12 +821,14 @@ fn write_hard_deadline<T: 'static>(
         autosched_linear::set_hard_deadline(
             &database,
             &client,
-            account_id,
-            &id,
-            &team_key,
-            &label,
-            hard,
-            due,
+            &autosched_linear::HardDeadline {
+                account_id,
+                issue_id: &id,
+                team_key: &team_key,
+                label_name: &label,
+                hard,
+                due,
+            },
             now,
         )
         .await
@@ -848,24 +843,22 @@ fn write_hard_deadline<T: 'static>(
             Err(_) => Some("the change task was cancelled".to_owned()),
         };
         if cx
-            .update(|window, cx| {
-                match &failure {
-                    None => {
-                        services.notify(DataChanged::Issues);
-                        window.push_notification(
-                            Notification::success(hard_deadline_message(&identifier, hard, due)),
-                            cx,
-                        );
-                    }
-                    Some(error) => {
-                        tracing::error!(error, identifier, "a hard-deadline write failed");
-                        window.push_notification(
-                            Notification::error(format!(
-                                "Couldn't change the hard deadline of {identifier}. {error}"
-                            )),
-                            cx,
-                        );
-                    }
+            .update(|window, cx| match &failure {
+                None => {
+                    services.notify(DataChanged::Issues);
+                    window.push_notification(
+                        Notification::success(hard_deadline_message(&identifier, hard, due)),
+                        cx,
+                    );
+                }
+                Some(error) => {
+                    tracing::error!(error, identifier, "a hard-deadline write failed");
+                    window.push_notification(
+                        Notification::error(format!(
+                            "Couldn't change the hard deadline of {identifier}. {error}"
+                        )),
+                        cx,
+                    );
                 }
             })
             .is_err()
@@ -1016,10 +1009,7 @@ mod tests {
             creator_id: None,
             is_mine: true,
             archived: false,
-            created_at: Utc
-                .with_ymd_and_hms(2026, 10, 1, 8, 0, 0)
-                .single()
-                .unwrap(),
+            created_at: Utc.with_ymd_and_hms(2026, 10, 1, 8, 0, 0).single().unwrap(),
         }
     }
 
@@ -1032,7 +1022,11 @@ mod tests {
     }
 
     fn quick(identifier: &str, labels: &[&str]) -> QuickIssue {
-        QuickIssue::new(&node(identifier, labels, None), &facts(), &GraphConfig::default())
+        QuickIssue::new(
+            &node(identifier, labels, None),
+            &facts(),
+            &GraphConfig::default(),
+        )
     }
 
     #[test]
@@ -1056,7 +1050,9 @@ mod tests {
             "a command with no state of that kind is not offered"
         );
         assert_eq!(
-            issue.first_target(CloseKind::Canceled).map(|state| state.name),
+            issue
+                .first_target(CloseKind::Canceled)
+                .map(|state| state.name),
             Some("Canceled".to_owned()),
             "the shortcut takes Linear's first state of the kind"
         );
@@ -1072,8 +1068,10 @@ mod tests {
 
     #[test]
     fn every_action_has_a_distinct_shortcut() {
-        let shortcuts: std::collections::HashSet<&str> =
-            QuickAction::ALL.iter().map(|action| action.shortcut()).collect();
+        let shortcuts: std::collections::HashSet<&str> = QuickAction::ALL
+            .iter()
+            .map(|action| action.shortcut())
+            .collect();
         assert_eq!(shortcuts.len(), QuickAction::ALL.len());
         assert_eq!(QuickAction::CopyIdentifier.shortcut(), "secondary-c");
         assert_eq!(QuickAction::CopyStartPrompt.shortcut(), "secondary-shift-c");

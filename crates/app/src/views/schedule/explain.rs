@@ -207,13 +207,16 @@ impl ScheduleView {
             // The quick actions of spec 08 on the suggested ticket, with the
             // same buttons as the other pages. A ticket whose cached row the
             // page did not load draws none (nothing fake).
-            .when_some(self.quick.get(&suggestion.issue_id).cloned(), |this, quick| {
-                this.child(crate::quick_actions::action_row(
-                    &quick,
-                    &crate::quick_actions::hard_deadline_label(&self.services),
-                    cx.weak_entity(),
-                ))
-            })
+            .when_some(
+                self.quick.get(&suggestion.issue_id).cloned(),
+                |this, quick| {
+                    this.child(crate::quick_actions::action_row(
+                        &quick,
+                        &crate::quick_actions::hard_deadline_label(&self.services),
+                        cx.weak_entity(),
+                    ))
+                },
+            )
             .child(
                 section("WEIGHT", cx)
                     .child(term(

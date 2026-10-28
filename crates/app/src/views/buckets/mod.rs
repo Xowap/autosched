@@ -29,10 +29,10 @@ use futures::channel::oneshot;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::date_picker::DatePickerState;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, IconName};
-use gpui_kit::component::date_picker::DatePickerState;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString,
@@ -1392,29 +1392,86 @@ impl Render for BucketsView {
             .min_h_0()
             // The quick actions of spec 08: the same commands as the
             // inspector's buttons and the tree's context menu.
-            .on_action(cx.listener(|this, _: &quick_actions::ToggleHardDeadline, window, cx| {
-                quick_actions::run(this, quick_actions::QuickCommand::HardDeadline { due: None }, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
-                quick_actions::run(this, quick_actions::QuickCommand::Working, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::MarkDone, window, cx| {
-                quick_actions::run(this, quick_actions::QuickCommand::Close(CloseKind::Done), window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::MarkCanceled, window, cx| {
-                quick_actions::run(this, quick_actions::QuickCommand::Close(CloseKind::Canceled), window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::CopyIdentifier, window, cx| {
-                quick_actions::run(this, quick_actions::QuickCommand::CopyIdentifier, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::CopyStartPrompt, window, cx| {
-                quick_actions::run(this, quick_actions::QuickCommand::CopyStartPrompt, window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleHardDeadline, window, cx| {
+                    quick_actions::run(
+                        this,
+                        quick_actions::QuickCommand::HardDeadline { due: None },
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
+                    quick_actions::run(this, quick_actions::QuickCommand::Working, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::MarkDone, window, cx| {
+                    quick_actions::run(
+                        this,
+                        quick_actions::QuickCommand::Close(CloseKind::Done),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::MarkCanceled, window, cx| {
+                    quick_actions::run(
+                        this,
+                        quick_actions::QuickCommand::Close(CloseKind::Canceled),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::CopyIdentifier, window, cx| {
+                    quick_actions::run(
+                        this,
+                        quick_actions::QuickCommand::CopyIdentifier,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::CopyStartPrompt, window, cx| {
+                    quick_actions::run(
+                        this,
+                        quick_actions::QuickCommand::CopyStartPrompt,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_header(cx))
             // The panes take what the header leaves ([`Panes::group`]).
             .child(content)
+    }
+}
+
+impl quick_actions::QuickHost for BucketsView {
+    fn services(&self) -> &Services {
+        &self.services
+    }
+
+    fn quick_issue(&self) -> Option<quick_actions::QuickIssue> {
+        let LoadState::Loaded(model) = &self.state else {
+            return None;
+        };
+        match self.selection()? {
+            RowId::Sequence(root_id) => model.quick_issue(root_id),
+            _ => None,
+        }
+    }
+
+    fn due_date_picker(&self) -> &Entity<DatePickerState> {
+        &self.due_date
     }
 }
 
@@ -1475,25 +1532,5 @@ mod tests {
         assert_eq!(weight_from(""), None);
         assert_eq!(weight_from("-"), None);
         assert_eq!(weight_from("abc"), None);
-    }
-}
-
-impl quick_actions::QuickHost for BucketsView {
-    fn services(&self) -> &Services {
-        &self.services
-    }
-
-    fn quick_issue(&self) -> Option<quick_actions::QuickIssue> {
-        let LoadState::Loaded(model) = &self.state else {
-            return None;
-        };
-        match self.selection()? {
-            RowId::Sequence(root_id) => model.quick_issue(root_id),
-            _ => None,
-        }
-    }
-
-    fn due_date_picker(&self) -> &Entity<DatePickerState> {
-        &self.due_date
     }
 }

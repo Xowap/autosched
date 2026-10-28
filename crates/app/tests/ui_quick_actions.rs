@@ -24,8 +24,8 @@ use autosched_app::quick_actions::{
 };
 use autosched_app::services::Services;
 use autosched_app::shell::Page;
-use autosched_app::testing::{click_page, demo_services_in, open_app};
 use autosched_app::shell::WORKING_ROW_ID;
+use autosched_app::testing::{click_page, demo_services_in, open_app};
 use autosched_app::views::triage::row_id;
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
@@ -162,7 +162,8 @@ fn select(cx: &mut TestAppContext, handle: AnyWindowHandle, identifier: &str) {
 /// The manual events stored for the demo machine.
 fn manual_events(services: &Services) -> Vec<autosched_core::worklog::WorkEvent> {
     let database = services.database().clone();
-    let receiver = services.spawn(async move { repo::worklog::manual_events(&database, "zbook").await });
+    let receiver =
+        services.spawn(async move { repo::worklog::manual_events(&database, "zbook").await });
     futures::executor::block_on(receiver)
         .expect("the query task runs")
         .expect("the manual events load")
@@ -193,7 +194,10 @@ fn starting_and_stopping_work_records_the_manual_events(cx: &mut TestAppContext)
     let started = wait_for_db(|| manual_events(&services), |events| !events.is_empty());
     assert_eq!(started.len(), 1);
     assert_eq!(started[0].kind, autosched_core::worklog::EventKind::Marker);
-    assert_eq!(started[0].source, Some(autosched_core::worklog::MarkerSource::Manual));
+    assert_eq!(
+        started[0].source,
+        Some(autosched_core::worklog::MarkerSource::Manual)
+    );
     assert_eq!(started[0].confidence, Some(1.0));
     assert_eq!(started[0].ticket.as_deref(), Some("KFF-310"));
     assert_eq!(started[0].machine, "zbook");
@@ -269,7 +273,8 @@ fn the_copy_commands_fill_the_clipboard(cx: &mut TestAppContext) {
     })
     .expect("window update");
     assert_eq!(
-        cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text()),
+        cx.update(|cx| cx.read_from_clipboard())
+            .and_then(|item| item.text()),
         Some("KFF-310".to_owned()),
         "the identifier is on the clipboard"
     );
@@ -299,7 +304,8 @@ fn the_copy_commands_fill_the_clipboard(cx: &mut TestAppContext) {
     })
     .expect("window update");
     assert_eq!(
-        cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text()),
+        cx.update(|cx| cx.read_from_clipboard())
+            .and_then(|item| item.text()),
         Some("KFF-310".to_owned())
     );
     cx.update_window(handle, |_, window, cx| {
@@ -356,7 +362,10 @@ fn the_hard_deadline_toggle_writes_the_label_and_the_due_date(cx: &mut TestAppCo
     })
     .expect("window update");
 
-    let updates = wait_for_db(|| update_inputs(&linear.server), |inputs| !inputs.is_empty());
+    let updates = wait_for_db(
+        || update_inputs(&linear.server),
+        |inputs| !inputs.is_empty(),
+    );
     assert_eq!(
         updates[0]["input"],
         json!({
@@ -400,7 +409,10 @@ fn the_shortcuts_mark_the_ticket_done_and_canceled(cx: &mut TestAppContext) {
     })
     .expect("window update");
 
-    let updates = wait_for_db(|| update_inputs(&linear.server), |inputs| !inputs.is_empty());
+    let updates = wait_for_db(
+        || update_inputs(&linear.server),
+        |inputs| !inputs.is_empty(),
+    );
     assert_eq!(
         updates[0]["stateId"],
         json!(demo::state_id("KFF", "done")),
@@ -496,7 +508,9 @@ fn the_bucket_inspector_offers_the_quick_actions(cx: &mut TestAppContext) {
     let (handle, _app_view, _services) = open_with_linear(cx, &linear, &reports.path());
     click_page(handle, Page::Buckets, cx);
     drive_until(cx, handle, |window, _| {
-        window.try_find(autosched_app::views::buckets::sequence_row_id("GAZ-100")).is_some()
+        window
+            .try_find(autosched_app::views::buckets::sequence_row_id("GAZ-100"))
+            .is_some()
     });
 
     cx.update_window(handle, |_, window, cx| {
@@ -509,7 +523,12 @@ fn the_bucket_inspector_offers_the_quick_actions(cx: &mut TestAppContext) {
     .expect("window update");
 
     cx.update_window(handle, |_, window, _| {
-        for id in [HARD_DEADLINE_ID, WORKING_ID, COPY_IDENTIFIER_ID, COPY_PROMPT_ID] {
+        for id in [
+            HARD_DEADLINE_ID,
+            WORKING_ID,
+            COPY_IDENTIFIER_ID,
+            COPY_PROMPT_ID,
+        ] {
             assert!(
                 window.try_find(id).is_some(),
                 "the sequence inspector offers the quick action {id}"

@@ -127,10 +127,7 @@ fn working_row(working: &Working, now: DateTime<Utc>, cx: &App) -> AnyElement {
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .child(SharedString::from(format!(
-                    "Working on {}",
-                    working.ticket
-                ))),
+                .child(SharedString::from(format!("Working on {}", working.ticket))),
         )
         .child(
             div()

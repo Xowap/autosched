@@ -182,7 +182,9 @@ mod ts_millis {
         serializer.serialize_str(&ts.to_rfc3339_opts(SecondsFormat::Millis, true))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime<Utc>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DateTime<Utc>, D::Error> {
         let text = String::deserialize(deserializer)?;
         let parsed = DateTime::parse_from_rfc3339(&text).map_err(serde::de::Error::custom)?;
         Ok(parsed.with_timezone(&Utc))
@@ -876,12 +878,10 @@ pub fn current_manual(events: &[WorkEvent], machine: &str) -> Option<ManualWork>
     if last.kind != EventKind::Marker {
         return None;
     }
-    last.ticket
-        .clone()
-        .map(|ticket| ManualWork {
-            ticket,
-            started: last.ts,
-        })
+    last.ticket.clone().map(|ticket| ManualWork {
+        ticket,
+        started: last.ts,
+    })
 }
 
 /// Union overlapping or adjacent intervals per ticket (spec 05 §6 step 5).
@@ -2109,7 +2109,7 @@ mod tests {
         let stop = end("zbook", MANUAL_SESSION, "2026-10-20T10:00:00Z");
 
         assert_eq!(
-            current_manual(&[start.clone()], "zbook").map(|work| work.ticket),
+            current_manual(std::slice::from_ref(&start), "zbook").map(|work| work.ticket),
             Some("KFF-129".to_string())
         );
         assert_eq!(

@@ -38,7 +38,7 @@ pub use client::LinearClient;
 pub use error::{Error, GraphQlError, Result};
 pub use model::{TeamStates, WorkflowState, WorkspaceLabel};
 pub use sync::{
-    FetchReport, SyncMode, SyncReport, fetch_by_identifiers, label_catalog, labels_key,
-    last_sync_key, refresh_labels, set_hard_deadline, set_issue_state, sync, team_states,
-    unknown_identifiers_key, viewer_key, workflow_states_key,
+    FetchReport, HardDeadline, SyncMode, SyncReport, fetch_by_identifiers, label_catalog,
+    labels_key, last_sync_key, refresh_labels, set_hard_deadline, set_issue_state, sync,
+    team_states, unknown_identifiers_key, viewer_key, workflow_states_key,
 };

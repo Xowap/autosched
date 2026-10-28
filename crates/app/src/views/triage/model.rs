@@ -199,12 +199,7 @@ impl TriageData {
         let quick: HashMap<&str, QuickIssue> = dataset
             .issues
             .iter()
-            .map(|row| {
-                (
-                    row.id.as_str(),
-                    QuickIssue::of_row(row, graph.config()),
-                )
-            })
+            .map(|row| (row.id.as_str(), QuickIssue::of_row(row, graph.config())))
             .collect();
 
         let rows = Rows {

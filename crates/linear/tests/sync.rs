@@ -10,9 +10,9 @@ use std::collections::HashMap;
 
 use autosched_db::repo::{issues, relations, settings};
 use autosched_linear::{
-    Error, Organization, SyncMode, Viewer, fetch_by_identifiers, label_catalog, labels_key,
-    last_sync_key, set_hard_deadline, set_issue_state, sync, team_states, unknown_identifiers_key,
-    viewer_key, workflow_states_key,
+    Error, HardDeadline, Organization, SyncMode, Viewer, fetch_by_identifiers, label_catalog,
+    labels_key, last_sync_key, set_hard_deadline, set_issue_state, sync, team_states,
+    unknown_identifiers_key, viewer_key, workflow_states_key,
 };
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use common::*;
@@ -1012,9 +1012,9 @@ async fn update_inputs(server: &wiremock::MockServer) -> Vec<Value> {
 /// The node Linear answers a label write with: the ticket, its new label and
 /// its due date.
 fn labelled_issue(labels: Value, due: Value) -> Value {
-    let mut issue = mine_page_of(A, "KFF-101", ME, "2027-01-12T11:00:00.000Z")["data"]["issues"]
-        ["nodes"][0]
-        .clone();
+    let mut issue =
+        mine_page_of(A, "KFF-101", ME, "2027-01-12T11:00:00.000Z")["data"]["issues"]["nodes"][0]
+            .clone();
     issue["labels"] = json!({ "nodes": labels });
     issue["dueDate"] = due;
     issue
@@ -1054,10 +1054,7 @@ async fn the_hard_deadline_toggle_adds_the_label_and_the_due_date() {
         &server,
         json!({ "id": A, "input": { "addedLabelIds": [HARD_LABEL], "dueDate": "2027-01-22" } }),
         issue_update(
-            labelled_issue(
-                json!([{ "name": "Hard Deadline" }]),
-                json!("2027-01-22"),
-            ),
+            labelled_issue(json!([{ "name": "Hard Deadline" }]), json!("2027-01-22")),
             true,
         ),
     )
@@ -1066,12 +1063,14 @@ async fn the_hard_deadline_toggle_adds_the_label_and_the_due_date() {
     let row = set_hard_deadline(
         &db,
         &client(&server),
-        ACCOUNT,
-        A,
-        TEAM_KEY,
-        "Hard Deadline",
-        true,
-        Some(due),
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Hard Deadline",
+            hard: true,
+            due: Some(due),
+        },
         now(),
     )
     .await
@@ -1079,14 +1078,11 @@ async fn the_hard_deadline_toggle_adds_the_label_and_the_due_date() {
 
     assert_eq!(
         update_inputs(&server).await,
-        vec![
-            json!({ "addedLabelIds": [HARD_LABEL], "dueDate": "2027-01-22" }),
-        ],
+        vec![json!({ "addedLabelIds": [HARD_LABEL], "dueDate": "2027-01-22" }),],
         "one write, with the team's own label id and the date"
     );
     assert_eq!(
-        row.labels_json,
-        r#"["Hard Deadline"]"#,
+        row.labels_json, r#"["Hard Deadline"]"#,
         "the cache keeps Linear's own answer"
     );
     assert_eq!(row.due_date, Some(due));
@@ -1121,14 +1117,16 @@ async fn removing_the_hard_deadline_leaves_the_due_date_alone() {
     let row = set_hard_deadline(
         &db,
         &client(&server),
-        ACCOUNT,
-        A,
-        TEAM_KEY,
-        "Hard Deadline",
-        false,
-        // A date the page could have kept from its own model: a removal does
-        // not write one.
-        Some(keep),
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Hard Deadline",
+            hard: false,
+            // A date the page could have kept from its own model: a removal
+            // does not write one.
+            due: Some(keep),
+        },
         now(),
     )
     .await
@@ -1158,19 +1156,24 @@ async fn an_unknown_label_is_looked_up_once_and_cached() {
     mount_graphql(
         &server,
         json!({ "id": A, "input": { "addedLabelIds": [HARD_LABEL], "dueDate": "2027-01-22" } }),
-        issue_update(labelled_issue(json!([{ "name": "Hard Deadline" }]), json!("2027-01-22")), true),
+        issue_update(
+            labelled_issue(json!([{ "name": "Hard Deadline" }]), json!("2027-01-22")),
+            true,
+        ),
     )
     .await;
 
     set_hard_deadline(
         &db,
         &client(&server),
-        ACCOUNT,
-        A,
-        TEAM_KEY,
-        "Hard Deadline",
-        true,
-        Some(due),
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Hard Deadline",
+            hard: true,
+            due: Some(due),
+        },
         now(),
     )
     .await
@@ -1201,12 +1204,14 @@ async fn a_label_the_workspace_does_not_have_is_an_error() {
     let error = set_hard_deadline(
         &db,
         &client(&server),
-        ACCOUNT,
-        A,
-        TEAM_KEY,
-        "Very Hard Deadline",
-        true,
-        None,
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Very Hard Deadline",
+            hard: true,
+            due: None,
+        },
         now(),
     )
     .await
@@ -1240,12 +1245,14 @@ async fn a_hard_deadline_write_linear_refuses_is_an_error() {
     let error = set_hard_deadline(
         &db,
         &client(&server),
-        ACCOUNT,
-        A,
-        TEAM_KEY,
-        "Hard Deadline",
-        true,
-        None,
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Hard Deadline",
+            hard: true,
+            due: None,
+        },
         now(),
     )
     .await

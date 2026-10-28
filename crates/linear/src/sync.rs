@@ -69,7 +69,10 @@ pub fn labels_key(account_id: i32) -> String {
 /// (spec 02 §Mutations: the label id is "looked up by name … and cached"); the
 /// write refreshes the table when the cache does not know the name, and never
 /// creates a label.
-pub async fn label_catalog(db: &DatabaseConnection, account_id: i32) -> Result<Vec<WorkspaceLabel>> {
+pub async fn label_catalog(
+    db: &DatabaseConnection,
+    account_id: i32,
+) -> Result<Vec<WorkspaceLabel>> {
     Ok(settings::get(db, &labels_key(account_id))
         .await?
         .unwrap_or_default())
@@ -449,6 +452,26 @@ pub async fn set_issue_state(
     Ok(row)
 }
 
+/// What one **Hard deadline** command changes
+/// (`docs/spec/08-ui.md` §Quick actions, `docs/spec/02-linear-sync.md`
+/// §Mutations): the ticket, the label to add or remove, and the due date a
+/// label being added may carry with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardDeadline<'a> {
+    /// The Linear account the ticket belongs to (spec 13).
+    pub account_id: i32,
+    /// Linear UUID of the ticket.
+    pub issue_id: &'a str,
+    /// Team key, to find the team's own label of that name.
+    pub team_key: &'a str,
+    /// The label name the Settings configure (`hard_deadline_label`).
+    pub label_name: &'a str,
+    /// `true` to add it, `false` to remove it.
+    pub hard: bool,
+    /// The due date to set with the label; ignored when it is removed.
+    pub due: Option<NaiveDate>,
+}
+
 /// Add or remove the hard-deadline label of an issue, and set its due date
 /// (`docs/spec/02-linear-sync.md` §Mutations, `docs/spec/08-ui.md` §Quick
 /// actions).
@@ -460,14 +483,17 @@ pub async fn set_issue_state(
 pub async fn set_hard_deadline(
     db: &DatabaseConnection,
     client: &LinearClient,
-    account_id: i32,
-    issue_id: &str,
-    team_key: &str,
-    label_name: &str,
-    hard: bool,
-    due: Option<NaiveDate>,
+    change: &HardDeadline<'_>,
     now: DateTime<Utc>,
 ) -> Result<autosched_db::row::IssueRow> {
+    let HardDeadline {
+        account_id,
+        issue_id,
+        team_key,
+        label_name,
+        hard,
+        due,
+    } = *change;
     let viewer = viewer(db, client, account_id).await?;
     let team_id = team_states(db, account_id)
         .await?
@@ -506,8 +532,6 @@ pub async fn set_hard_deadline(
     relations::upsert_many(db, &issue.relation_rows()).await?;
     Ok(row)
 }
-
-
 
 /// Which teams a sync asks Linear about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

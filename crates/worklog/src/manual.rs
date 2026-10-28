@@ -173,10 +173,9 @@ fn event_id(session: &str, message: &str, kind: &str, ticket: &str, role: &str) 
 
 /// `live/<YYYY-MM-DD>.jsonl` of the UTC day `ts` falls in (spec 05 §1).
 pub fn event_path(machine_dir: &Path, ts: DateTime<Utc>) -> PathBuf {
-    machine_dir.join(LIVE).join(format!(
-        "{}.jsonl",
-        ts.format("%Y-%m-%d")
-    ))
+    machine_dir
+        .join(LIVE)
+        .join(format!("{}.jsonl", ts.format("%Y-%m-%d")))
 }
 
 /// Whether `machine_dir` holds anything yet.
@@ -286,10 +285,7 @@ mod tests {
                 "directory": null,
             })
         );
-        assert_eq!(
-            WorkEvent::from_jsonl_line(line.trim_end()).unwrap(),
-            *event
-        );
+        assert_eq!(WorkEvent::from_jsonl_line(line.trim_end()).unwrap(), *event);
     }
 
     /// A Start is the marker shape of the schema, with the manual provenance
@@ -306,7 +302,9 @@ mod tests {
         assert_eq!(value["ticket"], "KFF-129");
         assert_eq!(value["message_id"], "2026-10-20T09:12:03.120Z");
         assert!(
-            value["evidence"].as_str().is_some_and(|text| !text.is_empty()),
+            value["evidence"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
             "{value}"
         );
     }

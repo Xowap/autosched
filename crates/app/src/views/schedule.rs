@@ -21,11 +21,10 @@ use autosched_db::repo;
 use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _,
-    date_picker::DatePickerState, Icon, IndexPath, Sizable as _, StyledExt as _, WindowExt as _, alert::Alert,
-    button::Button, button::ButtonVariants as _, input::InputEvent, notification::Notification,
-    scroll::Scrollbar, searchable_list::SearchableVec, select::Select, select::SelectEvent,
-    select::SelectState, slider::SliderEvent, v_flex,
+    ActiveTheme as _, Icon, IndexPath, Sizable as _, StyledExt as _, WindowExt as _, alert::Alert,
+    button::Button, button::ButtonVariants as _, date_picker::DatePickerState, input::InputEvent,
+    notification::Notification, scroll::Scrollbar, searchable_list::SearchableVec, select::Select,
+    select::SelectEvent, select::SelectState, slider::SliderEvent, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
@@ -750,56 +749,56 @@ impl ScheduleView {
     /// The same row as the interval banner: one banner, one fact — what is
     /// being worked on now.
     fn render_declared(
-    working: &quick_actions::Working,
-    now: DateTime<Utc>,
-    cx: &Context<ScheduleView>,
-) -> AnyElement {
-    let ago = crate::shell::ago(working.started, now);
-    div()
-        .id(WORKING_NOW_ID)
-        .role(Role::Status)
-        .aria_label(format!(
-            "Working on {} now, started {}",
-            working.ticket, ago
-        ))
-        .test_support()
-        .h_flex()
-        .items_center()
-        .gap(rems(space::GROUP_GAP))
-        .px(rems(space::ROW_PAD_X))
-        .py(rems(space::ROW_PAD_Y))
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().group_box)
-        .child(
-            Icon::new(IconName::Timer)
-                .xsmall()
-                .text_color(cx.theme().muted_foreground),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(cx.theme().foreground)
-                .child("Working now"),
-        )
-        .child(
-            div()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(cx.theme().mono_font_size)
-                .child(working.ticket.clone()),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(SharedString::from(format!("started {ago}"))),
-        )
-        .into_any_element()
-}
+        working: &quick_actions::Working,
+        now: DateTime<Utc>,
+        cx: &Context<ScheduleView>,
+    ) -> AnyElement {
+        let ago = crate::shell::ago(working.started, now);
+        div()
+            .id(WORKING_NOW_ID)
+            .role(Role::Status)
+            .aria_label(format!(
+                "Working on {} now, started {}",
+                working.ticket, ago
+            ))
+            .test_support()
+            .h_flex()
+            .items_center()
+            .gap(rems(space::GROUP_GAP))
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().group_box)
+            .child(
+                Icon::new(IconName::Timer)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child("Working now"),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size)
+                    .child(working.ticket.clone()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(format!("started {ago}"))),
+            )
+            .into_any_element()
+    }
 
-/// The "Working now" banner: a real work interval of a ticket ended less
+    /// The "Working now" banner: a real work interval of a ticket ended less
     /// than ten minutes ago (spec 08).
     ///
     /// One line, one fact: the ticket and when the interval ended. What was
@@ -1211,24 +1210,36 @@ impl Render for ScheduleView {
             }))
             // The quick actions of spec 08: the same commands as the
             // explanation panel's buttons.
-            .on_action(cx.listener(|this, _: &quick_actions::ToggleHardDeadline, window, cx| {
-                quick_actions::run(this, QuickCommand::HardDeadline { due: None }, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
-                quick_actions::run(this, QuickCommand::Working, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::MarkDone, window, cx| {
-                quick_actions::run(this, QuickCommand::Close(CloseKind::Done), window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::MarkCanceled, window, cx| {
-                quick_actions::run(this, QuickCommand::Close(CloseKind::Canceled), window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::CopyIdentifier, window, cx| {
-                quick_actions::run(this, QuickCommand::CopyIdentifier, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &quick_actions::CopyStartPrompt, window, cx| {
-                quick_actions::run(this, QuickCommand::CopyStartPrompt, window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleHardDeadline, window, cx| {
+                    quick_actions::run(this, QuickCommand::HardDeadline { due: None }, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
+                    quick_actions::run(this, QuickCommand::Working, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::MarkDone, window, cx| {
+                    quick_actions::run(this, QuickCommand::Close(CloseKind::Done), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::MarkCanceled, window, cx| {
+                    quick_actions::run(this, QuickCommand::Close(CloseKind::Canceled), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::CopyIdentifier, window, cx| {
+                    quick_actions::run(this, QuickCommand::CopyIdentifier, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::CopyStartPrompt, window, cx| {
+                    quick_actions::run(this, QuickCommand::CopyStartPrompt, window, cx);
+                }),
+            )
             .track_focus(&self.focus_handle)
             .size_full()
             .min_h_0()
@@ -1478,6 +1489,21 @@ async fn persisted_params(db: &DatabaseConnection, settings: &Settings) -> Resul
     })
 }
 
+impl QuickHost for ScheduleView {
+    fn services(&self) -> &Services {
+        &self.services
+    }
+
+    fn quick_issue(&self) -> Option<QuickIssue> {
+        let row = self.selected_row()?;
+        self.quick.get(&row.suggestion.issue_id).cloned()
+    }
+
+    fn due_date_picker(&self) -> &Entity<DatePickerState> {
+        &self.due_date
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1645,20 +1671,5 @@ mod tests {
         assert_eq!(params.safety, defaults.safety);
         assert_eq!(params.hard_floor_days, defaults.hard_floor_days);
         assert_eq!(params.hard_floor_urgency, defaults.hard_floor_urgency);
-    }
-}
-
-impl QuickHost for ScheduleView {
-    fn services(&self) -> &Services {
-        &self.services
-    }
-
-    fn quick_issue(&self) -> Option<QuickIssue> {
-        let row = self.selected_row()?;
-        self.quick.get(&row.suggestion.issue_id).cloned()
-    }
-
-    fn due_date_picker(&self) -> &Entity<DatePickerState> {
-        &self.due_date
     }
 }

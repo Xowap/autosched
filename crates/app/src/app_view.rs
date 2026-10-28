@@ -818,9 +818,8 @@ async fn load_working(services: &Services) -> Option<crate::quick_actions::Worki
         return None;
     }
     let database = services.database().clone();
-    let receiver = services.spawn(async move {
-        crate::quick_actions::working_now(&database, &machine).await
-    });
+    let receiver =
+        services.spawn(async move { crate::quick_actions::working_now(&database, &machine).await });
     match receiver.await {
         Ok(Ok(working)) => working,
         Ok(Err(error)) => {
