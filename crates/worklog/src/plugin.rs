@@ -19,8 +19,18 @@
 //!
 //! Everything goes through [`Shell`], so the local machine and a remote one
 //! take exactly the same path — and a test can watch the commands.
+//!
+//! Two files answer what a machine holds (spec 05 §3): the `package.json` of the
+//! installed plugin says *installed*, and the heartbeat the loaded plugin writes
+//! in its work-report root ([`read_plugin`], [`read_heartbeat`]) says *loaded*.
+//! An OpenCode process discovers plugins when it starts, so an installation that
+//! lands under a running `opencode serve` is never discovered by it: the two
+//! answers differ exactly then, which is what makes them worth reading.
 
 use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::shell::{Shell, quote, shell_path};
@@ -235,6 +245,92 @@ pub async fn installed_plugin_version(shell: &dyn Shell, dir: &str) -> Result<Op
 async fn run(shell: &dyn Shell, command: &str) -> Result<String> {
     let output = shell.run(command).await?;
     Ok(output.text(command)?)
+}
+
+/// What one machine holds as the work-report plugin (spec 05 §3): the version
+/// installed in its OpenCode plugin directory, and the heartbeat the OpenCode
+/// process that loaded it wrote in its work-report root.
+///
+/// The two files answer two different questions — "is the plugin installed?"
+/// (`package.json`) and "did an OpenCode really load it, and which version?"
+/// (`plugin.json`) — because a plugin that lands while `opencode serve` is
+/// already running is never discovered by it: the machine looks installed and
+/// captures nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginStatus {
+    /// The version installed there, or `None` when no plugin is installed.
+    pub version: Option<String>,
+    /// The heartbeat of the OpenCode process that loaded it, when one did.
+    pub heartbeat: Option<Heartbeat>,
+}
+
+/// What a loaded plugin writes at `<machine dir>/plugin.json` (spec 05 §3).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Heartbeat {
+    /// The version of the plugin the OpenCode process loaded.
+    pub version: String,
+    /// When OpenCode loaded it.
+    pub loaded_at: DateTime<Utc>,
+    /// When the plugin last saw an event.
+    pub last_seen: DateTime<Utc>,
+    /// The process id of that OpenCode.
+    pub pid: i64,
+}
+
+/// Name of the heartbeat inside a machine's work-report directory (spec 05 §1).
+pub const HEARTBEAT_FILE: &str = "plugin.json";
+
+/// Printed by [`read_heartbeat`] when a machine holds no heartbeat: no OpenCode
+/// has loaded the plugin there.
+pub const NO_HEARTBEAT_MARKER: &str = "autosched-no-heartbeat";
+
+/// What `dir` (the plugin directory) and `root` (the machine's work-report
+/// root, [`crate::work_reports_root`] or a remote entry's path) say about the
+/// plugin of one machine (spec 05 §3).
+///
+/// The heartbeat is only read when a plugin is installed: the plugin is what
+/// writes it, so a machine without one cannot hold it. Fails when the machine
+/// cannot be asked (an ssh that does not connect is a failure, never "no
+/// plugin"), or when what is there is not a plugin or not a heartbeat.
+pub async fn read_plugin(shell: &dyn Shell, dir: &str, root: &str) -> Result<PluginStatus> {
+    let version = installed_plugin_version(shell, dir).await?;
+    let heartbeat = match version {
+        Some(_) => read_heartbeat(shell, root).await?,
+        None => None,
+    };
+    Ok(PluginStatus { version, heartbeat })
+}
+
+/// The heartbeat the OpenCode running on the machine behind `shell` wrote in
+/// its work-report root, or `None` when it wrote none (spec 05 §3).
+///
+/// Fails when the machine cannot be asked, or when the file is not the record
+/// [`Heartbeat`] documents: a heartbeat nobody can read is a fact about the
+/// machine (an older, hand-edited or truncated file), not something to guess
+/// around.
+pub async fn read_heartbeat(shell: &dyn Shell, root: &str) -> Result<Option<Heartbeat>> {
+    let command = heartbeat_command(root);
+    let output = run(shell, &command).await?;
+    if output == NO_HEARTBEAT_MARKER {
+        return Ok(None);
+    }
+    let heartbeat: Heartbeat = serde_json::from_str(&output).map_err(|error| {
+        Error::Plugin(format!(
+            "the plugin heartbeat {root}/{HEARTBEAT_FILE} is invalid: {error}"
+        ))
+    })?;
+    Ok(Some(heartbeat))
+}
+
+/// The command that reads a machine's heartbeat, or prints
+/// [`NO_HEARTBEAT_MARKER`] when it holds none (the protocol of
+/// [`installed_plugin_version`], applied to the other file).
+fn heartbeat_command(root: &str) -> String {
+    format!(
+        "cat {file} 2>/dev/null || printf %s {marker}",
+        file = shell_path(&format!("{root}/{HEARTBEAT_FILE}")),
+        marker = quote(NO_HEARTBEAT_MARKER),
+    )
 }
 
 /// The `version` of a `package.json`.
@@ -478,6 +574,160 @@ mod tests {
             .expect_err("an unreachable machine is not an empty one");
         let message = error.to_string();
         assert!(message.contains("Connection refused"), "{message}");
+
+        // The same holds for the heartbeat read, and for the pair (spec 05 §3).
+        let error = read_heartbeat(&unreachable, "/somewhere")
+            .await
+            .expect_err("an unreachable machine has no heartbeat to read");
+        assert!(error.to_string().contains("Connection refused"), "{error}");
+        let error = read_plugin(&unreachable, "/somewhere", "/somewhere-else")
+            .await
+            .expect_err("an unreachable machine cannot be asked about the plugin");
+        assert!(error.to_string().contains("Connection refused"), "{error}");
+    }
+
+    /// The heartbeat a machine's OpenCode writes, as it writes it
+    /// (`plugins/work-report/src/heartbeat.ts`).
+    const HEARTBEAT: &str = "{\"version\":\"0.1.0\",\"loaded_at\":\"2026-10-28T08:51:00.000Z\",\
+                              \"last_seen\":\"2026-10-28T09:12:03.120Z\",\"pid\":4242}\n";
+
+    #[tokio::test]
+    async fn a_loaded_plugin_reports_the_version_installed_and_the_one_it_runs() {
+        let (shell, root) = fixture();
+        let dir = root.path().join(PLUGIN_DIR_NAME);
+        let reports = root.path().join("work-reports/zbook");
+        install_plugin(
+            shell.as_ref(),
+            &dir.display().to_string(),
+            &source("0.1.0"),
+            &root.path().join("backups").display().to_string(),
+        )
+        .await
+        .unwrap();
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(reports.join(HEARTBEAT_FILE), HEARTBEAT).unwrap();
+
+        let status = read_plugin(
+            shell.as_ref(),
+            &dir.display().to_string(),
+            &reports.display().to_string(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status.version.as_deref(), Some("0.1.0"));
+        let heartbeat = status.heartbeat.expect("OpenCode loaded the plugin");
+        assert_eq!(heartbeat.version, "0.1.0");
+        assert_eq!(heartbeat.pid, 4242);
+        assert_eq!(
+            heartbeat.loaded_at,
+            "2026-10-28T08:51:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert!(heartbeat.last_seen > heartbeat.loaded_at);
+    }
+
+    #[tokio::test]
+    async fn an_installed_plugin_nobody_loaded_has_no_heartbeat() {
+        let (shell, root) = fixture();
+        let dir = root.path().join(PLUGIN_DIR_NAME);
+        let reports = root.path().join("work-reports/zbook");
+        install_plugin(
+            shell.as_ref(),
+            &dir.display().to_string(),
+            &source("0.1.0"),
+            &root.path().join("backups").display().to_string(),
+        )
+        .await
+        .unwrap();
+
+        let status = read_plugin(
+            shell.as_ref(),
+            &dir.display().to_string(),
+            &reports.display().to_string(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status.version.as_deref(), Some("0.1.0"));
+        assert_eq!(status.heartbeat, None, "no OpenCode has loaded it yet");
+    }
+
+    #[tokio::test]
+    async fn a_machine_without_the_plugin_is_not_asked_for_a_heartbeat() {
+        let (shell, root) = fixture();
+        let dir = root.path().join(PLUGIN_DIR_NAME);
+        let reports = root.path().join("work-reports/zbook");
+
+        let status = read_plugin(
+            shell.as_ref(),
+            &dir.display().to_string(),
+            &reports.display().to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.version, None);
+        assert_eq!(status.heartbeat, None);
+
+        let commands = commands(&shell);
+        assert!(
+            commands
+                .iter()
+                .all(|command| !command.contains(HEARTBEAT_FILE)),
+            "a machine that holds no plugin is not asked about its heartbeat: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_nobody_can_read_is_an_error() {
+        let (shell, root) = fixture();
+        let reports = root.path().join("work-reports/zbook");
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(reports.join(HEARTBEAT_FILE), b"{not json").unwrap();
+
+        let error = read_heartbeat(shell.as_ref(), &reports.display().to_string())
+            .await
+            .expect_err("an unreadable heartbeat is a fact about the machine");
+        assert!(error.to_string().contains("is invalid"), "{error}");
+    }
+
+    #[test]
+    fn the_heartbeat_command_reads_the_file_or_says_so() {
+        assert_eq!(
+            heartbeat_command("/home/remys/.local/share/autosched/work-reports/zbook"),
+            "cat '/home/remys/.local/share/autosched/work-reports/zbook/plugin.json' \
+             2>/dev/null || printf %s 'autosched-no-heartbeat'"
+        );
+        assert_eq!(
+            heartbeat_command("~/.local/share/autosched/work-reports/zbook"),
+            "cat \"$HOME\"/'.local/share/autosched/work-reports/zbook/plugin.json' \
+             2>/dev/null || printf %s 'autosched-no-heartbeat'"
+        );
+    }
+
+    /// The bundled plugin writes the heartbeat the app reads (spec 05 §3): the
+    /// two halves of the contract are pinned against each other here, because
+    /// nothing else makes the TypeScript side and this crate agree on the field
+    /// names.
+    #[test]
+    fn the_bundled_plugin_writes_this_heartbeat() {
+        let source = PluginSource::bundled();
+        let text = String::from_utf8(
+            source
+                .file("src/heartbeat.ts")
+                .expect("the bundled plugin carries its heartbeat writer")
+                .to_vec(),
+        )
+        .unwrap();
+        for field in ["version", "loaded_at", "last_seen", "pid"] {
+            assert!(
+                text.contains(field),
+                "the plugin's heartbeat no longer carries {field}"
+            );
+        }
+        assert!(
+            text.contains(HEARTBEAT_FILE),
+            "the plugin writes {HEARTBEAT_FILE}, the file this crate reads"
+        );
     }
 
     #[test]

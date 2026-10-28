@@ -198,6 +198,14 @@ fn tree() -> (TempDir, PathBuf) {
         ]),
         at("2026-10-26T10:00:00Z"),
     );
+    // The heartbeat of the loaded plugin lives in the same tree (spec 05 §3):
+    // the remote listing looks for `*.jsonl` only, so it is not a report file.
+    write_file(
+        &root.join("plugin.json"),
+        "{\"version\":\"0.1.0\",\"loaded_at\":\"2026-10-26T09:00:00Z\",\
+         \"last_seen\":\"2026-10-26T10:00:00Z\",\"pid\":4242}\n",
+        at("2026-10-26T10:00:00Z"),
+    );
     (dir, root)
 }
 
@@ -260,6 +268,56 @@ async fn ssh_ingests_a_remote_tree_and_resumes_at_the_cursor() {
             .len(),
         3
     );
+}
+
+#[tokio::test]
+async fn ssh_reads_the_plugin_state_of_a_remote_machine() {
+    let Some(sshd) = Sshd::start() else {
+        return;
+    };
+    let (_dir, root) = tree();
+    let entry = sshd.entry("laptop", &root);
+    let dir = root.join("plugins/autosched-work-report");
+    write_file(
+        &dir.join("package.json"),
+        "{\"version\":\"0.1.0\"}\n",
+        at("2026-10-26T10:00:00Z"),
+    );
+
+    // The heartbeat the running OpenCode wrote (spec 05 §3): read through the
+    // real transport, so the POSIX chain of the probe survives the login shell.
+    let heartbeat = autosched_worklog::read_heartbeat(
+        &SshShell::for_remote(&entry),
+        root.to_str().expect("a UTF-8 path"),
+    )
+    .await
+    .expect("the heartbeat read over ssh")
+    .expect("the machine has one");
+    assert_eq!(heartbeat.version, "0.1.0");
+    assert_eq!(heartbeat.pid, 4242);
+
+    let status = autosched_worklog::read_plugin(
+        &SshShell::for_remote(&entry),
+        dir.to_str().expect("a UTF-8 path"),
+        root.to_str().expect("a UTF-8 path"),
+    )
+    .await
+    .expect("the plugin state read over ssh");
+    assert_eq!(status.version.as_deref(), Some("0.1.0"));
+    assert_eq!(status.heartbeat.map(|it| it.pid), Some(4242));
+
+    // A machine with no OpenCode loaded and no plugin installed: two facts, in
+    // one read (spec 05 §3).
+    let empty = root.join("nothing-here");
+    let status = autosched_worklog::read_plugin(
+        &SshShell::for_remote(&entry),
+        empty.to_str().expect("a UTF-8 path"),
+        empty.to_str().expect("a UTF-8 path"),
+    )
+    .await
+    .expect("the plugin state of a machine that holds nothing");
+    assert_eq!(status.version, None);
+    assert_eq!(status.heartbeat, None);
 }
 
 #[tokio::test]

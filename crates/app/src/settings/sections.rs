@@ -7,7 +7,7 @@
 //! from [`Field`]; the account lists and About have a render method of their
 //! own.
 
-use chrono::{Datelike as _, Duration};
+use chrono::{DateTime, Datelike as _, Duration, Utc};
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
     ActiveTheme as _, Collapsible, Sizable as _, StyledExt as _, TitleBar,
@@ -45,7 +45,7 @@ use crate::settings::window::{
     account_input_id, account_key, add_id, install_plugin_id, one_line, plugin_state_id,
     remote_key, remove_remote_id, test_id, test_remote_id,
 };
-use crate::shell::space;
+use crate::shell::{ago, space};
 
 /// Element id of the resizable sections | form split (spec 08 §Layout &
 /// balance).
@@ -459,11 +459,19 @@ impl SettingsWindow {
     /// The plugin group of the Work reports section (spec 05 §3): what this
     /// machine holds, and the button that puts it there.
     fn render_plugin(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let state = plugin_state_text(self.plugins.get(Plugins::LOCAL));
-        let machine = self.draft.work_reports.machine_name.trim();
-        let machine = match machine.is_empty() {
+        let name = self.draft.work_reports.machine_name.trim();
+        let restart_on = match name.is_empty() {
+            true => "this machine".to_owned(),
+            false => name.to_owned(),
+        };
+        let state = plugin_state_text(
+            self.plugins.get(Plugins::LOCAL),
+            &restart_on,
+            self.services.now(),
+        );
+        let machine = match name.is_empty() {
             true => "This machine".to_owned(),
-            false => format!("This machine ({machine})"),
+            false => format!("This machine ({name})"),
         };
 
         v_flex()
@@ -1072,7 +1080,14 @@ impl SettingsWindow {
     /// What remote machine `index` holds as a plugin, and the button that
     /// installs it there (spec 05 §3).
     fn render_remote_plugin(&self, index: usize, cx: &Context<Self>) -> AnyElement {
-        let state = plugin_state_text(self.plugins.get(Plugins::remote(index)));
+        let Some(remote) = self.draft.work_reports.remote.get(index) else {
+            return div().into_any_element();
+        };
+        let state = plugin_state_text(
+            self.plugins.get(Plugins::remote(index)),
+            &remote.name,
+            self.services.now(),
+        );
         let line = format!("Plugin: {state}");
         h_flex()
             .id(plugin_state_id(index))
@@ -1205,15 +1220,41 @@ impl SettingsWindow {
 }
 
 /// What one machine's plugin state reads as (`docs/spec/05-work-reports.md`
-/// §3): the version it holds, nothing, or why it could not be asked. `None` is
-/// a machine nothing is known about yet — one whose read has not come back, or
-/// a remote the form grew after the last read.
-fn plugin_state_text(state: Option<&PluginState>) -> String {
+/// §3): the truth about the two files, in the words of what to do about it.
+///
+/// `None` is a machine nothing is known about yet — one whose read has not come
+/// back, or a remote the form grew after the last read. `machine` is the name a
+/// restart has to happen on, `now` ages the heartbeat.
+fn plugin_state_text(state: Option<&PluginState>, machine: &str, now: DateTime<Utc>) -> String {
     match state {
         None => "not checked yet".to_owned(),
-        Some(PluginState::Installed(Some(version))) => format!("{version} installed"),
-        Some(PluginState::Installed(None)) => "not installed".to_owned(),
         Some(PluginState::Unreachable(error)) => format!("cannot be read: {error}"),
+        Some(PluginState::Installed { version: None, .. }) => "not installed".to_owned(),
+        // Installed, and no OpenCode has loaded it: the plugin landed while the
+        // running `opencode serve` had already discovered its plugins, which is
+        // the only time the two files disagree (spec 05 §3).
+        Some(PluginState::Installed {
+            version: Some(_),
+            heartbeat: None,
+        }) => format!(
+            "installed, not loaded by OpenCode yet — restart OpenCode on {machine} \
+             (a running `opencode serve` only discovers plugins when it starts)"
+        ),
+        Some(PluginState::Installed {
+            version: Some(installed),
+            heartbeat: Some(heartbeat),
+        }) if heartbeat.version == *installed => {
+            format!("loaded {} · v{installed}", ago(heartbeat.last_seen, now))
+        }
+        // The version on disk is not the one OpenCode loaded: it was installed
+        // under a running OpenCode, which keeps running the old files.
+        Some(PluginState::Installed {
+            version: Some(installed),
+            heartbeat: Some(heartbeat),
+        }) => format!(
+            "installed v{installed}, OpenCode runs v{} — restart OpenCode",
+            heartbeat.version
+        ),
     }
 }
 

@@ -5,7 +5,10 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Plugin } from "@opencode/plugin";
+import { HEARTBEAT_FILE, type Heartbeat } from "../src/heartbeat.ts";
 import { setup, readPromptEvent } from "../src/index.ts";
 import { WATCHED_EVENTS } from "../src/service.ts";
 import { cleanupDir, readJsonlFiles, tempDir } from "./helpers.ts";
@@ -71,6 +74,24 @@ function captureErrors<T>(body: () => Promise<T>): Promise<{ result: T; logs: st
 const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
 
 describe("setup()", () => {
+  test("writes the heartbeat of the loaded plugin in the machine directory", async () => {
+    const dir = tempDir("autosched-setup-");
+    dirs.push(dir);
+    const { ctx } = fakeContext({ dir, machine: "zbook" });
+
+    const cleanup = await setup(ctx);
+
+    const heartbeat = JSON.parse(readFileSync(join(dir, HEARTBEAT_FILE), "utf8")) as Heartbeat;
+    const version = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { version: string };
+    expect(heartbeat.version).toBe(version.version);
+    expect(heartbeat.pid).toBe(process.pid);
+    expect(Date.parse(heartbeat.loaded_at)).toBeGreaterThan(0);
+    expect(heartbeat.last_seen).toBe(heartbeat.loaded_at);
+    await cleanup();
+  });
+
   test("registers the prompt hook and subscribes to every watched event type", async () => {
     const dir = tempDir("autosched-setup-");
     dirs.push(dir);

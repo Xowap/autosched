@@ -65,17 +65,23 @@ impl Machine {
     /// `plugins/work-report/README.md`), so the command is the same on every
     /// machine.
     pub fn backfill(&self, config_dir: &Path, data_dir: &Path, machine: &str) -> BackfillCommand {
-        let out_dir = match self {
-            Machine::Local => work_reports_root(data_dir, machine).display().to_string(),
-            // A remote entry names the directory its reports live in.
-            Machine::Remote(remote) => remote.path.clone(),
-        };
         BackfillCommand {
             script: backfill_script(Path::new(&self.plugin_dir(config_dir))),
             db_path: None,
-            out_dir: Some(PathBuf::from(out_dir)),
+            out_dir: Some(PathBuf::from(self.reports_root(data_dir, machine))),
             since: None,
             machine: Some(machine.to_owned()),
+        }
+    }
+
+    /// The directory this machine's work reports live in (spec 05 §1): the tree
+    /// under the data directory on this machine, or the directory a remote
+    /// entry names. It is where the backfill writes, where ingestion reads, and
+    /// where the loaded plugin writes its heartbeat (spec 05 §3).
+    pub fn reports_root(&self, data_dir: &Path, machine: &str) -> String {
+        match self {
+            Machine::Local => work_reports_root(data_dir, machine).display().to_string(),
+            Machine::Remote(remote) => remote.path.clone(),
         }
     }
 }
@@ -129,10 +135,6 @@ mod fake {
     use std::sync::Mutex;
 
     use autosched_worklog::{CommandOutput, ShellFuture};
-
-    /// The answer of a machine that holds no plugin (the protocol of
-    /// `autosched_worklog::installed_plugin_version`).
-    const NO_PLUGIN: &str = autosched_worklog::NO_PLUGIN_MARKER;
 
     /// The home directory the fake machines expand `"$HOME"` against: the
     /// resolved form of every `~` path of the work-report actions.
@@ -244,10 +246,14 @@ mod fake {
                 let (path, _) = word(rest).ok_or("the cat argument is empty")?;
                 return Ok(match self.read(&path) {
                     Some(contents) => CommandOutput::ok_text(contents),
-                    // The protocol of `installed_plugin_version`: a machine
-                    // without the plugin prints the marker (the `printf` of
-                    // the `||` succeeds, so the command exits 0).
-                    None => CommandOutput::ok_text(NO_PLUGIN.as_bytes().to_vec()),
+                    // The protocol of the plugin probes (spec 05 §3): a machine
+                    // that holds nothing prints the marker the command asked
+                    // for (`installed_plugin_version`'s, or the heartbeat's).
+                    None => CommandOutput::ok_text(
+                        marker(command)
+                            .ok_or("the cat command has no `|| printf %s <marker>` fallback")?
+                            .into_bytes(),
+                    ),
                 });
             }
             if let Some(payload) = command.strip_prefix("printf %s ") {
@@ -297,6 +303,13 @@ mod fake {
         }
         let end = input.find(char::is_whitespace).unwrap_or(input.len());
         Some((input[..end].to_owned(), input[end..].to_owned()))
+    }
+
+    /// The text a `… || printf %s '<marker>'` fallback prints: the protocol of
+    /// the two plugin probes (spec 05 §3).
+    fn marker(command: &str) -> Option<String> {
+        let (_, after) = command.split_once("|| printf %s ")?;
+        quoted(after).map(|(text, _)| text)
     }
 
     /// A single-quoted shell word, when `input` starts with one.

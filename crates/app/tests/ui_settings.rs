@@ -1054,6 +1054,48 @@ impl MachinesFixture {
     fn shell(&self, machine: &Machine) -> Arc<FakeShell> {
         self.machines.shell(machine)
     }
+
+    /// The plugin directory and the report root of `machine` on the fake
+    /// machines: the two places the app asks about (spec 05 §3). A remote path
+    /// starts with `~`, which that machine's shell expands — here against
+    /// [`FAKE_HOME`], exactly as the fake shell resolves the app's commands.
+    fn paths(&self, machine: &Machine) -> (String, String) {
+        let name = self.services.settings().work_reports.machine_name.clone();
+        let resolve = |path: String| match path.strip_prefix("~/") {
+            Some(rest) => format!("{FAKE_HOME}/{rest}"),
+            None => path,
+        };
+        (
+            resolve(machine.plugin_dir(self.services.config_dir())),
+            resolve(machine.reports_root(self.services.data_dir(), &name)),
+        )
+    }
+
+    /// Stage the plugin `installed` on `machine` and, when `loaded` is given,
+    /// the heartbeat of the OpenCode version that loaded it (`version`,
+    /// `last_seen`), the way the plugin writes it (spec 05 §3).
+    fn stage(&self, machine: &Machine, installed: &str, loaded: Option<(&str, &str)>) {
+        let shell = self.shell(machine);
+        let (dir, root) = self.paths(machine);
+        shell.write(
+            &format!("{dir}/package.json"),
+            format!("{{\"name\":\"autosched-work-report\",\"version\":\"{installed}\"}}\n")
+                .as_bytes(),
+        );
+        let Some((version, last_seen)) = loaded else {
+            return;
+        };
+        let heartbeat = serde_json::json!({
+            "version": version,
+            "loaded_at": "2026-10-27T08:00:00.000Z",
+            "last_seen": last_seen,
+            "pid": 4242,
+        });
+        shell.write(
+            &format!("{root}/{}", autosched_worklog::HEARTBEAT_FILE),
+            format!("{heartbeat}\n").as_bytes(),
+        );
+    }
 }
 
 /// The accessible name of an element, after a frame.
@@ -1150,13 +1192,17 @@ async fn the_work_reports_section_reports_the_plugin_of_every_machine(cx: &mut T
     );
 
     // The section reports the run, and the machine's row follows what the
-    // machine now holds.
+    // machine now holds. A fresh install is *installed*, not *loaded*: whatever
+    // OpenCode runs on that machine keeps running without the plugin until it is
+    // restarted, so the success line says exactly that (spec 05 §3).
     let key = StatusKey::Section(SettingsSection::WorkReports);
     wait_until(cx, |cx| {
         matches!(
             view.read_with(cx, |view, _| view.status(key).cloned()),
-            Some(Status::Done(message)) if message.contains("laptop")
-        ) && label_of(cx, handle, plugin_state_id(0)).contains("installed")
+            Some(Status::Done(message))
+                if message.contains("laptop")
+                    && message.contains("restart OpenCode on laptop")
+        ) && label_of(cx, handle, plugin_state_id(0)).contains("not loaded by OpenCode yet")
     });
 
     // The run is in the database under its own job key (spec 12 §3).
@@ -1173,6 +1219,89 @@ async fn the_work_reports_section_reports_the_plugin_of_every_machine(cx: &mut T
     });
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].status, "ok");
+}
+
+/// The three states the plugin row has to tell apart (spec 05 §3): nothing
+/// installed, installed but no OpenCode has loaded it, and loaded.
+#[gpui_kit::test]
+async fn the_plugin_row_says_installed_but_not_loaded(cx: &mut TestAppContext) {
+    let fixture = MachinesFixture::new(settings_with_remote());
+    fixture.stage(&fixture.local(), "0.2.0", None);
+    let (handle, view) = open_settings_at(
+        cx,
+        &fixture.services,
+        SettingsSection::WorkReports,
+        (1100., 1400.),
+    );
+    loaded(cx, handle, &view);
+
+    wait_until(cx, |cx| {
+        label_of(cx, handle, PLUGIN_STATE_ID).contains("not loaded by OpenCode yet")
+    });
+    assert_eq!(
+        label_of(cx, handle, PLUGIN_STATE_ID),
+        "This machine (zbook): installed, not loaded by OpenCode yet — restart OpenCode on \
+         zbook (a running `opencode serve` only discovers plugins when it starts)",
+        "the row names the machine and what to do about it"
+    );
+}
+
+#[gpui_kit::test]
+async fn the_plugin_row_says_loaded_and_how_long_ago(cx: &mut TestAppContext) {
+    let fixture = MachinesFixture::new(settings_with_remote());
+    // The window's clock is fixed at 2026-10-27T09:00:00Z (`fixed_now`), and
+    // the heartbeat was refreshed three minutes earlier: the row ages it.
+    fixture.stage(
+        &fixture.local(),
+        "0.1.0",
+        Some(("0.1.0", "2026-10-27T08:57:00.000Z")),
+    );
+    let (handle, view) = open_settings_at(
+        cx,
+        &fixture.services,
+        SettingsSection::WorkReports,
+        (1100., 1400.),
+    );
+    loaded(cx, handle, &view);
+
+    wait_until(cx, |cx| {
+        label_of(cx, handle, PLUGIN_STATE_ID).contains("loaded ")
+    });
+    assert_eq!(
+        label_of(cx, handle, PLUGIN_STATE_ID),
+        "This machine (zbook): loaded 3 min ago · v0.1.0"
+    );
+}
+
+#[gpui_kit::test]
+async fn the_plugin_row_says_when_opencode_runs_another_version(cx: &mut TestAppContext) {
+    let fixture = MachinesFixture::new(settings_with_remote());
+    // A remote machine: its heartbeat lives in the directory its entry names.
+    fixture.stage(
+        &fixture.remote(0),
+        "0.2.0",
+        Some(("0.1.0", "2026-10-27T08:59:00.000Z")),
+    );
+    let (handle, view) = open_settings_at(
+        cx,
+        &fixture.services,
+        SettingsSection::WorkReports,
+        (1100., 1400.),
+    );
+    loaded(cx, handle, &view);
+
+    wait_until(cx, |cx| {
+        label_of(cx, handle, plugin_state_id(0)).contains("OpenCode runs")
+    });
+    assert_eq!(
+        label_of(cx, handle, plugin_state_id(0)),
+        "Plugin: installed v0.2.0, OpenCode runs v0.1.0 — restart OpenCode"
+    );
+    // This machine is untouched by that and holds nothing at all.
+    assert_eq!(
+        label_of(cx, handle, PLUGIN_STATE_ID),
+        "This machine (zbook): not installed"
+    );
 }
 
 #[gpui_kit::test]

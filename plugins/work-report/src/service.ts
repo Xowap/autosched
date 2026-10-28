@@ -16,12 +16,15 @@
  *    prompts of that session are re-evaluated — the extra markers are written
  *    with the **original message `ts`** and therefore the same deterministic id,
  *    which ingestion resolves in favour of the highest confidence (spec 05 §5);
+ *  - the heartbeat (spec 05 §3) is refreshed whenever an event passes through,
+ *    throttled to one write per interval by `HeartbeatWriter`;
  *  - nothing ever throws out of a hook.
  */
 
 import { detect } from "./detector.ts";
 import { makeActivity, makeEnd, makeMarker } from "./events.ts";
 import type { EventContext } from "./events.ts";
+import type { HeartbeatSink } from "./heartbeat.ts";
 import type { DetectorOptions, MessageInput, WorkEvent } from "./types.ts";
 import { KIND_MARKER } from "./types.ts";
 import { JsonlWriter, type EventSink } from "./writer.ts";
@@ -63,6 +66,11 @@ export interface ServiceOptions {
   fallbackDirectory?: string;
   now?: () => number;
   writer?: EventSink;
+  /**
+   * The heartbeat to refresh while events flow (spec 05 §3): the app reads it
+   * to tell an installed plugin from one OpenCode really loaded.
+   */
+  heartbeat?: HeartbeatSink;
   /** Optional lookup for sessions created before the plugin loaded. */
   resolveSession?: (sessionID: string) => Promise<SessionInfo | undefined>;
   onError?: (error: unknown) => void;
@@ -126,6 +134,7 @@ export class WorkReportService {
   private readonly now: () => number;
   private readonly resolveSession?: (sessionID: string) => Promise<SessionInfo | undefined>;
   private readonly onError: (error: unknown) => void;
+  private readonly heartbeat?: HeartbeatSink;
 
   private readonly sessions = new Map<string, SessionInfo>();
   private readonly buffers = new Map<string, AssistantBuffer>();
@@ -145,6 +154,7 @@ export class WorkReportService {
     this.now = options.now ?? (() => Date.now());
     this.resolveSession = options.resolveSession;
     this.onError = options.onError ?? ((error) => console.error("[autosched] work-report plugin error", error));
+    this.heartbeat = options.heartbeat;
     this.writer = options.writer ?? new JsonlWriter({ dir: options.dir, stream: "live", onError: this.onError });
   }
 
@@ -439,6 +449,11 @@ export class WorkReportService {
    * no confidence and are never rewritten.
    */
   private emit(event: WorkEvent): void {
+    // Every event is a sign of life, including the ones this class drops as
+    // duplicates below: refresh the heartbeat the app reads to tell an
+    // installed plugin from a loaded one (spec 05 §3, `heartbeat.ts`). It is
+    // throttled there, so this costs nothing on the capture path.
+    this.heartbeat?.touch(this.now());
     const isMarker = event.kind === KIND_MARKER;
     const written = this.emitted.get(event.id);
     if (written !== undefined && (!isMarker || event.confidence <= written)) return;
