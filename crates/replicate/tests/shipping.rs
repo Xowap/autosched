@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autosched_db::connect;
-use autosched_replicate::{Error, ReplicationConfig, Replicator, ReplicatorHandle, restore};
+use autosched_replicate::{
+    Error, ReplicationConfig, Replicator, ReplicatorHandle, apply_pending, kept_path, marker_path,
+    restore, stage_restore, staged_path,
+};
 use futures::TryStreamExt;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
@@ -132,6 +135,19 @@ async fn rows(db: &DatabaseConnection) -> Vec<(i64, String)> {
         )
     })
     .collect()
+}
+
+/// `PRAGMA integrity_check` on `db`.
+async fn integrity(db: &DatabaseConnection) -> String {
+    db.query_one_raw(sea_orm::Statement::from_string(
+        sea_orm::DbBackend::Sqlite,
+        "PRAGMA integrity_check".to_owned(),
+    ))
+    .await
+    .expect("integrity_check")
+    .expect("a row")
+    .try_get("", "integrity_check")
+    .expect("the answer")
 }
 
 /// Every object key in the store.
@@ -379,6 +395,173 @@ async fn restore_refuses_to_overwrite_without_force_and_keeps_a_backup() {
     );
     let restored = connect(&target).await.expect("open restored");
     assert_eq!(rows(&restored).await, rows(&harness.db).await);
+
+    harness.shutdown().await;
+}
+
+/// A restore into a database another process is **using** is staged, and applied
+/// by the start that follows (`docs/spec/07-replication.md` §Restore).
+///
+/// The staged file must not inherit the WAL of the file it replaces: SQLite
+/// derives a WAL's name from the database path, so a file swapped under a live
+/// connection pool leaves *its* WAL beside the restored one, and the next
+/// connection recovers that WAL into the restored database — which then holds
+/// the replaced database's rows. `PRAGMA integrity_check` says `ok` all the
+/// same: the frames are a valid WAL of a valid database, just not of this one.
+#[tokio::test]
+async fn a_staged_restore_takes_the_replaced_databases_wal_with_it() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut harness = Harness::new(store.clone(), driven()).await;
+    harness.insert("lost", 3).await;
+    harness.ship_now().await;
+    let generation = harness
+        .handle
+        .as_ref()
+        .expect("running")
+        .status()
+        .borrow()
+        .generation
+        .clone()
+        .expect("a generation");
+
+    // The database a user restores into: its own file, its own connection, its
+    // rows committed and still in its WAL — the connection stays open, as the
+    // app's pool is while it restores.
+    let in_use = harness.restored_path("autosched.db");
+    let current = connect(&in_use).await.expect("connect");
+    current
+        .execute_unprepared("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .await
+        .expect("create table");
+    current
+        .execute_unprepared("INSERT INTO t(v) VALUES ('in use')")
+        .await
+        .expect("insert");
+    assert!(
+        PathBuf::from(format!("{}-wal", in_use.display())).is_file(),
+        "the database in use holds its rows in its WAL"
+    );
+
+    // **Restore…**: staged beside the database in use, which is left alone.
+    let started = chrono::Utc::now();
+    let pending = stage_restore(
+        store.clone(),
+        PREFIX,
+        Some(&generation),
+        &in_use,
+        started,
+        started,
+    )
+    .await
+    .expect("stage");
+    assert_eq!(pending.generation, generation);
+    assert!(marker_path(&in_use).is_file(), "the marker waits");
+    assert!(staged_path(&in_use).is_file(), "the staged file waits");
+    assert_eq!(
+        rows(&current).await,
+        vec![(1, "in use".to_owned())],
+        "staging does not touch the database in use"
+    );
+
+    // The start that follows applies it: the database in use (with its WAL) is
+    // kept beside it, and the staged file takes its place.
+    let applied = apply_pending(&in_use)
+        .await
+        .expect("apply")
+        .expect("a pending restore");
+    assert_eq!(applied.report().generation, generation);
+    assert!(!marker_path(&in_use).exists(), "the marker is gone");
+
+    let restored = connect(&in_use).await.expect("open restored");
+    let values: Vec<String> = rows(&restored).await.into_iter().map(|(_, v)| v).collect();
+    assert_eq!(
+        values,
+        vec!["lost-0", "lost-1", "lost-2"],
+        "the restored database is the backed-up one, not the replaced one"
+    );
+    assert_eq!(integrity(&restored).await, "ok");
+
+    let backup = connect(&kept_path(&in_use, started))
+        .await
+        .expect("open the kept database");
+    assert_eq!(
+        rows(&backup).await,
+        vec![(1, "in use".to_owned())],
+        "the database that was in use is kept, with its WAL"
+    );
+
+    harness.shutdown().await;
+}
+
+/// The start after a crash *between* the swap's last rename and the marker's
+/// removal (`docs/spec/07-replication.md` §Restore).
+///
+/// The swap moves the staged file onto the database's name **last**, so a marker
+/// whose staged file is not there any more is a swap that already happened: the
+/// start opens the database instead of refusing to start — a user whose restore
+/// was interrupted mid-swap would otherwise be left with an application that
+/// never comes back. Nothing tells that state from a staged file somebody
+/// removed between the two starts, so both open what is there; a marker whose
+/// staged file *and* database are gone is a loud error instead, because there
+/// would be nothing at all to open.
+#[tokio::test]
+async fn a_marker_whose_staged_file_is_gone_starts_instead_of_refusing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut harness = Harness::new(store.clone(), driven()).await;
+    harness.insert("lost", 2).await;
+    harness.ship_now().await;
+    let generation = harness
+        .handle
+        .as_ref()
+        .expect("running")
+        .status()
+        .borrow()
+        .generation
+        .clone()
+        .expect("a generation");
+
+    let in_use = harness.restored_path("autosched.db");
+    let current = connect(&in_use).await.expect("connect");
+    current
+        .execute_unprepared("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .await
+        .expect("create table");
+    current
+        .execute_unprepared("INSERT INTO t(v) VALUES ('in use')")
+        .await
+        .expect("insert");
+
+    let at = chrono::Utc::now();
+    stage_restore(store.clone(), PREFIX, Some(&generation), &in_use, at, at)
+        .await
+        .expect("stage");
+    // The swap ran and the staged file is under the database's name; the process
+    // died before it took the marker away.
+    std::fs::remove_file(staged_path(&in_use)).expect("the staged file moved");
+
+    let applied = apply_pending(&in_use)
+        .await
+        .expect("open what is there, do not refuse to start")
+        .expect("a pending restore");
+    assert_eq!(applied.generation, generation);
+    assert!(!marker_path(&in_use).exists(), "the marker is taken away");
+    assert_eq!(
+        rows(&connect(&in_use).await.expect("open")).await,
+        vec![(1, "in use".to_owned())],
+        "the database under the name is the one to open"
+    );
+
+    // A marker whose staged file is gone with no database either: there is
+    // nothing to open, and the start says so.
+    let gone = harness.restored_path("gone.db");
+    stage_restore(store.clone(), PREFIX, Some(&generation), &gone, at, at)
+        .await
+        .expect("stage");
+    std::fs::remove_file(staged_path(&gone)).expect("the staged file moved");
+    assert!(matches!(
+        apply_pending(&gone).await,
+        Err(Error::NoStagedRestore(_))
+    ));
 
     harness.shutdown().await;
 }

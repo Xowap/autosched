@@ -25,7 +25,7 @@ use autosched_db::settings::{Settings, secret};
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use futures::TryStreamExt as _;
 use object_store::ObjectStore as _;
-use sea_orm::DatabaseConnection;
+use sea_orm::{ConnectionTrait as _, DatabaseConnection};
 use tokio::sync::{broadcast, watch};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -986,6 +986,188 @@ async fn back_up_now_ships_through_the_real_shipper() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_is_staged_beside_the_database_in_use_and_the_next_start_applies_it() {
+    // The database that gets backed up, and the one a user restores into: two
+    // files, two connections — what `docs/spec/10-e2e.md` §E2E-3 stages.
+    let directory = tempfile::tempdir().unwrap();
+    let lost = directory.path().join("lost.db");
+    let lost_db = autosched_db::connect(&lost).await.unwrap();
+    repo::buckets::create(&lost_db, None, "Lost", now())
+        .await
+        .unwrap();
+
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let shipper = autosched_replicate::Replicator::start(
+        &lost,
+        lost_db.clone(),
+        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+        "autosched",
+        autosched_replicate::ReplicationConfig {
+            clock: Arc::clone(&clock),
+            // The tests drive the cycles by hand.
+            tick_interval: Duration::from_secs(3600),
+            ..autosched_replicate::ReplicationConfig::default()
+        },
+    );
+    shipper.ship_now().await.unwrap();
+    let generation = shipper
+        .status()
+        .borrow()
+        .generation
+        .clone()
+        .expect("the shipper started a generation");
+
+    // The app runs on another database whose backup is configured: that one is
+    // what **Restore…** replaces.
+    let in_use = directory.path().join("autosched.db");
+    let db = autosched_db::connect(&in_use).await.unwrap();
+    repo::buckets::create(&db, None, "In use", now())
+        .await
+        .unwrap();
+
+    let mut settings = Settings::default();
+    settings.work_reports.machine_name = "testmachine".to_owned();
+    settings.backup.enabled = true;
+    settings.backup.bucket = "autosched-test".to_owned();
+    settings.backup.endpoint = "http://localhost:8333".to_owned();
+    settings.backup.prefix = "autosched".to_owned();
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(secret::BACKUP_ACCESS_KEY, "access")
+        .await
+        .unwrap();
+    secrets
+        .set(secret::BACKUP_SECRET_KEY, "secret")
+        .await
+        .unwrap();
+
+    let server = fake_linear(None).await;
+    let clients: Arc<dyn JobClients> = Arc::new(ReplicatorClients {
+        clients: FakeJobClients::new(
+            format!("{}/graphql", server.uri()),
+            no_backup(Arc::clone(&clock)),
+        ),
+        store: Arc::clone(&store),
+        clock: Arc::clone(&clock),
+    });
+    let mut harness = Harness::start(db, Some(in_use.clone()), settings, clients, secrets);
+    harness
+        .wait_status("the shipper's first cycle", |status| {
+            matches!(
+                status.get(JobId::Backup).map(|row| row.state()),
+                Some(JobState::Idle {
+                    last_ok_at: Some(_)
+                })
+            )
+        })
+        .await;
+
+    // **Restore…** the generation of the lost database.
+    harness.runner.restore(Some(generation.clone()));
+    let event = harness
+        .wait_event("finished the restore", |event| {
+            event.job() == JobId::Restore
+        })
+        .await;
+    assert!(matches!(event.outcome(), Outcome::Ok { .. }), "{event:?}");
+    assert!(
+        harness.reopen.is_requested(),
+        "spec 12 §2: a restore reopens the restored database"
+    );
+
+    // The run is recorded in the database *this* process used, and the restored
+    // file waits beside it: the database in use was not replaced under it.
+    let run = harness
+        .wait_run("restore", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::OK);
+    assert!(run.summary().unwrap_or_default().contains(&generation));
+    assert!(
+        autosched_replicate::marker_path(&in_use).is_file(),
+        "the restore waits as a marker"
+    );
+    assert!(
+        autosched_replicate::staged_path(&in_use).is_file(),
+        "the staged file waits beside the database"
+    );
+    let in_use_buckets: Vec<String> = repo::buckets::list(&harness.database)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|bucket| bucket.name)
+        .collect();
+    assert_eq!(in_use_buckets, vec!["In use"], "the staging left it alone");
+
+    // The start that follows — the composition root, before it opens the
+    // database — swaps the staged file in and records the restore in it.
+    let report = crate::jobs::finish_pending_restore(&in_use)
+        .await
+        .unwrap()
+        .expect("a pending restore");
+    assert_eq!(report.generation, generation);
+
+    let restored = autosched_db::connect(&in_use).await.unwrap();
+    let buckets: Vec<String> = repo::buckets::list(&restored)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|bucket| bucket.name)
+        .collect();
+    assert_eq!(
+        buckets,
+        vec!["Lost"],
+        "the restored database is the backed-up one, and not the replaced one: \
+         its WAL was taken away with it"
+    );
+    assert_eq!(integrity(&restored).await, "ok");
+    assert!(
+        !autosched_replicate::marker_path(&in_use).exists(),
+        "the marker is gone once it is applied"
+    );
+
+    // Activity of the app that reopens on it: the restore is the run it was
+    // (started and finished when it happened, spec 12 §3).
+    let run = repo::jobs::latest(&restored, &JobId::Restore.key())
+        .await
+        .unwrap()
+        .expect("the restored database knows the restore");
+    assert_eq!(run.status, repo::jobs::OK);
+    assert_eq!(run.trigger, "manual");
+    assert_eq!(
+        run.summary().as_deref(),
+        Some(format!("restored generation {generation} into {}", in_use.display()).as_str())
+    );
+
+    // The database that was in use is kept beside it, with its rows.
+    let kept = autosched_replicate::kept_path(&in_use, now());
+    let backup = autosched_db::connect(&kept).await.unwrap();
+    let backup_buckets: Vec<String> = repo::buckets::list(&backup)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|bucket| bucket.name)
+        .collect();
+    assert_eq!(backup_buckets, vec!["In use"]);
+
+    shipper.shutdown().await;
+}
+
+/// `PRAGMA integrity_check` on `db` (`docs/spec/07-replication.md` §Restore).
+async fn integrity(db: &DatabaseConnection) -> String {
+    let statement = sea_orm::Statement::from_string(
+        sea_orm::DbBackend::Sqlite,
+        "PRAGMA integrity_check".to_owned(),
+    );
+    db.query_one_raw(statement)
+        .await
+        .unwrap()
+        .expect("integrity_check answers")
+        .try_get("", "integrity_check")
+        .unwrap()
+}
+
 /// The clients of the backup test: the real shipper over an in-memory store,
 /// and the fake Linear and estimation pair for everything else.
 struct ReplicatorClients {
@@ -1041,8 +1223,7 @@ impl JobClients for ReplicatorClients {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_is_a_run_and_asks_the_process_to_reopen() {
-    let (mut harness, backup) = configured_backup_harness().await;
-    let _ = &backup;
+    let (mut harness, _backup, _directory) = configured_backup_harness().await;
 
     // The dialog's list, newest first.
     let generations = harness
@@ -1091,9 +1272,10 @@ async fn a_failed_restore_is_recorded_and_does_not_ask_for_a_reopen() {
 
     let server = fake_linear(None).await;
     let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("autosched.db");
     let backup = Arc::new(
-        FakeBackup::new("/tmp/autosched-restored.db", clock)
-            .with_restore_failure("the snapshot object is missing"),
+        FakeBackup::new(&target, clock).with_restore_failure("the snapshot object is missing"),
     );
     let secrets = Arc::new(MemorySecrets::new());
     secrets
@@ -1106,13 +1288,7 @@ async fn a_failed_restore_is_recorded_and_does_not_ask_for_a_reopen() {
         .unwrap();
     let clients = clients_for(&server, backup as Arc<dyn Backup>);
 
-    let mut harness = Harness::start(
-        db,
-        Some(PathBuf::from("/tmp/autosched-restored.db")),
-        settings,
-        clients,
-        secrets,
-    );
+    let mut harness = Harness::start(db, Some(target.clone()), settings, clients, secrets);
     harness
         .wait_status("the configured backup", |status| {
             status
@@ -1136,19 +1312,29 @@ async fn a_failed_restore_is_recorded_and_does_not_ask_for_a_reopen() {
         !harness.reopen.is_requested(),
         "a failed restore must not restart the app"
     );
+    assert!(
+        !target.exists(),
+        "a failed restore must not produce a database"
+    );
 }
 
 /// A harness whose configured backup is the fake shipper with two
 /// generations.
-async fn configured_backup_harness() -> (Harness, Arc<FakeBackup>) {
+async fn configured_backup_harness() -> (Harness, Arc<FakeBackup>, tempfile::TempDir) {
     let (db, mut settings) = database().await;
     settings.backup.enabled = true;
     settings.backup.bucket = "autosched-test".to_owned();
 
     let server = fake_linear(None).await;
     let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    // The database the fake shipper restores into is a path of its own: the
+    // restore records its run *there* (the restored file is the one the app
+    // opens again, spec 12 §3), so it must not be a path shared with another
+    // test.
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("autosched.db");
     let backup = Arc::new(
-        FakeBackup::new("/tmp/autosched-restored.db", clock)
+        FakeBackup::new(&target, clock)
             .with_generations(&["20261027T090000-bbbbbbbb", "20261027T080000-aaaaaaaa"]),
     );
     let secrets = Arc::new(MemorySecrets::new());
@@ -1162,13 +1348,7 @@ async fn configured_backup_harness() -> (Harness, Arc<FakeBackup>) {
         .unwrap();
     let clients = clients_for(&server, Arc::clone(&backup) as Arc<dyn Backup>);
 
-    let mut harness = Harness::start(
-        db,
-        Some(PathBuf::from("/tmp/autosched-restored.db")),
-        settings,
-        clients,
-        secrets,
-    );
+    let mut harness = Harness::start(db, Some(target), settings, clients, secrets);
     harness
         .wait_status("the configured backup", |status| {
             status.get(JobId::Backup).is_some_and(|row| {
@@ -1176,7 +1356,7 @@ async fn configured_backup_harness() -> (Harness, Arc<FakeBackup>) {
             })
         })
         .await;
-    (harness, backup)
+    (harness, backup, directory)
 }
 
 // ----- the work-report actions (spec 05 §3, §4; spec 06 §7) ----------------

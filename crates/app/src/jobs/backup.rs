@@ -8,7 +8,7 @@
 //! [`LiveBackup`] the adapter over `autosched-replicate`, and the manual
 //! actions of spec 12 §2 — **Back up now**, **Restore…** — go through it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use autosched_core::clock::Clock;
 use autosched_db::settings::Backup as BackupSettings;
 use autosched_replicate::ReplicationConfig;
 use autosched_replicate::{Replicator, RestoreReport, Status, generation_of, generations_prefix};
+use chrono::{DateTime, Utc};
 use object_store::ObjectStore as _;
 use sea_orm::DatabaseConnection;
 use tokio::sync::watch;
@@ -91,12 +92,17 @@ pub trait Backup: Send + Sync + 'static {
     /// (spec 07 §Restore).
     async fn generations(&self) -> Result<Vec<String>>;
 
-    /// Restore one generation (the newest when `None`) over
-    /// [`Backup::target`], keeping a `.bak` of the file that was there.
-    async fn restore(&self, generation: Option<String>) -> Result<RestoreReport>;
-
-    /// The database file the shipper ships, and the restore target.
-    fn target(&self) -> &Path;
+    /// Restore one generation (the newest when `None`) **beside** the database
+    /// in use; the run's own start is `started`
+    /// (`docs/spec/07-replication.md` §Restore).
+    ///
+    /// The database in use is left alone: the process that opens the restored
+    /// database finishes the restore ([`crate::jobs::finish_pending_restore`]).
+    async fn restore(
+        &self,
+        generation: Option<String>,
+        started: DateTime<Utc>,
+    ) -> Result<RestoreReport>;
 }
 
 /// The real shipper over `autosched-replicate`.
@@ -213,22 +219,31 @@ impl Backup for LiveBackup {
         Ok(generations)
     }
 
-    async fn restore(&self, generation: Option<String>) -> Result<RestoreReport> {
-        autosched_replicate::restore(
+    /// Restore one generation (the newest when `None`) **beside** the database
+    /// in use, and leave the swap to the start that follows
+    /// ([`crate::jobs::finish_pending_restore`]).
+    ///
+    /// The restore is staged rather than performed here: this process has the
+    /// database open and keeps writing to it until it replaces itself, and a
+    /// file swapped out from under a live connection pool takes its WAL with it
+    /// — the restored database would recover *that* WAL and silently hold the
+    /// replaced database's rows (`docs/spec/07-replication.md` §Restore).
+    async fn restore(
+        &self,
+        generation: Option<String>,
+        started: DateTime<Utc>,
+    ) -> Result<RestoreReport> {
+        let staged = autosched_replicate::stage_restore(
             Arc::clone(&self.store),
             &self.prefix,
             generation.as_deref(),
             &self.database_path,
-            // The app restores over the database it is running on and reopens
-            // it; the file that was there is kept as `<path>.bak`.
-            true,
+            started,
+            self.config.clock.now(),
         )
         .await
-        .with_context(|| format!("restoring {}", self.database_path.display()))
-    }
-
-    fn target(&self) -> &Path {
-        &self.database_path
+        .with_context(|| format!("staging a restore of {}", self.database_path.display()))?;
+        Ok(staged.report())
     }
 }
 
@@ -345,7 +360,11 @@ impl Backup for FakeBackup {
             .clone())
     }
 
-    async fn restore(&self, generation: Option<String>) -> Result<RestoreReport> {
+    async fn restore(
+        &self,
+        generation: Option<String>,
+        _started: DateTime<Utc>,
+    ) -> Result<RestoreReport> {
         match &*self
             .restore_outcome
             .lock()
@@ -358,9 +377,5 @@ impl Backup for FakeBackup {
             }),
             Err(message) => Err(anyhow!("{message}")),
         }
-    }
-
-    fn target(&self) -> &Path {
-        &self.target
     }
 }

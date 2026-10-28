@@ -11,12 +11,25 @@
 //!    dropping transactions;
 //! 4. `PRAGMA integrity_check`, then move the file into place (the previous
 //!    file is kept as `<to>.bak`).
+//!
+//! A **staged** restore ([`stage_restore`]) stops one step earlier on purpose:
+//! it produces the file *beside* the database in use and leaves the swap to
+//! [`apply_pending`], which the next process does **before it opens the
+//! database**. Replacing the file of a database another process has open is not
+//! safe: SQLite derives the WAL's name from the database path, so the replaced
+//! file's WAL stays beside the restored one and the next connection *recovers
+//! it* — the restored database would silently hold the replaced one's rows
+//! (`PRAGMA integrity_check` still says `ok`: the frames are a valid WAL of a
+//! valid database, just not of this one). The database that was in use keeps its
+//! WAL and its name with it, as `<db>.bak-<stamp>`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use object_store::ObjectStore;
 use sea_orm::{ConnectionTrait, Database, DbBackend, QueryResult, Statement};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::compress;
@@ -36,10 +49,186 @@ pub struct RestoreReport {
     pub path: PathBuf,
 }
 
+/// A restore that has been staged and not applied yet ([`stage_restore`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRestore {
+    /// The generation that was restored.
+    pub generation: String,
+    /// How many `wal/<seq>` objects were applied.
+    pub wal_objects: usize,
+    /// When the run that staged it started.
+    pub started_at: DateTime<Utc>,
+    /// When that run finished.
+    pub finished_at: DateTime<Utc>,
+    /// The database the staged file is for (the file in use, once applied).
+    pub path: PathBuf,
+}
+
+impl PendingRestore {
+    /// The staged restore as the report of the run that would have applied it.
+    pub fn report(&self) -> RestoreReport {
+        RestoreReport {
+            generation: self.generation.clone(),
+            wal_objects: self.wal_objects,
+            path: self.path.clone(),
+        }
+    }
+}
+
+/// Where a staged restore waits: `<db>.restored`, beside the database in use.
+pub fn staged_path(db: &Path) -> PathBuf {
+    sidecar(db, ".restored")
+}
+
+/// The marker that says a staged restore waits for the next start:
+/// `<db>.restore.json`.
+pub fn marker_path(db: &Path) -> PathBuf {
+    sidecar(db, ".restore.json")
+}
+
+/// Where the swap keeps the database that was in use:
+/// `<db>.bak-<UTC yyyymmddThhmmss>`.
+///
+/// The instant is the staging run's, so retrying one restore names the same file
+/// again, and a restore that follows keeps its own copy beside the one before it
+/// instead of overwriting it.
+pub fn kept_path(db: &Path, at: DateTime<Utc>) -> PathBuf {
+    sidecar(db, &format!(".bak-{}", at.format("%Y%m%dT%H%M%SZ")))
+}
+
+/// `<path><suffix>`: how SQLite names a database's WAL and shared-memory files,
+/// and how a restore names its own siblings.
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+/// Download `generation` (the latest when `None`) and stage it beside `db`,
+/// writing the marker that makes the next start swap it in.
+///
+/// The database in use is **not** touched: it belongs to the process that has
+/// it open, WAL and all (see the module comment). `started_at` and `finished_at`
+/// are the instants of the run that staged it, so the process that applies it
+/// records the restore as the run it was.
+pub async fn stage_restore(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    generation: Option<&str>,
+    db: &Path,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+) -> Result<PendingRestore> {
+    let staged = staged_path(db);
+    // What an earlier attempt left is replaced, not kept: a staged file still
+    // waiting is a restore that never applied (the start that applies one takes
+    // its marker away), and the temporary file it is built in is worth nothing
+    // on its own.
+    remove(&staged).await?;
+    remove(&restoring_path(&staged)).await?;
+    let report = restore(Arc::clone(&store), prefix, generation, &staged, true).await?;
+    let marker = Marker {
+        generation: report.generation.clone(),
+        wal_objects: report.wal_objects,
+        started_at,
+        finished_at,
+    };
+    write_marker(db, &marker).await?;
+    Ok(PendingRestore {
+        generation: report.generation,
+        wal_objects: report.wal_objects,
+        started_at,
+        finished_at,
+        path: db.to_path_buf(),
+    })
+}
+
+/// Apply the staged restore of `db`, when one is waiting: the database in use
+/// (with its WAL and shared-memory files, which are part of it) is kept beside it
+/// as [`kept_path`], the staged file takes its place, and the marker goes away.
+///
+/// `Ok(None)` when no restore is waiting. Call this **before** opening `db`: it
+/// is the file the next start replaces, so nothing may hold it.
+///
+/// The two renames are ordered so that a crash anywhere leaves a state this
+/// function finishes on the next start: the database in use is moved aside
+/// first, the staged file takes its name last — so a marker whose staged file is
+/// gone is a swap that already happened, and the start opens the restored
+/// database instead of refusing to start. A marker with neither the staged file
+/// nor a database is an error: there would be nothing to open.
+pub async fn apply_pending(db: &Path) -> Result<Option<PendingRestore>> {
+    let marker_path = marker_path(db);
+    let bytes = match tokio::fs::read(&marker_path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::Io {
+                path: marker_path,
+                source,
+            });
+        }
+    };
+    let marker: Marker = serde_json::from_slice(&bytes)?;
+
+    let staged = staged_path(db);
+    if exists(&staged).await? {
+        // The database in use and its WAL files are one database: they travel
+        // together, under the names SQLite derives from the path (a `.bak` stays
+        // a usable database, checked against its own WAL).
+        let kept = kept_path(db, marker.finished_at);
+        for (from, to) in [
+            (db.to_path_buf(), kept.clone()),
+            (sidecar(db, "-wal"), sidecar(&kept, "-wal")),
+            (sidecar(db, "-shm"), sidecar(&kept, "-shm")),
+        ] {
+            match tokio::fs::rename(&from, &to).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(Error::Io { path: from, source }),
+            }
+        }
+
+        tokio::fs::rename(&staged, db)
+            .await
+            .map_err(|source| Error::Io {
+                path: staged,
+                source,
+            })?;
+    } else if !exists(db).await? {
+        return Err(Error::NoStagedRestore(staged));
+    }
+
+    remove(&marker_path).await?;
+
+    Ok(Some(PendingRestore {
+        generation: marker.generation,
+        wal_objects: marker.wal_objects,
+        started_at: marker.started_at,
+        finished_at: marker.finished_at,
+        path: db.to_path_buf(),
+    }))
+}
+
+/// The marker's content: the staged file is derived from the database path.
+#[derive(Debug, Serialize, Deserialize)]
+struct Marker {
+    generation: String,
+    wal_objects: usize,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+}
+
+/// Write the marker of a staged restore.
+async fn write_marker(db: &Path, marker: &Marker) -> Result<()> {
+    let path = marker_path(db);
+    tokio::fs::write(&path, serde_json::to_vec(marker)?)
+        .await
+        .map_err(|source| Error::Io { path, source })
+}
+
 /// Restores `generation` (or the latest one) of `store`/`prefix` into `to`.
 ///
 /// Refuses to replace an existing file unless `force` is set; in that case the
-/// old file is renamed to `<to>.bak` first.
+/// old file is renamed to `<to>.bak` first. A restore *into the database a
+/// running app has open* is a staged restore instead ([`stage_restore`]).
 pub async fn restore(
     store: Arc<dyn ObjectStore>,
     prefix: &str,
@@ -52,13 +241,7 @@ pub async fn restore(
         None => latest_generation(store.as_ref(), prefix).await?,
     };
 
-    if tokio::fs::try_exists(to)
-        .await
-        .map_err(|source| Error::Io {
-            path: to.to_path_buf(),
-            source,
-        })?
-    {
+    if exists(to).await? {
         if !force {
             return Err(Error::TargetExists(to.to_path_buf()));
         }
@@ -96,6 +279,10 @@ async fn restore_into(
 ) -> Result<usize> {
     let wal_objects = apply(store, prefix, generation, target).await?;
     check_integrity(target).await?;
+    // Opening the file as a database leaves SQLite's WAL and shared-memory files
+    // beside the *temporary* one: the restored database is the file itself, and
+    // nothing that opens it later may find a WAL the integrity check left.
+    remove_sidecars(target).await?;
     tokio::fs::rename(target, to)
         .await
         .map_err(|source| Error::Io {
@@ -103,6 +290,36 @@ async fn restore_into(
             source,
         })?;
     Ok(wal_objects)
+}
+
+/// Remove `path`'s WAL and shared-memory files, when they are there.
+async fn remove_sidecars(path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm"] {
+        remove(&sidecar(path, suffix)).await?;
+    }
+    Ok(())
+}
+
+/// Whether `path` is there: anything but "not found" is an error.
+async fn exists(path: &Path) -> Result<bool> {
+    tokio::fs::try_exists(path)
+        .await
+        .map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+/// Remove `path`, when it is there: anything but "not found" is an error.
+async fn remove(path: &Path) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 /// The generation `restore` picks when none is named.
@@ -283,19 +500,22 @@ async fn check_integrity(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `<to>.restoring`.
+/// `<to>.restoring`: where a restore builds the file before it moves it into
+/// place.
 fn restoring_path(to: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.restoring", to.display()))
+    sidecar(to, ".restoring")
 }
 
-/// `<to>.bak`.
+/// `<to>.bak`: what a restore that replaces a file of its own choosing keeps
+/// (spec 07 §Restore step 4).
 fn backup_path(to: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.bak", to.display()))
+    sidecar(to, ".bak")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone as _;
 
     #[test]
     fn sibling_paths_are_derived_from_the_target() {
@@ -305,6 +525,15 @@ mod tests {
             Path::new("/tmp/autosched/app.db.restoring")
         );
         assert_eq!(backup_path(to), Path::new("/tmp/autosched/app.db.bak"));
+        assert_eq!(staged_path(to), Path::new("/tmp/autosched/app.db.restored"));
+        assert_eq!(
+            marker_path(to),
+            Path::new("/tmp/autosched/app.db.restore.json")
+        );
+        assert_eq!(
+            kept_path(to, Utc.with_ymd_and_hms(2026, 10, 28, 1, 30, 45).unwrap()),
+            Path::new("/tmp/autosched/app.db.bak-20261028T013045Z")
+        );
     }
 
     #[test]

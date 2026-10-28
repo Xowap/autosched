@@ -131,6 +131,13 @@ fn run() -> Result<()> {
         )
     } else {
         let path = database_path(&args, &home);
+        // A restore of a previous run is finished here, before the database is
+        // opened: the file it staged takes the place of the one in use, with its
+        // WAL, and the run is recorded in the restored database
+        // (`docs/spec/07-replication.md` §Restore, spec 12 §2).
+        handle
+            .block_on(autosched_app::jobs::finish_pending_restore(&path))
+            .context("cannot finish the restore of the previous run")?;
         let database = open_database(&handle, &path)?;
         let settings = handle
             .block_on(async { load_settings(&database).await })

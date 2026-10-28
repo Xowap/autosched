@@ -101,6 +101,21 @@ impl Seaweed {
         &self.container
     }
 
+    /// The `Settings › Backup` of an app that ships into this gateway under
+    /// `prefix` (`docs/spec/12-application.md` §2, `docs/spec/07-replication.md`):
+    /// endpoint, region and bucket — the credentials are not settings (they
+    /// belong to the keyring), so a scenario stores [`Seaweed::access_key`] and
+    /// [`Seaweed::secret_key`] there itself.
+    pub fn backup_settings(&self, prefix: &str) -> autosched_db::settings::Backup {
+        autosched_db::settings::Backup {
+            enabled: true,
+            endpoint: self.endpoint.clone(),
+            region: "us-east-1".to_owned(),
+            bucket: self.bucket.clone(),
+            prefix: prefix.to_owned(),
+        }
+    }
+
     /// Remove the container (idempotent).
     fn stop(&mut self) -> Result<()> {
         if self.stopped {

@@ -30,5 +30,8 @@ mod wal;
 
 pub use error::{Error, Result, WalError};
 pub use layout::{generation_of, generations_prefix};
-pub use restore::{RestoreReport, restore};
+pub use restore::{
+    PendingRestore, RestoreReport, apply_pending, kept_path, marker_path, restore, stage_restore,
+    staged_path,
+};
 pub use ship::{ReplicationConfig, Replicator, ReplicatorHandle, Status};
