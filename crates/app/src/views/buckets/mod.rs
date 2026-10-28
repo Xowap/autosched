@@ -162,6 +162,11 @@ pub struct BucketsView {
     /// load was still running: it runs as soon as the rows are there, so the
     /// command is never lost (spec 08 §Triage).
     pending_reveal: Option<String>,
+    /// The row a command asked to show, until the page draws it: the scroll
+    /// handle only knows the children of a tree it has laid out, so a reveal
+    /// that arrives while the page is elsewhere is applied by the first frame
+    /// the tree is drawn in (spec 08: "Locate in buckets" scrolls to the row).
+    pending_scroll: Option<RowId>,
     /// Where a drag in progress would land (spec 08 §Work buckets).
     drop_target: Option<DropTarget>,
     /// The tree's scroll position.
@@ -236,6 +241,7 @@ impl BucketsView {
             expanded: HashSet::new(),
             expanded_loaded: false,
             pending_reveal: None,
+            pending_scroll: None,
             drop_target: None,
             scroll_handle: ScrollHandle::new(),
             name_input,
@@ -511,7 +517,12 @@ impl BucketsView {
     }
 
     /// Scroll a row of the tree into view: the row a command just made or
-    /// found is the one the user looks at next (spec 08 §Work buckets).
+    /// found is the one the user looks at next (spec 08 §Work buckets,
+    /// "Locate in buckets").
+    ///
+    /// The row is put at the top of the tree: a reveal happens on the frame its
+    /// buckets are opened in, where the rows below have not been laid out yet,
+    /// so anchoring the row the user asked for is what always shows it.
     pub(super) fn reveal_row(&self, row: &RowId) {
         let Some(model) = self.model() else {
             return;
@@ -521,7 +532,7 @@ impl BucketsView {
             .iter()
             .position(|candidate| &candidate.id == row)
         {
-            self.scroll_handle.scroll_to_item(index);
+            self.scroll_handle.scroll_to_top_of_item(index);
         }
     }
 
@@ -565,6 +576,7 @@ impl BucketsView {
         self.selection = Some(row.clone());
         self.sync_editors(window, cx);
         self.reveal_row(&row);
+        self.pending_scroll = Some(row);
         cx.notify();
         Reveal::Row
     }
@@ -1307,6 +1319,12 @@ impl Render for BucketsView {
         // A window that shrank below what the panes hold gives them back the
         // room (spec 08 §Layout & balance).
         self.panes.refit(window, cx);
+        // A reveal asked for while the tree was not drawn is applied here,
+        // where the rows are laid out and the scroll handle knows them
+        // (spec 08: "Locate in buckets" scrolls to the row).
+        if let Some(row) = self.pending_scroll.take() {
+            self.reveal_row(&row);
+        }
         let content = match &self.state {
             LoadState::Loading => div().size_full().into_any_element(),
             LoadState::Failed(message) => inspector::render_failed(message, cx),
