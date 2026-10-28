@@ -176,6 +176,21 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
     ui.wait_for("push button", "Restore…", STEP)?;
     scroll_backup_actions(&app, settings_window)?;
     scenario.screenshot(&app, 3, "settings-fresh", settings_window)?;
+
+    // The fresh database is a process start too (`docs/spec/07-replication.md`
+    // §Shipping): the shipper is already uploading a generation of its own,
+    // which is the trap of spec 10 §E2E-3 ("the newest one *that holds the
+    // changes*"). **Back up now** names it in a run of this database, the way
+    // step 1 named the lost one, so the scenario knows which generation is the
+    // replaced database's — and can prove that none of its rows came back.
+    ui.click("push button", "Back up now")?;
+    let fresh_generation =
+        shipped_generation(&scenario.wait_for_run(&fresh, &JobId::Backup.key(), None, JOB)?)?;
+    assert_ne!(
+        fresh_generation, generation,
+        "the two databases shipped the same generation"
+    );
+
     ui.click("push button", "Restore…")?;
 
     // The dialog offers the generations the bucket holds; the scenario restores
@@ -214,6 +229,23 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
             .iter()
             .any(|placement| placement.issue_id == ticket),
         "the place of {TICKET} did not survive: {placements:?}"
+    );
+
+    // And none of the *replaced* database's rows are in there: the run **Back up
+    // now** recorded in it names the fresh database's generation, and the
+    // restored database's runs never do. A WAL left beside the file would have
+    // mixed exactly that row into the restored database
+    // (`docs/spec/07-replication.md` §Restore).
+    let replaced_runs = scenario.block_on(repo::jobs::list(
+        &restored,
+        &repo::jobs::RunFilter::new().job(JobId::Backup.key()),
+    ))?;
+    assert!(
+        !replaced_runs.iter().any(|run| run
+            .summary()
+            .unwrap_or_default()
+            .contains(&fresh_generation)),
+        "the restored database carries the replaced database's run: {replaced_runs:?}"
     );
 
     // And in the window: the buckets page (already open — it is what proved the

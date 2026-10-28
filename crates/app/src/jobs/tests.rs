@@ -1140,10 +1140,9 @@ async fn a_restore_is_staged_beside_the_database_in_use_and_the_next_start_appli
         Some(format!("restored generation {generation} into {}", in_use.display()).as_str())
     );
 
-    // The database that was in use is kept as a `.bak`, with its rows.
-    let backup = autosched_db::connect(&directory.path().join("autosched.db.bak"))
-        .await
-        .unwrap();
+    // The database that was in use is kept beside it, with its rows.
+    let kept = autosched_replicate::kept_path(&in_use, now());
+    let backup = autosched_db::connect(&kept).await.unwrap();
     let backup_buckets: Vec<String> = repo::buckets::list(&backup)
         .await
         .unwrap()

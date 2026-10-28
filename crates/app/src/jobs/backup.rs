@@ -8,7 +8,7 @@
 //! [`LiveBackup`] the adapter over `autosched-replicate`, and the manual
 //! actions of spec 12 §2 — **Back up now**, **Restore…** — go through it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -103,9 +103,6 @@ pub trait Backup: Send + Sync + 'static {
         generation: Option<String>,
         started: DateTime<Utc>,
     ) -> Result<RestoreReport>;
-
-    /// The database file the shipper ships, and the restore target.
-    fn target(&self) -> &Path;
 }
 
 /// The real shipper over `autosched-replicate`.
@@ -248,10 +245,6 @@ impl Backup for LiveBackup {
         .with_context(|| format!("staging a restore of {}", self.database_path.display()))?;
         Ok(staged.report())
     }
-
-    fn target(&self) -> &Path {
-        &self.database_path
-    }
 }
 
 /// A shipper a test drives (only compiled for tests and the screenshot runs).
@@ -384,9 +377,5 @@ impl Backup for FakeBackup {
             }),
             Err(message) => Err(anyhow!("{message}")),
         }
-    }
-
-    fn target(&self) -> &Path {
-        &self.target
     }
 }

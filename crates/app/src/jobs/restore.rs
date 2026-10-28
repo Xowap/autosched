@@ -21,9 +21,10 @@ use crate::jobs::{JobId, Trigger};
 /// Apply the staged restore of `database_path`, when one is waiting, and record
 /// it in the restored database.
 ///
-/// `Ok(None)` when the database is not the result of a restore. A restore whose
-/// staged file is missing is an error: the database in use is intact, and
-/// pretending the restore never happened would hide it (spec 12 §4).
+/// `Ok(None)` when the database is not the result of a restore. A marker with
+/// neither the file it staged nor a database to open is an error: there is
+/// nothing to start on, and pretending the restore never happened would hide it
+/// (spec 12 §4).
 pub async fn finish_pending_restore(database_path: &Path) -> Result<Option<RestoreReport>> {
     let Some(pending) = autosched_replicate::apply_pending(database_path)
         .await

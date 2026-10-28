@@ -22,6 +22,12 @@ use crate::session::Session;
 /// How long the window may take to appear after the process started.
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a screenshot waits for the window to paint. GPUI presents the first
+/// frame of a process's *first* window seconds after the window is mapped (the
+/// renderer initialises), which is longer than the accessibility tree needs to
+/// appear.
+const PAINT_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// A running application.
 pub struct App {
     child: Child,
@@ -292,7 +298,26 @@ impl App {
     }
 
     /// Save a screenshot of `window` as PNG.
+    ///
+    /// The shot waits for the window to **paint**: an X window whose first frame
+    /// the renderer has not presented yet answers an `import` with an empty
+    /// image, and a scenario's shots are what a reviewer reads
+    /// (`docs/spec/10-e2e.md`) — a black PNG says nothing about the app. A
+    /// window that never paints keeps the last capture, so a scenario never
+    /// fails for a screenshot.
     pub fn screenshot(&self, window: u32, path: &Path) -> Result<()> {
+        let deadline = Instant::now() + PAINT_TIMEOUT;
+        loop {
+            self.capture(window, path)?;
+            if colours(path)? > 1 || Instant::now() >= deadline {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Write one `import` of `window` to `path`.
+    fn capture(&self, window: u32, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
@@ -341,4 +366,26 @@ impl Drop for App {
         // window, a GPU context and a background job runner.
         self.kill();
     }
+}
+
+/// How many colours the PNG at `path` holds: one means the window has not
+/// painted yet (`App::screenshot`).
+fn colours(path: &Path) -> Result<u64> {
+    let out = Command::new("identify")
+        .args(["-format", "%k"])
+        .arg(path)
+        .output()
+        .with_context(|| format!("reading {} back", path.display()))?;
+    if !out.status.success() {
+        bail!(
+            "identify {} failed ({}): {}",
+            path.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .with_context(|| format!("identify {} answered {:?}", path.display(), out.stdout))
 }

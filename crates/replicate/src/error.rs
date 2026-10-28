@@ -41,9 +41,10 @@ pub enum Error {
     #[error("no generation to restore: {0}")]
     NoGeneration(String),
 
-    /// A restore was staged (its marker is there) but the file it produced is
-    /// not: applying it would replace the database in use with nothing.
-    #[error("the restore staged as {0} has no database beside it")]
+    /// A restore was staged (its marker is there) and neither the file it
+    /// produced nor a database to open: applying it would leave the process with
+    /// nothing.
+    #[error("the restore staged for {0} left neither the staged file nor a database")]
     NoStagedRestore(std::path::PathBuf),
 
     /// The restore target exists and `force` was not given.

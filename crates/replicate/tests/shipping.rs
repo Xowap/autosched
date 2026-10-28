@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use autosched_db::connect;
 use autosched_replicate::{
-    Error, ReplicationConfig, Replicator, ReplicatorHandle, apply_pending, marker_path, restore,
-    stage_restore, staged_path,
+    Error, ReplicationConfig, Replicator, ReplicatorHandle, apply_pending, kept_path, marker_path,
+    restore, stage_restore, staged_path,
 };
 use futures::TryStreamExt;
 use object_store::local::LocalFileSystem;
@@ -464,7 +464,7 @@ async fn a_staged_restore_takes_the_replaced_databases_wal_with_it() {
     );
 
     // The start that follows applies it: the database in use (with its WAL) is
-    // kept as the `.bak`, and the staged file takes its place.
+    // kept beside it, and the staged file takes its place.
     let applied = apply_pending(&in_use)
         .await
         .expect("apply")
@@ -481,14 +481,87 @@ async fn a_staged_restore_takes_the_replaced_databases_wal_with_it() {
     );
     assert_eq!(integrity(&restored).await, "ok");
 
-    let backup = connect(&harness.dir.path().join("autosched.db.bak"))
+    let backup = connect(&kept_path(&in_use, started))
         .await
-        .expect("open the .bak");
+        .expect("open the kept database");
     assert_eq!(
         rows(&backup).await,
         vec![(1, "in use".to_owned())],
         "the database that was in use is kept, with its WAL"
     );
+
+    harness.shutdown().await;
+}
+
+/// The start after a crash *between* the swap's last rename and the marker's
+/// removal (`docs/spec/07-replication.md` §Restore).
+///
+/// The swap moves the staged file onto the database's name **last**, so a marker
+/// whose staged file is not there any more is a swap that already happened: the
+/// start opens the database instead of refusing to start — a user whose restore
+/// was interrupted mid-swap would otherwise be left with an application that
+/// never comes back. Nothing tells that state from a staged file somebody
+/// removed between the two starts, so both open what is there; a marker whose
+/// staged file *and* database are gone is a loud error instead, because there
+/// would be nothing at all to open.
+#[tokio::test]
+async fn a_marker_whose_staged_file_is_gone_starts_instead_of_refusing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut harness = Harness::new(store.clone(), driven()).await;
+    harness.insert("lost", 2).await;
+    harness.ship_now().await;
+    let generation = harness
+        .handle
+        .as_ref()
+        .expect("running")
+        .status()
+        .borrow()
+        .generation
+        .clone()
+        .expect("a generation");
+
+    let in_use = harness.restored_path("autosched.db");
+    let current = connect(&in_use).await.expect("connect");
+    current
+        .execute_unprepared("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .await
+        .expect("create table");
+    current
+        .execute_unprepared("INSERT INTO t(v) VALUES ('in use')")
+        .await
+        .expect("insert");
+
+    let at = chrono::Utc::now();
+    stage_restore(store.clone(), PREFIX, Some(&generation), &in_use, at, at)
+        .await
+        .expect("stage");
+    // The swap ran and the staged file is under the database's name; the process
+    // died before it took the marker away.
+    std::fs::remove_file(staged_path(&in_use)).expect("the staged file moved");
+
+    let applied = apply_pending(&in_use)
+        .await
+        .expect("open what is there, do not refuse to start")
+        .expect("a pending restore");
+    assert_eq!(applied.generation, generation);
+    assert!(!marker_path(&in_use).exists(), "the marker is taken away");
+    assert_eq!(
+        rows(&connect(&in_use).await.expect("open")).await,
+        vec![(1, "in use".to_owned())],
+        "the database under the name is the one to open"
+    );
+
+    // A marker whose staged file is gone with no database either: there is
+    // nothing to open, and the start says so.
+    let gone = harness.restored_path("gone.db");
+    stage_restore(store.clone(), PREFIX, Some(&generation), &gone, at, at)
+        .await
+        .expect("stage");
+    std::fs::remove_file(staged_path(&gone)).expect("the staged file moved");
+    assert!(matches!(
+        apply_pending(&gone).await,
+        Err(Error::NoStagedRestore(_))
+    ));
 
     harness.shutdown().await;
 }
