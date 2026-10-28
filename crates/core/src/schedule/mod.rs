@@ -39,8 +39,11 @@
 //! - `placement`: [`insertion_index`] / [`insertion_position`] — where a newly
 //!   placed sequence lands in a bucket's queue (spec 04 §Placement order).
 //! - `srr`: the simulation itself.
+//! - `deadlines`: the *Hard deadlines* super bucket and the deadline checks
+//!   over the emitted plan (spec 04 §Hard deadlines are guarantees).
 //! - `explain`: human-readable reasons.
 
+mod deadlines;
 mod explain;
 mod history;
 mod params;
@@ -65,12 +68,17 @@ pub use weights::sequence_urgency;
 /// every round visits a bucket's children in that same queue order
 /// (spec 04 §Hierarchical surplus round robin).
 ///
-/// `focus` supplies the available focus hours before any deadline date; see
-/// [`FocusHours`].
+/// `focus` supplies the focus hours and the working days before any deadline
+/// date; see [`FocusHours`].
+///
+/// A hard deadline is a guarantee, not a weight (spec 04 §Hard deadlines are
+/// guarantees): the sequences whose deadline the round robin would miss are
+/// served strictly first, from the virtual *Hard deadlines* super bucket, and a
+/// sequence that would finish after a *soft* deadline says so in its reasons.
 pub fn schedule(
     root: &SchedNode,
     params: &StrategyParams,
     focus: &dyn FocusHours,
 ) -> Vec<Suggestion> {
-    srr::run(root, params, focus)
+    srr::plan(root, params, focus)
 }

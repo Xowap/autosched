@@ -419,6 +419,30 @@ fn opencode_captures_a_real_run_into_work_reports() -> Result<()> {
             && event["source"] == "git_branch"),
         "the tool call did not become a branch marker: {events:#?}"
     );
+    // The plugin also proved that this OpenCode loaded it (spec 05 §3): the
+    // heartbeat the real binary left in the machine directory is the one the
+    // crate that reads it understands, and it names the version OpenCode runs.
+    // A machine that never loaded the plugin has no such file, which is what
+    // makes the Settings row say "installed, not loaded by OpenCode yet".
+    let heartbeat: autosched_worklog::Heartbeat = serde_json::from_value(machine.heartbeat()?)
+        .context("the heartbeat the real plugin wrote is not the record we read")?;
+    let package =
+        std::fs::read_to_string(prereq::repo_root().join("plugins/work-report/package.json"))
+            .context("reading the plugin's package.json")?;
+    let version: serde_json::Value =
+        serde_json::from_str(&package).context("parsing the plugin's package.json")?;
+    assert_eq!(
+        heartbeat.version, version["version"],
+        "the heartbeat names the loaded version"
+    );
+    assert!(
+        heartbeat.pid > 0,
+        "the heartbeat names the OpenCode process that wrote it"
+    );
+    assert!(
+        heartbeat.last_seen >= heartbeat.loaded_at,
+        "the plugin last saw an event after it was loaded"
+    );
     // The real extractor still gets its aspect contract: the two callers of
     // the fake are told apart, not mixed up.
     assert!(llm.chats().iter().all(|chat| chat["stream"] == true));

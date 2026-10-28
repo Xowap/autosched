@@ -531,6 +531,14 @@ impl JobDeps {
         if let Some(backup) = &report.backup {
             text.push_str(&format!("; kept the previous install at {backup}"));
         }
+        // An OpenCode process discovers plugins when it *starts*: whatever runs
+        // there now keeps running without the plugin until it is restarted, so
+        // the success line says so (spec 05 §3).
+        text.push_str(&format!(
+            "; restart OpenCode on {} to load it (a running `opencode serve` only \
+             discovers plugins when it starts)",
+            machine.label()
+        ));
         Ok(Report::new(text)
             .fact("version", serde_json::json!(report.version))
             .fact("machine", serde_json::json!(machine.label()))

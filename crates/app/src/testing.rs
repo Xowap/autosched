@@ -7,6 +7,7 @@
 //! here is compiled unless the `test-support` feature is on.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt as _;
@@ -269,10 +270,25 @@ fn home() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-/// The data directory of a test: the work reports live under a directory of
-/// their own, never under the user's.
+/// The data directory of a test fixture: one of its own under `/tmp`.
+///
+/// The ingestion job of a fresh runner reads whatever
+/// `<data_dir>/autosched/work-reports/<machine>` holds (spec 05 §5) and the
+/// work-report actions write there, so a fixture must own its directory: a
+/// shared one lets a report one test wrote — or a leftover of an earlier run
+/// — feed the work events of an unrelated fixture, which then fails on data it
+/// never created.
 fn data_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("autosched-tests")
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "autosched-tests-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // A recycled process id could meet the directory of an earlier run: the
+    // fixture starts from an empty one.
+    let _ = std::fs::remove_dir_all(&directory);
+    directory
 }
 
 /// The config directory of a test: the plugin installer must never reach the

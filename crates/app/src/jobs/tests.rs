@@ -1486,6 +1486,12 @@ async fn the_plugin_install_reaches_the_machine_it_was_asked_for() {
         .expect("the bundled plugin has a version");
     assert!(summary.contains(&version), "{summary}");
     assert!(summary.contains("laptop"), "{summary}");
+    // The user has to restart OpenCode there for the new files to be loaded
+    // (spec 05 §3, the real case of 2026-10-28).
+    assert!(
+        summary.contains("restart OpenCode on laptop"),
+        "the install says what the machine needs: {summary}"
+    );
 
     // The plugin really landed on that machine — its files are there and its
     // dependencies were installed (spec 05 §3) — and this machine was never

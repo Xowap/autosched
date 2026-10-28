@@ -291,6 +291,22 @@ async fn only_jsonl_files_are_read() {
         "not a work report\n",
         at("2026-10-27T09:00:00Z"),
     );
+    // The heartbeat a loaded plugin writes in its machine directory (spec 05
+    // §3): it lives in the report tree and is not a report file, so ingestion
+    // neither reads it nor counts it as an invalid line.
+    write_file(
+        &root.join("plugin.json"),
+        &format!(
+            "{}\n",
+            serde_json::json!({
+                "version": "0.1.0",
+                "loaded_at": "2026-10-27T08:00:00Z",
+                "last_seen": "2026-10-27T09:00:00Z",
+                "pid": 4242,
+            })
+        ),
+        at("2026-10-27T09:00:00Z"),
+    );
     write_file(
         &root.join("live/nested/2026-10-27.jsonl"),
         &jsonl(&[end("e1", "ses_x", "2026-10-27T08:00:00Z")]),

@@ -20,8 +20,8 @@ use autosched_app::views::BUCKETS_VIEW_ID;
 use autosched_app::views::buckets::sequence_row_id;
 use autosched_app::views::schedule::{
     EXPLAIN_ID, LIST_ID, LOADING_ID, LOCATE_IN_BUCKETS_ID, PARAMS_SETTING, Param, RAIL_ID,
-    RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID, TUNE_ID,
-    TUNE_PANEL_ID, WORKING_NOW_ID, pick_id,
+    REASON_ID, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID,
+    TUNE_ID, TUNE_PANEL_ID, WORKING_NOW_ID, pick_id,
 };
 use autosched_core::schedule::{StrategyParams, StrategyPreset};
 use autosched_db::repo;
@@ -61,6 +61,24 @@ fn row_identifier(window: &Window, rank: usize) -> String {
         .next()
         .expect("the accessible name starts with the identifier")
         .to_owned()
+}
+
+/// The reason sentences the explanation panel shows, in reading order.
+fn reason_lines(window: &Window) -> Vec<String> {
+    (0usize..16)
+        .map_while(|index| {
+            window
+                .try_find((REASON_ID, index))
+                .and_then(|element| element.value().map(|value| value.to_string()))
+        })
+        .collect()
+}
+
+/// The identifiers of every suggestion row, in rank order.
+fn row_identifiers(window: &Window) -> Vec<String> {
+    (1..=suggestion_count(window))
+        .map(|rank| row_identifier(window, rank))
+        .collect()
 }
 
 /// Show the Scheduling tab of an open shell.
@@ -122,6 +140,10 @@ fn pick_cards(window: &mut Window) -> Vec<(String, bool)> {
 /// the strategies stop agreeing: the presets that weigh the size of a head (or
 /// its history) suggest another ticket first, and the Scheduling tab shows more
 /// than one card.
+///
+/// The demo's own hard deadline is made an easy one (`p90` = mean) at the same
+/// time: it then stays out of the *Hard deadlines* super bucket (spec 04 §Hard
+/// deadlines are guarantees) and every strategy's plan is its own.
 fn stage_a_heavy_queue_head(
     handle: AnyWindowHandle,
     cx: &mut TestAppContext,
@@ -138,14 +160,25 @@ fn stage_a_heavy_queue_head(
                 .await?
                 .expect("the demo dataset estimates LOG-22");
             estimate.hours = 40.0;
+            repo::estimates::upsert_estimate(&database, &estimate).await?;
+
+            let issue = repo::issues::get_by_identifier(&database, "FAH-52")
+                .await?
+                .expect("the demo dataset caches FAH-52");
+            let mut estimate = repo::estimates::get_estimate(&database, &issue.id)
+                .await?
+                .expect("the demo dataset estimates FAH-52");
+            estimate.p90 = estimate.hours;
             repo::estimates::upsert_estimate(&database, &estimate).await
         })
-        .expect("the estimate is written");
+        .expect("the estimates are written");
 
     let services = cx.read_entity(app_view, |view, _| view.services().clone());
     services.notify(DataChanged::Estimates);
+    // The staging is what splits the cards: wait for the second card, not for
+    // the ticket the plain demo already leads with.
     wait_for_ui(cx, handle, "the recomputed picks", |window, _| {
-        window.try_find(pick_id("GAZ-103")).is_some()
+        window.try_find(pick_id("FAH-52")).is_some() && window.try_find(pick_id("LOG-22")).is_some()
     });
 }
 
@@ -156,7 +189,9 @@ fn the_top_picks_group_the_strategies_that_agree(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
 
-        // On the demo dataset every preset suggests the same ticket first: one
+        // On the demo dataset every preset suggests the same ticket first — the
+        // hard deadline of Friday, which the *Hard deadlines* super bucket
+        // serves before the queue (spec 04 §Hard deadlines are guarantees): one
         // card, naming all of them, and it is the card of the strategy on
         // screen, Balanced.
         let cards = pick_cards(window);
@@ -168,7 +203,7 @@ fn the_top_picks_group_the_strategies_that_agree(cx: &mut TestAppContext) {
             ),
             "the card names the strategies that agree: {label:?}"
         );
-        assert!(label.contains("LOG-22"), "the card shows the ticket");
+        assert!(label.contains("FAH-52"), "the card shows the ticket");
         assert!(highlighted, "the current strategy's card is highlighted");
         assert_eq!(
             label_of(window, TOP_PICKS_ID),
@@ -178,9 +213,9 @@ fn the_top_picks_group_the_strategies_that_agree(cx: &mut TestAppContext) {
 
         // Clicking it selects the row of that ticket, without changing the
         // strategy: the ticket is already in the list.
-        window.click(pick_id("LOG-22"), cx);
+        window.click(pick_id("FAH-52"), cx);
         window.render_frame(cx);
-        assert_eq!(label_of(window, EXPLAIN_ID), "Explanation of LOG-22");
+        assert_eq!(label_of(window, EXPLAIN_ID), "Explanation of FAH-52");
         assert!(
             window.find(row(1)).selected().unwrap_or(false),
             "the row of the card's ticket is selected"
@@ -199,41 +234,43 @@ fn a_card_of_another_strategy_selects_its_ticket_and_switches(cx: &mut TestAppCo
         window.render_frame(cx);
 
         let cards = pick_cards(window);
-        assert_eq!(cards.len(), 2, "four presets agree, Quick wins does not");
+        assert_eq!(cards.len(), 2, "Balanced and Quick wins disagree");
         let (first, first_highlighted) = &cards[0];
         let (second, second_highlighted) = &cards[1];
-        assert!(first.contains("Balanced · Deadline first"), "{first:?}");
+        assert!(first.contains("Balanced · Priority first"), "{first:?}");
         assert!(first.contains("LOG-22"), "{first:?}");
-        assert_eq!(
-            second,
-            "GAZ-103 — Écran de contrôle des factures, first for Quick wins"
+        assert!(
+            second.starts_with("FAH-52 — Stripe : gérer les échecs de paiement"),
+            "{second:?}"
         );
+        assert!(second.contains("Deadline first"), "{second:?}");
         assert!(first_highlighted, "the current strategy's card leads");
         assert!(!second_highlighted, "another strategy's card is not");
 
-        // Quick wins' ticket is not in the list Balanced shows, so clicking its
-        // card switches the strategy and selects the row it brings in.
-        window.click(pick_id("GAZ-103"), cx);
+        // FAH-52 is not in the list Balanced shows (its plan never reaches it),
+        // so clicking the card switches the strategy and selects the row it
+        // brings in.
+        window.click(pick_id("FAH-52"), cx);
     })
     .expect("window update");
 
     cx.executor().advance_clock(RECOMPUTE_DEBOUNCE);
     wait_for_ui(cx, handle, "the switched strategy", |window, _| {
-        value_is(window, STRATEGY_ID, "Quick wins") && window.try_find(EXPLAIN_ID).is_some()
+        value_is(window, STRATEGY_ID, "Deadline first") && window.try_find(EXPLAIN_ID).is_some()
     });
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
             label_of(window, EXPLAIN_ID),
-            "Explanation of GAZ-103",
+            "Explanation of FAH-52",
             "the row the card brought in is selected"
         );
         let cards = pick_cards(window);
         assert!(
             cards
                 .iter()
-                .any(|(label, highlighted)| label.contains("Quick wins") && *highlighted),
+                .any(|(label, highlighted)| label.contains("Deadline first") && *highlighted),
             "the highlight follows the switched strategy: {cards:?}"
         );
         assert!(
@@ -245,7 +282,7 @@ fn a_card_of_another_strategy_selects_its_ticket_and_switches(cx: &mut TestAppCo
 
     assert_eq!(
         stored_params(&database(cx, &app_view)),
-        StrategyPreset::QuickWins.params(),
+        StrategyPreset::DeadlineFirst.params(),
         "the card switched the strategy, and it is persisted"
     );
 }
@@ -257,10 +294,12 @@ fn the_highlight_follows_the_strategy_control(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        let cards = pick_cards(window);
         assert!(
-            pick_cards(window)[1].0.contains("Quick wins"),
-            "Quick wins is not the strategy on screen"
+            cards[1].0.contains("Quick wins"),
+            "the second card is the one Quick wins speaks for: {cards:?}"
         );
+        assert!(cards[0].0.contains("Balanced"), "{cards:?}");
 
         // The fifth preset of spec 04 §Strategies through the control itself.
         window.within(STRATEGY_ID).click("input", cx);
@@ -277,7 +316,7 @@ fn the_highlight_follows_the_strategy_control(cx: &mut TestAppContext) {
         value_is(window, STRATEGY_ID, "Quick wins")
             && pick_cards(window)
                 .iter()
-                .any(|(label, highlighted)| label.contains("first for Quick wins") && *highlighted)
+                .any(|(label, highlighted)| label.contains("Quick wins") && *highlighted)
     });
 
     cx.update_window(handle, |_, window, cx| {
@@ -346,10 +385,13 @@ fn the_schedule_tab_lists_the_ranked_suggestions(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
 
-        // Balanced, on the demo dataset: the first two suggestions are the
-        // overdue logistics tickets.
-        assert_eq!(row_identifier(window, 1), "LOG-22");
-        assert_eq!(row_identifier(window, 2), "LOG-23");
+        // Balanced, on the demo dataset: the two slices of the hard deadline of
+        // Friday come first (the *Hard deadlines* super bucket, spec 04), then
+        // the overdue logistics queue.
+        assert_eq!(row_identifier(window, 1), "FAH-52");
+        assert_eq!(row_identifier(window, 2), "FAH-52");
+        assert_eq!(row_identifier(window, 3), "LOG-22");
+        assert_eq!(row_identifier(window, 4), "LOG-23");
         assert!(
             value_is(window, STRATEGY_ID, "Balanced"),
             "the strategy control shows the preset the defaults are"
@@ -423,9 +465,14 @@ fn switching_the_strategy_changes_the_suggestion_order(cx: &mut TestAppContext) 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
+            row_identifier(window, 1),
+            "FAH-52",
+            "Balanced leads with the super bucket's hard deadline"
+        );
+        assert_eq!(
             row_identifier(window, 3),
-            "LOG-23",
-            "Balanced leads with the overdue logistics tickets"
+            "LOG-22",
+            "then with the overdue logistics tickets"
         );
 
         // The fourth preset of spec 04 §Strategies through the control itself.
@@ -439,8 +486,10 @@ fn switching_the_strategy_changes_the_suggestion_order(cx: &mut TestAppContext) 
 
     // The tab recomputes after the debounce of spec 08: let the test clock pass it.
     cx.executor().advance_clock(RECOMPUTE_DEBOUNCE);
+    // The fifth row is what the two strategies order differently (Balanced
+    // keeps LOG-23 there, Priority first moves LOG-32 up).
     wait_for_ui(cx, handle, "the order of Priority first", |window, _| {
-        value_is(window, STRATEGY_ID, "Priority first") && row_identifier(window, 3) == "LOG-32"
+        value_is(window, STRATEGY_ID, "Priority first") && row_identifier(window, 5) == "LOG-32"
     });
 
     assert_eq!(
@@ -533,7 +582,7 @@ fn selecting_a_suggestion_shows_the_explanation_and_opens_linear(cx: &mut TestAp
             "nothing is explained before a row is selected"
         );
 
-        window.click(row(1), cx);
+        window.click(row(3), cx);
         window.render_frame(cx);
 
         assert!(window.find(EXPLAIN_ID).visible());
@@ -565,13 +614,125 @@ fn selecting_a_suggestion_shows_the_explanation_and_opens_linear(cx: &mut TestAp
     );
 }
 
+/// The explanation of a ticket the *Hard deadlines* super bucket serves names
+/// its deadline, the work it needs and the focus hours left (spec 08, spec 04
+/// §Hard deadlines are guarantees).
+#[gpui_kit::test]
+fn the_explanation_names_the_hard_deadline_super_bucket(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_schedule(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // The demo's hard deadline of Friday leads the plan (spec 04): the
+        // first row is the ticket the super bucket serves.
+        assert_eq!(row_identifier(window, 1), "FAH-52");
+        window.click(row(1), cx);
+        window.render_frame(cx);
+        assert_eq!(label_of(window, EXPLAIN_ID), "Explanation of FAH-52");
+
+        let reasons = reason_lines(window);
+        assert!(
+            reasons[0]
+                .starts_with("In Hard deadlines: needs 9.6h (p90) of 17.5 focus hours left — "),
+            "the panel says why the ticket is served first: {reasons:?}"
+        );
+        assert!(
+            reasons[0].ends_with("the normal plan completes it at +24.5h"),
+            "and where the normal plan would complete it: {reasons:?}"
+        );
+        // The deadline sentence carries the `p90` of the work — 9.6h, not the
+        // 6h mean — rounded to the hour the sentence uses.
+        assert_eq!(
+            reasons[1], "Hard deadline in 17.5 focus hours (needs 10h)",
+            "reasons: {reasons:?}"
+        );
+        assert!(reasons.contains(&"Priority: Urgent".to_owned()));
+
+        // The other rows of the queue carry their own sentences.
+        window.click(row(3), cx);
+        window.render_frame(cx);
+        let overdue = reason_lines(window);
+        assert!(
+            overdue
+                .iter()
+                .any(|reason| reason == "Soft deadline passed"),
+            "reasons: {overdue:?}"
+        );
+        assert!(
+            overdue
+                .iter()
+                .all(|reason| !reason.starts_with("In Hard deadlines")),
+            "the queue is not the super bucket: {overdue:?}"
+        );
+    })
+    .expect("window update");
+}
+
+/// The calendar floor of spec 04 §Node weights shows up in the deadline
+/// sentence of a ticket whose deadline is a couple of working days away.
+#[gpui_kit::test]
+fn the_deadline_sentence_names_a_working_day_floor(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_schedule(cx);
+
+    // The panel of the leading ticket stays open across the recompute, which is
+    // what the assertions read.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row(1), cx);
+        window.render_frame(cx);
+        assert_eq!(label_of(window, EXPLAIN_ID), "Explanation of FAH-52");
+    })
+    .expect("window update");
+
+    let database = database(cx, &app_view);
+    let runtime = runtime::start().expect("a tokio runtime");
+    // Two working days before its hard deadline: the demo's clock is Tuesday
+    // 2026-10-27, so a deadline on Thursday 29 leaves Wednesday and Thursday.
+    runtime
+        .block_on(async {
+            let issue = repo::issues::get_by_identifier(&database, "FAH-52")
+                .await?
+                .expect("the demo dataset caches FAH-52");
+            let mut row = issue;
+            row.due_date =
+                Some(chrono::NaiveDate::from_ymd_opt(2026, 10, 29).expect("a valid due date"));
+            repo::issues::upsert(&database, &row).await
+        })
+        .expect("the due date is written");
+
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+    services.notify(DataChanged::Issues);
+    wait_for_ui(cx, handle, "the recomputed explanation", |window, _| {
+        reason_lines(window)
+            .iter()
+            .any(|reason| reason.contains("of 13.0 focus hours left"))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let reasons = reason_lines(window);
+        assert!(
+            reasons.iter().any(|reason| reason
+                == "Hard deadline in 13.0 focus hours (needs 10h), in the last 2 working days"),
+            "the floor of spec 04 is what makes this deadline urgent: {reasons:?}"
+        );
+        assert!(
+            reasons[0]
+                .starts_with("In Hard deadlines: needs 9.6h (p90) of 13.0 focus hours left — "),
+            "the work no longer fits the 9.1h the deadline leaves: {reasons:?}"
+        );
+    })
+    .expect("window update");
+}
+
 #[gpui_kit::test]
 fn locate_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
     let (handle, app_view) = open_schedule(cx);
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click(row(1), cx);
+        window.click(row(3), cx);
         window.render_frame(cx);
         window.click(LOCATE_IN_BUCKETS_ID, cx);
     })
@@ -623,7 +784,7 @@ fn the_arrow_keys_move_the_selection(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click(row(1), cx);
+        window.click(row(3), cx);
         window.render_frame(cx);
         assert_eq!(label_of(window, EXPLAIN_ID), "Explanation of LOG-22");
 
@@ -667,12 +828,28 @@ fn the_list_follows_the_database_changes(cx: &mut TestAppContext) {
     assert!(removed, "LOG-20 was placed");
     services.notify(DataChanged::Buckets);
 
-    // The whole LOG sequence is gone with its root: another ticket leads now.
+    // LOG-20's whole sequence is gone with its root: the super bucket still
+    // leads, and the rows of the removed queue are not there anymore.
     wait_for_ui(cx, handle, "the reloaded list", |window, _| {
         window.try_find(row(1)).is_some()
-            && row_identifier(window, 1) == "LOG-32"
-            && window.try_find(row(11)).is_none()
+            && row_identifier(window, 1) == "FAH-52"
+            && !row_identifiers(window)
+                .iter()
+                .any(|identifier| identifier.starts_with("LOG-2"))
     });
+
+    cx.update_window(handle, |_, window, _| {
+        let identifiers = row_identifiers(window);
+        assert!(
+            identifiers.iter().any(|identifier| identifier == "LOG-32"),
+            "the sequences that are still placed are: {identifiers:?}"
+        );
+        assert!(
+            identifiers.len() < 11,
+            "the removed queue's slices are gone: {identifiers:?}"
+        );
+    })
+    .expect("window update");
 }
 
 #[gpui_kit::test]

@@ -215,7 +215,7 @@ pub fn scenarios() -> &'static [Scenario] {
             name: "schedule-picks",
             page: Page::Schedule,
             setup: Some(heavy_queue_head),
-            ready: Some(|window, _, _| window.try_find(pick_id("GAZ-103")).is_some()),
+            ready: Some(two_pick_cards),
             drive: nothing,
         },
         // The top picks collapsed to their rail, with the button that opens
@@ -225,7 +225,7 @@ pub fn scenarios() -> &'static [Scenario] {
             name: "schedule-picks-collapsed",
             page: Page::Schedule,
             setup: Some(heavy_queue_head),
-            ready: Some(|window, _, _| window.try_find(pick_id("GAZ-103")).is_some()),
+            ready: Some(two_pick_cards),
             drive: |window, cx, _| {
                 window.click(HIDE_PICKS_ID, cx);
                 // The pane is a rail once its width is below the cards': the
@@ -1128,13 +1128,23 @@ fn bucket_id(cx: &mut App, app_view: &Entity<AppView>, name: &str) -> i32 {
 
 /// The rank of the suggestion `schedule-explain` opens.
 ///
-/// On the demo dataset this is the sequence with the hard deadline, so the
-/// explanation shows the deadline math next to the weight breakdown.
-const EXPLAINED_RANK: usize = 7;
+/// On the demo dataset this is the ticket the *Hard deadlines* super bucket
+/// serves first (spec 04 §Hard deadlines are guarantees), so the explanation
+/// shows the deadline math of a hard deadline — weighed and promised at its
+/// `p90` — next to the weight breakdown and the reason it is first.
+const EXPLAINED_RANK: usize = 1;
 
 /// Whether the Scheduling page shows its suggestion list.
 fn schedule_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
     window.try_find(LOADING_ID).is_none() && window.try_find(("suggestion", 1usize)).is_some()
+}
+
+/// Whether the top-picks column holds two cards: the ticket the queue leads
+/// with, and the demo's hard deadline that only some strategy leads with
+/// (spec 08 §Top pick per strategy).
+fn two_pick_cards(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
+    window.try_find(pick_id(HEAVY_QUEUE_HEAD)).is_some()
+        && window.try_find(pick_id(DEMO_DEADLINE)).is_some()
 }
 
 // ----- staged datasets ----------------------------------------------------
@@ -1191,20 +1201,56 @@ const HEAVY_QUEUE_HEAD: &str = "LOG-22";
 /// fills the horizon is not every strategy's rank 1).
 const HEAVY_QUEUE_HEAD_HOURS: f64 = 40.0;
 
+/// The demo's own hard deadline (Friday, `FAH-52`).
+const DEMO_DEADLINE: &str = "FAH-52";
+
 /// Make the ticket the queue leads with need most of the suggestion horizon, so
 /// the top-picks column shows a card per group of strategies that agree.
+///
+/// The demo's hard deadline gets a `p90` equal to its mean in the same staging:
+/// a hard deadline the plan would miss is served strictly first whatever the
+/// queue says (spec 04 §Hard deadlines are guarantees), so every strategy would
+/// lead with it instead of disagreeing on the queue's order.
 fn heavy_queue_head(services: &Services) -> Undo {
     let previous = set_estimate_hours(services, HEAVY_QUEUE_HEAD, HEAVY_QUEUE_HEAD_HOURS)
         .expect("the shot stages the estimate");
+    let deadline = flatten_estimate_p90(services, DEMO_DEADLINE)
+        .expect("the shot stages the demo's hard deadline");
 
     Box::new(move |services: &Services| {
         set_estimate_hours(services, HEAVY_QUEUE_HEAD, previous)
             .expect("the shot restores the estimate");
+        set_estimate_p90(services, DEMO_DEADLINE, deadline)
+            .expect("the shot restores the demo's hard deadline");
     })
 }
 
-/// Replace the estimate of `identifier`, returning the hours it held.
+/// Replace the mean hours of `identifier`'s estimate, returning what it held.
 fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Result<f64> {
+    Ok(edit_estimate(services, identifier, move |estimate| estimate.hours = hours)?.0)
+}
+
+/// Put back the `p90` `flatten_estimate_p90` replaced.
+fn set_estimate_p90(services: &Services, identifier: &str, p90: f64) -> Result<f64> {
+    Ok(edit_estimate(services, identifier, move |estimate| estimate.p90 = p90)?.1)
+}
+
+/// Give `identifier`'s estimate a `p90` equal to its mean — the work a hard
+/// deadline is measured against, made as small as the plan's own — returning the
+/// `p90` it held.
+fn flatten_estimate_p90(services: &Services, identifier: &str) -> Result<f64> {
+    Ok(edit_estimate(services, identifier, |estimate| {
+        estimate.p90 = estimate.hours;
+    })?
+    .1)
+}
+
+/// Edit the estimate of `identifier`, returning `(hours, p90)` as they were.
+fn edit_estimate(
+    services: &Services,
+    identifier: &str,
+    edit: impl FnOnce(&mut autosched_db::row::EstimateRow) + Send + 'static,
+) -> Result<(f64, f64)> {
     let db = services.database().clone();
     let identifier = identifier.to_owned();
     blocking(services, async move {
@@ -1214,8 +1260,8 @@ fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Resu
         let mut estimate = repo::estimates::get_estimate(&db, &issue.id)
             .await?
             .with_context(|| format!("{identifier} has no estimate"))?;
-        let previous = estimate.hours;
-        estimate.hours = hours;
+        let previous = (estimate.hours, estimate.p90);
+        edit(&mut estimate);
         repo::estimates::upsert_estimate(&db, &estimate).await?;
         Ok(previous)
     })

@@ -131,7 +131,7 @@ const SET_STATE_MUTATION: &str = r#"
 mutation SetState($id: String!, $stateId: String!) {
   issueUpdate(id: $id, input: { stateId: $stateId }) {
     success
-    issue { ...IssueFields }
+    issue { ...IssueFields ...RelationFields }
   }
 }
 "#;
@@ -410,7 +410,7 @@ impl LinearClient {
     /// into the cache, which is the crate's own business.
     pub(crate) async fn set_issue_state(&self, issue_id: &str, state_id: &str) -> Result<IssueRaw> {
         let variables = serde_json::json!({ "id": issue_id, "stateId": state_id });
-        let document = format!("{SET_STATE_MUTATION}{ISSUE_FIELDS}");
+        let document = format!("{SET_STATE_MUTATION}{ISSUE_FIELDS}{RELATION_FIELDS}");
         let envelope: Envelope<IssueUpdateData> =
             self.query("SetState", &document, variables).await?;
         let update = envelope.into_data("SetState")?.update;
@@ -698,6 +698,14 @@ fn order_by_lookup<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_state_mutation_selects_everything_an_issue_is_decoded_from() {
+        // Linear answers only what the document selects: the payload is read
+        // as a whole issue, so it needs both fragments (a real `SetState`
+        // failed on `missing field relations`).
+        assert!(SET_STATE_MUTATION.contains("...IssueFields ...RelationFields"));
+    }
 
     #[test]
     fn alias_batches_hold_at_most_twenty_values() {

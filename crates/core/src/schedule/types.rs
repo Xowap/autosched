@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
 
-use crate::sequence::Deadline;
+use crate::sequence::{Deadline, DeadlineWork};
 use crate::workhours::{WorkSchedule, available_focus_hours};
 
 /// A node of the hierarchical scheduling tree.
@@ -52,8 +52,17 @@ pub struct SeqInfo {
     pub priority: u8,
     /// Deadlines of the sequence (see spec 03 §Deadline).
     pub deadlines: Vec<Deadline>,
-    /// Remaining work in hours (spec 03 §Remaining work).
+    /// What each hard deadline of the sequence requires (spec 04 §Hard
+    /// deadlines are guarantees): the `p90` remaining work of every unfinished
+    /// member that must be done for it, and how many members that is. Empty for
+    /// a sequence without a hard deadline.
+    pub deadline_work: Vec<DeadlineWork>,
+    /// Remaining work in hours (spec 03 §Remaining work): the estimate's mean.
     pub remaining_hours: f64,
+    /// The same remaining work computed from the estimate's `p90` instead of its
+    /// mean (spec 03 §Remaining work). A hard deadline is guaranteed against it
+    /// (spec 04 §Hard deadlines are guarantees); soft deadlines use the mean.
+    pub remaining_hours_p90: f64,
     /// Decayed served hours from work intervals (spec 04 §History).
     pub served_hours_decayed: f64,
 }
@@ -71,7 +80,8 @@ pub struct HeadInfo {
     pub remaining_hours: f64,
 }
 
-/// Supplies the focus hours available before a deadline date.
+/// Supplies the deadline clock of the simulation: the focus hours available
+/// before a deadline date and how many working days away it is.
 ///
 /// `now` is implicit: an implementation knows the current time and returns
 /// the remaining working hours (already multiplied by
@@ -80,6 +90,11 @@ pub struct HeadInfo {
 pub trait FocusHours {
     /// Focus hours available between "now" and `deadline`.
     fn available_focus_hours(&self, deadline: NaiveDate) -> f64;
+
+    /// Working days between "now" and `deadline`
+    /// ([`crate::workhours::working_days_until`]): the calendar distance the
+    /// hard-deadline urgency floor of spec 04 §Node weights is expressed in.
+    fn working_days_until(&self, deadline: NaiveDate) -> u32;
 }
 
 /// Adapter from a [`WorkSchedule`] and a fixed instant to [`FocusHours`]
@@ -106,16 +121,24 @@ impl FocusHours for ScheduleFocusHours<'_> {
     fn available_focus_hours(&self, deadline: NaiveDate) -> f64 {
         available_focus_hours(self.now, deadline, self.schedule)
     }
+
+    fn working_days_until(&self, deadline: NaiveDate) -> u32 {
+        crate::workhours::working_days_until(self.now, deadline, self.schedule)
+    }
 }
 
-/// A deterministic [`FocusHours`] implementation backed by a fixed map.
+/// A deterministic [`FocusHours`] implementation backed by fixed maps.
 ///
 /// Used by tests and by callers that want to inject a synthetic horizon.
-/// Unlisted dates fall back to the configured default.
+/// Unlisted dates fall back to the configured default. [`Self::new`] reports
+/// `u32::MAX` working days unless a date was given: a test double that does not
+/// ask for the calendar floor of spec 04 §Node weights never gets it.
 #[derive(Debug, Clone, Default)]
 pub struct FixedFocusHours {
     hours: BTreeMap<NaiveDate, f64>,
     default: f64,
+    working_days: BTreeMap<NaiveDate, u32>,
+    default_working_days: u32,
 }
 
 impl FixedFocusHours {
@@ -124,6 +147,8 @@ impl FixedFocusHours {
         Self {
             hours: BTreeMap::new(),
             default,
+            working_days: BTreeMap::new(),
+            default_working_days: u32::MAX,
         }
     }
 
@@ -132,11 +157,24 @@ impl FixedFocusHours {
         self.hours.insert(date, hours);
         self
     }
+
+    /// Return `days` working days for `date`. Builder-style so it chains.
+    pub fn with_working_days(mut self, date: NaiveDate, days: u32) -> Self {
+        self.working_days.insert(date, days);
+        self
+    }
 }
 
 impl FocusHours for FixedFocusHours {
     fn available_focus_hours(&self, deadline: NaiveDate) -> f64 {
         self.hours.get(&deadline).copied().unwrap_or(self.default)
+    }
+
+    fn working_days_until(&self, deadline: NaiveDate) -> u32 {
+        self.working_days
+            .get(&deadline)
+            .copied()
+            .unwrap_or(self.default_working_days)
     }
 }
 
@@ -153,7 +191,9 @@ pub struct DeadlineMath {
     pub hard: bool,
     /// Focus hours left between "now" and `date`; `0.0` when it is past.
     pub available_focus_hours: f64,
-    /// Remaining hours of the sequence at the moment of the suggestion.
+    /// Remaining hours the deadline is weighed with, at the moment of the
+    /// suggestion: the `p90` remaining for a hard deadline, the mean one for a
+    /// soft deadline (spec 04 §Hard deadlines are guarantees).
     pub remaining_hours: f64,
 }
 
