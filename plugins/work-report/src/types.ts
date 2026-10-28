@@ -7,7 +7,15 @@
  * (`src/backfill.ts`).
  */
 
-/** Marker provenance, in decreasing order of credibility (this is also the tie-break order). */
+/**
+ * Marker provenance, in decreasing order of credibility (this is also the
+ * tie-break order).
+ *
+ * `manual` is the exception: no rule of this module produces it. It is what the
+ * application writes itself when the user says **Start working**
+ * (`docs/spec/08-ui.md` §Quick actions), at confidence 1.0, and it is listed
+ * here because the on-disk contract (spec 05 §1) accepts it.
+ */
 export type MarkerSource =
   | "linear_tool"
   | "skill"
@@ -15,7 +23,8 @@ export type MarkerSource =
   | "linear_url"
   | "user_intent"
   | "commit"
-  | "user_mention";
+  | "user_mention"
+  | "manual";
 
 /**
  * Tie-break order for equal-confidence signals. The event id is derived from
@@ -31,6 +40,7 @@ export const SOURCE_PRIORITY: readonly MarkerSource[] = [
   "user_intent",
   "commit",
   "user_mention",
+  "manual",
 ];
 
 /**
@@ -45,6 +55,8 @@ export const MARKER_CONFIDENCE: Readonly<Record<MarkerSource, number>> = {
   user_intent: 0.85,
   commit: 0.7,
   user_mention: 0.4,
+  // The user said so himself; nothing this module detects is ever that sure.
+  manual: 1.0,
 };
 
 /** One assistant tool call: the tool name and its decoded input. */
@@ -119,7 +131,11 @@ export interface WorkEventBase {
   machine: string;
   session_id: string;
   parent_session_id: string | null;
-  directory: string;
+  /**
+   * Working directory of the session; `null` for a `manual` event, which ran in
+   * no OpenCode session (spec 08 §Quick actions).
+   */
+  directory: string | null;
 }
 
 /** One `activity` per user message and one per assistant message. */

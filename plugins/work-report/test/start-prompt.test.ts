@@ -11,7 +11,7 @@
 import { describe, expect, test } from "bun:test";
 import { detect } from "../src/detector.ts";
 import { assertValidEvent } from "./helpers.ts";
-import type { MessageInput } from "../src/types.ts";
+import type { MessageInput, WorkEvent } from "../src/types.ts";
 
 /**
  * The prompt of `quick_actions::start_prompt` (`crates/app/src/quick_actions.rs`)
@@ -44,18 +44,18 @@ describe("the copied start prompt", () => {
   });
 
   test("the prompt is a work start even without the URL (R2 alone)", () => {
-    const [firstLine] = START_PROMPT.split("\n");
+    const [firstLine = ""] = START_PROMPT.split("\n");
     const markers = detect(userMessage(firstLine), { threshold: 0.6 });
 
     expect(markers.map((marker) => marker.ticket)).toEqual(["REMY-454"]);
-    expect(markers[0].confidence).toBeGreaterThanOrEqual(0.85);
-    expect(markers[0].source).toBe("user_intent");
+    expect(markers[0]?.confidence).toBeGreaterThanOrEqual(0.85);
+    expect(markers[0]?.source).toBe("user_intent");
   });
 });
 
 describe("a manual event written by the application", () => {
   /** The marker `ManualEvent::start` appends (spec 08 §Quick actions). */
-  const start = {
+  const start: WorkEvent = {
     v: 1,
     id: "3ad223757dc9212e1731e736a88711039edeec9f",
     kind: "marker",
@@ -72,7 +72,7 @@ describe("a manual event written by the application", () => {
   };
 
   /** The `end` event `ManualEvent::stop` appends: no ticket, message or role. */
-  const stop = {
+  const stop: WorkEvent = {
     v: 1,
     id: "9f2b0e4f5a5c4d3e2b1a0f9e8d7c6b5a4f3e2d1c",
     kind: "end",
