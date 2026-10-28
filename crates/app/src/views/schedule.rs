@@ -946,7 +946,13 @@ impl ScheduleView {
                             )
                             .when_some(
                                 self.projects.get(&suggestion.issue_id).cloned(),
-                                |this, project| this.child(crate::views::project_tag(&project)),
+                                |this, project| {
+                                    this.child(crate::views::project_tag(
+                                        "suggestion-project",
+                                        &suggestion.identifier,
+                                        &project,
+                                    ))
+                                },
                             )
                             .children(row.tags.iter().map(|tag| tag.element().into_any_element()))
                             // The weight sits at the row's trailing edge, under

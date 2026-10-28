@@ -19,7 +19,8 @@ mod model;
 mod picker;
 
 pub use list::{
-    ASSIGN_BUCKET_ID, CONNECT_LINEAR_ID, DISCARD_ID, EMPTY_ID, LIST_ID, restore_id, row_id,
+    ASSIGN_BUCKET_ID, CONNECT_LINEAR_ID, DISCARD_ID, EMPTY_ID, LIST_ID, estimate_id, restore_id,
+    row_id,
 };
 
 use std::future::Future;
@@ -292,10 +293,18 @@ impl TriageView {
             while let Ok(kind) = events.recv().await {
                 // A saved settings section changes the working week, the
                 // review states and the deadline label, so the tab reloads
-                // (spec 12 §2: applied live).
+                // (spec 12 §2: applied live). The estimates are part of the
+                // rows (spec 08: the estimate of a ticket is shown when it is
+                // known), and the estimation job is what produces them
+                // (spec 06 §6): without them here, a ticket the job just
+                // estimated keeps showing "no estimate" until something else
+                // changes.
                 if !matches!(
                     kind,
-                    DataChanged::Issues | DataChanged::Buckets | DataChanged::Settings
+                    DataChanged::Issues
+                        | DataChanged::Buckets
+                        | DataChanged::Estimates
+                        | DataChanged::Settings
                 ) {
                     continue;
                 }

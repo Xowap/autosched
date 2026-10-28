@@ -116,10 +116,7 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
         // The demo dataset records runs of its own, backup included
         // (`docs/spec/09-testing.md`): remember the newest one, so the wait
         // below names the run *this click* makes.
-        scenario
-            .block_on(repo::jobs::latest(&database, &JobId::Backup.key()))?
-            .map(|run| run.id)
-            .unwrap_or(0)
+        scenario.latest_run(scenario.db_path(), &JobId::Backup.key())?
     };
 
     // Settings › Backup, and **Back up now** (spec 12 §2): the run ships what
@@ -261,7 +258,7 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
     ui.click("tree item", "Triage")?;
     ui.wait_for("heading", "Triage", STEP)?;
     assert!(
-        !triages(&ui, TICKET)?,
+        !ui.has_containing("list item", TICKET)?,
         "the restored placement did not take {TICKET} out of triage: {:?}",
         ui.nodes()?
             .into_iter()
@@ -400,13 +397,4 @@ fn integrity_check(scenario: &Scenario, path: &Path) -> Result<String> {
         .context("integrity_check returned no rows")?;
     row.try_get("", "integrity_check")
         .context("reading the integrity_check answer")
-}
-
-/// Whether the triage page still lists `ticket`: what a placement takes away
-/// (spec 08 §Triage).
-fn triages(ui: &autosched_e2e::ui::UiDriver, ticket: &str) -> Result<bool> {
-    Ok(ui
-        .nodes()?
-        .iter()
-        .any(|node| node.role == "list item" && node.name.contains(ticket)))
 }

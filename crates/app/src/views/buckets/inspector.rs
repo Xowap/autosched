@@ -225,7 +225,11 @@ fn render_sequence(
                         .child(sequence.identifier.clone()),
                 )
                 .when_some(sequence.project_name.clone(), |this, project| {
-                    this.child(crate::views::project_tag(&project))
+                    this.child(crate::views::project_tag(
+                        "inspector-project",
+                        &sequence.identifier,
+                        &project,
+                    ))
                 })
                 .child(
                     h_flex()

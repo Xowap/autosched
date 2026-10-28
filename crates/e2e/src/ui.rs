@@ -6,13 +6,18 @@
 //! ([`crate::session::Session`]) with roles, names, supported actions and
 //! desktop-coordinate bounds — `docs/spec/10-e2e.md` asks for the spike and the
 //! fallback to `xdotool` only if AT-SPI cannot reach the widgets. It can, so
-//! this driver speaks AT-SPI only: it reads the role, the accessible name and
-//! the states of every node ([`Node`], what the strict lookups need) and
+//! this driver speaks AT-SPI: it reads the role, the accessible name, the states
+//! and the bounds of every node ([`Node`], what the strict lookups need) and
 //! [`UiDriver::click`] performs the node's own `click` action, which is the same
-//! action a screen reader would invoke. The fallback was therefore not needed
-//! and is not implemented; `xdotool` is used only for what AT-SPI does not
-//! cover here (finding the window id and screenshots, see
-//! [`crate::app::App`]).
+//! action a screen reader would invoke.
+//!
+//! **The fallback carries what AT-SPI cannot do or name** (the E2 finding of
+//! `docs/spec/10-e2e.md` §Harness): a *gesture* — a click on a control of the
+//! kit that registers no action at all, a drag and drop, the text a field
+//! needs — is sent with `xdotool` at the bounds the tree reports, on the
+//! scenario's own display ([`crate::app::App::click_at`],
+//! [`crate::app::App::drag`], [`crate::app::App::type_text`]); `xdotool` also
+//! finds the X window id and takes the screenshots.
 //!
 //! The lookups are deliberately strict: a name that matches no node, or more
 //! than one, is an error naming what was found. A scenario must never click
@@ -49,12 +54,59 @@ pub struct Node {
     /// The AT-SPI states (`showing`, `enabled`, …).
     #[serde(default)]
     pub states: Vec<String>,
+    /// The node's bounds on the display, in desktop pixels, when it has any.
+    #[serde(default)]
+    pub bounds: Option<Bounds>,
+    /// This node's position in the tree dump (`0/3/1`): what [`UiDriver::inside`]
+    /// scopes a lookup with, within one snapshot.
+    #[serde(default)]
+    pub path: String,
 }
 
 impl Node {
     /// Whether the node is on screen.
     pub fn is_showing(&self) -> bool {
         self.states.iter().any(|state| state == "showing")
+    }
+
+    /// Whether the node is selected.
+    pub fn is_selected(&self) -> bool {
+        self.states.iter().any(|state| state == "selected")
+    }
+
+    /// The centre of the node on the display: where a pointer has to be to hit
+    /// it, which is what the clicks AT-SPI cannot carry need
+    /// (`docs/spec/10-e2e.md`: the tree says where a control is).
+    pub fn centre(&self) -> Result<(i32, i32)> {
+        let bounds = self.bounds.as_ref().with_context(|| {
+            format!("the {0} named {1:?} is not on screen", self.role, self.name)
+        })?;
+        Ok((bounds.x + bounds.width / 2, bounds.y + bounds.height / 2))
+    }
+}
+
+/// The bounds of a node, in desktop pixels.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Bounds {
+    /// Left edge, in desktop pixels.
+    pub x: i32,
+    /// Top edge.
+    pub y: i32,
+    /// Width, in pixels.
+    pub width: i32,
+    /// Height, in pixels.
+    pub height: i32,
+}
+
+impl Bounds {
+    /// A point in the `fraction` of the height, on the horizontal centre: the
+    /// upper and lower quarters are where a drop inserts a row before or after
+    /// its neighbour (spec 08 §Work buckets).
+    pub fn at_height(&self, fraction: f64) -> (i32, i32) {
+        (
+            self.x + self.width / 2,
+            self.y + (f64::from(self.height) * fraction) as i32,
+        )
     }
 }
 
@@ -130,6 +182,85 @@ impl UiDriver {
             .any(|node| node.role == role && node.name.contains(needle)))
     }
 
+    /// The nodes of `role` whose name `accept` accepts and that are inside the
+    /// node of `outer.0` named `outer.1`, from **one** snapshot of the tree.
+    ///
+    /// What a row carries is a node of its own (the project tag, the weight
+    /// badge), and the tag of *this* row is the question — a name lookup alone
+    /// would find the same tag on another row.
+    pub fn inside(
+        &self,
+        outer: (&str, &str),
+        role: &str,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Node>> {
+        let nodes = self.nodes()?;
+        let scope = nodes
+            .iter()
+            .find(|node| node.role == outer.0 && node.name == outer.1)
+            .with_context(|| {
+                format!(
+                    "no {} named {:?} to look inside; the {} nodes are {:?}",
+                    outer.0,
+                    outer.1,
+                    outer.0,
+                    nodes
+                        .iter()
+                        .filter(|node| node.role == outer.0)
+                        .map(|node| &node.name)
+                        .collect::<Vec<_>>()
+                )
+            })?;
+        let prefix = format!("{}/", scope.path);
+        Ok(nodes
+            .into_iter()
+            .filter(|node| {
+                node.role == role && node.path.starts_with(&prefix) && accept(&node.name)
+            })
+            .collect())
+    }
+
+    /// The one node of `role` named `name` inside the node of `outer.0` named
+    /// `outer.1`.
+    ///
+    /// Strict like [`UiDriver::find`]: a row that holds no such node, or holds
+    /// several, is an error naming what is there.
+    pub fn inside_one(&self, outer: (&str, &str), role: &str, name: &str) -> Result<Node> {
+        let mut found = self.inside(outer, role, |candidate| candidate == name)?;
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => bail!(
+                "the {} named {:?} holds no {role} named {name:?}: it holds {}",
+                outer.0,
+                outer.1,
+                self.describe_inside(outer)?
+            ),
+            count => bail!(
+                "the {} named {:?} holds {count} {role} named {name:?}",
+                outer.0,
+                outer.1
+            ),
+        }
+    }
+
+    /// Every node inside `outer`, as `<role> <name>`, for a failure message.
+    fn describe_inside(&self, outer: (&str, &str)) -> Result<String> {
+        let nodes = self.nodes()?;
+        let Some(scope) = nodes
+            .iter()
+            .find(|node| node.role == outer.0 && node.name == outer.1)
+        else {
+            return Ok("<nothing: the row is gone>".to_owned());
+        };
+        let prefix = format!("{}/", scope.path);
+        let inside: Vec<String> = nodes
+            .iter()
+            .filter(|node| node.path.starts_with(&prefix))
+            .map(|node| format!("{} {:?}", node.role, node.name))
+            .collect();
+        Ok(inside.join(", "))
+    }
+
     /// Wait until a node of `role` has a name `accept` accepts, and return it.
     ///
     /// The names of the shell carry live values (`Linear · Demo workspace:
@@ -161,6 +292,37 @@ impl UiDriver {
                     "no {role} matched {what} within {timeout:?}; the {role} nodes are {:?}",
                     self.names(role)?
                 );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Wait until at least one node of `role` has a name `accept` accepts, and
+    /// answer the **first** one in tree order.
+    ///
+    /// A page that ranks its rows draws them in that order, so "the first
+    /// suggestion" is a position in the tree, not a name a lookup can be
+    /// unique on (`UiDriver::wait_for_name` refuses those).
+    pub fn wait_for_first(
+        &self,
+        role: &str,
+        what: &str,
+        timeout: Duration,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Node> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let found = self
+                .nodes()?
+                .into_iter()
+                .find(|node| node.role == role && accept(&node.name));
+            match found {
+                Some(node) => return Ok(node),
+                None if std::time::Instant::now() >= deadline => bail!(
+                    "no {role} matched {what} within {timeout:?}; the {role} nodes are {:?}",
+                    self.names(role)?
+                ),
+                None => {}
             }
             std::thread::sleep(Duration::from_millis(200));
         }

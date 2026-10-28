@@ -158,6 +158,28 @@ impl Scenario {
         self.use_linear(&fake.base_url(), LINEAR_KEY)
     }
 
+    /// Point the estimation at a [`FakeLlm`] and store the OpenRouter key its
+    /// job needs (`docs/spec/06-estimation.md`, `docs/spec/12-application.md`
+    /// §5): what `Settings › Estimation` writes, apart from the model names,
+    /// which stay the defaults.
+    pub fn use_fake_llm(&self, fake: &crate::fake::llm::FakeLlm) -> Result<()> {
+        let database = self.database()?;
+        let mut settings = self
+            .runtime
+            .block_on(repo::settings::load_settings(&database))
+            .context("reading the settings")?;
+        settings.estimation.base_url = fake.base_url();
+        self.runtime
+            .block_on(repo::settings::save_section(
+                &database,
+                autosched_db::settings::Section::Estimation,
+                &settings,
+            ))
+            .context("writing the estimation settings")?;
+        self.keyring
+            .set(autosched_db::settings::secret::OPENROUTER, OPENROUTER_KEY)
+    }
+
     /// Configure the backup of the database at `path` — what `Settings ›
     /// Backup` stores — and store its two keys in the test keyring
     /// (`docs/spec/12-application.md` §2: the credentials are secrets, the rest
@@ -335,6 +357,49 @@ impl Scenario {
         }
     }
 
+    /// The id of the newest run of `job` in the database at `path`, or `0` when
+    /// it never ran: the baseline a scenario compares a run it causes against
+    /// (`docs/spec/12-application.md` §3).
+    ///
+    /// A seeded database holds runs of its own (`docs/spec/09-testing.md`), so
+    /// "after" has to name one.
+    pub fn latest_run(&self, path: &std::path::Path, job: &str) -> Result<i32> {
+        let database = self.database_at(path)?;
+        Ok(self
+            .block_on(repo::jobs::latest(&database, job))
+            .with_context(|| format!("reading the runs of {job}"))?
+            .map(|run| run.id)
+            .unwrap_or(0))
+    }
+
+    /// Wait until `check` answers about the database at `path`, and return what
+    /// it answered.
+    ///
+    /// What a page shows is what a command *wrote*, and the write lands after
+    /// the click: a scenario waits on the effect (a placement, a discard, a
+    /// bucket's weight) rather than sleeping and hoping. `check` is polled
+    /// until it answers `Some`; a write that never lands is a failure naming
+    /// `what` was waited for, never a timeout that hides which one it was.
+    pub fn wait_for<T>(
+        &self,
+        path: &std::path::Path,
+        what: &str,
+        timeout: std::time::Duration,
+        mut check: impl FnMut(&DatabaseConnection) -> Result<Option<T>>,
+    ) -> Result<T> {
+        let database = self.database_at(path)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(value) = check(&database)? {
+                return Ok(value);
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("{what} did not happen within {timeout:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
     /// Launch the real `autosched` binary with `--db <scenario database>` plus
     /// `args`, and wait for its window.
     pub fn launch(&self, args: &[&str]) -> Result<App> {
@@ -428,6 +493,10 @@ const LOG: &str = "app.log";
 /// and the app only has to have *a* key stored for the sync job to count as
 /// configured (`docs/spec/12-application.md` §5).
 const LINEAR_KEY: &str = "linear-test-key";
+
+/// The key the estimation job needs to count as configured. The endpoint is
+/// local, so the value only has to exist (`docs/spec/12-application.md` §5).
+const OPENROUTER_KEY: &str = "openrouter-test-key";
 
 /// Empty a scenario's artifact directory, keeping a session directory that may
 /// still be in use (its `runtime` holds live sockets until its PIDs are gone).

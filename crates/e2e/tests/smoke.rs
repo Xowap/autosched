@@ -68,7 +68,7 @@ fn the_window_shows_every_page_and_quits_cleanly() -> Result<()> {
     assert!(settings.is_showing(), "Settings is not shown: {settings:?}");
     let section = ui.find("tree item", "Linear")?;
     assert!(
-        section.states.iter().any(|state| state == "selected"),
+        section.is_selected(),
         "Settings did not open on the Linear section: {section:?}"
     );
     ui.wait_for("push button", "Add Linear account", STEP)?;

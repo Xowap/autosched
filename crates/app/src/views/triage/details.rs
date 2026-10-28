@@ -136,7 +136,11 @@ impl TriageView {
                                     .child(SharedString::from(row.team_key.clone())),
                             )
                             .when_some(row.project_name.clone(), |this, project| {
-                                this.child(crate::views::project_tag(&project))
+                                this.child(crate::views::project_tag(
+                                    "triage-details-project",
+                                    &row.identifier,
+                                    &project,
+                                ))
                             })
                             // A ticket of a placed sub-sequence is in the tree
                             // even though its own sequence waits in triage
