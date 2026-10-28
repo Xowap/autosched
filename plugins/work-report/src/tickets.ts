@@ -121,6 +121,29 @@ export function findTickets(text: string, teamKeys?: readonly string[]): TicketH
 }
 
 /**
+ * Every occurrence of `ticket` in `text`, case-insensitive and tolerant of
+ * leading zeros (`fah-0193` is `FAH-193`).
+ *
+ * [`findTickets`] keeps only the first occurrence of each ticket; the rule that
+ * decides whether the ticket is *managed* needs them all, because the verb may
+ * sit next to a later mention (`Reassign FAH-193 to me. FAH-193 is in progress`).
+ */
+export function findTicketMentions(text: string, ticket: string): TicketHit[] {
+  const [key, digits] = ticket.split("-");
+  if (!key || !digits) return [];
+  const re = new RegExp(`\\b${key}-0*${Number(digits)}\\b`, "gi");
+  const hits: TicketHit[] = [];
+  for (const match of text.matchAll(re)) {
+    hits.push({
+      ticket,
+      index: match.index ?? 0,
+      length: match[0].length,
+    });
+  }
+  return hits;
+}
+
+/**
  * Tickets carried by a Linear issue URL, the match spanning the whole URL (R1).
  * The URL is re-scanned with `findTickets` so the deny list and the team-key
  * filter apply to it like everywhere else.

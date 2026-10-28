@@ -28,6 +28,8 @@ use crate::error::{Error, Result};
 const EVENT_BATCH: usize = 50;
 /// Intervals have 7 columns.
 const INTERVAL_BATCH: usize = 100;
+/// Sessions deleted in one statement (`IN (…)`).
+const SESSION_BATCH: usize = 500;
 
 /// One machine's work events, as the Activity page's health card shows them
 /// (`docs/spec/12-application.md` §3: "machines seen and their last event").
@@ -102,11 +104,27 @@ pub async fn insert_events(db: &DatabaseConnection, events: &[WorkEvent]) -> Res
 /// screenshot scenarios stage a marker to show what the Work log does with it
 /// and put the database back afterwards.
 pub async fn delete_session_events(db: &DatabaseConnection, session_id: &str) -> Result<u64> {
-    let deleted = entity::work_event::Entity::delete_many()
-        .filter(entity::work_event::Column::SessionId.eq(session_id))
-        .exec(db)
-        .await?
-        .rows_affected;
+    delete_events_of_sessions(db, &[session_id.to_owned()]).await
+}
+
+/// Delete every stored event of the given sessions and report how many rows went
+/// (spec 05 §4, re-import: see [`autosched_worklog::forget_reports`]).
+///
+/// Chunked: a report tree of a year of work names thousands of sessions, and
+/// SQLite has a limit on the parameters of one statement.
+pub async fn delete_events_of_sessions(
+    db: &DatabaseConnection,
+    session_ids: &[String],
+) -> Result<u64> {
+    let mut deleted = 0;
+    for chunk in session_ids.chunks(SESSION_BATCH) {
+        let rows = entity::work_event::Entity::delete_many()
+            .filter(entity::work_event::Column::SessionId.is_in(chunk.iter().cloned()))
+            .exec(db)
+            .await?
+            .rows_affected;
+        deleted += rows;
+    }
     Ok(deleted)
 }
 

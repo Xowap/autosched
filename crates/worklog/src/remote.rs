@@ -12,6 +12,8 @@
 //! that cannot be read is such a failure too — the whole run is a remote
 //! operation, nothing remote is fatal.
 
+use std::collections::HashSet;
+
 use autosched_core::worklog::WorkEvent;
 use autosched_db::settings::RemoteMachine;
 use chrono::{DateTime, Utc};
@@ -63,7 +65,7 @@ pub async fn ingest_remote(
     remote: &RemoteMachine,
     now: DateTime<Utc>,
 ) -> Result<RemoteIngestSummary> {
-    let source = format!("remote:{}", remote.name);
+    let source = remote_source(&remote.name);
     let mut summary = RemoteIngestSummary {
         name: remote.name.clone(),
         source: source.clone(),
@@ -128,6 +130,13 @@ pub async fn ingest_remote(
     Ok(summary)
 }
 
+/// `ingest_cursor.source` of a `[[worklog.remote]]` entry (spec 05 §5):
+/// `remote:<name>`. Built here so the cursor a machine is ingested under and the
+/// cursor a re-import resets are the same string.
+pub fn remote_source(name: &str) -> String {
+    format!("remote:{name}")
+}
+
 /// The command that lists the work-report files of a remote root.
 ///
 /// `find -printf` prints one `relpath<TAB>size<TAB>mtime` line per file.
@@ -163,6 +172,35 @@ pub async fn list_reports(
         .into_iter()
         .map(|file| (file.rel, file.size))
         .collect())
+}
+
+/// Every session the `*.jsonl` files of a remote root cover (spec 05 §4,
+/// re-import: the scope of [`crate::forget_reports`] on that machine).
+///
+/// Reads the tree the way ingestion does — one listing, then one `tail -c +1`
+/// per file — so a machine with a year of history is never buffered at once.
+/// Any failed command is a [`RemoteFailure`] and no session set comes back: an
+/// incomplete scope would *delete* the events of the sessions it could not read,
+/// which is worse than leaving the machine's reports as they are.
+pub async fn remote_covered_sessions(
+    shell: &dyn Shell,
+    root: &str,
+) -> std::result::Result<HashSet<String>, RemoteFailure> {
+    let listing = listing_command(root);
+    let output = shell.run(&listing).await?;
+    let output = output.ok(&listing)?;
+    let files = parse_listing(&listing, &output.stdout)?;
+
+    let mut sessions = HashSet::new();
+    for meta in files {
+        let command = tail_command(root, &meta.rel, 0);
+        let output = shell.run(&command).await?;
+        let output = output.ok(&command)?;
+        for event in jsonl::parse_chunk(&meta.rel, 0, &output.stdout).events {
+            sessions.insert(event.session_id);
+        }
+    }
+    Ok(sessions)
 }
 
 /// Parse the output of [`listing_command`]. A listing that cannot be read is a

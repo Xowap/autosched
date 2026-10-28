@@ -1320,6 +1320,87 @@ async fn importing_the_history_backfills_every_machine_then_ingests() {
     std::fs::remove_dir_all(&root).expect("the report directory is removed again");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn importing_the_history_replaces_the_markers_of_an_older_detector() {
+    let machine = "t30-reimport";
+    let (mut harness, _machines) = machines_harness(machine, vec![]).await;
+
+    let root = std::env::temp_dir()
+        .join("autosched/work-reports")
+        .join(machine);
+    std::fs::create_dir_all(root.join("backfill")).expect("a report directory");
+    std::fs::write(root.join("backfill/2026-10-26.jsonl"), report_lines()).expect("a report file");
+
+    // What an older detector wrote for the same session before the rules
+    // changed: a marker of a Linear *write* call (spec 05 §2 S4), which the
+    // regenerated report no longer contains.
+    let stale = autosched_core::worklog::WorkEvent::from_jsonl_line(&stale_marker_line(machine))
+        .expect("a marker line");
+    repo::worklog::insert_events(&harness.database, &[stale])
+        .await
+        .expect("the stale marker is stored");
+    assert_eq!(
+        repo::worklog::events(&harness.database)
+            .await
+            .expect("events")
+            .len(),
+        1
+    );
+
+    harness.runner.import_history();
+    harness
+        .wait_event("the history was imported", |event| {
+            event.job() == JobId::HistoryImport
+        })
+        .await;
+
+    // The stale marker is gone, the two events of the regenerated report are
+    // there, and they are the ones the intervals were recomputed from.
+    let stored = repo::worklog::events(&harness.database)
+        .await
+        .expect("the events are readable");
+    assert!(
+        stored
+            .iter()
+            .all(|event| event.ticket.as_deref() != Some("GAZ-286")),
+        "the marker an older detector wrote survived the re-import: {stored:?}"
+    );
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    // The tree was read from byte 0 again: its cursor names the file with its
+    // whole length (the intervals of the replaced events are recomputed by the
+    // same run, `autosched_worklog::recompute_intervals`).
+    let cursor = repo::cursors::get(&harness.database, "local")
+        .await
+        .expect("cursor")
+        .expect("cursor row");
+    assert!(cursor.contains("backfill/2026-10-26.jsonl"), "{cursor}");
+
+    std::fs::remove_dir_all(&root).expect("the report directory is removed again");
+}
+
+/// The marker of a Linear write call, as the detector before S4 wrote it
+/// (research §12): a ticket that is only ever *managed*.
+fn stale_marker_line(machine: &str) -> String {
+    use autosched_core::worklog::{EventKind, MarkerSource, WORK_EVENT_VERSION, WorkEvent};
+    let marker = WorkEvent {
+        v: WORK_EVENT_VERSION,
+        id: "stale1".to_owned(),
+        kind: EventKind::Marker,
+        ts: now() - TimeDelta::days(1),
+        machine: machine.to_owned(),
+        session_id: "ses_t16".to_owned(),
+        parent_session_id: None,
+        directory: Some("/home/remys/dev/pizagram".to_owned()),
+        role: None,
+        message_id: Some("msg_t16".to_owned()),
+        ticket: Some("GAZ-286".to_owned()),
+        source: Some(MarkerSource::LinearTool),
+        confidence: Some(0.9),
+        evidence: Some("linear_save_issue GAZ-286".to_owned()),
+    };
+    serde_json::to_string(&marker).expect("a marker line")
+}
+
 /// Two JSONL events of spec 05 §1: a marker and the activity that follows it.
 fn report_lines() -> String {
     use autosched_core::worklog::{EventKind, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent};
