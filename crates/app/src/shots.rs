@@ -143,6 +143,15 @@ pub fn scenarios() -> &'static [Scenario] {
                 window.click(row_id(WORKING_TRIAGE), cx);
             },
         },
+        // The work the user declared himself, seen from the Scheduling page
+        // (spec 08 §Quick actions): the banner names the ticket and since when.
+        Scenario {
+            name: "schedule-declared-working",
+            page: Page::Schedule,
+            setup: Some(work_in_progress),
+            ready: Some(|window, _, _| window.try_find(WORKING_NOW_ID).is_some()),
+            drive: nothing,
+        },
         // Two connected Linear workspaces (spec 13): the rows tag the account
         // each ticket comes from while more than one is configured.
         Scenario {
