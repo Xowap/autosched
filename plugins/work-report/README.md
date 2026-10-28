@@ -11,8 +11,8 @@ src/index.ts        OpenCode V2 server plugin (live capture; composition root)
 src/service.ts      live capture state machine (hook/event → events), testable without OpenCode
 src/detector.ts     pure marker detection, shared by the plugin and the backfill
 src/tickets.ts      ticket pattern, deny list, team-key filter, Linear URLs, evidence excerpts
-src/tool-signals.ts assistant-side signals: `linear_tool`, `git_branch`, `commit`
-src/user-text.ts    user-text rules R1–R7, suppressions S1–S3, `skill`
+src/tool-signals.ts assistant-side signals: `linear_tool` (reads only), `git_branch`, `commit`
+src/user-text.ts    user-text rules R1–R7, suppressions S1–S4, `skill`
 src/backfill.ts     history backfill orchestration + CLI (read-only copy of the OpenCode DB)
 src/opencode-db.ts  V2 (`session_v2`/`session_message`) + legacy (`session`/`message`/`part`) readers
 src/events.ts       event ids, timestamps, file layout, serialisation
@@ -103,11 +103,12 @@ rules resolves to the highest-confidence one; ties follow
 `linear_tool > skill > git_branch > linear_url > user_intent > commit >
 user_mention`).
 
-The user-text rules are **data-driven**: they are the rule set R1–R7 of
-`docs/research/work-start-patterns.md` §7, derived from the user's real OpenCode
-history, and `docs/research/work-start-cases.jsonl` (147 labelled cases) is the
-acceptance test (`test/detector-cases.test.ts` asserts precision ≥ 95 % /
-recall ≥ 65 % on the top-level cases and ≥ 95 % / 60 % on the subagent cases).
+The rules are **data-driven**: they are R1–R7 and S1–S4 of
+`docs/research/work-start-patterns.md` §7 (§12 for S4, "creating or managing a
+ticket is not working on it"), derived from the user's real OpenCode history, and
+`docs/research/work-start-cases.jsonl` (157 labelled cases) is the acceptance
+test (`test/detector-cases.test.ts` asserts precision ≥ 95 % / recall ≥ 65 % on
+the top-level cases and ≥ 95 % / 60 % on the subagent cases).
 
 | rule | source | conf | signal |
 | --- | --- | --- | --- |
@@ -121,10 +122,12 @@ recall ≥ 65 % on the top-level cases and ≥ 95 % / 60 % on the subagent cases
 | S1 | — | — | more than 3 distinct ids in the message ⇒ **no** marker at all (report/plan) |
 | S2 | — | — | status/question shapes suppress the user-text start rules (`-> done`, `is done`, `mark … done`, `status`, `jfyi`, `what's the status`, `depends on`, `topological`, `mark … blocker`, `child of`, `cancel`, the ticket sitting in a question, `work on that` anaphora) |
 | S3 | `user_mention` | 0.4 | any other ticket in user text (always emitted, ignored by interval computation) |
+| S4 | `user_mention` | 0.4 | **management is not work**: the id is the object of a management verb (`create a ticket as child of X`, `child/sub-issue/sequel of X`, `re-parent X`, `mark/set/update/assign X`, `cancel/duplicate X`, `X -> done`). A work shape next to *any* mention of the same ticket wins, so `Gather all the GAZ-207 commits … Drop a comment on GAZ-207` stays a start |
 
 | assistant-side source | confidence | signal |
 | --- | --- | --- |
-| `linear_tool` | 0.9 | tool whose name mentions `linear` + `issue` (or a code-mode executor calling one) with ≤ 2 distinct tickets in its input — a call naming more issues is a batch *read* and yields nothing |
+| `linear_tool` | 0.9 | **read** call on Linear — `linear_get_*` / `linear_list_*` / `linear_search_*`, a code-mode executor calling one (`tools.linear.get_issue`, `tools["linear"].get_issue`) — with ≤ 2 distinct tickets in its input; a call naming more tickets is a batch *read* and yields nothing |
+| — | — | S4: a Linear **write** call (`linear_save_issue` — create, description, `stateId`, `parentId`, assignee —, `linear_save_comment`, `create_*`, `update_*`, `delete_*`, `archive_*`, `prepare_*`, or an unknown Linear verb) yields **no marker**: creating, re-parenting, commenting or changing the state of a ticket is managing it, not working on it (`docs/research/work-start-patterns.md` §12) |
 | `skill` | 0.9 | a feature skill was activated (`SkillID`, falling back to the skill name) and the ticket is in the user text of the turn (≤ 3 distinct ids, like S1) |
 | `git_branch` | 0.85 | shell tool running `git checkout`/`git switch`/`git worktree add` with a ticket **in the branch argument** (`git checkout main && grep -rn FAH-84 src/` is a read, not work) |
 | `commit` | 0.7 | shell `git commit` whose **message** contains a ticket — the `-m`/`--message` values (including `-am`, repeated `-m`) or a `-F -` heredoc; `git commit -F <file>` is not opened, and a ticket elsewhere in the command does not count |
@@ -142,9 +145,10 @@ whether the session is a subagent session (`parent_id`).
 
 Ticket regex `\b([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})\b` (case-insensitive so
 branch names match, canonicalised to upper case, leading zeros stripped),
-minus a deny list (`UTF-8`, `SHA-*`, `ISO-8601`, `HTTP-2`, `CVE-*`, `RFC-*`, …)
-and, when configured, the `teamKeys` allow-list. Assistant *text* never creates
-markers.
+minus a deny list (`UTF-8`, `SHA-*`, `ISO-8601`, `HTTP-2`, `CVE-*`, `RFC-*`, …), a
+hex run of ≥ 4 characters with a ≥ 4 digit number (`F5F6-4252`: a Linear user id
+or a cursor pasted into a conversation, research §13), and, when configured, the
+`teamKeys` allow-list. Assistant *text* never creates markers.
 
 ## Development
 

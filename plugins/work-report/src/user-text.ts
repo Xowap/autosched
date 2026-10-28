@@ -1,12 +1,12 @@
 /**
  * User-text rules (spec 05 §2).
  *
- * R1–R7 turn the user's own words into markers, S1–S3 suppress the messages that
- * only *talk about* a ticket. The rule set is **data-driven**: it is §7 of
- * `docs/research/work-start-patterns.md`, measured on the user's real OpenCode
- * history, and `docs/research/work-start-cases.jsonl` (147 labelled cases) is the
- * acceptance test (`test/detector-cases.test.ts`: precision ≥ 95 % and recall
- * ≥ 65 % top-level, ≥ 95 % / 60 % subagent).
+ * R1–R7 turn the user's own words into markers, S1–S4 suppress the messages that
+ * only *talk about* or *manage* a ticket. The rule set is **data-driven**: it is
+ * §7 and §12 of `docs/research/work-start-patterns.md`, measured on the user's real
+ * OpenCode history, and `docs/research/work-start-cases.jsonl` (157 labelled
+ * cases) is the acceptance test (`test/detector-cases.test.ts`: precision ≥ 95 %
+ * and recall ≥ 65 % top-level, ≥ 95 % / 60 % subagent).
  *
  * | rule | shape | source | conf |
  * | --- | --- | --- | --- |
@@ -21,9 +21,20 @@
  * | S1 | > 3 distinct ids ⇒ no marker at all (report/plan) | — | — |
  * | S2 | status/question shapes suppress the text-intent rules | — | — |
  * | S3 | anything else | user_mention | 0.4 |
+ * | S4 | management requests (create/re-parent/mark/assign/close) and Linear
+ *      **write** tool calls are not work: the text rules yield a mention
+ *      (0.4), a write tool call yields no marker at all | — | — |
  */
 
-import { containsLinearUrl, excerpt, findLinearUrls, findTickets, marker, type TicketHit } from "./tickets.ts";
+import {
+  containsLinearUrl,
+  excerpt,
+  findLinearUrls,
+  findTicketMentions,
+  findTickets,
+  marker,
+  type TicketHit,
+} from "./tickets.ts";
 import type { DetectorOptions, Marker, MessageInput } from "./types.ts";
 import { MARKER_CONFIDENCE } from "./types.ts";
 
@@ -108,6 +119,46 @@ const STATUS_SHAPES_GLOBAL: readonly RegExp[] = [
  * named before it, while `FAH-31 -> drop the flag` does.
  */
 const ANAPHORIC_OBJECT_RE = /^\s+(?:that|this|it|them|those)\b/i;
+
+/**
+ * S4 (management request, spec 05 §2, research §12): the user asks for an
+ * *action on* the ticket — create it, re-parent it, mark it, assign it, close it
+ * — not for work on it. The shape has to sit next to the id (before it, or right
+ * after it) like the work shapes of R2: a message that starts work *and* asks for
+ * a status change stays a work start.
+ *
+ * "comment on X" is deliberately not a shape: it is how a work session usually
+ * ends (`Gather all the GAZ-207 commits … Then: - Drop a comment on GAZ-207 …`),
+ * and the research finds no comment request that is not work.
+ */
+const MANAGEMENT_BEFORE_RE = new RegExp(
+  [
+    // "create a ticket for X", "open a Linear issue about X", "add a sub-issue to X".
+    "\\b(?:creat\\w*|open|file|add)\\b[^\\n]{0,30}\\b(?:tickets?|issues?|sub-?issues?|sub-?tasks?|follow-?ups?|tasks?)\\b[^\\n]{0,14}$",
+    // "as a child of X", "sub-issue of X", "a sequel of X", "re-parent X".
+    "\\b(?:child|sub-?issue|sub-?task|follow-?up|sequel)\\s+(?:of|for|under|to)\\b[^\\n]{0,14}$",
+    "\\bre-?parent\\w*\\b[^\\n]{0,20}$",
+    // The object verbs: the id has to be the object of the verb, so "update the
+    // description of the X ticket" stays a work sentence.
+    "\\b(?:mark|set|update|edit|rename|assign|re-?assign|cancel|delete|archive|duplicat\\w*|clone)\\b\\s+(?:the\\s+)?(?:tickets?\\s+|issues?\\s+)?$",
+  ].join("|"),
+  "i",
+);
+
+/** S4: the same shapes written after the id ("X as a child of Y", "X -> done"). */
+const MANAGEMENT_AFTER_RE = new RegExp(
+  [
+    "^[\\s,:]*(?:as\\s+)?(?:a\\s+)?(?:child|sub-?issue|sub-?task|follow-?up|sequel)\\b",
+    // The status word must end its clause: `FAH-84 in review mode` is a work
+    // sentence, `FAH-84 in review` is a status change.
+    "^[\\s,:]*(?:(?:as|to|in)\\s+)?(?:done|cancel\\w*|blocked|todo|complete\\w*|closed?|in\\s+progress|in\\s+review)\\s*(?:$|[.,;:!?])",
+  ].join("|"),
+  "i",
+);
+
+/** How far around an id one of the S4 shapes must sit. */
+const MANAGEMENT_BEFORE_CHARS = 30;
+const MANAGEMENT_AFTER_CHARS = 24;
 
 /**
  * S2: shapes that suppress only the id they sit next to, evaluated on the
@@ -210,8 +261,47 @@ function inBranchName(text: string, hit: TicketHit): boolean {
   return BRANCH_SLUG_BEFORE_RE.test(before) || BRANCH_WORD_BEFORE_RE.test(before);
 }
 
+/**
+ * S4: the tickets the user asks to *manage* — create them, re-parent them, mark
+ * them, assign them, close them (spec 05 §2, research §12) — instead of working
+ * on them.
+ *
+ * The shape must sit within a few words of *an occurrence* of the id (before it,
+ * or right after it), so `Reassign FAH-193 to me. FAH-193 is in progress` is
+ * management. A work shape next to any occurrence wins: the research's own label
+ * for `… I'll start working on it after FAH-193. Reassign FAH-193 to me, and make
+ * sure it's in progress` is a work start (case 19 of the cases file), and
+ * `Gather all the GAZ-207 commits … Then: - Drop a comment on GAZ-207 …` is a
+ * work session. A management-only message is never work.
+ */
+function managedTickets(
+  text: string,
+  hits: readonly TicketHit[],
+  intents: readonly WordHit[],
+): Set<string> {
+  const managed = new Set<string>();
+  for (const hit of hits) {
+    let asked = false;
+    let worked = false;
+    for (const mention of findTicketMentions(text, hit.ticket)) {
+      const before = text.slice(
+        Math.max(0, mention.index - MANAGEMENT_BEFORE_CHARS),
+        mention.index,
+      );
+      const after = text.slice(
+        mention.index + mention.length,
+        mention.index + mention.length + MANAGEMENT_AFTER_CHARS,
+      );
+      if (MANAGEMENT_BEFORE_RE.test(before) || MANAGEMENT_AFTER_RE.test(after)) asked = true;
+      if (hasIntentVerb(text, mention, intents) || inBranchName(text, mention)) worked = true;
+    }
+    if (asked && !worked) managed.add(hit.ticket);
+  }
+  return managed;
+}
+
 /** R2: is an intent verb close enough to the id (≤ 40 chars before / ≤ 25 after)? */
-function hasIntentVerb(text: string, hit: TicketHit, verbs: WordHit[]): boolean {
+function hasIntentVerb(text: string, hit: TicketHit, verbs: readonly WordHit[]): boolean {
   return verbs.some((verb) => {
     const distance = gap(verb.index, verb.index + verb.length, hit.index, hit.index + hit.length);
     if (verb.index + verb.length <= hit.index) return distance <= INTENT_BEFORE_CHARS;
@@ -270,18 +360,25 @@ export function userTextMarkers(msg: MessageInput, options: DetectorOptions): Ma
   const fields = msg.subagent ? fieldTickets(text, options.teamKeys) : [];
   const pastedBody = msg.firstInSession === true && isPastedTicketBody(text);
   const evidenceOf = (hit: TicketHit) => excerpt(text, hit.index, hit.index + hit.length);
+  // S4, once for the whole message: `hits` carries every ticket of the text, so
+  // the URL and branch rules below consult the same verdict as the loop.
+  const managed = managedTickets(text, hits, intents);
 
   // R1 (linear_url): the ticket is carried by a Linear issue URL, and the
   // message is short enough for the URL to be its subject.
   if (text.trim().length <= LINEAR_URL_MAX_CHARS) {
     for (const url of findLinearUrls(text, options.teamKeys)) {
-      if (!isStatusShape(text, url)) markers.push(marker(url, "linear_url", evidenceOf(url)));
+      if (!isStatusShape(text, url) && !managed.has(url.ticket)) {
+        markers.push(marker(url, "linear_url", evidenceOf(url)));
+      }
     }
   }
 
   // R4 (git_branch): a branch name whose slug carries the id.
   for (const hit of hits) {
-    if (inBranchName(text, hit)) markers.push(marker(hit, "git_branch", evidenceOf(hit)));
+    if (inBranchName(text, hit) && !managed.has(hit.ticket)) {
+      markers.push(marker(hit, "git_branch", evidenceOf(hit)));
+    }
   }
 
   // R7 (subagent): the canned `Linear ID:` / `Ticket identifier:` field.
@@ -291,6 +388,14 @@ export function userTextMarkers(msg: MessageInput, options: DetectorOptions): Ma
 
   for (const hit of hits) {
     const status = isStatusShape(text, hit);
+
+    // S4: the ticket is created, re-parented, marked or assigned here — that is
+    // not a work start. It stays a mention, which interval derivation ignores
+    // (spec 05 §6 rule 1).
+    if (managed.has(hit.ticket)) {
+      markers.push(marker(hit, "user_mention", evidenceOf(hit)));
+      continue;
+    }
 
     // R3: a pasted ticket body (heading/fence + Linear URL) as the first
     // message of the session, naming at most two ids.

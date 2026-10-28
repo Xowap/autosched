@@ -1,9 +1,10 @@
 /**
  * Acceptance test for the marker rules: the user's real labelled history.
  *
- * `docs/research/work-start-cases.jsonl` holds 147 real cases (58 top-level
+ * `docs/research/work-start-cases.jsonl` holds 157 real cases (58 top-level
  * starts, 31 subagent starts, 8 "the id is nowhere in the text" traps, 18 + 6
- * context mentions, 26 tricky negatives) labelled by the offline analysis of
+ * context mentions, 26 tricky negatives and 10 ticket-management negatives of
+ * research §12) labelled by the offline analysis of
  * `docs/research/work-start-patterns.md`. Spec 05 §2 makes it the detector's
  * acceptance test: **precision ≥ 95 % and recall ≥ 65 % on the top-level cases,
  * ≥ 95 % / 60 % on the subagent cases**.
@@ -127,8 +128,8 @@ function report(kind: "top" | "sub", score: Score): string {
 const evaluation = evaluate();
 
 describe("marker rules on the labelled real cases (spec 05 §2)", () => {
-  test("the case file is the research's 147 cases", () => {
-    expect(cases.length).toBe(147);
+  test("the case file is the research's 157 cases", () => {
+    expect(cases.length).toBe(157);
     expect(cases.filter((row) => row.source_session_kind === "sub").length).toBe(37);
   });
 

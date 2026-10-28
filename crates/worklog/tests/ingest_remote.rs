@@ -4,7 +4,7 @@
 mod common;
 
 use autosched_db::settings::RemoteMachine;
-use autosched_worklog::{ingest_remote, listing_command, tail_command};
+use autosched_worklog::{ingest_remote, listing_command, remote_covered_sessions, tail_command};
 use common::{FakeShell, activity, at, jsonl, marker, memory_db};
 
 const ROOT: &str = "/home/remys/.local/share/autosched/work-reports/laptop";
@@ -265,4 +265,134 @@ async fn a_remote_root_with_spaces_survives_the_shell_quoting() {
     assert_eq!(summary.files, 1);
     assert_eq!(summary.events, 2);
     assert!(shell.commands()[0].contains("'/home/remys/My Documents"));
+}
+
+#[tokio::test]
+async fn covered_sessions_reads_every_file_of_the_remote_tree() {
+    let shell = shell().with_file(
+        "backfill/2026-10-20.jsonl",
+        &jsonl(&[activity(
+            "b1",
+            "ses_b",
+            "2026-10-20T09:00:00Z",
+            "user",
+            "m1",
+        )]),
+        at("2026-10-20T10:00:00Z"),
+    );
+
+    let mut sessions: Vec<String> = remote_covered_sessions(&shell, ROOT)
+        .await
+        .expect("the tree is readable")
+        .into_iter()
+        .collect();
+    sessions.sort();
+    assert_eq!(sessions, vec!["ses_b".to_owned(), "ses_r".to_owned()]);
+    assert_eq!(
+        shell.commands(),
+        vec![
+            listing_command(ROOT),
+            tail_command(ROOT, "backfill/2026-10-20.jsonl", 0),
+            tail_command(ROOT, "live/2026-10-26.jsonl", 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_remote_tree_yields_no_sessions() {
+    // A failed command must never come back as a partial scope: the caller
+    // would delete the events of the sessions it could not read.
+    let shell = shell().failing("live/2026-10-26.jsonl", "no such file");
+    let failure = remote_covered_sessions(&shell, ROOT)
+        .await
+        .expect_err("a failure");
+    assert!(failure.message.contains("no such file"), "{failure:?}");
+
+    let shell = FakeShell::new(ROOT).failing("find", "connection refused");
+    let failure = remote_covered_sessions(&shell, ROOT)
+        .await
+        .expect_err("a failure");
+    assert!(
+        failure.message.contains("connection refused"),
+        "{failure:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_re_import_replaces_the_remote_sessions_of_the_tree() {
+    let machine = "zbook";
+    let db = memory_db().await;
+    let root = "/home/remys/.local/share/autosched/work-reports/zbook";
+    let old = jsonl(&[
+        marker(
+            "o1",
+            "ses_a",
+            "2026-10-20T09:00:00Z",
+            "GAZ-286",
+            "linear_tool",
+            0.9,
+            "m1",
+        ),
+        marker(
+            "o2",
+            "ses_a",
+            "2026-10-20T09:00:00Z",
+            "KFF-129",
+            "user_intent",
+            0.85,
+            "m1",
+        ),
+    ]);
+    let new = jsonl(&[marker(
+        "o2",
+        "ses_a",
+        "2026-10-20T09:00:00Z",
+        "KFF-129",
+        "user_intent",
+        0.85,
+        "m1",
+    )]);
+    let shell = FakeShell::new(root).with_file(
+        "backfill/2026-10-20.jsonl",
+        &old,
+        at("2026-10-20T10:00:00Z"),
+    );
+    let remote = RemoteMachine {
+        path: root.to_owned(),
+        ..remote()
+    };
+    ingest_remote(&db, &shell, &remote, at("2026-10-20T11:00:00Z"))
+        .await
+        .expect("ingest");
+
+    // The backfill rewrote the file with the new detector's markers.
+    shell.write(
+        "backfill/2026-10-20.jsonl",
+        &new,
+        at("2026-10-26T10:00:00Z"),
+    );
+    let sessions = remote_covered_sessions(&shell, root)
+        .await
+        .expect("sessions");
+    let replaced = autosched_worklog::forget_reports(
+        &db,
+        &autosched_worklog::remote_source(&remote.name),
+        &sessions,
+        at("2026-10-26T11:00:00Z"),
+    )
+    .await
+    .expect("forget");
+    assert_eq!(replaced.events, 2, "both markers of the session are gone");
+
+    let summary = ingest_remote(&db, &shell, &remote, at("2026-10-26T11:00:01Z"))
+        .await
+        .expect("re-ingest");
+    assert_eq!(summary.events, 1, "the whole file is read again");
+    let tickets: Vec<String> = autosched_db::repo::worklog::events(&db)
+        .await
+        .expect("events")
+        .into_iter()
+        .filter_map(|event| event.ticket)
+        .collect();
+    assert_eq!(tickets, vec!["KFF-129".to_owned()], "{machine}");
 }

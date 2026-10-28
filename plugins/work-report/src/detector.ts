@@ -7,10 +7,10 @@
  *
  * It only orchestrates three rule modules:
  *  - `tool-signals.ts` — assistant-side `linear_tool` (0.9), `git_branch` (0.85)
- *    and `commit` (0.7) signals;
+ *    and `commit` (0.7) signals, with the read/write split of S4;
  *  - `user-text.ts` — the data-driven user-text rules R1–R7 and the suppressions
- *    S1–S3 of `docs/research/work-start-patterns.md` §7, plus the `skill` rule
- *    (0.9), whose ticket always comes from the user's own words.
+ *    S1–S4 of `docs/research/work-start-patterns.md` §7 and §12, plus the `skill`
+ *    rule (0.9), whose ticket always comes from the user's own words.
  *
  * Assistant *text* never creates markers (spec 05 §2). One marker per ticket is
  * returned: the strongest candidate wins (ties by `SOURCE_PRIORITY`), because

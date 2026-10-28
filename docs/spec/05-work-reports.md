@@ -53,15 +53,19 @@ detect(msg: MessageInput, opts: DetectorOptions): Marker[]   // { ticket, source
 Ticket regex: `\b([A-Z][A-Z0-9]{1,9})-(\d{1,6})\b`, case-insensitive for
 branch names (`feature/kff-129-…` → `KFF-129`). Reject a deny-list
 (`UTF-8`, `SHA-1`, `SHA-256`, `ISO-8601`, `HTTP-2`, `X-11`, `CVE-*`, `RFC-*`,
-…) and, if `opts.teamKeys` is non-empty, any key not in it.
+…; research §13: also a hex run of ≥ 4 characters with a ≥ 4 digit number,
+`F5F6-4252`, `C00C3222-1775` — the fragments of the Linear user, project and
+cursor ids pasted into conversations) and, if `opts.teamKeys` is non-empty, any
+key not in it.
 
 User-text rules are **data-driven**: they come from the analysis of the
 user's real history in `docs/research/work-start-patterns.md` §7 (rules
-R1–R7, suppressions S1–S3), which is normative here. Summary:
+R1–R7, suppressions S1–S4) and §12 (creating or managing a ticket is not
+working on it), which is normative here. Summary:
 
 | Signal | source | confidence |
 | --- | --- | --- |
-| Assistant tool call on Linear (`linear_*issue*`, code-mode `tools.linear.*`) naming ≤ 2 tickets | `linear_tool` | 0.9 |
+| Assistant **read** tool call on Linear (`linear_get_*`, `linear_list_*`, `linear_search_*`; code-mode `tools.linear.<same>`, `tools["linear"].<same>`) naming ≤ 2 tickets | `linear_tool` | 0.9 |
 | Skill `model-w-feature` (or `opts.featureSkills`) with a ticket in the user text | `skill` | 0.9 |
 | Assistant shell `git checkout/switch/worktree add` whose **branch argument** carries the ticket | `git_branch` | 0.85 |
 | Assistant `git commit` whose **message** carries the ticket | `commit` | 0.7 |
@@ -74,7 +78,9 @@ R1–R7, suppressions S1–S3), which is normative here. Summary:
 | R7 subagent session: `Linear ID:` / `Ticket identifier:` field, or ticket in the first 130 chars of the first prompt, or in the subagent's title | `skill` / `user_intent` | 0.95 / 0.85 |
 | S1 a message with > 3 distinct confident tickets yields **no** markers | — | — |
 | S2 status/question shapes (`-> done`, `is done`, `status`, `jfyi`, `mark … blocker`, `child of`, …) suppress `user_intent` | — | — |
-| anything else | `user_mention` | 0.4 |
+| S3 anything else | `user_mention` | 0.4 |
+| S4a a Linear **write** tool call (`linear_save_issue` — create, description, `stateId`, `parentId`, assignee —, `linear_save_comment`, `create_*`, `update_*`, `delete_*`, `archive_*`, `prepare_*`, or any Linear verb this build does not know) yields **no marker at all**: managing a ticket does not mark work on it | — | — |
+| S4b a user message whose id is the object of a management verb — `create/open/file/add … ticket/issue/sub-issue … X`, `child/sub-issue/sequel of X`, `re-parent X`, `mark/set/update/edit/rename/assign X`, `cancel/delete/archive/duplicate/clone X`, `X as a child of`, `X -> done` — yields `user_mention` only | `user_mention` | 0.4 |
 
 Session titles are available live (`session.created` / `session.renamed`
 events) and in backfill (`session_v2.title`); R5/R6 are evaluated when the
@@ -143,6 +149,19 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
 - Prints a summary: sessions, messages, markers by source, top 20 tickets.
 - Settings › Work reports › **Import history** runs this script locally or
   via ssh (per remote), then ingests; progress and summary in Activity.
+- **A re-import replaces what the machine's reports produced.** Ingestion only
+  ever inserts (below), so a marker an older detector wrote would otherwise
+  survive every re-import and keep attributing work to a ticket nobody worked
+  on. Before ingesting, the app forgets the sessions the machine's report tree
+  covers (`covered_sessions` reads this machine's tree, `remote_covered_sessions`
+  a remote one through the same listing and read commands as ingestion),
+  deletes their `work_event` rows and resets that source's ingestion cursor
+  (`forget_reports`), so every file of the tree is read again from byte 0 and
+  the regenerated reports are the only evidence left for those sessions;
+  intervals are recomputed at the end of the run as always. Two limits, both
+  deliberate: a session whose report file no longer exists keeps its events, and
+  a remote machine whose tree cannot be listed or read keeps all of its events
+  (they are the only copy) — the run says so instead of deleting them.
 
 ## 5. Ingestion (`autosched-worklog`)
 

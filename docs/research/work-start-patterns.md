@@ -41,6 +41,19 @@ table in `plugins/work-report/src/detector.ts`.
    data**: 34/4 710 messages contain a French intent verb (mostly pasted Slack
    transcripts), 0 contain a Spanish one. Keep them (cheap) but do not count on
    them.
+7. **Ticket *management* is the largest false-positive source of the whole
+   detector** (§12): the assistant makes **584** Linear *write* calls (509
+   `linear_save_issue`, 101 `linear_save_comment`, …), 509 of them naming a
+   ticket, and the old rule (`linear_*issue*`) claimed **311** of those messages
+   as work — 24 sessions were attributed a ticket **only** by a write call, and
+   119 (session, ticket) pairs came from them. Suppressing writes drops the
+   real history from 439.7 h to 419.6 h of "work" (−20.1 h, −4.6 %) and 293
+   tickets to 249.
+8. **The ticket regex also matches hex fragments** (§13): 52 markers of the real
+   history name a run of ≥ 4 hex characters with a ≥ 4 digit number
+   (`C00C3222-1775`, `F5F6-4252`) — pieces of Linear user ids, project ids and
+   pagination cursors that arrive with pasted tool inputs. The deny list rejects
+   them.
 
 ---
 
@@ -213,6 +226,7 @@ confidence is the value to store in the event. Suppressions win over additions.
 | S1 | **suppress all** markers of a message with **> 3** distinct confident ids (plan/report) | — | — |
 | S2 | suppress `user_intent`-level markers when the message matches a status/question shape: `-> done`, `is (it )?done`, `mark .*done`, `status`, `jfyi`, `what's the status`, `in the comments`, `depends on`, `topological`, `cancel\|mark .*blocker\|child of`, `;<ID>:` inside a list | — | — |
 | S3 | `user_mention` (0.4) stays for everything else — unchanged from spec 05 §2 | `user_mention` | 0.4 |
+| S4 | **management is not work** (§12): a Linear **write** tool call (`linear_save_issue`, `linear_save_comment`, `create_*`, `update_*`, `delete_*`, `archive_*`; code-mode `tools.linear.<same>`) yields **no** marker; a user message whose id is the object of a management verb (create/open a ticket …, as a child of X, mark/set/update/assign X, comment on X, cancel/duplicate X, `X -> done`) yields `user_mention` only | — | — |
 
 ### 7.1 Status/question shape (S2) — the negatives that matter
 
@@ -289,7 +303,7 @@ data the live plugin does not have), plus R5/R6 gated to the backfill (it has
 
 ## 10. The cases file
 
-`work-start-cases.jsonl`, 147 lines, one JSON object per line:
+`work-start-cases.jsonl`, 157 lines, one JSON object per line:
 
 ```jsonc
 { "text": "…",                       // user message, ≤ 300 chars, redacted
@@ -304,7 +318,8 @@ but the session did work on the ticket" traps (only the assistant-side
 `linear_tool` signal can find them), 18 top-level context mentions, 6 subagent
 context mentions, and 26 tricky negatives (intent-like wording with no id, short
 chatter, `UTF-8`-style deny-listed tokens, a long shell paste, status lists and
-reports listing 5–37 ids).
+reports listing 5–37 ids), plus **10 ticket-management cases** (§12: creating,
+re-parenting, marking, commenting, closing — the S4 negatives).
 Redaction: e-mails, tokens, hex ids, base64 blobs, IPs and timestamps replaced
 by `<email>`/`<token>`/`<hex>`/`<b64>`/`<ip>`/`<ts>`.
 
@@ -317,3 +332,234 @@ The analysis was done on a read-only copy of the DB (`sqlite3
 summaries, then pure-Python passes for (a) evidence extraction, (b) labelling,
 (c) template counting. Nothing in the repository was modified except this file
 and `work-start-cases.jsonl`.
+
+§12 was measured the same way on a fresh read-only copy (`sqlite3 -readonly
+…/opencode.db ".backup /tmp/opencode/t30/oc.db"`), reduced to a small database
+holding `session_v2` and the tool calls and user texts of every message (the
+assistant text parts, which never produce markers, dropped), then analysed with
+`bun` passes that import the plugin's own `detect()`. The hours of §12 are
+`autosched-core`'s `derive_intervals` on the before/after backfill output, with
+the owner's configuration (45 min idle gap, 15 min pad, 0.6 confidence) and the
+identifiers of his `issue` table.
+
+---
+
+## 12. Creating and managing a ticket is not working on it
+
+User feedback (2026-10-28): *"your history reading is not good… you're making no
+difference between when I just create an issue and when I work on it."* The
+following is measured on the same real history as §1–§9 (3 394 sessions,
+101 617 messages).
+
+### 12.1 Two kinds of Linear call — and read ≠ write
+
+Spec 05 §2 had one rule for every Linear tool call naming ≤ 2 tickets
+(`linear_tool`, 0.9). The real history separates them cleanly by **verb**:
+
+| tool (MCP name) | calls | verb | what it is |
+| --- | --- | --- | --- |
+| `linear_save_issue` | 509 | save | create / description / state / parent / assignee |
+| `linear_get_issue` | 330 | get | read |
+| `linear_list_issues` | 242 | list | read |
+| `linear_save_comment` | 101 | save | post a comment |
+| `linear_list_comments` | 93 | list | read |
+| `linear_prepare_attachment_upload` | 30 | prepare | upload |
+| `linear_list_teams` | 27 | list | read |
+| `linear_create_attachment_from_upload` | 27 | create | upload |
+| `linear_save_milestone` / `linear_save_document` / `linear_save_project` | 21 / 20 / 9 | save | write |
+| `linear_list_issue_statuses` / `linear_list_projects` / `linear_get_document` | 19 / 39 / 20 | list, get | read |
+| `linear_create_issue_label` / `linear_delete_attachment` | 7 / 5 | create, delete | write |
+
+The code-mode executor calls the same tools (`tools.linear.save_issue` 12×,
+`save_comment` 18×, `delete_attachment` 6×, `prepare_attachment_upload` 15×,
+`create_attachment_from_upload` 2× against `get_issue` 19×, `list_issues` 20×,
+`list_comments` 12×), so the split has to be on the verb there too.
+
+`linear_save_issue`, by shape (509 calls):
+
+| shape of the input | calls | example |
+| --- | --- | --- |
+| no `id` → **creation** | 245 | `{"title": "[Account] Log out: profile page & floating tab bar", "team": "Food@Home-Saint-Barth", "state": "Todo", …}` |
+| `id` + `state` → **status change** | 166 | `{"id": "FAH-84", "state": "In Review"}` |
+| `id` + `patch` → **description rewrite** | 50 | `{"id": "FAH-47", "patch": [{"op": "replace", …}]}` |
+| other update (assignee, labels, links, milestone) | 48 | `{"id": "FAH-46", "links": [{"url": "…/pull/18"}]}` |
+
+### 12.2 What the old rule did with them
+
+* **584** assistant messages carry a Linear write call, **509** of them name a
+  ticket (the parent of a created sub-issue, the ticket of a status change, the
+  issue of a comment).
+* The old rule claimed a ≥ 0.6 work marker on **311** of those messages.
+* **24 sessions** (of the 91 sessions that touch Linear with a write) were
+  attributed a ticket **only** by a write call — **119 (session, ticket) pairs**
+  in total. They are the bulk of the problem: the "RFP infrastructure analysis
+  report" session (15 ids), "Implement Linear security engineering issues"
+  (creating a batch of KFF tickets), "Afternoon task triage and scheduling",
+  "Investigating Sentry issue PIZAGRAM-FRONT-3H" (GAZ-286), "Writing ticket
+  based on GAZ-199, GAZ-200" (GAZ-205) — all of them show *hours* on tickets
+  nobody worked on.
+* 8 sessions have **only** writes and no Linear read at all: the pure
+  management sessions (`linear_save_comment` alone in 5 of them).
+
+### 12.3 The user-text shapes
+
+The user's own words matter much less here (see §12.5): of 4 710 messages, 97
+ask to create a ticket, 35 to comment, 26 to update a ticket, 52 to assign, 16
+to mark, 3 to re-parent — but only **one** of them was claimed as work by the
+old detector and is not work:
+
+* `so open a logout ticket, put the right links to Figma, …, mark it todo and as a sequel of fah-31. Also put all the PRs as…` → the old R2 claimed **FAH-31**
+  (the "sequel of" reference) as a work start.
+
+Every other management message the old rule claimed is genuinely a work start
+(`the KFF-227 deadline isn't that hard, but fine I'll start working on it after
+FAH-193. Reassign FAH-193 to me` claims KFF-227… and, wrongly, FAH-193;
+`write a specification for the whole feature, and update the description of the
+GAZ-142 ticket` claims GAZ-142 — work, not management).
+
+Usage of the shapes in the corpus: creation requests `create a ticket as child
+of GAZ-286 and delete the files you have created and do nothing else`, `open a
+logout ticket … as a sequel of fah-31`, `create Linear issues marked as bugs,
+assigned to Rémy and in "Todo" state`; status `and mark the Linear ticket "In
+Review"`, `commit, push, open a PR, update the linear ticket to "In Review"`,
+`who told you to mark the issue as done?`; comments `add a comment on linear
+with all the benchmark data from now and before`, `drop a comment on Linear
+explaining in simple words …`; closing `Can you cancel REMY-425 and
+methodically scrape …`.
+
+### 12.4 The S4 rules (normative in spec 05 §2)
+
+| # | shape | effect |
+| --- | --- | --- |
+| S4a | assistant tool call whose Linear **verb** is not a read (`get`/`list`/`search`) — i.e. `save`, `create`, `update`, `delete`, `archive`, `prepare`, `extract`, or a verb this build does not know | **no marker at all**: the plugin writes nothing, so the message cannot switch the active ticket batch of spec 05 §6 |
+| S4b | user text where the id is the *object* of a management verb: `create/open/file/add … ticket/issue/sub-issue` + the id, `child/sub-issue/sequel of X`, `re-parent X`, `mark|set|update|edit|rename|assign X`, `cancel|delete|archive|duplicate|clone X`, `X as a child of`, `X -> done` | **`user_mention`** (0.4) for that id — recorded, shown in the Work log as an ignored signal, ignored by interval derivation |
+
+Deliberately *not* suppressed, because the data says they are work starts or
+work sentences:
+
+* `comment on <ID>` / `reply to <ID>` — how a work session usually ends
+  (`Gather all the GAZ-207 commits … Then: - Drop a comment on GAZ-207 …`) and
+  the research's own label for `Prepare a reply to the EMG-770 ticket` (§3);
+  posting the comment is the agent's `linear_save_comment`, which S4a already
+  ignores;
+* `update the description of the <ID> ticket` — the object of the verb is the
+  description, not the ticket (`write a specification for the whole feature, and
+  update the description of the GAZ-142 ticket` is a work start);
+* `close the PR for <ID>`;
+* a management verb further from the id than the window (≤ 30 chars before,
+  ≤ 24 after), and any message where a work shape sits next to an occurrence of
+  the ticket *anywhere*: **work wins**. `… I'll start working on it after
+  FAH-193. Reassign FAH-193 to me, and make sure it's in progress` is case 19 of
+  the cases file, labelled a start by the original analysis, and stays one.
+
+On the real history S4b changes exactly **one** claim of the 4 788 top-level user
+messages (the `sequel of fah-31` creation above); everything else it decides was
+already suppressed by S2 or already work. That is the measurement, not a hope:
+the text side was never where the false work came from.
+
+### 12.5 The effect on the real history
+
+Two backfills of the same reduced copy (3 394 sessions, 101 617 messages, 106
+files), the owner's configuration (45 min idle gap, 15 min pad, ≥ 0.6), his
+`issue` identifiers. Both columns carry the hex-fragment deny list of §13, so
+this table measures S4 alone (the deny list moves the numbers by the amounts §13
+gives):
+
+| | before | after |
+| --- | --- | --- |
+| markers | 3 129 | 2 580 |
+| `linear_tool` markers | 1 104 | 548 |
+| `commit` markers | 457 | 463 |
+| intervals | 2 880 | 2 401 |
+| tickets with hours | 293 | 249 |
+| total hours | 439.7 | 419.6 (−20.1, −4.6 %) |
+
+Days the owner recognises (same day, tickets that changed):
+
+* **2026-09-15** — "RFP infrastructure analysis report" + "TestFlight public beta
+  setup review": 17.1 h → 13.1 h; `REMY-373` 4.05 h → 0, `REMY-371` 2.26 h → 0,
+  `FAH-147` 0.71 h → 0; `JEU-155` 3.02 h → 5.28 h (the session no longer
+  switches away to the created tickets).
+* **2026-06-30** — "Investigating Sentry issue PIZAGRAM-API-6N": `GAZ-286`
+  0.25 h → 0, `GAZ-282` 0.52 h → 0.27 h.
+* **2026-09-16** — the triage session of the remaining week hours: `FAH-224`
+  2.06 h → 0.78 h, `REMY-390` / `KFF-60` / `KFF-196` 0.27 h → 0.
+
+Tickets that lose most (all-time): `REMY-358` −4.28 h, `FAH-43` −2.56 h,
+`FAH-224` −2.13 h, `REMY-371` −1.71 h, `REMY-419` −1.56 h, `REMY-341` −1.45 h,
+`KFF-272` −1.41 h, `REMY-373` −1.38 h, `KFF-124`/`KFF-127`/`KFF-225`/`KFF-169`/
+`KFF-170` → 0. Thirty-six tickets lose every hour they had (they were created,
+commented or re-parented, never worked on) and 27 gain a little (`FAH-147`,
+`JEU-155`, …) because a write call no longer cuts the previous ticket's run.
+The `commit` count rising by 6 is the same effect seen from the other side: a
+write marker used to outrank the real `commit` marker of the same message.
+
+### 12.6 What S4 does not do
+
+* **A read after a creation is still a read.** The created ticket's identifier
+  arrives in the tool *result*, and no rule of this pipeline reads results: both
+  sides work on `{ name, input }` (spec 05 §2; `opencode-db.ts` takes
+  `state.input` of a `session_message` part and nothing else), and OpenCode
+  externalises its large tool outputs into
+  `~/.local/share/opencode/tool-output/<file>` — the stored history shows the
+  agent *reading that file back* (`read` tool input) rather than the result
+  inline. The live plugin does receive results (`session.tool.success` carries
+  their `content`), so the gap could be closed live, but not in the backfill: one
+  session would then mean two different things before and after a re-import,
+  which the replacement rule of spec 05 §4 forbids. Rare anyway: creations are
+  followed by writes and commits, both handled.
+* **A write call at the end of a real work session stops adding evidence**: the
+  session's earlier signals (`user_intent`, `git_branch`, `commit`, a `get_issue`
+  read) still carry it, which is why only 20.7 h moved between tickets.
+* **A Linear call with a verb neither list knows** (`linear_approve_issue`) is
+  treated as management: writing nothing is the safe direction for a detector
+  whose problem is false work, and the spec says so explicitly rather than
+  guessing.
+
+---
+
+## 13. Ticket look-alikes: hex fragments (deny list)
+
+A Linear user, project, milestone, attachment or cursor identifier is a UUID
+(`"teamId":"41004d28-cf27-4842-87e1-90ac2d41aa47"`,
+`"cursor":"d2af3b1d-4476-4e71-bc41-e3e445ea9948"`), and download names are built
+from them (`~/Downloads/tfsEposSync-recette-8e141351-bb2e-4748-….zip`). When such
+a fragment starts with a letter a–f, the ticket regex of spec 05 §2 takes it for
+a ticket:
+
+| | markers naming a hex fragment |
+| --- | --- |
+| pre-S4 rules (§12 "before") | 52 |
+| S4 rules (§12 "after") | 34 |
+
+Examples from the history: `C00C3222-1775` (an `assignee`), `F5F6-4252`,
+`FBEFA8D6-6591` (a `projectId`), `D2AF3B1D-4476` (a cursor). Fragments that start
+with a digit (`3613-12404`, a Figma `node-id`) never matched the regex, which is
+why the rule below is about *both sides* looking like a hex run — 4 characters or
+more on the key, 4 digits or more on the number.
+
+They are not tickets (none of them is among the owner's 6 564 `issue`
+identifiers, and no team key of the workspace is a hex run), they carry
+`linear_tool` 0.9 when they sit in a `linear_get_issue` input next to a real id,
+and they distort the counts the rules reason about: a message naming a real
+ticket plus one fragment reaches R3's `≤ 2 ids` — this is why `LOG-163` and
+`LOG-167`, both real pasted ticket bodies, are only `user_mention` without the
+rule — and a tool call naming one real and one fake ticket reaches the
+`≤ 2 tickets` limit of the `linear_tool` rule.
+
+On the real history the deny rule:
+
+* removes **all 52** of the pre-S4 markers (34 under the S4 rules);
+* upgrades the `LOG-163` / `LOG-167` pasted ticket bodies from `user_mention` to
+  `user_intent` (+0.8 h, one more ticket with hours on both sides of §12.5:
+  438.9 h / 292 → 439.7 h / 293 before S4, 418.8 h / 248 → 419.6 h / 249 after);
+* revives 4 markers the fragments had pushed past a limit on the pre-S4 rules —
+  `KFF-175`/`KFF-178` (real, their write call named one fake id too many) and
+  `DELOS-2`/`FRONT-56`, which are look-alikes in their own right (a
+  `delos-2.gitbook.io` link, a Sentry slug `PIZAGRAM-FRONT-56`). Under the S4
+  rules none of them comes back: all four sit in a *write* call, which S4 drops.
+
+Deliberate limit: this is a shape, not a list, so a team key of ≥ 4 hex
+characters with a ≥ 4 digit number would be rejected too. No workspace in the
+corpus has one, and `opts.teamKeys` does not override the deny list — as for
+every other entry of it.

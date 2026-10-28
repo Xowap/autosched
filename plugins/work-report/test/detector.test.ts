@@ -362,6 +362,21 @@ const rows: Row[] = [
   { name: "deny: RFC-* denied", msg: user("RFC-7231 defines it"), expect: [] },
   { name: "deny: HTTP-2 denied", msg: user("HTTP-2 is required"), expect: [] },
   { name: "deny: X-11 denied", msg: user("X-11 forwarding"), expect: [] },
+  {
+    name: "deny: a fragment of a Linear user id is not a ticket",
+    msg: user("the owner <hex> is c00c3222-1775, do not touch it"),
+    expect: [],
+  },
+  {
+    name: "deny: a UUID segment pasted with a tool input is not a ticket",
+    msg: assistant("", [{ name: "linear_list_issues", input: { team: "9a4786c1-d5f8-4442-b3d0-bf5a01f24ffe" } }]),
+    expect: [],
+  },
+  {
+    name: "deny: a hex key with fewer than 4 digits is left to the other rules",
+    msg: user("Implement F5F6-12"),
+    expect: ["F5F6-12:user_intent"],
+  },
 
   // ------------------------------------------------------------------ team keys
   {
@@ -583,6 +598,134 @@ const rows: Row[] = [
       { name: "linear_get_issue", input: { id: "KFF-129" } },
     ]),
     expect: ["KFF-129:linear_tool"],
+  },
+
+  // ------------------------------- S4: a Linear write is not work (research §12)
+  {
+    name: "S4: a status change on a ticket is no marker",
+    msg: assistant("", [{ name: "linear_save_issue", input: { id: "FAH-84", state: "In Review" } }]),
+    expect: [],
+  },
+  {
+    name: "S4: creating a child ticket does not claim its parent",
+    msg: assistant("", [
+      {
+        name: "linear_save_issue",
+        input: { title: "[Client] Log out", team: "Food@Home-Saint-Barth", parentId: "GAZ-286" },
+      },
+    ]),
+    expect: [],
+  },
+  {
+    name: "S4: posting a comment is no marker",
+    msg: assistant("", [
+      { name: "linear_save_comment", input: { issueId: "FAH-50", body: "Implemented and pushed." } },
+    ]),
+    expect: [],
+  },
+  {
+    name: "S4: a write does not hide the read of the same message",
+    msg: assistant("", [
+      { name: "linear_get_issue", input: { id: "FAH-84" } },
+      { name: "linear_save_issue", input: { id: "KFF-129", state: "Done" } },
+    ]),
+    expect: ["FAH-84:linear_tool"],
+  },
+  {
+    name: "S4: every write tool of the Linear MCP is management",
+    msg: assistant("", [
+      { name: "linear_save_comment", input: { issueId: "FAH-50" } },
+      { name: "linear_save_milestone", input: { id: "FAH-51" } },
+      { name: "linear_save_document", input: { id: "FAH-52" } },
+      { name: "linear_create_issue_label", input: { name: "FAH-53" } },
+      { name: "linear_delete_attachment", input: { id: "FAH-54" } },
+      { name: "linear_create_attachment_from_upload", input: { id: "FAH-55" } },
+    ]),
+    expect: [],
+  },
+  {
+    name: "S4: a code-mode Linear write is management too",
+    msg: assistant("", [
+      {
+        name: "execute",
+        input: {
+          code: 'await tools.linear.save_issue({ title: "Log out", parentId: "GAZ-286" }); await tools["linear"].save_comment({ issueId: "GAZ-287", body: "…" });',
+        },
+      },
+    ]),
+    expect: [],
+  },
+  {
+    name: "S4: a code-mode read keeps its ticket while the write next to it is dropped",
+    msg: assistant("", [
+      {
+        name: "execute",
+        input: {
+          code: 'const issue = await tools.linear.get_issue({ id: "FAH-84" }); await tools["linear"].save_issue({ id: "KFF-129", state: "In Review" });',
+        },
+      },
+    ]),
+    expect: ["FAH-84:linear_tool"],
+  },
+  {
+    name: "S4: an unknown Linear verb is not evidence of work",
+    msg: assistant("", [{ name: "linear_approve_issue", input: { id: "FAH-84" } }]),
+    expect: [],
+  },
+  {
+    name: "S4: reading a ticket is still work",
+    msg: assistant("", [{ name: "linear_get_issue", input: { id: "FAH-84" } }]),
+    expect: ["FAH-84:linear_tool"],
+  },
+  {
+    name: "S4: a management request claims nothing (the id is a mention)",
+    msg: user("create a ticket as child of GAZ-286 and delete the files you have created and do nothing else"),
+    expect: ["GAZ-286:user_mention"],
+  },
+  {
+    name: "S4: a creation request with the id as its sequel",
+    msg: {
+      role: "user",
+      text: "so open a logout ticket, put the right links to Figma, mark it todo and as a sequel of fah-31",
+      tools: [],
+      skills: [],
+      sessionTitle: "FAH-31 app logout UI (Profile & floating menu)",
+    },
+    expect: ["FAH-31:user_mention"],
+  },
+  {
+    name: "S4: reassigning a ticket is not work on it",
+    msg: {
+      role: "user",
+      text: "Reassign FAH-193 to me, and keep it in progress",
+      tools: [],
+      skills: [],
+      sessionTitle: "FAH-193 verification",
+    },
+    expect: ["FAH-193:user_mention"],
+  },
+  {
+    name: "S4: work wins over a management tail on a later mention",
+    msg: user(
+      "Gather all the GAZ-207 commits as one single commit, using the skill to describe what was done. Then: - Drop a comment on GAZ-207 explaining in a way that my project manager will understand",
+    ),
+    expect: ["GAZ-207:user_intent"],
+  },
+  {
+    name: "S4: updating the description of a ticket stays a work sentence",
+    msg: {
+      role: "user",
+      text: "write a specification for the whole feature, and update the description of the GAZ-142 ticket",
+      tools: [],
+      skills: [],
+      sessionTitle: "Testing GAZ-142 with CRM API mocks",
+    },
+    expect: ["GAZ-142:user_intent"],
+  },
+  {
+    name: "S4: cancelling a ticket is not work on it",
+    msg: user("Can you cancel REMY-425 and methodically scrape all the documents produced today?"),
+    expect: ["REMY-425:user_mention"],
   },
 ];
 

@@ -22,7 +22,7 @@
 //! no global state and no environment read here.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -566,7 +566,7 @@ impl JobDeps {
         let mut files = 0;
         let mut tops: Vec<(String, usize)> = Vec::new();
         let mut unreachable: Vec<String> = Vec::new();
-        let mut backfilled = Vec::new();
+        let mut backfilled: Vec<Machine> = Vec::new();
         for machine in &machines {
             let shell = self.clients.machine(machine);
             let command = machine.backfill(&self.config_dir, &self.data_dir, &machine_name);
@@ -576,7 +576,7 @@ impl JobDeps {
                     markers += run.markers;
                     files += run.files;
                     tops.extend(run.top_tickets.iter().cloned());
-                    backfilled.push(machine.label());
+                    backfilled.push(machine.clone());
                     tracing::info!(
                         machine = %machine.label(),
                         messages = run.messages,
@@ -600,18 +600,29 @@ impl JobDeps {
             }
         }
 
+        // What those reports produced before is forgotten first (spec 05 §4):
+        // ingestion only inserts, so the markers an older detector wrote would
+        // otherwise survive a re-import forever. Only machines that backfilled
+        // are replaced — the reports of an unreachable one are the only copy of
+        // its events and stay as they are.
+        let local_root = autosched_worklog::work_reports_root(&self.data_dir, &machine_name);
+        let replaced = self.replace_reports(&backfilled, &local_root, now).await?;
+
         // The backfill wrote the same JSONL files the live plugin writes, so
         // ingestion is the ordinary one (local + every remote) — and so is the
         // interval recomputation.
         let ingested = self.ingest_work_reports(now).await?;
         let mut report = Report::new(format!(
-            "backfilled {} messages → {markers} markers into {files} files on {} of {} machines, then {}",
+            "backfilled {} messages → {markers} markers into {files} files on {} of {} machines, replaced {replaced} events, then {}",
             messages,
             backfilled.len(),
             machines.len(),
             ingested.text
         ));
         report.facts = ingested.facts;
+        report
+            .facts
+            .insert("replaced_events".to_owned(), serde_json::json!(replaced));
         if !unreachable.is_empty() {
             report.text.push_str(&format!(
                 ", {} machine(s) could not be backfilled: {}",
@@ -624,6 +635,67 @@ impl JobDeps {
             .fact("markers", serde_json::json!(markers))
             .fact("top_tickets", serde_json::json!(tops))
             .fact("unreachable", serde_json::json!(unreachable)))
+    }
+
+    /// Replace what the reports of `machines` produced, so the freshly
+    /// regenerated ones are the only evidence left for their sessions
+    /// (spec 05 §4, [`autosched_worklog::forget_reports`]).
+    ///
+    /// Only a machine whose tree can be *read* is replaced: a remote one that
+    /// cannot be listed or read keeps its events (they are the only copy of what
+    /// it did), while the local tree failing is an error like any other local
+    /// failure. Returns the number of event rows deleted.
+    async fn replace_reports(
+        &self,
+        machines: &[Machine],
+        root: &Path,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let database = &self.database;
+        let mut replaced = 0;
+        for machine in machines {
+            let sessions = match machine {
+                // A machine that has never written a report has no tree at all
+                // (the plugin creates it, spec 05 §1): there is nothing to
+                // replace, exactly like the "nothing to ingest yet" the
+                // ingestion reports for that machine. A tree that *exists* but
+                // cannot be read is an error, like everywhere else.
+                Machine::Local if !root.is_dir() => continue,
+                Machine::Local => autosched_worklog::covered_sessions(root)
+                    .with_context(|| format!("reading the sessions of {}", root.display()))?,
+                Machine::Remote(remote) => {
+                    let shell = self.clients.machine(machine);
+                    match autosched_worklog::remote_covered_sessions(shell.as_ref(), &remote.path)
+                        .await
+                    {
+                        Ok(sessions) => sessions,
+                        Err(failure) => {
+                            tracing::warn!(
+                                remote = %remote.name,
+                                failure = %failure,
+                                "keeping the events of a remote machine whose reports cannot be read"
+                            );
+                            continue;
+                        }
+                    }
+                }
+            };
+            let source = match machine {
+                Machine::Local => autosched_worklog::LOCAL_SOURCE.to_owned(),
+                Machine::Remote(remote) => autosched_worklog::remote_source(&remote.name),
+            };
+            let summary = autosched_worklog::forget_reports(database, &source, &sessions, now)
+                .await
+                .with_context(|| format!("replacing the reports of {}", machine.label()))?;
+            tracing::info!(
+                machine = %machine.label(),
+                sessions = summary.sessions,
+                events = summary.events,
+                "forgot the previous reports of a machine before reading them again"
+            );
+            replaced += summary.events;
+        }
+        Ok(replaced)
     }
 
     /// Fetch from Linear the tickets the confident markers name that are not

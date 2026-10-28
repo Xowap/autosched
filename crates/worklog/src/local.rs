@@ -8,6 +8,7 @@
 //! passed in by the caller — the `work-reports/` tree, or one machine's
 //! directory under it; this crate never looks at `$HOME` or the environment.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use autosched_core::worklog::WorkEvent;
@@ -97,6 +98,28 @@ pub async fn ingest_local(
         cursor::save(db, LOCAL_SOURCE, &position, now).await?;
     }
     Ok(summary)
+}
+
+/// Every session the `*.jsonl` files under `root` cover (spec 05 §4, re-import).
+///
+/// Read for [`crate::forget_reports`]: the sessions of a report tree are the
+/// scope of a re-import, so that replacing one machine's reports never touches
+/// the events another machine's reports produced. Invalid lines are skipped like
+/// everywhere else in ingestion (spec 05 §5) — a line that is not an event names
+/// no session.
+pub fn covered_sessions(root: &Path) -> Result<HashSet<String>> {
+    let mut sessions = HashSet::new();
+    for meta in collect_jsonl(root)? {
+        let path = root.join(&meta.rel);
+        let data = std::fs::read(&path).map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?;
+        for event in jsonl::parse_chunk(&meta.rel, 0, &data).events {
+            sessions.insert(event.session_id);
+        }
+    }
+    Ok(sessions)
 }
 
 /// Every `*.jsonl` file under `root`, relative paths, sorted for determinism.

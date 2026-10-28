@@ -5,9 +5,18 @@
  * assistant tool calls of one message — the only way 54 % of the real work
  * sessions are detectable at all, since the user never types the id there
  * (`docs/research/work-start-patterns.md` §1). Pure: it never runs a command.
+ *
+ * **Reading a ticket is work evidence, writing to it is not** (S4 of spec 05
+ * §2, research §12): `linear_get_issue` / `linear_list_issues` mean the agent
+ * is working on the ticket, while `linear_save_issue` (create, description,
+ * `stateId`, `parentId`), `linear_save_comment` or any other mutation mean it
+ * is *managing* it — the user's own words: "you're making no difference between
+ * when I just create an issue and when I work on it". On the real history 584
+ * assistant messages carry a Linear write and 311 of them were claimed as work
+ * before this rule existed.
  */
 
-import { excerpt, findTickets, marker } from "./tickets.ts";
+import { excerpt, findTickets, marker, type TicketHit } from "./tickets.ts";
 import type { Marker, ToolCall } from "./types.ts";
 
 /** Shell tool names (`bash`, `tools.bash`, `terminal_shell`, …). */
@@ -24,6 +33,31 @@ const SHELL_TOOLS: readonly string[] = [
 
 /** Distinct tickets one tool call may name before it counts as a batch read. */
 const MAX_TICKETS_PER_TOOL_CALL = 2;
+
+/**
+ * Linear call names: `linear_get_issue` (MCP tool name), `tools.linear.get_issue`
+ * (a namespaced one) and the bracket form `tools["linear"].get_issue` (the same
+ * call written in a code-mode executor). The namespaced forms are matched whole,
+ * so that a region starts right after the call name. The verb decides between
+ * work evidence and management (S4).
+ */
+const LINEAR_CALL_RE =
+  /\b(?:tools\s*\[\s*["']linear["']\s*\]|tools\.linear|linear)[._]([a-z]+)_([a-z][a-z0-9_]*)/g;
+
+/**
+ * Linear verbs that **read** Linear: the agent is looking at a ticket, which is
+ * the evidence that it works on it (spec 05 §2, `linear_tool`).
+ *
+ * Every other verb is management, so it yields no marker: `save`/`create`
+ * (issue, comment, document, milestone, project, label, attachment) change
+ * Linear, and a verb this build does not know is a mutation it cannot read —
+ * guessing "read" there is exactly what made the user say the history reading
+ * "is not good".
+ */
+const LINEAR_READ_VERBS: ReadonlySet<string> = new Set(["get", "list", "search"]);
+
+/** Code-mode tools whose input is code that may call `tools.linear.*`. */
+const CODE_TOOL_RE = /(execute|code|eval|tools?)/;
 
 /**
  * Branch argument of `git checkout|switch` or `git worktree add`, up to the
@@ -65,17 +99,33 @@ function isShellTool(name: string): boolean {
 }
 
 /**
- * True when a tool call is a Linear issue call. Two shapes count (spec 05 §2):
- * a dedicated tool (`linear_get_issue`, `tools.linear.get_issue`) or a code-mode
- * executor whose code text calls into the linear MCP tools.
+ * The Linear calls of one tool call, as `{ verb, text }` regions: the text of
+ * a call is what follows its name, up to the name of the next one — a region
+ * owns the arguments of exactly one call, so a code-mode `execute` that reads
+ * one ticket and then comments on another keeps the read and drops the write.
+ *
+ * Two shapes reach here: the tool *is* a Linear call (`linear_get_issue`, a
+ * `tools.linear.get_issue` tool), or it is a code-mode executor whose code text
+ * calls into Linear. The code arrives JSON-encoded (`tools[\"linear\"]`), so the
+ * escaped quotes are undone before scanning; a region is then sliced from that
+ * same text, which keeps the two consistent.
  */
-function isLinearIssueTool(name: string, input: unknown): boolean {
+function linearRegions(name: string, input: unknown): { verb: string; text: string }[] {
   const lower = name.toLowerCase();
-  if (lower.includes("linear") && lower.includes("issue")) return true;
-  const isCodeTool = /(execute|code|eval|tools?)/.test(lower);
-  if (!isCodeTool) return false;
-  const text = toText(input).toLowerCase();
-  return text.includes("linear") && /issue/.test(text);
+  // The tool *is* the Linear call (`linear_get_issue`, a namespaced
+  // `tools.linear.get_issue`, …): its whole input is the arguments of that one
+  // call, whatever prefix the tool name carries.
+  const direct = [...lower.matchAll(LINEAR_CALL_RE)][0];
+  if (direct && lower.endsWith(direct[0])) {
+    return [{ verb: direct[1] ?? "", text: toText(input) }];
+  }
+  if (!CODE_TOOL_RE.test(lower)) return [];
+  const text = toText(input).replaceAll('\\"', '"').replaceAll("\\'", "'");
+  const calls = [...text.matchAll(LINEAR_CALL_RE)];
+  return calls.map((call, index) => ({
+    verb: call[1] ?? "",
+    text: text.slice((call.index ?? 0) + call[0].length, calls[index + 1]?.index ?? text.length),
+  }));
 }
 
 function unquote(value: string): string {
@@ -128,17 +178,25 @@ export function toolMarkers(tool: ToolCall, teamKeys?: readonly string[]): Marke
   const name = tool.name;
   if (!name) return [];
   const markers: Marker[] = [];
-  const inputText = toText(tool.input);
 
-  if (isLinearIssueTool(name, tool.input)) {
-    const hits = findTickets(inputText, teamKeys);
-    // A single call naming more than MAX_TICKETS_PER_TOOL_CALL tickets (a
-    // code-mode `execute` batch-reading issues) is a read, not the start of
-    // work, and must not attribute the session to dozens of tickets.
-    if (hits.length <= MAX_TICKETS_PER_TOOL_CALL) {
-      for (const hit of hits) {
-        markers.push(marker(hit, "linear_tool", excerpt(inputText, hit.index, hit.index + hit.length)));
-      }
+  const reads: { hit: TicketHit; region: string }[] = [];
+  const seen = new Set<string>();
+  for (const region of linearRegions(name, tool.input)) {
+    // S4: only a read is evidence of work. A write (`save`, `create`, …) manages
+    // the ticket, and an unknown verb is not evidence either.
+    if (!LINEAR_READ_VERBS.has(region.verb)) continue;
+    for (const hit of findTickets(region.text, teamKeys)) {
+      if (seen.has(hit.ticket)) continue;
+      seen.add(hit.ticket);
+      reads.push({ hit, region: region.text });
+    }
+  }
+  // One call naming more than MAX_TICKETS_PER_TOOL_CALL tickets (a code-mode
+  // `execute` batch-reading issues) is a read, not the start of work, and must
+  // not attribute the session to dozens of tickets.
+  if (reads.length <= MAX_TICKETS_PER_TOOL_CALL) {
+    for (const { hit, region } of reads) {
+      markers.push(marker(hit, "linear_tool", excerpt(region, hit.index, hit.index + hit.length)));
     }
   }
 

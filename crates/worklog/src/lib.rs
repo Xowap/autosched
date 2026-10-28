@@ -14,6 +14,10 @@
 //!   [`Shell`] port — [`SshShell`] in production, [`LocalShell`] for this
 //!   machine, a fake in tests.
 //! * [`recompute_intervals`] derives `work_interval` from every stored event.
+//! * [`forget_reports`] replaces what a report tree produced before it is read
+//!   again: the events of the sessions the tree covers are dropped and its
+//!   cursor reset, which is how **Import history** applies a new detector to
+//!   already-ingested history (spec 05 §4).
 //! * [`report`] renders the `autosched worklog report` lines.
 //! * [`backfill_command`] builds the `bun run backfill.ts …` argument vector of
 //!   spec 05 §4 and [`run_backfill`] runs it on a machine.
@@ -33,6 +37,7 @@ mod intervals;
 mod jsonl;
 mod local;
 mod plugin;
+mod reimport;
 mod remote;
 mod report;
 mod shell;
@@ -43,11 +48,15 @@ pub use backfill::{
 };
 pub use error::{Error, Result};
 pub use intervals::{RecomputeSummary, recompute_intervals};
-pub use local::{IngestSummary, LOCAL_SOURCE, ingest_local, work_reports_root};
+pub use local::{IngestSummary, LOCAL_SOURCE, covered_sessions, ingest_local, work_reports_root};
 pub use plugin::{
     InstallReport, NO_PLUGIN_MARKER, PLUGIN_DIR_NAME, PluginSource, REMOTE_PLUGIN_BACKUP_ROOT,
     REMOTE_PLUGIN_DIR, install_plugin, installed_plugin_version, plugin_backup_root, plugin_dir,
 };
-pub use remote::{RemoteIngestSummary, ingest_remote, list_reports, listing_command, tail_command};
+pub use reimport::{ReplaceSummary, forget_reports};
+pub use remote::{
+    RemoteIngestSummary, ingest_remote, list_reports, listing_command, remote_covered_sessions,
+    remote_source, tail_command,
+};
 pub use report::report;
 pub use shell::{CommandOutput, LocalShell, RemoteFailure, Shell, ShellFuture, SshShell};

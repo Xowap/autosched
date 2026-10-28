@@ -492,7 +492,9 @@ impl SettingsWindow {
             )
             .child(
                 Label::new(format!(
-                    "Rebuilds the work reports from OpenCode's database on {}.",
+                    "Rebuilds the work reports from OpenCode's database on {}, \
+                     then re-reads the sessions they cover — what an older import \
+                     recorded for them does not stay behind.",
                     match remotes {
                         0 => "this machine".to_owned(),
                         1 => "this machine and the remote machine".to_owned(),
