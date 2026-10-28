@@ -809,17 +809,41 @@ mod tests {
     }
 
     /// The collapsible pane opens as a rail in a narrow window and as a column
-    /// in a wide one (spec 08: the top picks are collapsed below ~1240 px).
+    /// in a wide one (spec 08: the top picks are collapsed below ~1240 px), and
+    /// the explanation is what gives the suggestion list the room its own rows
+    /// need at the window's minimum width — the list never opens below that.
     #[test]
     fn the_collapsible_pane_opens_as_a_rail_below_its_threshold() {
         let panes = schedule();
 
         let wide = fitted(&panes, &[None, None, None], 1600.);
         assert_eq!(wide[0], Some(12.5));
+        assert_eq!(
+            wide[2],
+            Some(22.),
+            "a window wide enough holds all three panes at their own widths"
+        );
+
         let narrow = fitted(&panes, &[None, None, None], 1000.);
         assert_eq!(narrow[0], Some(2.5));
-        // Neither window changes what the other panes open with.
-        assert_eq!(narrow[2], Some(22.));
+        let explanation = narrow[2].expect("the explanation keeps a width");
+        assert!(
+            explanation >= panes[2].narrowest(),
+            "the explanation went below its own minimum: {explanation}"
+        );
+        assert!(
+            explanation < 22.,
+            "the explanation kept its declared width while the list starved: \
+             {explanation}"
+        );
+        // The list takes what is left, and never less than its own minimum.
+        let room = (1000. - SIDEBAR_WIDTH) / 16.;
+        let list = room - narrow[0].unwrap() - explanation;
+        assert!(
+            list >= panes[1].narrowest(),
+            "the suggestion list opens at {list} rem, its minimum is {}",
+            panes[1].narrowest()
+        );
     }
 
     /// A collapsible pane squeezed by the window becomes its rail, and the
@@ -831,10 +855,11 @@ mod tests {
         // The user opened the picks in a wide window, then made it narrow.
         let widths = fitted(&panes, &[Some(12.5), None, Some(22.)], 1000.);
         assert_eq!(widths[0], Some(2.5), "the top picks are not a rail");
-        assert_eq!(
-            widths[2],
-            Some(22.),
-            "the explanation gave room to a rail it did not need"
+        assert!(
+            widths[2].unwrap() >= panes[2].narrowest(),
+            "the explanation gave room the list needed and dropped below its \
+             own minimum: {:?}",
+            widths[2]
         );
 
         // A window that cannot hold the rail beside the others either takes the
@@ -843,9 +868,9 @@ mod tests {
         let widths = fitted(&panes, &[Some(12.5), None, Some(22.)], 960.);
         let beside: f32 = widths[0].unwrap() + widths[2].unwrap();
         assert_eq!(widths[0], Some(2.5));
-        assert!(widths[2].unwrap() >= 18., "{widths:?}");
+        assert!(widths[2].unwrap() >= panes[2].narrowest(), "{widths:?}");
         assert!(
-            beside + 21. <= (960. - SIDEBAR_WIDTH) / 16. + 0.01,
+            beside + panes[1].narrowest() <= (960. - SIDEBAR_WIDTH) / 16. + 0.01,
             "the panes overflow the smallest window: {widths:?}"
         );
     }

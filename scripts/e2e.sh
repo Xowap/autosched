@@ -10,9 +10,7 @@
 # accessibility bus, runtime directory and keyring are never touched.
 #
 #   scripts/e2e.sh                    # every scenario
-#   scripts/e2e.sh the_window_shows   # one test (a cargo test *name* filter;
-#                                     # a filter that matches nothing runs no
-#                                     # test at all and still exits 0)
+#   scripts/e2e.sh the_window_shows   # one test (a cargo test *name* filter)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 E2E_TIMEOUT="${E2E_TIMEOUT:-900}"
@@ -21,4 +19,17 @@ timeout "$E2E_TIMEOUT" scripts/limited.sh cargo build -p autosched-app
 # Prerequisites first: a machine that cannot run the suite fails in seconds
 # with a message naming what is missing, instead of inside a scenario.
 timeout "$E2E_TIMEOUT" scripts/limited.sh cargo test -p autosched-e2e --test prerequisites
+
+# A filter that matches no test would run nothing and still exit 0: the gate
+# would report a green run for a scenario that does not exist (a renamed test,
+# a typo). Ask the binary what it holds first and refuse an empty selection.
+if [[ "$#" -gt 0 ]]; then
+  selected="$(timeout "$E2E_TIMEOUT" scripts/limited.sh cargo test -p autosched-e2e -- \
+    --list "$@" | grep -c ': test$' || true)"
+  if [[ "$selected" -eq 0 ]]; then
+    echo "e2e.sh: no test matches $*" >&2
+    exit 1
+  fi
+fi
+
 timeout "$E2E_TIMEOUT" scripts/limited.sh cargo test -p autosched-e2e -- --test-threads=1 "$@"

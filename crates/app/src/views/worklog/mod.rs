@@ -49,11 +49,9 @@ use crate::views::timezone;
 
 use model::{TicketDetail, WeekTotals, WorklogData, WorklogRequest, minutes_of};
 
-/// The width of one weekday cell of the week strip, in rem: seven cells, the
-/// week and its total fit beside the sidebar at the window's minimum size.
-const WEEK_DAY_REMS: f32 = 4.5;
-
-/// The width of the week total at the trailing edge of a strip row, in rem.
+/// The width of the week total at the trailing edge of a strip row, in rem:
+/// the week's own figure, which the seven day cells of the strip share what is
+/// left of the row with.
 const WEEK_TOTAL_REMS: f32 = 5.;
 
 /// The width of the intervals column of a ticket row, in rem: the row's title
@@ -491,8 +489,21 @@ impl Render for WorklogView {
                 .flex_1()
                 .min_h_0()
                 .gap(rems(space::BLOCK_GAP))
-                .p(rems(space::PAGE_PAD))
-                .child(self.render_weeks(data, cx))
+                // The page's own band carries the page's padding; the pane
+                // group below it is mounted flush, the way every other page
+                // mounts it — the panes are fitted to the window minus the
+                // sidebar, and a padded wrapper would leave them wider than the
+                // room they are given (the last pane's trailing edge would be
+                // cut off at the window's minimum size, spec 08 §Layout &
+                // balance).
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(rems(space::PAGE_PAD))
+                        .pt(rems(space::PAGE_PAD))
+                        .child(self.render_weeks(data, cx)),
+                )
                 .child(self.render_panes(data, window, cx))
                 .into_any_element(),
         };
@@ -672,6 +683,7 @@ impl WorklogView {
             .iter()
             .map(|day| {
                 let worked = day.wall_hours > 0.0;
+                let text = format!("{} {}", day.date.format("%a"), day.wall_hours_text());
                 h_flex()
                     .id(week_day_id(day.date))
                     .aria_label(SharedString::from(format!(
@@ -680,18 +692,32 @@ impl WorklogView {
                         day.wall_hours_text()
                     )))
                     .test_support()
-                    .flex_none()
-                    .w(rems(WEEK_DAY_REMS))
+                    // One of seven cells that share the strip: the cells give
+                    // their width back with the pane, so the week's trailing
+                    // total stays on it at the smallest window (spec 08 §Layout
+                    // & balance). A cell too narrow for its own text ellipsizes
+                    // it and keeps the whole of it in its tooltip and its
+                    // accessible name (spec 14 §Layout).
+                    .flex_1()
+                    .min_w_0()
                     .items_baseline()
                     .gap(rems(space::LABEL_GAP))
                     .text_xs()
                     .when(!worked, |cell| cell.text_color(cx.theme().muted_foreground))
+                    .tooltip(full_text_tooltip(text.clone()))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .child(SharedString::from(day.date.format("%a").to_string())),
                     )
-                    .child(SharedString::from(day.wall_hours_text()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(day.wall_hours_text())),
+                    )
                     .into_any_element()
             })
             .collect();

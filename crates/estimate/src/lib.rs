@@ -47,9 +47,10 @@
 //!
 //! [`RunOptions::max_calls`] (`[openrouter] max_calls_per_run`, default
 //! [`DEFAULT_MAX_CALLS`]) is a hard cap: a plan that needs more stops the run
-//! before the first call. [`RunOptions::dry_run`] reports the calls and the
-//! input tokens (chars/4) a run would need, and every [`RunReport`] says what
-//! was called and what came from the cache.
+//! before the first call. [`plan_calls`] reports, without paying for anything,
+//! the calls a run would make right now — what Settings › Estimation shows
+//! before **Train on history** (spec 06 §0, §7) — and every [`RunReport`] says
+//! what the run called and what came from the cache.
 
 mod aspects;
 mod dataset;

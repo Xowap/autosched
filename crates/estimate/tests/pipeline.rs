@@ -31,7 +31,6 @@ async fn run_learns_the_sizes_from_the_text_of_the_synthetic_corpus() {
         .await
         .expect("run");
 
-    assert!(!report.dry_run);
     assert_eq!(report.chat_calls, CORPUS, "one chat per issue to extract");
     assert_eq!(report.chat_calls_cached, 0, "nothing was cached yet");
     assert!(report.chat_input_tokens > 0);
@@ -529,91 +528,6 @@ async fn the_hard_cap_stops_the_run_before_any_call() {
     .await
     .expect("30 chats fit in a budget of 40");
     assert_eq!(report.chat_calls, 30);
-}
-
-#[tokio::test]
-async fn the_dry_run_counts_the_calls_and_the_tokens_without_making_them() {
-    let db = db().await;
-    let corpus = synthetic(70, 11);
-    seed_synthetic(&db, &corpus).await;
-
-    let extractor = CountingExtractor::new();
-    let embedder = CountingEmbedder::new(DIM);
-    let report = run(
-        &db,
-        &extractor,
-        &embedder,
-        RunOptions::new().dry_run(),
-        now(),
-    )
-    .await
-    .expect("dry run");
-
-    assert!(report.dry_run);
-    assert_eq!(report.chat_calls, 70, "one chat per issue to extract");
-    assert!(
-        report.chat_input_tokens > 70 * 4,
-        "the prompts are counted: {}",
-        report.chat_input_tokens
-    );
-    assert_eq!(
-        report.embedding_calls,
-        (70 * TEXT_ASPECTS.len()).div_ceil(64),
-        "nothing is stored yet, so the five texts of every issue are counted, \
-         one request per 64 of them"
-    );
-    assert!(report.embedding_input_tokens > 0);
-    assert!(report.trained, "the first run would train");
-    assert_eq!(report.predicted, 0, "no issue has complete data yet");
-    assert_eq!(report.predictions_cached, 0);
-    assert!(!report.budget_exceeded, "70 chats fit in the default 500");
-
-    // A dry run over a plan bigger than the cap reports the numbers instead
-    // of failing: it is a preview, not a run.
-    let capped = run(
-        &db,
-        &extractor,
-        &embedder,
-        RunOptions::new().dry_run().with_max_calls(10),
-        now(),
-    )
-    .await
-    .expect("a dry run never spends, so the cap cannot stop it");
-    assert!(capped.budget_exceeded);
-    assert_eq!(capped.chat_calls, 70);
-    assert_eq!(extractor.calls(), 0, "a dry run calls nothing");
-    assert_eq!(embedder.calls(), 0, "a dry run calls nothing");
-    assert_eq!(
-        repo::estimates::aspects(&db).await.expect("aspects").len(),
-        0
-    );
-    assert!(
-        repo::estimates::active_artifact(&db)
-            .await
-            .expect("active")
-            .is_none()
-    );
-
-    // After a real run the same preview is all cache hits.
-    run(&db, &extractor, &embedder, RunOptions::new(), now())
-        .await
-        .expect("run");
-    let report = run(
-        &db,
-        &extractor,
-        &embedder,
-        RunOptions::new().dry_run(),
-        now(),
-    )
-    .await
-    .expect("dry run again");
-    assert_eq!(report.chat_calls, 0);
-    assert_eq!(report.chat_calls_cached, 70);
-    assert_eq!(report.chat_input_tokens, 0);
-    assert_eq!(report.embedding_calls, 0);
-    assert!(!report.trained);
-    assert_eq!(report.predictions_cached, 70);
-    assert_eq!(report.predicted, 0);
 }
 
 #[tokio::test]

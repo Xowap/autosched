@@ -873,6 +873,8 @@ impl ScheduleView {
                             )
                             .child(
                                 div()
+                                    .id(("suggestion-title", suggestion.rank))
+                                    .test_support()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
@@ -886,18 +888,24 @@ impl ScheduleView {
                                     .items_center()
                                     .justify_end()
                                     .gap(rems(space::GROUP_GAP))
-                                    .child(
-                                        div()
-                                            .w(rems(2.75))
-                                            .flex_none()
-                                            .text_right()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(match row.continuation {
-                                                true => "(cont.)",
-                                                false => "",
-                                            }),
-                                    )
+                                    // The lane the `(cont.)` marker needs exists
+                                    // only for the rows that carry one: an
+                                    // empty lane on every ordinary row would
+                                    // take its width from the title for
+                                    // nothing. The two numbers after it stay
+                                    // right-aligned either way, so the columns
+                                    // still line up down the list.
+                                    .when(row.continuation, |this| {
+                                        this.child(
+                                            div()
+                                                .w(rems(2.75))
+                                                .flex_none()
+                                                .text_right()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("(cont.)"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .w(rems(2.5))
@@ -1147,6 +1155,12 @@ const KEY_CONTEXT: &str = "Schedule";
 /// The top picks are collapsible (spec 08): below [`PICKS_COLUMN_FROM`] they
 /// open as their rail, and a rail keeps the button that opens them where the
 /// window can hold the three panes.
+///
+/// The list's own minimum is the width one of its rows needs to still name its
+/// ticket ([`LIST_MIN_REMS`]): at the smallest window the shell allows the
+/// three panes do not all fit at a comfortable width, and it is the explanation
+/// that gives its room to the list rather than the other way round — a row
+/// reading `…` instead of a title is not a suggestion anyone can act on.
 pub fn schedule_panes() -> Vec<Pane> {
     vec![
         Pane::new(
@@ -1161,10 +1175,24 @@ pub fn schedule_panes() -> Vec<Pane> {
         .min(PICKS_RAIL)
         .max(20.)
         .keep(),
-        Pane::new("list", Opening::Rest).min(21.).max(70.),
-        Pane::new("explain", 22.).min(18.).max(34.).keep(),
+        Pane::new("list", Opening::Rest).min(LIST_MIN_REMS).max(70.),
+        Pane::new("explain", 22.)
+            .min(EXPLAIN_MIN_REMS)
+            .max(34.)
+            .keep(),
     ]
 }
+
+/// The narrowest the suggestion list may be dragged to, in rem: the rank, the
+/// identifier, the slice and the accumulated start of a row take ~15 rem, and
+/// its title needs the rest to be a title at all. Together with
+/// [`PICKS_RAIL`] and [`EXPLAIN_MIN_REMS`] it is what the three panes need at
+/// the smallest window the shell allows (960 px less the sidebar).
+const LIST_MIN_REMS: f32 = 26.;
+
+/// The narrowest the explanation may be dragged to, in rem: its terms are
+/// label-and-value rows, which wrap long before they overflow.
+const EXPLAIN_MIN_REMS: f32 = 15.5;
 
 /// The window width from which the top picks open as a column instead of their
 /// rail (spec 08: "collapsed by default below ~1240 px instead of
