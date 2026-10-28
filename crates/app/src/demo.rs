@@ -888,7 +888,7 @@ async fn seed_activity(db: &DatabaseConnection, now: DateTime<Utc>) -> Result<(u
         imported,
         now - TimeDelta::hours(6) + TimeDelta::seconds(12),
         Some(
-            r#"{"text":"backfilled 4312 messages → 356 markers into 24 files on 2 of 2 machines, then ingested 120 events from 2 machines","messages":4312,"markers":356,"top_tickets":[["KFF-129",42],["FAH-84",31]],"events":120,"machines":2}"#,
+            r#"{"text":"backfilled 4312 messages → 356 markers into 24 files on 2 of 2 machines, replaced 118 events, then ingested 120 events from 2 machines","messages":4312,"markers":356,"top_tickets":[["KFF-129",42],["FAH-84",31]],"events":120,"machines":2,"replaced_events":118}"#,
         ),
     )
     .await?;
