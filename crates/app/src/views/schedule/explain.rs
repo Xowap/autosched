@@ -172,7 +172,13 @@ impl ScheduleView {
                             )
                             .when_some(
                                 self.projects.get(&suggestion.issue_id).cloned(),
-                                |this, project| this.child(crate::views::project_tag(&project)),
+                                |this, project| {
+                                    this.child(crate::views::project_tag(
+                                        "explain-project",
+                                        &suggestion.identifier,
+                                        &project,
+                                    ))
+                                },
                             ),
                     )
                     .child(div().text_sm().child(suggestion.title.clone()))

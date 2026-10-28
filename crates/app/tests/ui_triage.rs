@@ -26,10 +26,11 @@ use autosched_app::testing::{demo_services_with, open_app, open_demo_app};
 use autosched_app::views::buckets::sequence_row_id;
 use autosched_app::views::triage::LOCATE_IN_BUCKETS_ID;
 use autosched_app::views::triage::{
-    LIST_ID, TRIAGE_VIEW_ID, restore_id, row_id, undo_button_id, undo_place_button_id,
+    LIST_ID, TRIAGE_VIEW_ID, estimate_id, restore_id, row_id, undo_button_id, undo_place_button_id,
 };
 use autosched_core::sequence;
 use autosched_db::repo;
+use autosched_db::row::EstimateRow;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext, Window};
 
@@ -286,8 +287,9 @@ async fn a_long_list_keeps_its_rows_and_scrolls_to_the_last_one(cx: &mut TestApp
 }
 
 /// Add `count` tickets to the triage set: mine, open and unplaced, so the list
-/// is longer than the pane.
-async fn grow_triage(services: &Services, count: usize) {
+/// is longer than the pane. Returns their issue ids, in the order they are
+/// created.
+async fn grow_triage(services: &Services, count: usize) -> Vec<String> {
     let database = services.database().clone();
     let now = services.now();
     let receiver = services.spawn(async move {
@@ -307,13 +309,63 @@ async fn grow_triage(services: &Services, count: usize) {
             row.synced_at = now;
             rows.push(row);
         }
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         repo::issues::upsert_many(&database, &rows).await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(ids)
     });
-    futures::executor::block_on(receiver)
+    let ids = futures::executor::block_on(receiver)
         .expect("the query task runs")
         .expect("the tickets are written");
     services.notify(DataChanged::Issues);
+    ids
+}
+
+/// The estimation job is what produces the figures the rows show (spec 06 §6),
+/// so the tab reloads on `DataChanged::Estimates`: a ticket the job has just
+/// estimated cannot keep showing "no estimate" until something else changes
+/// (spec 08 §Triage: the estimate of a ticket is shown when it is known).
+#[gpui_kit::test]
+async fn an_estimate_the_job_produced_reaches_the_row(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    // A ticket of its own sequence that the estimation job has not seen: it
+    // waits in triage with no figure on its row.
+    let issue_id = grow_triage(&services, 1)
+        .await
+        .into_iter()
+        .next()
+        .expect("one ticket is written");
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row("LONG-0")).is_some() && window.try_find(estimate_id("LONG-0")).is_none()
+    });
+
+    // The job's answer, announced the way the runner announces it
+    // (`DataChanged::Estimates`, spec 12 §5).
+    let database = services.database().clone();
+    let created_at = services.now();
+    let receiver = services.spawn(async move {
+        repo::estimates::upsert_estimate(
+            &database,
+            &EstimateRow {
+                issue_id,
+                hours: 6.0,
+                p10: 3.0,
+                p90: 9.0,
+                model_version: "test".to_owned(),
+                method: "prior".to_owned(),
+                content_hash: String::new(),
+                created_at,
+            },
+        )
+        .await
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the estimate is written");
+    services.notify(DataChanged::Estimates);
+
+    drive_until(cx, handle, |window, _| {
+        window.try_find(estimate_id("LONG-0")).is_some()
+    });
 }
 
 #[gpui_kit::test]

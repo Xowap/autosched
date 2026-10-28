@@ -209,11 +209,24 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     let settings_window = app.window_titled(autosched_app::settings::window::TITLE, STEP)?;
     let section = ui.find("tree item", "Linear")?;
     assert!(
-        section.states.iter().any(|state| state == "selected"),
+        section.is_selected(),
         "Settings did not open on the Linear section: {section:?}"
     );
     ui.click("push button", "Test connection")?;
-    wait_for_linear_workspace(&scenario, linear_account, JOB)?;
+    // What the button wrote is on the account row (`docs/spec/12-application.md`
+    // §2): the workspace the endpoint answered with.
+    scenario.wait_for(
+        scenario.db_path(),
+        &format!("the workspace of the Linear account {linear_account}"),
+        JOB,
+        |database| {
+            Ok(scenario
+                .block_on(repo::accounts::linear_by_id(database, linear_account))?
+                .workspace_url_key
+                .filter(|key| !key.is_empty())
+                .map(|_| ()))
+        },
+    )?;
 
     ui.click("tree item", "Work reports")?;
     ui.wait_for("push button", "Test", STEP)?;
@@ -222,7 +235,18 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     ui.click("tree item", "Everhour")?;
     ui.wait_for("push button", "Test connection", STEP)?;
     ui.click("push button", "Test connection")?;
-    wait_for_everhour_user(&scenario, everhour_account, JOB)?;
+    scenario.wait_for(
+        scenario.db_path(),
+        &format!("the user of the Everhour account {everhour_account}"),
+        JOB,
+        |database| {
+            Ok(scenario
+                .block_on(repo::accounts::everhour_by_id(database, everhour_account))?
+                .user_id
+                .filter(|user| !user.is_empty())
+                .map(|_| ()))
+        },
+    )?;
     scenario.screenshot(&app, 2, "settings", settings_window)?;
     app.close_window(settings_window, STEP)?;
 
@@ -242,9 +266,13 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     ui.click("tree item", "Work log")?;
     ui.wait_for("heading", "Work log", STEP)?;
 
-    // The day is there, with a row per ticket and one per machine.
+    // The day is there, with a row per ticket and one per machine. The work
+    // day is named exactly: a run that starts minutes before the 04:00
+    // boundary pads its last interval into the next work day, which then has
+    // a card of its own.
+    let work_day_label = autosched_app::text::day_label(work_day);
     ui.wait_for_name("list item", "the day of the conversations", STEP, |name| {
-        name.contains("Oct")
+        name.starts_with(&work_day_label)
     })?;
     ui.wait_for_name("push button", "the KFF-310 ticket row", STEP, |name| {
         name.starts_with("KFF-310 ")
@@ -524,44 +552,6 @@ fn wait_for_job_row(ui: &autosched_e2e::ui::UiDriver, label: &str) -> Result<()>
         name.starts_with(&format!("{label}:"))
     })?;
     Ok(())
-}
-
-/// Wait until the Linear account carries what its Test connection detected
-/// (`docs/spec/12-application.md` §2): the workspace of the endpoint.
-fn wait_for_linear_workspace(scenario: &Scenario, account: i32, timeout: Duration) -> Result<()> {
-    let database = scenario.database()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let row = scenario.block_on(repo::accounts::linear_by_id(&database, account))?;
-        if row
-            .workspace_url_key
-            .as_deref()
-            .is_some_and(|key| !key.is_empty())
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!("the Linear account still detected no workspace: {row:?}");
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-/// Wait until the Everhour account carries the user its Test connection
-/// detected (spec 12 §2).
-fn wait_for_everhour_user(scenario: &Scenario, account: i32, timeout: Duration) -> Result<()> {
-    let database = scenario.database()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let row = scenario.block_on(repo::accounts::everhour_by_id(&database, account))?;
-        if row.user_id.as_deref().is_some_and(|user| !user.is_empty()) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!("the Everhour account still detected no user: {row:?}");
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
 }
 
 /// Whether any node of the tree has a name containing `needle`.

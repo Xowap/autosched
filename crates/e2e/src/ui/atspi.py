@@ -60,7 +60,7 @@ def application(name):
 
 
 def describe(node, path):
-    """One node as JSON: its role, name and states."""
+    """One node as JSON: its role, name, states and desktop extents."""
     try:
         role = node.getRoleName()
     except Exception:  # noqa: BLE001
@@ -79,7 +79,25 @@ def describe(node, path):
         "role": role,
         "name": name,
         "states": states,
+        "bounds": extents(node),
     }
+
+
+def extents(node):
+    """The desktop bounds of `node`, or None when it has none.
+
+    Desktop coordinates are what a pointer needs — the harness moves the
+    pointer of the scenario's own private display (`docs/spec/10-e2e.md`
+    §Harness) — and the adapter reports the node's box in them, the window's
+    own position included.
+    """
+    try:
+        rect = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    except Exception:  # noqa: BLE001 - a node that carries no Component
+        return None
+    if rect is None or rect.width <= 0 or rect.height <= 0:
+        return None
+    return {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
 
 
 def children_of(node, depth):
