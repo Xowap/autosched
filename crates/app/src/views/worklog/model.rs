@@ -243,22 +243,54 @@ fn and_list(names: &[String]) -> String {
 }
 
 /// The time of one ISO week of the range.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WeekTotals {
     /// ISO year and week (`W43`).
     pub week: (i32, u32),
     /// Hours attributed in the week.
     pub hours: f64,
-    /// Wall-clock hours its days cover ([`WorklogDay::wall_hours`], summed).
+    /// Wall-clock hours its days cover ([`WorklogDay::wall_hours`], summed):
+    /// the week's headline number (spec 14 §Header).
     pub wall_hours: f64,
-    /// Days of the week that carry work.
-    pub days: usize,
+    /// The days of the range this week holds, Monday first, each with its own
+    /// totals: the cells of the week strip (spec 14 §Header).
+    pub days: Vec<DayTotals>,
+}
+
+/// One day of a week strip: a date of the range and what it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DayTotals {
+    /// The day, as the boundary names it.
+    pub date: NaiveDate,
+    /// Hours attributed to its tickets.
+    pub hours: f64,
+    /// Wall-clock hours it covers.
+    pub wall_hours: f64,
+}
+
+impl DayTotals {
+    /// The day as the strip shows it: `1h20m`, or `·` when nothing was worked
+    /// on it — an empty cell says nothing was recorded, not that nothing is
+    /// known.
+    pub fn wall_hours_text(&self) -> String {
+        match self.wall_hours > 0.0 {
+            true => {
+                autosched_core::worklog::format_minutes((self.wall_hours * 60.0).round() as i64)
+            }
+            false => "·".to_owned(),
+        }
+    }
 }
 
 impl WeekTotals {
     /// The week as the summary strip shows it: `W43`.
     pub fn label(&self) -> String {
         format!("W{}", self.week.1)
+    }
+
+    /// How many of the week's days carry work.
+    pub fn worked_days(&self) -> usize {
+        self.days.iter().filter(|day| day.wall_hours > 0.0).count()
     }
 }
 
@@ -541,7 +573,7 @@ impl WorklogData {
         let hours = days.iter().map(|day| day.hours).sum();
         let wall_hours = days.iter().map(|day| day.wall_hours).sum();
         let worked_days = days.iter().filter(|day| day.has_work()).count();
-        let weeks = week_totals(&days);
+        let weeks = week_totals(&range, &days);
 
         let mut machines: Vec<String> = intervals
             .iter()
@@ -654,21 +686,33 @@ fn boundary_error(boundary: DayBoundary, request: &WorklogRequest) -> String {
     )
 }
 
-/// The hours of every ISO week the days belong to, newest first.
-fn week_totals(days: &[WorklogDay]) -> Vec<WeekTotals> {
+/// The totals of every ISO week of `range`, newest first, each with one cell
+/// per day of the range it holds (spec 14 §Header).
+///
+/// The days come from the range, not from the days that carry work: a week
+/// strip shows the week as it was lived, so a weekday nobody worked reads `·`
+/// instead of being missing.
+fn week_totals(range: &DateRange, days: &[WorklogDay]) -> Vec<WeekTotals> {
     let mut weeks: BTreeMap<(i32, u32), WeekTotals> = BTreeMap::new();
-    for day in days {
-        let week = day::iso_week(day.date);
+    for date in range.days() {
+        let week = day::iso_week(date);
+        let worked = days.iter().find(|day| day.date == date);
         let total = weeks.entry(week).or_insert(WeekTotals {
             week,
             hours: 0.0,
             wall_hours: 0.0,
-            days: 0,
+            days: Vec::new(),
         });
-        total.hours += day.hours;
-        total.wall_hours += day.wall_hours;
-        if day.has_work() {
-            total.days += 1;
+        total.days.push(DayTotals {
+            date,
+            hours: worked.map(|day| day.hours).unwrap_or(0.0),
+            wall_hours: worked.map(|day| day.wall_hours).unwrap_or(0.0),
+        });
+    }
+    for day in days {
+        if let Some(total) = weeks.get_mut(&day::iso_week(day.date)) {
+            total.hours += day.hours;
+            total.wall_hours += day.wall_hours;
         }
     }
     let mut totals: Vec<WeekTotals> = weeks.into_values().collect();
@@ -1405,7 +1449,20 @@ mod tests {
             HashSet::new(),
         );
         assert!(data.days.is_empty());
-        assert!(data.weeks.is_empty());
+        // The strip still holds the weeks the range covers, with a cell per day
+        // and nothing in them: an empty week is not the same as no week, and
+        // the pages that show nothing of it decide that themselves (spec 14
+        // §Header).
+        assert_eq!(
+            data.weeks.iter().map(WeekTotals::label).collect::<Vec<_>>(),
+            ["W44", "W43"]
+        );
+        assert!(
+            data.weeks
+                .iter()
+                .flat_map(|week| week.days.iter())
+                .all(|day| day.wall_hours == 0.0 && day.hours == 0.0)
+        );
         assert_eq!(data.hours, 0.0);
         assert_eq!(data.worked_days, 0);
         assert!(data.detail(date(2026, 10, 20), "KFF-1").is_none());
@@ -1448,9 +1505,18 @@ mod tests {
             ["W44", "W43"]
         );
         assert!((data.weeks[1].hours - 3.0).abs() < 1e-6);
-        assert_eq!(data.weeks[1].days, 2, "the two days of week 43");
+        // The strip carries every day of the range, worked on or not: week 43
+        // holds Monday 19 to Sunday 25, of which two days carry work.
+        assert_eq!(data.weeks[1].days.len(), 7, "the seven days of week 43");
+        assert_eq!(data.weeks[1].worked_days(), 2, "two of them carry work");
+        assert_eq!(data.weeks[1].days[0].date, date(2026, 10, 19));
+        assert!((data.weeks[1].days[0].wall_hours - 1.0).abs() < 1e-6);
+        assert_eq!(data.weeks[1].days[1].wall_hours, 0.0, "a day nobody worked");
+        assert_eq!(data.weeks[1].days[1].wall_hours_text(), "·");
         assert!((data.weeks[0].hours - 1.0).abs() < 1e-6);
-        assert_eq!(data.weeks[0].days, 1);
+        assert_eq!(data.weeks[0].worked_days(), 1);
+        assert!((data.weeks[0].wall_hours - 1.0).abs() < 1e-6);
+        assert_eq!(data.weeks[0].days[0].wall_hours_text(), "1h0m");
     }
 
     #[test]

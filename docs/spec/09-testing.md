@@ -57,6 +57,11 @@ page header with a destination hovered), `triage`, `triage-assign-open`,
 `schedule-tune`, `schedule-working-now`, `empty-triage`.
 Each scenario is a function `fn(&mut Window, &mut App, &Entity<AppView>)`
 that drives the view (select page, select row, open popover) before capture.
+The pages added since carry their own: `activity*` (spec 12 §3), `worklog*`
+— including `worklog-long`, `worklog-long-ignored` and `worklog-long-detail`,
+a day of ten sessions, a deep directory and forty ignored signals (spec 14) —
+and `everhour-preview*` (spec 11 §3b, with `everhour-preview-long` for a day of
+tickets nothing posts).
 The reviewer agent reads these PNGs (it has vision) and compares them to the
 spec and design guides.
 
