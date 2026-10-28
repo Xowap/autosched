@@ -384,8 +384,12 @@ fn planning_the_work_through_the_pages() -> Result<()> {
     let summary = run.summary().context("the estimation run has no summary")?;
     ui.click("tree item", "Activity")?;
     ui.wait_for("heading", "Activity", STEP)?;
+    // The row names its state in the words the page uses (`ok` is *Succeeded*
+    // on screen, spec 12 §3: a word beside the dot, never a colour or a status
+    // code), so the lookup goes through the page's own label.
+    let succeeded = autosched_app::views::activity::status_label(repo::jobs::OK);
     ui.wait_for_name("push button", "the estimation run", STEP, |name| {
-        name.starts_with("Estimates ok ") && name.ends_with(&summary)
+        name.starts_with(&format!("Estimates {succeeded} ")) && name.ends_with(&summary)
     })?;
     scenario.screenshot(&app, 7, "activity", window)?;
 

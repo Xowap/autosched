@@ -8,6 +8,7 @@
 //! own.
 
 use chrono::{Datelike as _, Duration};
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
     ActiveTheme as _, Collapsible, Sizable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
@@ -37,8 +38,8 @@ use crate::machines::Machine;
 use crate::settings::field::{Field, FieldKind};
 use crate::settings::section::{SettingsSection, label_of};
 use crate::settings::window::{
-    ADD_REMOTE_ID, About, AccountKind, AccountRef, BACKUP_NOW_ID, CALL_PLAN_ID, FORM_ID,
-    IMPORT_HISTORY_ID, INSTALL_PLUGIN_ID, KEYRING_NOTICE_ID, LAST_IMPORT_ID, NAV_ID,
+    ADD_REMOTE_ID, About, AccountKind, AccountRef, BACKUP_NOW_ID, CALL_PLAN_ID, DEMO_NOTE_ID,
+    FORM_ID, IMPORT_HISTORY_ID, INSTALL_PLUGIN_ID, KEYRING_NOTICE_ID, LAST_IMPORT_ID, NAV_ID,
     OPEN_DATA_FOLDER_ID, PLUGIN_STATE_ID, PluginState, Plugins, RESTORE_ID, SETTINGS_WINDOW_ID,
     SettingsWindow, Status, StatusKey, TRAIN_ON_HISTORY_ID, account_button_id, account_card_id,
     account_input_id, account_key, add_id, install_plugin_id, one_line, plugin_state_id,
@@ -56,6 +57,15 @@ const FOCUS_PREVIEW_ID: &str = "settings-focus-preview";
 /// How much of a store's message the keyring notice shows: a notice band is not
 /// a log viewer, and the cause comes first.
 const KEYRING_NOTICE_CHARS: usize = 240;
+
+/// What a **demo** shows where the Work reports section's machine groups would
+/// be: `--demo` runs no command on the machine it is shown on
+/// (`docs/spec/09-testing.md` §Demo dataset), so it installs no plugin and
+/// imports no machine's history — the section says so instead of drawing the
+/// two controls.
+const DEMO_NOTE: &str = "A demo runs no command on a machine: its work reports are the dataset it \
+                          was seeded with, and it neither installs the plugin nor imports a machine's \
+                          history.";
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -226,6 +236,7 @@ impl SettingsWindow {
                 this.child(
                     Button::new(section.save_id())
                         .label("Save")
+                        .disabled(self.working(StatusKey::Section(section)))
                         .on_click(
                             cx.listener(move |view: &mut SettingsWindow, _, window, cx| {
                                 view.save_section(section, window, cx);
@@ -292,21 +303,28 @@ impl SettingsWindow {
             .child(line)
     }
 
-    /// One stored settings section, as a form of its fields.
+    /// One stored settings section, as a form of its fields, with the section's
+    /// own actions (spec 12 §2).
+    ///
+    /// The **Backup** section is the one whose actions come before its fields:
+    /// they are what the user opens the section for, and a configured bucket
+    /// carries seven fields — at the default 960×680 window a row under them
+    /// sits below the fold of a form that scrolls, which is a button nobody
+    /// reaches.
     fn render_stored_section(
         &self,
         section: Section,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let backup_off = section == Section::Backup && !self.draft.backup.enabled;
+        let key = StatusKey::Section(SettingsSection::from(section));
         // `large` is the form's own rhythm: 4 px between a label and the
         // control it names, 12 px between fields (GPUI Kit, `Form::with_size`).
         let mut form = v_form().large().w_full();
         for field in Field::of(section) {
             form = form.child(self.render_field(field, cx));
         }
-
-        v_flex()
+        let fields = v_flex()
             .gap(rems(space::SECTION_GAP))
             .w_full()
             .child(form)
@@ -317,9 +335,36 @@ impl SettingsWindow {
                 this.child(self.render_cache(cx))
             })
             .when(section == Section::WorkReports, |this| {
-                this.child(self.render_plugin(cx))
-                    .child(self.render_history(cx))
-                    .child(self.render_remote_machines(cx))
+                // A demo runs no command on a machine (spec 09 §Demo dataset):
+                // its plugin and its history are not machine facts but the
+                // fixture it was seeded with, and the actions that would ask the
+                // machine are not drawn (AGENTS.md, "No fake UI").
+                match self.services.is_demo() {
+                    true => this.child(
+                        div()
+                            .id(DEMO_NOTE_ID)
+                            .test_support()
+                            .aria_label(SharedString::from(DEMO_NOTE))
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(DEMO_NOTE)),
+                    ),
+                    false => this
+                        .child(self.render_plugin(cx))
+                        .child(self.render_history(cx))
+                        .child(self.render_remote_machines(cx)),
+                }
+            });
+
+        // Backup is the one section whose actions come before its fields (see
+        // the doc above): for every other section they close the form.
+        let actions_first = section == Section::Backup;
+        v_flex()
+            .gap(rems(space::SECTION_GAP))
+            .w_full()
+            .when(actions_first, |this| {
+                this.child(self.render_section_actions(section, cx))
+                    .child(self.render_status(key, cx))
             })
             .when(backup_off, |this| {
                 this.child(
@@ -331,8 +376,11 @@ impl SettingsWindow {
                     .text_color(cx.theme().muted_foreground),
                 )
             })
-            .child(self.render_section_actions(section, cx))
-            .child(self.render_status(StatusKey::Section(SettingsSection::from(section)), cx))
+            .child(fields)
+            .when(!actions_first, |this| {
+                this.child(self.render_section_actions(section, cx))
+                    .child(self.render_status(key, cx))
+            })
     }
 
     /// The live preview of the working week (spec 12 §2, Work hours): how many
@@ -430,6 +478,9 @@ impl SettingsWindow {
                         Button::new(INSTALL_PLUGIN_ID)
                             .outline()
                             .label("Install plugin")
+                            .disabled(
+                                self.working(StatusKey::Section(SettingsSection::WorkReports)),
+                            )
                             .on_click(cx.listener(|view: &mut SettingsWindow, _, _, cx| {
                                 view.install_plugin(&Machine::Local, cx);
                             })),
@@ -474,6 +525,9 @@ impl SettingsWindow {
                         Button::new(IMPORT_HISTORY_ID)
                             .outline()
                             .label("Import history")
+                            .disabled(
+                                self.working(StatusKey::Section(SettingsSection::WorkReports)),
+                            )
                             .on_click(cx.listener(|view: &mut SettingsWindow, _, _, cx| {
                                 view.import_history(cx);
                             })),
@@ -526,6 +580,7 @@ impl SettingsWindow {
                     Button::new(test_id("estimation"))
                         .outline()
                         .label("Test connection")
+                        .disabled(self.working(StatusKey::Section(SettingsSection::from(section))))
                         .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
                             view.test_estimation(window, cx);
                         })),
@@ -536,6 +591,7 @@ impl SettingsWindow {
                     Button::new(TRAIN_ON_HISTORY_ID)
                         .outline()
                         .label("Train on history")
+                        .disabled(self.working(StatusKey::Section(SettingsSection::from(section))))
                         .on_click(cx.listener(|view: &mut SettingsWindow, _, _, cx| {
                             view.train_on_history(cx);
                         })),
@@ -555,6 +611,7 @@ impl SettingsWindow {
                     Button::new(test_id("backup"))
                         .outline()
                         .label("Test connection")
+                        .disabled(self.working(StatusKey::Section(SettingsSection::from(section))))
                         .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
                             view.test_backup(window, cx);
                         })),
@@ -563,24 +620,33 @@ impl SettingsWindow {
             // **Back up now** and **Restore…** need a configured shipper: with
             // the backup off there is nothing to ship from and nothing to
             // restore into, so the actions are not drawn (AGENTS.md, "No fake
-            // UI": a control that cannot work does not exist).
+            // UI": a control that cannot work does not exist). **Restore…** is
+            // also not drawn in a demo, whose database is a throwaway file the
+            // process has no reason to reopen (`--demo` seeds a fresh one, spec
+            // 09 §Demo dataset).
             .when(section == Section::Backup && !backup_off, |this| {
                 this.child(
                     Button::new(BACKUP_NOW_ID)
                         .outline()
                         .label("Back up now")
+                        .disabled(self.working(StatusKey::Section(SettingsSection::from(section))))
                         .on_click(cx.listener(|view: &mut SettingsWindow, _, _, cx| {
                             view.back_up_now(cx);
                         })),
                 )
-                .child(
-                    Button::new(RESTORE_ID)
-                        .outline()
-                        .label("Restore…")
-                        .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
-                            view.open_restore(window, cx);
-                        })),
-                )
+                .when(!self.services.is_demo(), |this| {
+                    this.child(
+                        Button::new(RESTORE_ID)
+                            .outline()
+                            .label("Restore…")
+                            .disabled(
+                                self.working(StatusKey::Section(SettingsSection::from(section))),
+                            )
+                            .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
+                                view.open_restore(window, cx);
+                            })),
+                    )
+                })
             })
     }
 
@@ -786,6 +852,7 @@ impl SettingsWindow {
                         Button::new(account_button_id(account, "test"))
                             .outline()
                             .label("Test connection")
+                            .disabled(self.working(StatusKey::Account(account)))
                             .on_click(cx.listener(
                                 move |view: &mut SettingsWindow, _, window, cx| {
                                     view.test_account(account, window, cx);
@@ -795,6 +862,7 @@ impl SettingsWindow {
                     .child(
                         Button::new(account_button_id(account, "save"))
                             .label("Save")
+                            .disabled(self.working(StatusKey::Account(account)))
                             .on_click(cx.listener(
                                 move |view: &mut SettingsWindow, _, window, cx| {
                                     view.save_account(account, window, cx);
@@ -978,6 +1046,7 @@ impl SettingsWindow {
                         Button::new(test_remote_id(index))
                             .outline()
                             .label("Test")
+                            .disabled(self.working(StatusKey::Remote(index)))
                             .on_click(cx.listener(
                                 move |view: &mut SettingsWindow, _, window, cx| {
                                     view.test_remote(index, window, cx);
@@ -1020,6 +1089,7 @@ impl SettingsWindow {
                     .outline()
                     .small()
                     .label("Install plugin")
+                    .disabled(self.working(StatusKey::Section(SettingsSection::WorkReports)))
                     .on_click(cx.listener(move |view: &mut SettingsWindow, _, _, cx| {
                         if let Some(machine) = view.draft.work_reports.remote.get(index).cloned() {
                             view.install_plugin(&Machine::Remote(machine), cx);
@@ -1082,19 +1152,37 @@ impl SettingsWindow {
             .child(facts(
                 "Database",
                 database_facts(&about),
-                Some(
-                    Button::new(OPEN_DATA_FOLDER_ID)
-                        .outline()
-                        .label("Open data folder")
-                        .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
-                            view.open_data_folder(window, cx);
-                        })),
-                ),
+                // A database in memory has no folder to open (and neither has a
+                // path with no parent): the action is not drawn rather than
+                // drawn and failing (AGENTS.md, "No fake UI"; the tests run on
+                // an in-memory database, so this is the branch they see).
+                about
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .map(|folder| {
+                        Button::new(OPEN_DATA_FOLDER_ID)
+                            .outline()
+                            .label("Open data folder")
+                            .on_click(cx.listener(
+                                move |view: &mut SettingsWindow, _, window, cx| {
+                                    view.open_data_folder(folder.clone(), window, cx);
+                                },
+                            ))
+                    }),
                 cx,
             ))
             .child(facts("Data", data_facts(&about), None, cx))
             .child(self.render_status(StatusKey::Section(SettingsSection::About), cx))
             .into_any_element()
+    }
+
+    /// Whether `key` is running a Save or a Test right now (spec 12 §2: the
+    /// buttons of an action that is running are disabled until it answers, so a
+    /// second press cannot start a second run of it).
+    pub(super) fn working(&self, key: StatusKey) -> bool {
+        matches!(self.status.get(&key), Some(Status::Working(_)))
     }
 
     /// The input entity of one account control.

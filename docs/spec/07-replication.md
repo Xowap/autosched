@@ -55,6 +55,12 @@ match the WAL header and the cumulative checksum chain verifies.
 
 Settings › Backup › **Restore…** (choose a generation; restores into a new file, then the app reopens on it):
 
+**Restore…** lists the generations the bucket holds, newest first, one row per
+generation naming the generation, when its newest object was written and how big
+its snapshot is — the facts the listing holds. The id alone tells nothing: two
+generations of the same second differ only in the random suffix of their id, so
+the size and the time are what the user chooses on.
+
 1. Resolve the generation (`latest.json` unless given).
 2. Download + decompress the snapshot to `<to>.restoring`.
 3. Download WAL objects in `seq` order. Each object holds the WAL header and

@@ -123,6 +123,11 @@ pub struct Process {
     timer: Arc<dyn Timer>,
     /// Whether the process should reopen its database (a restore).
     reopen: Arc<ReopenRequest>,
+    /// Whether this process is `--demo` (`docs/spec/09-testing.md` §Demo
+    /// dataset): what the views may offer then is the demo's business — a
+    /// restore cannot reopen a throwaway database, and a machine is never asked
+    /// to run anything.
+    demo: bool,
 }
 
 impl Process {
@@ -139,9 +144,31 @@ impl Process {
             home,
             data_dir,
             config_dir,
-            clients: Arc::new(crate::jobs::LiveJobClients),
+            clients: Arc::new(crate::jobs::LiveJobClients::live()),
             timer: Arc::new(crate::jobs::SystemTimer),
             reopen: Arc::new(ReopenRequest::new()),
+            demo: false,
+        }
+    }
+
+    /// The process of `--demo`: its database and its directories are the
+    /// throwaway ones the composition root made, its keyring is its own, and
+    /// its work-report actions run on a machine that runs nothing
+    /// (`crate::machines::DemoShell`).
+    ///
+    /// It names no database file: the demo's database is a temporary one the
+    /// user has no reason to open — or to restore, which is why the window
+    /// offers neither (spec 09 §Demo dataset).
+    pub fn demo(home: PathBuf, data_dir: PathBuf, config_dir: PathBuf) -> Self {
+        Self {
+            database_path: None,
+            home,
+            data_dir,
+            config_dir,
+            clients: Arc::new(crate::jobs::LiveJobClients::demo()),
+            timer: Arc::new(crate::jobs::SystemTimer),
+            reopen: Arc::new(ReopenRequest::new()),
+            demo: true,
         }
     }
 
@@ -163,7 +190,17 @@ impl Process {
             clients,
             timer,
             reopen: Arc::new(ReopenRequest::new()),
+            demo: false,
         }
+    }
+
+    /// The same process, as `--demo` (`docs/spec/09-testing.md` §Demo
+    /// dataset): the UI tests drive the demo's own rules — a restore it cannot
+    /// reopen, a machine it never asks anything — with their fakes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn as_demo(mut self) -> Self {
+        self.demo = true;
+        self
     }
 
     /// The file the database was opened from.
@@ -210,6 +247,9 @@ pub struct Services {
     events: broadcast::Sender<DataChanged>,
     /// The configuration generation the background jobs watch (spec 12 §2).
     config: watch::Sender<u64>,
+    /// Whether this process is `--demo` (`docs/spec/09-testing.md` §Demo
+    /// dataset): what the views may offer then is the demo's business.
+    demo: bool,
 }
 
 impl Services {
@@ -267,6 +307,7 @@ impl Services {
             config_dir: process.config_dir,
             events,
             config,
+            demo: process.demo,
         }
     }
 
@@ -280,6 +321,16 @@ impl Services {
     /// The file the database was opened from, when it is a file.
     pub fn database_path(&self) -> Option<&Path> {
         self.database_path.as_deref()
+    }
+
+    /// Whether this process is `--demo` (`docs/spec/09-testing.md` §Demo
+    /// dataset).
+    ///
+    /// It answers what the views may offer: a demo runs on values of its own —
+    /// a throwaway database it could not reopen from a restore, a machine it
+    /// never asks to run anything.
+    pub fn is_demo(&self) -> bool {
+        self.demo
     }
 
     /// The XDG config directory OpenCode's plugins live under (spec 05 §3).

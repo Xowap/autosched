@@ -20,13 +20,22 @@ use std::time::{Duration, Instant};
 use autosched_app::app_view::AppView;
 use autosched_app::services::Services;
 use autosched_app::settings::{SettingsSection, SettingsWindow};
+use autosched_app::shell::Page;
 use autosched_app::shell::panes::{SIDEBAR_WIDTH, Screen, handle_id, setting_key};
-use autosched_app::testing::{open_app, open_demo_app, wait_for_ui};
+use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
+use autosched_app::views::activity::{
+    ACTIVITY_VIEW_ID, LOG_ID, SEARCH_ID as LOG_SEARCH_ID, run_id, run_status_id,
+};
 use autosched_app::views::buckets::{BUCKET_NAME_ID, TREE_ID, bucket_row_id};
 use autosched_app::views::schedule::{
-    EXPLAIN_ID, HIDE_PICKS_ID, RAIL_ID, SHOW_PICKS_ID, TOP_PICKS_ID,
+    EXPLAIN_EMPTY_ID, EXPLAIN_ID, HIDE_PICKS_ID, RAIL_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID,
 };
-use autosched_app::views::triage::{DETAILS_ID, LIST_ID, row_id, triage_panes};
+use autosched_app::views::triage::{
+    ASSIGN_BUCKET_ID, DETAILS_ID, DISCARD_ID, LIST_ID, row_id, triage_panes,
+};
+use autosched_app::views::worklog::{
+    DAYS_ID, DETAIL_ID as WORKLOG_DETAIL_ID, SEARCH_ID, TOTAL_ID, ticket_id, week_day_id, week_id,
+};
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -545,4 +554,314 @@ fn open_settings(
         })
     })
     .expect("open the Settings window")
+}
+
+/// A window at the smallest size the shell allows, and the bounds of `ids`
+/// inside it: an element painted past the window's trailing edge is not
+/// "reachable", it is cut off (`docs/spec/08-ui.md` §Layout & balance).
+///
+/// `scrolling` are the elements that live *inside* a scroll container (a
+/// panel's own content): they are legitimately taller than the pane that
+/// scrolls them, so only their width has to keep to the window.
+fn assert_within(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    page: &str,
+    ids: &[ElementId],
+    scrolling: &[ElementId],
+) {
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        let window_size = window.bounds().size;
+        let check = |id: &ElementId, whole: bool| {
+            let Some(bounds) = window.try_find(id.clone()).map(|found| found.bounds()) else {
+                panic!("{page}: {id} is not on the page at the minimum size");
+            };
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= window_size.width + px(0.5),
+                "{page}: {id} is painted past the window's trailing edge: {:?}..{:?} of {:?}",
+                bounds.left(),
+                bounds.right(),
+                window_size.width,
+            );
+            assert!(
+                bounds.top() >= px(0.),
+                "{page}: {id} is painted above the window: {:?}",
+                bounds.top(),
+            );
+            if whole {
+                assert!(
+                    bounds.bottom() <= window_size.height + px(0.5),
+                    "{page}: {id} is painted past the window's bottom edge: {:?} of {:?}",
+                    bounds.bottom(),
+                    window_size.height,
+                );
+            }
+        };
+        for id in ids {
+            check(id, true);
+        }
+        for id in scrolling {
+            check(id, false);
+        }
+    })
+    .expect("window update");
+}
+
+/// Every page's pane group fits the smallest window the shell allows, and the
+/// content of its panes stays inside it: nothing is cut at the trailing edge
+/// (spec 08 §Layout & balance; the user's "the primary pane overflows right on
+/// Triage/Work log").
+#[gpui_kit::test]
+async fn every_page_fits_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    wait_for_ui(cx, handle, "the triage rows", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(row_id("FAH-60")).is_some()
+    });
+    cx.simulate_window_resize(handle, size(px(MIN_WINDOW.0), px(MIN_WINDOW.1)));
+
+    for (page, dividers, ready, select, ids, scrolling) in [
+        (
+            Page::Triage,
+            1,
+            row_id("FAH-60"),
+            None,
+            vec![
+                id(LIST_ID),
+                id(DETAILS_ID),
+                id(ASSIGN_BUCKET_ID),
+                id(DISCARD_ID),
+                row_id("FAH-60"),
+            ],
+            vec![],
+        ),
+        (
+            Page::Buckets,
+            1,
+            ElementId::from(TREE_ID),
+            None,
+            vec![id(TREE_ID), bucket_row_id(1)],
+            vec![],
+        ),
+        (
+            Page::Schedule,
+            2,
+            rank(1),
+            Some(rank(1)),
+            vec![id(STRATEGY_ID), rank(1)],
+            vec![id(EXPLAIN_ID)],
+        ),
+        (
+            Page::Worklog,
+            1,
+            week_id((2026, 44)),
+            Some(ticket_id(day_of(2026, 10, 26), "GAZ-100")),
+            vec![
+                id(DAYS_ID),
+                id(SEARCH_ID),
+                id(TOTAL_ID),
+                week_id((2026, 44)),
+                week_day_id(day_of(2026, 10, 26)),
+                week_day_id(day_of(2026, 11, 1)),
+            ],
+            vec![id(WORKLOG_DETAIL_ID)],
+        ),
+        (
+            Page::Activity,
+            0,
+            run_id(1),
+            None,
+            vec![id(LOG_ID), id(ACTIVITY_VIEW_ID)],
+            // The runs are the content of a scroll container: a list longer
+            // than its pane scrolls, it does not shrink (spec 08 §Layout &
+            // balance: "lists reach their end").
+            vec![run_id(1)],
+        ),
+    ] {
+        click_page(handle, page, cx);
+        wait_for_ui(cx, handle, page.label(), |window, cx| {
+            window.render_frame(cx);
+            window.try_find(page.view_id()).is_some() && window.try_find(ready.clone()).is_some()
+        });
+        if let Some(select) = select {
+            cx.update_window(handle, |_, window, cx| {
+                window.click(select, cx);
+                window.render_frame(cx);
+            })
+            .expect("window update");
+        }
+        assert_panes_tile(cx, handle, page.label(), dividers, &[]);
+        assert_within(cx, handle, page.label(), &ids, &scrolling);
+    }
+
+    // The shell never wrote a width of its own while doing so: the sizes are
+    // the user's (spec 08: "a drag never re-persists or re-fits a width").
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+    assert!(
+        stored_widths(&services, Screen::Triage).is_empty(),
+        "fitting a page to the minimum window wrote pane widths"
+    );
+}
+
+/// The Activity page at the window's minimum: its run table and its log keep
+/// their columns inside the column that holds them.
+///
+/// The page's two columns are not a divider group — they are not resizable —
+/// and the run table declares its own minimum width, so nothing here may be
+/// painted past the pane's trailing edge (spec 08 §Layout & balance: "content
+/// never clipped or overlapped at the minimum"). What the window-relative check
+/// of [`every_page_fits_the_minimum_window`] cannot see is exactly this: a
+/// column clipped by *its pane* is still inside the window.
+#[gpui_kit::test]
+async fn the_activity_columns_keep_to_their_panes_at_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, _) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    click_page(handle, Page::Activity, cx);
+    wait_for_ui(cx, handle, "the runs", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(run_id(1)).is_some() && window.try_find(LOG_ID).is_some()
+    });
+    cx.simulate_window_resize(handle, size(px(MIN_WINDOW.0), px(MIN_WINDOW.1)));
+
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        // The run table's status lane is the last column of the row: it is the
+        // one a table narrower than its columns loses first, and it is the one
+        // the reader cannot guess from the dot's colour. The pane declares the
+        // width its six columns need, so the lane keeps enough of it to read
+        // ("Succeeded" is ~3.4 rem at this size): the summary column is what
+        // gives way, and the whole of it is in the detail pane.
+        let row = window.find(run_id(1)).bounds();
+        let status = window.find(run_status_id(1)).bounds();
+        assert!(
+            status.right() <= row.right() + px(0.5),
+            "the status column is painted past its row: {:?} of {:?}",
+            status,
+            row
+        );
+        assert!(
+            status.size.width >= px(64.),
+            "the status column is squeezed to {:?} at {:?}: the word does not fit",
+            status.size.width,
+            MIN_WINDOW
+        );
+        let log = window.find(LOG_ID).bounds();
+        let search = window.find(LOG_SEARCH_ID).bounds();
+        assert!(
+            search.right() <= log.right() + px(0.5),
+            "the log search field is painted past the log column: {:?} of {:?}",
+            search,
+            log
+        );
+    })
+    .expect("window update");
+}
+
+/// The Scheduling page with nothing selected: the explanation's empty note
+/// keeps to its pane as well (spec 08 §Layout & balance — at the window's
+/// minimum, no pane's content runs past it).
+#[gpui_kit::test]
+async fn the_explanation_note_keeps_to_its_pane_at_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, _) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    click_page(handle, Page::Schedule, cx);
+    wait_for_ui(cx, handle, "the suggestions", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(rank(1)).is_some()
+            && window.try_find(ElementId::from(EXPLAIN_EMPTY_ID)).is_some()
+    });
+
+    cx.simulate_window_resize(handle, size(px(MIN_WINDOW.0), px(MIN_WINDOW.1)));
+    assert_within(
+        cx,
+        handle,
+        "scheduling",
+        &[ElementId::from(EXPLAIN_EMPTY_ID)],
+        &[],
+    );
+}
+
+/// The date of a day cell of the demo week (the demo clock is 27 Oct 2026).
+fn day_of(year: i32, month: u32, day: u32) -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(year, month, day).expect("a valid date")
+}
+
+/// A page opens with the proportions it declares: the primary pane (the
+/// content the page is read for) takes the larger share, and a secondary pane
+/// opens at its declared reading width (spec 08 §Layout & balance: "Balance").
+#[gpui_kit::test]
+async fn a_page_opens_with_its_declared_proportions(cx: &mut TestAppContext) {
+    let (handle, _) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    wait_for_ui(cx, handle, "the triage rows", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(row_id("FAH-60")).is_some()
+    });
+
+    for (page, dividers, primary, secondary) in [
+        (Page::Triage, 1, 0, 1),
+        (Page::Buckets, 1, 0, 1),
+        (Page::Worklog, 1, 0, 1),
+    ] {
+        click_page(handle, page, cx);
+        wait_for_ui(cx, handle, page.label(), |window, cx| {
+            window.render_frame(cx);
+            window.try_find(page.view_id()).is_some()
+        });
+        let (edges, _) = edges(cx, handle, dividers);
+        let width = |ix: usize| edges[ix + 1] - edges[ix];
+        assert!(
+            width(primary) > width(secondary),
+            "{}: the primary pane is {:?} wide, the secondary {:?}",
+            page.label(),
+            width(primary),
+            width(secondary)
+        );
+    }
+}
+
+/// The title lane of suggestion row `rank`.
+fn suggestion_title(rank: usize) -> ElementId {
+    ElementId::from(("suggestion-title", rank))
+}
+
+/// The Scheduling page is usable at the smallest window the shell allows: a
+/// suggestion row still names its ticket instead of eliding it away
+/// (spec 08 §Layout & balance — the list's own minimum is the width one of its
+/// rows needs).
+#[gpui_kit::test]
+async fn a_suggestion_names_its_ticket_at_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, _) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    click_page(handle, Page::Schedule, cx);
+    wait_for_ui(cx, handle, "the suggestions", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(rank(1)).is_some()
+    });
+
+    cx.simulate_window_resize(handle, size(px(MIN_WINDOW.0), px(MIN_WINDOW.1)));
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        let title = window.find(suggestion_title(1)).bounds();
+        assert!(
+            title.size.width >= px(128.),
+            "a suggestion's title lane is only {:?} wide at {:?}: a title needs \
+             room to be read in",
+            title.size.width,
+            MIN_WINDOW
+        );
+        assert!(
+            title.right() <= window.bounds().size.width,
+            "the title lane is painted past the window's trailing edge"
+        );
+    })
+    .expect("window update");
 }

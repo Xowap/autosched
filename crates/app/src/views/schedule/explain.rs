@@ -24,6 +24,10 @@ use crate::shell::space;
 /// explanation is read top to bottom however long it got).
 pub const EXPLAIN_SCROLL_ID: &str = "schedule-explain-scroll";
 
+/// Element id of the panel with nothing selected: the note that says what
+/// selecting a row does.
+pub const EXPLAIN_EMPTY_ID: &str = "schedule-explain-empty";
+
 /// The tag vocabulary of spec 08: `Hard deadline`, `Deadline`, `Overlooked`,
 /// the Linear priorities and `Quick win`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +113,13 @@ impl ScheduleView {
     pub(super) fn render_explanation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let Some(row) = self.selected_row() else {
             return v_flex()
-                .id("schedule-explain-empty")
+                .id(EXPLAIN_EMPTY_ID)
                 .test_support()
+                // The pane's width, and the note wraps in it: without these the
+                // note takes the width of its own sentence and is painted past
+                // the window at the smallest size (spec 08 §Layout & balance).
+                .w_full()
+                .min_w_0()
                 .gap(rems(space::GROUP_GAP))
                 .p(rems(space::PANE_PAD))
                 .child(

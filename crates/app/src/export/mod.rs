@@ -603,8 +603,19 @@ impl ExportWindow {
             .flex_1()
             .min_h_0()
             .gap(rems(space::BLOCK_GAP))
-            .p(rems(space::PAGE_PAD))
-            .child(self.render_summary(&data.plan, cx))
+            // The summary is the window's own band and carries the window's
+            // padding; the pane group below is mounted flush, so its panes are
+            // exactly the room the window has for them (a padded group is wider
+            // than that room, and its last pane's trailing edge is cut off —
+            // spec 08 §Layout & balance).
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(rems(space::PAGE_PAD))
+                    .pt(rems(space::PAGE_PAD))
+                    .child(self.render_summary(&data.plan, cx)),
+            )
             .child(self.panes.group(
                 "export-panes",
                 vec![

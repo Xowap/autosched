@@ -27,7 +27,8 @@ use autosched_db::repo;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, MouseButton, Window, point,
+    AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, MouseButton, Pixels,
+    ScrollDelta, Window, point, px,
 };
 
 use crate::app_view::AppView;
@@ -426,6 +427,17 @@ impl SettingsScenario {
 /// A settings scenario whose shot is its section exactly as it opens.
 fn settings_nothing(_: &mut Window, _: &mut App, _: &Entity<SettingsWindow>) {}
 
+/// Scroll a settings scenario's form by `by` pixels, the way a user reaches a
+/// control the section puts below the fold of the window it is rendered at.
+fn settings_scroll(window: &mut Window, cx: &mut App, by: Pixels) {
+    window.scroll(
+        crate::settings::window::FORM_ID,
+        ScrollDelta::Pixels(point(px(0.), by)),
+        cx,
+    );
+    window.render_frame(cx);
+}
+
 /// One screenshot per section of the Settings window, plus the Test button of a
 /// Linear account, the remote-machine table and the estimation form with an API
 /// key typed into it.
@@ -464,6 +476,9 @@ pub fn settings_scenarios() -> &'static [SettingsScenario] {
             name: "settings-work-reports",
             section: SettingsSection::WorkReports,
             drive: |window, cx, _| {
+                // The remote table is the end of a long section: the shot is
+                // rendered at the smallest window too, where the form scrolls.
+                settings_scroll(window, cx, px(-320.));
                 window.click(crate::settings::window::ADD_REMOTE_ID, cx);
             },
         },

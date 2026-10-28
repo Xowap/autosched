@@ -31,16 +31,9 @@ const CONCURRENCY: usize = 4;
 /// `[openrouter] max_calls_per_run` default of spec 00.
 pub const DEFAULT_MAX_CALLS: usize = 500;
 
-/// Tokens one aspect text is estimated at when it does not exist yet, for the
-/// dry run (Settings › Estimation) of issues that still need extraction: the
-/// answers of spec 06 §1 are a line or two long.
-const ESTIMATED_ASPECT_TOKENS: usize = 32;
-
 /// Options of [`run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
-    /// Count the requests that would be made, and write nothing.
-    pub dry_run: bool,
     /// Hard cap on the paid calls (chat + embeddings) one run may make
     /// (`[openrouter] max_calls_per_run`, spec 06 §0).
     pub max_calls: usize,
@@ -49,7 +42,6 @@ pub struct RunOptions {
 impl Default for RunOptions {
     fn default() -> Self {
         Self {
-            dry_run: false,
             max_calls: DEFAULT_MAX_CALLS,
         }
     }
@@ -59,12 +51,6 @@ impl RunOptions {
     /// Options for a full run under the default budget.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Count the requests without making them.
-    pub fn dry_run(mut self) -> Self {
-        self.dry_run = true;
-        self
     }
 
     /// Cap the paid calls of the run.
@@ -144,20 +130,14 @@ pub struct ExtractionFailure {
 
 /// What one run did.
 ///
-/// Everything is "would do" in a dry run: no request is made and nothing is
-/// written. The chat figures are exact there; the embedding figures count the
-/// texts a run would send — the texts currently stored for the issues that
-/// still need extraction, and [`ESTIMATED_ASPECT_TOKENS`] per text for the
-/// ones that have none (spec 06 §0).
-///
-/// This is what the Activity summary and the Settings › Estimation panel show
-/// (spec 06 §0, §6; spec 12 §2, §3): the calls made against the cache hits,
-/// the input tokens of a dry run, and the model that is now in use.
+/// The chat figures are what was extracted; the embedding figures count the
+/// texts a run sent — the texts stored for the issues that still needed
+/// extraction. This is what the Activity summary and the Settings › Estimation
+/// panel show (spec 06 §0, §6; spec 12 §2, §3): the calls made against the
+/// cache hits, and the model that is now in use.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunReport {
-    /// Whether nothing was written.
-    pub dry_run: bool,
-    /// Chat calls made (or that would be made): one per issue to extract.
+    /// Chat calls made: one per issue to extract.
     pub chat_calls: usize,
     /// Issues whose aspects were already cached.
     pub chat_calls_cached: usize,
@@ -166,7 +146,7 @@ pub struct RunReport {
     /// Issues skipped because their extraction did not produce the payload of
     /// spec 06 §1.
     pub extraction_failures: Vec<ExtractionFailure>,
-    /// Embeddings requests made (or that would be made).
+    /// Embeddings requests made.
     pub embedding_calls: usize,
     /// Input tokens of those texts, estimated as chars/4.
     pub embedding_input_tokens: usize,
@@ -178,8 +158,8 @@ pub struct RunReport {
     pub embedded: usize,
     /// Labelled training examples used.
     pub training_examples: usize,
-    /// Whether the model was (or would be) retrained; `false` when the active
-    /// artefact already carries this `model_version` (spec 06 §0).
+    /// Whether the model was retrained; `false` when the active artefact
+    /// already carries this `model_version` (spec 06 §0).
     pub trained: bool,
     /// The method of the model in use (`None` before the first training).
     pub method: Option<Method>,
@@ -193,10 +173,6 @@ pub struct RunReport {
     /// Estimates left alone because `(content_hash, model_version)` was
     /// unchanged (spec 06 §0).
     pub predictions_cached: usize,
-    /// Whether the plan needs more paid calls than `RunOptions::max_calls`
-    /// allows. Only a dry run reports it: a real run refuses to start
-    /// ([`Error::Budget`]).
-    pub budget_exceeded: bool,
 }
 
 /// Extract the missing aspects, embed what has none, train the best model and
@@ -231,34 +207,10 @@ pub async fn run(
         embedder.model(),
     )
     .await?;
-    let budget_exceeded = plan.planned_calls() > options.max_calls;
-    if budget_exceeded && !options.dry_run {
+    if plan.planned_calls() > options.max_calls {
         return Err(Error::Budget {
             planned: plan.planned_calls(),
             max: options.max_calls,
-        });
-    }
-
-    if options.dry_run {
-        let state = model_state(db, embedder.model(), extractor.model()).await?;
-        return Ok(RunReport {
-            dry_run: true,
-            chat_calls: plan.extract.len(),
-            chat_calls_cached: plan.cached_extractions,
-            chat_input_tokens: plan.chat_tokens,
-            extraction_failures: Vec::new(),
-            embedding_calls: plan.embedding_calls(),
-            embedding_input_tokens: plan.embedding_tokens(),
-            embeddings_cached: plan.embeddings_current,
-            embedded: 0,
-            training_examples: state.examples,
-            trained: state.trained,
-            method: state.method,
-            model_version: state.version,
-            metrics: state.metrics,
-            predicted: state.predictions_to_write,
-            predictions_cached: state.predictions_cached,
-            budget_exceeded,
         });
     }
 
@@ -426,7 +378,6 @@ pub async fn run(
     let predicted = repo::estimates::upsert_estimates(db, &rows).await?;
 
     Ok(RunReport {
-        dry_run: false,
         chat_calls: plan.extract.len(),
         chat_calls_cached: plan.cached_extractions,
         chat_input_tokens,
@@ -442,7 +393,6 @@ pub async fn run(
         metrics,
         predicted,
         predictions_cached,
-        budget_exceeded: false,
     })
 }
 
@@ -454,63 +404,6 @@ fn prediction_is_current(stored: Option<&EstimateRow>, version: &str, key: &str)
     stored.is_some_and(|row| row.model_version == version && row.content_hash == key)
 }
 
-/// What the cache says about the model right now: what a run would do next.
-struct ModelState {
-    examples: usize,
-    version: String,
-    trained: bool,
-    method: Option<Method>,
-    metrics: EvalReport,
-    predictions_to_write: usize,
-    predictions_cached: usize,
-}
-
-/// The model and prediction part of a dry run.
-async fn model_state(
-    db: &DatabaseConnection,
-    embedding_model: &str,
-    chat_model: &str,
-) -> Result<ModelState> {
-    let examples = crate::eval::training_set(db, embedding_model).await?;
-    let version = model::model_version(&examples, embedding_model);
-    let active = model::active(db).await?;
-    let current_model = active
-        .as_ref()
-        .filter(|active| active.version == version)
-        .map(|active| (active.model.method(), active.metrics.clone()));
-    let (trained, method, metrics) = match current_model {
-        Some((method, metrics)) => (false, Some(method), metrics),
-        None => (true, None, EvalReport::empty()),
-    };
-
-    let complete = dataset::complete_issues(db, embedding_model).await?;
-    let stored: HashMap<String, EstimateRow> = repo::estimates::estimates(db)
-        .await?
-        .into_iter()
-        .map(|row| (row.issue_id.clone(), row))
-        .collect();
-    let mut predictions_cached = 0;
-    let mut predictions_to_write = 0;
-    for issue in &complete {
-        let key = issue.issue.content.extraction_key(chat_model);
-        if prediction_is_current(stored.get(issue.issue_id()), &version, &key) {
-            predictions_cached += 1;
-        } else {
-            predictions_to_write += 1;
-        }
-    }
-
-    Ok(ModelState {
-        examples: examples.len(),
-        version,
-        trained,
-        method,
-        metrics,
-        predictions_to_write,
-        predictions_cached,
-    })
-}
-
 /// The plan of one run (spec 06 §0): what would be paid for, and what the
 /// cache already holds.
 struct Plan {
@@ -518,8 +411,6 @@ struct Plan {
     extract: Vec<usize>,
     /// Issues whose aspects are already in the cache.
     cached_extractions: usize,
-    /// Input tokens of the extraction prompts, estimated as chars/4.
-    chat_tokens: usize,
     /// Aspect vectors the cache already holds for their issue.
     embeddings_current: usize,
     /// Texts that would be requested, deduplicated by text hash.
@@ -531,11 +422,6 @@ impl Plan {
     fn embedding_calls(&self) -> usize {
         self.requests.requests.len().div_ceil(MAX_EMBED_BATCH)
             + self.requests.unknown_inputs.div_ceil(MAX_EMBED_BATCH)
-    }
-
-    /// Input tokens of those texts, estimated as chars/4.
-    fn embedding_tokens(&self) -> usize {
-        self.requests.tokens + self.requests.unknown_inputs * ESTIMATED_ASPECT_TOKENS
     }
 
     /// Paid calls the run would make (an upper bound while aspects still need
@@ -568,11 +454,6 @@ async fn plan(
         }
     }
     let extracting: HashSet<usize> = extract.iter().copied().collect();
-
-    let chat_tokens = extract
-        .iter()
-        .map(|index| prompt_tokens(&cached[*index]))
-        .sum();
 
     // The texts a run would embed: the ones it is missing for the issues
     // whose aspects are cached, plus — for the issues it still has to extract
@@ -621,7 +502,6 @@ async fn plan(
     Ok(Plan {
         extract,
         cached_extractions,
-        chat_tokens,
         embeddings_current,
         requests,
     })

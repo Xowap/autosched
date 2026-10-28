@@ -190,6 +190,11 @@ pub struct TriageView {
     /// The list and details panes, with the widths the user left behind
     /// (spec 08 §Layout & balance).
     panes: Panes,
+    /// Whether the shell draws this page. Its list is the page's keyboard
+    /// owner, and it takes the keyboard once the rows are there — only while
+    /// the page is the one on screen, so a load that lands after the user moved
+    /// on cannot steal the keyboard from the page they are using.
+    shown: bool,
 }
 
 impl TriageView {
@@ -210,6 +215,7 @@ impl TriageView {
             picker,
             show_discarded: false,
             panes,
+            shown: false,
         };
         view.reload(cx);
         view.watch_changes(cx);
@@ -239,6 +245,15 @@ impl TriageView {
         self.data().map(|data| data.sequences.len())
     }
 
+    /// Tell the page whether the shell is drawing it (spec 12 §1: the shell
+    /// owns the navigation, so it is the one that knows).
+    ///
+    /// A page that is not on screen owns no keyboard: its list takes the
+    /// keyboard when its rows are there *and* the page is the one shown.
+    pub fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
+    }
+
     /// Load the rows again, keeping what is on screen until they arrive.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let services = self.services.clone();
@@ -259,9 +274,15 @@ impl TriageView {
             }
 
             // The shell focuses its own body while the first load is running;
-            // the list is the tab's keyboard owner, so it takes focus once the
-            // rows are there.
-            if fresh && let Ok(handle) = this.read_with(cx, |view, _| view.focus_handle.clone()) {
+            // the list is the page's keyboard owner, so it takes the keyboard
+            // once the rows are there — and only while the shell draws this
+            // page: a load that lands after the user moved on (or into a field
+            // of another page) must not take the keyboard from them.
+            let keyboard = this
+                .read_with(cx, |view, _| view.shown.then(|| view.focus_handle.clone()))
+                .ok()
+                .flatten();
+            if fresh && let Some(handle) = keyboard {
                 let _ = cx.update_window(window, |_, window, cx| handle.focus(window, cx));
             }
         })

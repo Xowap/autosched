@@ -202,6 +202,11 @@ pub const LAST_IMPORT_ID: &str = "settings-last-import";
 /// Element id of the "Open data folder" button of About.
 pub const OPEN_DATA_FOLDER_ID: &str = "settings-open-data-folder";
 
+/// Element id of the line a **demo** shows where the machine groups of the
+/// Work reports section would be (`--demo` runs no command on a machine, spec
+/// 09 §Demo dataset).
+pub const DEMO_NOTE_ID: &str = "settings-demo-note";
+
 /// Element id of the notice shown when the OS keyring cannot be used
 /// (spec 12 §2: API keys live in it, so the window cannot pretend otherwise).
 pub const KEYRING_NOTICE_ID: &str = "settings-keyring-notice";
@@ -640,6 +645,11 @@ impl SettingsWindow {
     /// The accounts and the drafts the form edits.
     pub fn accounts(&self) -> &Accounts {
         &self.accounts
+    }
+
+    /// What the About section reports about the open database.
+    pub fn about(&self) -> Option<&About> {
+        self.about.as_ref()
     }
 
     /// Record what a Save or Test reported.

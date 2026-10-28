@@ -208,9 +208,21 @@ impl AppView {
             _subscriptions: subscriptions,
         };
         view.watch_jobs(window, cx);
+        view.tell_triage_the_page(cx);
         view.restore_page(cx);
         view.open_first_start_settings(window, cx);
         view
+    }
+
+    /// Tell the Triage page whether the shell draws it.
+    ///
+    /// Its list owns the keyboard of its page: it takes it when its rows are
+    /// there and its page is the one on screen (spec 12 §1 — the shell owns the
+    /// navigation, so it is the one that knows which page is drawn). Told once
+    /// per change of page, and once at start-up.
+    fn tell_triage_the_page(&self, cx: &mut Context<Self>) {
+        let shown = self.page == Page::Triage;
+        self.triage_view.update(cx, |view, _| view.set_shown(shown));
     }
 
     /// Follow the background jobs: a failure raises the notification of
@@ -465,6 +477,7 @@ impl AppView {
         }
         self.page = page;
         self.persist_page(page);
+        self.tell_triage_the_page(cx);
         cx.notify();
     }
 
@@ -529,6 +542,7 @@ impl AppView {
             return;
         };
         self.page = page;
+        self.tell_triage_the_page(cx);
         cx.notify();
     }
 

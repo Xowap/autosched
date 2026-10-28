@@ -261,7 +261,7 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     // Step 4: Sync now runs the work-report ingestion (local and remote), and
     // the run is recorded as a success. The button is disabled while a job of
     // the sync set runs, so the click waits for it.
-    click_when_ready(&ui, "Sync now", STEP)?;
+    ui.click_when_ready("push button", "Sync now", STEP)?;
     wait_for_idle(&scenario, &JobId::WorkReports.key(), JOB)?;
     ui.click("tree item", "Work log")?;
     ui.wait_for("heading", "Work log", STEP)?;
@@ -585,21 +585,5 @@ fn wait_for_session(
             bail!("the ticket detail lists no session of {machine} after {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// Click a button once it is there and enabled: the app disables an action
-/// while its job runs, and a fresh window needs a moment before the click
-/// lands.
-fn click_when_ready(ui: &autosched_e2e::ui::UiDriver, name: &str, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match ui.click("push button", name) {
-            Ok(_) => return Ok(()),
-            Err(error) if Instant::now() >= deadline => {
-                return Err(error).with_context(|| format!("clicking {name:?}"));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
-        }
     }
 }

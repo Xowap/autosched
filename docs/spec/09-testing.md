@@ -38,6 +38,13 @@ realistic dataset (no network):
 - `--demo` flag of the app = seed a fresh temp DB and open it, with a fixed
   "now" (`AUTOSCHED_NOW=2026-10-27T10:00:00+01:00` env var honoured
   everywhere `now` is read, through a `Clock` in `Services`).
+- A demo **runs no command on the machine it is shown on**: its work-report
+  actions (install the plugin, import a history, reach a remote) answer with a
+  refusal instead of running `bun`, `ssh` or a backfill against the user's own
+  OpenCode history, and the Settings controls that would ask a machine (the
+  plugin state, the install, the import, the remote machines) are **not drawn**.
+  It offers no **Restore…** and names no database file either: its database is a
+  throwaway file the process has no reason to reopen.
 
 ## Screenshots for visual review
 

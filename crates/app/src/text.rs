@@ -39,6 +39,24 @@ pub fn days_text(days: usize) -> String {
     }
 }
 
+/// `27 Oct 14:10` in `tz`: the local stamp of an instant, day included.
+///
+/// A row that names a *moment* rather than a time of day needs the day: a
+/// backup generation written at 14:10 yesterday and one written at 14:10 today
+/// are different generations.
+pub fn stamp(at: DateTime<Utc>, tz: Tz) -> String {
+    at.with_timezone(&tz).format("%d %b %H:%M").to_string()
+}
+
+/// `0 B`, `12 KB`, `3.4 MB`: the size of a file or an object.
+pub fn file_size(size: u64) -> String {
+    match size {
+        0..1024 => format!("{size} B"),
+        1024..1_048_576 => format!("{:.0} KB", size as f64 / 1024.0),
+        _ => format!("{:.1} MB", size as f64 / 1_048_576.0),
+    }
+}
+
 /// `a, b, +4 more`: the first `inline` of `items`, with the rest counted.
 ///
 /// The two pages that list what a day holds — the Everhour preview's day
@@ -103,5 +121,18 @@ mod tests {
         };
         assert_eq!(clock(at("2026-10-20T09:30:00Z"), Madrid), "11:30");
         assert_eq!(clock(at("2026-10-27T09:30:00Z"), Madrid), "10:30");
+
+        // A stamp names the day as well: two generations at 14:10 on different
+        // days are two different generations.
+        assert_eq!(stamp(at("2026-10-20T14:10:00Z"), Madrid), "20 Oct 16:10");
+        assert_eq!(stamp(at("2026-10-27T14:10:00Z"), Madrid), "27 Oct 15:10");
+    }
+
+    #[test]
+    fn a_size_reads_as_a_size() {
+        assert_eq!(file_size(0), "0 B");
+        assert_eq!(file_size(512), "512 B");
+        assert_eq!(file_size(12 * 1024), "12 KB");
+        assert_eq!(file_size(3_600_000), "3.4 MB");
     }
 }
