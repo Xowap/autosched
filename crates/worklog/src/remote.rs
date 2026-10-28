@@ -140,10 +140,14 @@ pub fn remote_source(name: &str) -> String {
 /// The command that lists the work-report files of a remote root.
 ///
 /// `find -printf` prints one `relpath<TAB>size<TAB>mtime` line per file.
+///
+/// A root that does not exist yet lists nothing: the plugin creates it with
+/// its first report (spec 05 §1), so a machine that has not reported is
+/// "nothing to ingest yet", exactly as on this machine.
 pub fn listing_command(root: &str) -> String {
+    let root = shell_path(root);
     format!(
-        "cd {} && find . -name '*.jsonl' -printf '%P\\t%s\\t%T@\\n'",
-        shell_path(root)
+        "if [ -d {root} ]; then cd {root} && find . -name '*.jsonl' -printf '%P\\t%s\\t%T@\\n'; fi"
     )
 }
 
@@ -253,11 +257,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_root_that_does_not_exist_yet_lists_nothing() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not-yet");
+        let files = runtime
+            .block_on(list_reports(
+                &crate::shell::LocalShell::new(),
+                missing.to_str().unwrap(),
+            ))
+            .unwrap();
+        assert!(files.is_empty());
+    }
+
+    #[test]
     fn listing_command_matches_the_spec() {
         assert_eq!(
             listing_command("/home/remys/.local/share/autosched/work-reports/zbook"),
-            "cd '/home/remys/.local/share/autosched/work-reports/zbook' && \
-             find . -name '*.jsonl' -printf '%P\\t%s\\t%T@\\n'"
+            "if [ -d '/home/remys/.local/share/autosched/work-reports/zbook' ]; then \
+             cd '/home/remys/.local/share/autosched/work-reports/zbook' && \
+             find . -name '*.jsonl' -printf '%P\\t%s\\t%T@\\n'; fi"
         );
     }
 
@@ -265,8 +284,9 @@ mod tests {
     fn a_tilde_path_is_expanded_by_the_remote_shell() {
         assert_eq!(
             listing_command("~/.local/share/autosched/work-reports/zbook"),
-            "cd \"$HOME\"/'.local/share/autosched/work-reports/zbook' && \
-             find . -name '*.jsonl' -printf '%P\\t%s\\t%T@\\n'"
+            "if [ -d \"$HOME\"/'.local/share/autosched/work-reports/zbook' ]; then \
+             cd \"$HOME\"/'.local/share/autosched/work-reports/zbook' && \
+             find . -name '*.jsonl' -printf '%P\\t%s\\t%T@\\n'; fi"
         );
     }
 

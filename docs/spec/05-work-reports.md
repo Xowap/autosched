@@ -176,6 +176,13 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   `ingest_cursor` (`position` JSON `{ "<relpath>": offset }`); read only
   complete lines past the offset. Backfill files that are rewritten (size
   smaller than cursor, or mtime changed) are re-read from 0 (dedupe protects).
+- Remote commands are POSIX `sh`, whatever the remote user's login shell
+  (fish, zsh…): `ssh … <dest> sh -s`, the command sent on stdin as one brace
+  group `{ … } </dev/null` (read whole before it runs; nothing in it can read
+  the rest of the script). A remote report root that does not exist yet lists
+  nothing ("no work reports there yet"), like this machine's; an unreachable
+  machine (another network, asleep) is a logged, non-fatal failure and its
+  cursors make the next reachable run catch up.
 - Remote (per configured remote machine): use the system `ssh` binary with
   `-o BatchMode=yes -o ConnectTimeout=10`:
   1. `ssh <host> "cd <path> && find . -name '*.jsonl' -printf '%P\t%s\t%T@\n'"`

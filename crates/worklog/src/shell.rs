@@ -161,28 +161,56 @@ impl SshShell {
     }
 
     /// The full argument vector of one `ssh` invocation.
-    pub fn args(&self, command: &str) -> Vec<String> {
+    ///
+    /// The remote side runs `sh -s` and reads the command from stdin: `ssh`
+    /// hands its command line to the user's *login* shell, which may be fish
+    /// or another non-POSIX shell, while every command here is POSIX `sh`.
+    /// `sh -s` is a plain word list every shell runs the same way, and stdin
+    /// carries the command untouched by any quoting rule.
+    pub fn args(&self) -> Vec<String> {
         let mut args: Vec<String> = vec!["-o".to_owned(), "BatchMode=yes".to_owned()];
         args.extend(["-o".to_owned(), "ConnectTimeout=10".to_owned()]);
         args.extend(self.ssh_args.iter().cloned());
         args.push(self.destination.clone());
-        args.push(command.to_owned());
+        args.extend(["sh".to_owned(), "-s".to_owned()]);
         args
     }
 }
 
 impl Shell for SshShell {
     fn run(&self, command: &str) -> ShellFuture<'_> {
-        let args = self.args(command);
+        let args = self.args();
         let command = command.to_owned();
         Box::pin(async move {
-            let output = tokio::process::Command::new("ssh")
+            use tokio::io::AsyncWriteExt as _;
+            let failure = |what: &str, source: std::io::Error| {
+                RemoteFailure::new(command.clone(), format!("{what}: {source}"))
+            };
+            let mut child = tokio::process::Command::new("ssh")
                 .args(&args)
-                .output()
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|source| failure("could not run ssh", source))?;
+            let mut stdin = child.stdin.take().expect("stdin is piped just above");
+            // One brace group, read whole before it runs, with its own stdin
+            // closed: a command of it that reads stdin cannot swallow the
+            // rest of the script. A remote that is gone closes the pipe: what
+            // ssh says about it (its stderr and status) is the error then.
+            let script = format!("{{\n{command}\n}} </dev/null\n");
+            let written = stdin.write_all(script.as_bytes()).await;
+            drop(stdin);
+            let output = child
+                .wait_with_output()
                 .await
-                .map_err(|source| {
-                    RemoteFailure::new(command.clone(), format!("could not run ssh: {source}"))
-                })?;
+                .map_err(|source| failure("could not run ssh", source))?;
+            if let Err(source) = written
+                && output.status.success()
+            {
+                return Err(failure("could not send the command to ssh", source));
+            }
             Ok(exit(output))
         })
     }
@@ -276,7 +304,7 @@ mod tests {
     fn ssh_args_are_injected_before_the_destination() {
         let shell = SshShell::new("remys@laptop.local", vec!["-p".into(), "2222".into()]);
         assert_eq!(
-            shell.args("true"),
+            shell.args(),
             vec![
                 "-o",
                 "BatchMode=yes",
@@ -285,7 +313,8 @@ mod tests {
                 "-p",
                 "2222",
                 "remys@laptop.local",
-                "true"
+                "sh",
+                "-s"
             ]
         );
     }
@@ -299,12 +328,12 @@ mod tests {
             ssh_args: vec!["-p".to_owned(), "2222".to_owned()],
         };
         assert_eq!(
-            SshShell::for_remote(&remote).args("true"),
+            SshShell::for_remote(&remote).args(),
             SshShell::new(
                 "remys@laptop.local",
                 vec!["-p".to_owned(), "2222".to_owned()]
             )
-            .args("true")
+            .args()
         );
     }
 

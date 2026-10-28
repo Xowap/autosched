@@ -837,11 +837,14 @@ impl SettingsWindow {
         let connections = self.services.connections().clone();
         let receiver = self.services.spawn(async move {
             let check = connections.reports(&machine).await?;
-            Ok::<_, anyhow::Error>(format!(
-                "Connected: {} report file(s), {} kB",
-                check.files,
-                check.bytes / 1024
-            ))
+            Ok::<_, anyhow::Error>(match check.files {
+                0 => "Connected: no work reports there yet (install the plugin on that machine)"
+                    .to_owned(),
+                files => format!(
+                    "Connected: {files} report file(s), {} kB",
+                    check.bytes / 1024
+                ),
+            })
         });
 
         cx.spawn_in(window, async move |this, cx| {

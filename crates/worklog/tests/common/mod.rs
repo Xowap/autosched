@@ -215,7 +215,7 @@ impl FakeShell {
             return Err(failure(command, message));
         }
 
-        if command.starts_with("cd ") && command.contains("find .") {
+        if command.starts_with("if [ -d ") && command.contains("find .") {
             return Ok(self.listing());
         }
         if let Some(rest) = command.strip_prefix("tail -c +") {
