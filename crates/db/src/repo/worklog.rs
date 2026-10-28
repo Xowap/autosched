@@ -18,7 +18,9 @@ use sea_orm::{
 };
 use serde::Serialize;
 
-use autosched_core::worklog::{EventKind, MarkerSource, Role, WorkEvent, WorkInterval};
+use autosched_core::worklog::{
+    EventKind, MANUAL_SESSION, MarkerSource, Role, WorkEvent, WorkInterval,
+};
 
 use crate::entity;
 use crate::error::{Error, Result};
@@ -175,6 +177,26 @@ where
         .flatten()
         .filter(|ticket| !ticket.trim().is_empty())
         .collect())
+}
+
+/// Every event of `machine`'s manual session, oldest first
+/// (`docs/spec/08-ui.md` §Quick actions).
+///
+/// The application's own Start working / Stop working events are the only rows
+/// this asks for, so "what is being worked on now" costs a handful of rows
+/// instead of the whole history (a real report tree holds 100 k events).
+pub async fn manual_events<C>(db: &C, machine: &str) -> Result<Vec<WorkEvent>>
+where
+    C: ConnectionTrait,
+{
+    let models = entity::work_event::Entity::find()
+        .filter(entity::work_event::Column::Machine.eq(machine))
+        .filter(entity::work_event::Column::SessionId.eq(MANUAL_SESSION))
+        .order_by_asc(entity::work_event::Column::Ts)
+        .order_by_asc(entity::work_event::Column::Id)
+        .all(db)
+        .await?;
+    models.into_iter().map(event_from_model).collect()
 }
 
 /// Every stored event, oldest first.
@@ -374,16 +396,8 @@ fn role_text(role: Role) -> &'static str {
     }
 }
 
-/// `source` column text.
+/// `source` column text: the contract's own name of the source (spec 05 §1),
+/// which is what the Work log shows a reader.
 fn source_text(source: MarkerSource) -> &'static str {
-    match source {
-        MarkerSource::LinearTool => "linear_tool",
-        MarkerSource::UserIntent => "user_intent",
-        MarkerSource::LinearUrl => "linear_url",
-        MarkerSource::Skill => "skill",
-        MarkerSource::GitBranch => "git_branch",
-        MarkerSource::Commit => "commit",
-        MarkerSource::UserMention => "user_mention",
-        MarkerSource::Unknown => "unknown",
-    }
+    source.wire_name()
 }

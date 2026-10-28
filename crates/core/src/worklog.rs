@@ -74,10 +74,23 @@ pub enum MarkerSource {
     Commit,
     /// Any other ticket in user text (0.4).
     UserMention,
+    /// The user declared the work himself from the application's
+    /// **Start working** command (confidence 1.0, spec 08 §Quick actions).
+    /// Written by the app itself into this machine's live report file, so the
+    /// ordinary ingestion derives the interval; no detector rule produces it.
+    Manual,
     /// A source value this build does not know about.
     #[serde(other)]
     Unknown,
 }
+
+/// Session id the application's **Start working** / **Stop working** commands
+/// write to (spec 08 §Quick actions).
+///
+/// A manual session is not an OpenCode session: it holds one manual marker per
+/// Start and one `end` per Stop, which is what [`derive_intervals`] turns into
+/// the explicit span the user declared.
+pub const MANUAL_SESSION: &str = "manual";
 
 impl MarkerSource {
     /// The name the detector writes it under (spec 05 §1): `linear_tool`,
@@ -95,6 +108,7 @@ impl MarkerSource {
             MarkerSource::GitBranch => "git_branch",
             MarkerSource::Commit => "commit",
             MarkerSource::UserMention => "user_mention",
+            MarkerSource::Manual => "manual",
             MarkerSource::Unknown => "unknown",
         }
     }
@@ -104,7 +118,12 @@ impl MarkerSource {
 ///
 /// Fields that are only meaningful for one `kind` are optional here; input is
 /// tolerant to missing optional fields and to unknown extra fields (serde
-/// ignores the latter), which keeps ingestion forward-compatible.
+/// ignores the latter), which keeps ingestion forward-compatible. The ones a
+/// kind must not carry (an `end` names no ticket, message or role) are *left
+/// out* of the line rather than written as `null`, which is what the JSON
+/// Schema of spec 05 §1 says and what the TypeScript plugin writes; writing
+/// such a line is how the application records its own manual work
+/// (`autosched_worklog::ManualEvent`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkEvent {
     /// Contract version (`1`).
@@ -114,6 +133,7 @@ pub struct WorkEvent {
     /// Event kind discriminator.
     pub kind: EventKind,
     /// Event timestamp, RFC3339 UTC (`…Z`).
+    #[serde(with = "ts_millis")]
     pub ts: DateTime<Utc>,
     /// Machine (`os.hostname()` unless overridden by the plugin option).
     pub machine: String,
@@ -122,27 +142,51 @@ pub struct WorkEvent {
     /// Parent session id when this is a child/sub-session, else `null`.
     #[serde(default)]
     pub parent_session_id: Option<String>,
-    /// Working directory of the session.
+    /// Working directory of the session; `null` for an event the application
+    /// declared itself, which ran in no OpenCode session.
     #[serde(default)]
     pub directory: Option<String>,
     /// `user` / `assistant` for [`EventKind::Activity`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
     /// Message id the event belongs to (activity and marker).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     /// Ticket identifier for [`EventKind::Marker`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
     /// Marker source for [`EventKind::Marker`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<MarkerSource>,
     /// Marker confidence for [`EventKind::Marker`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
     /// Short evidence excerpt (≤ 200 chars) for [`EventKind::Marker`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+}
+
+/// `ts` on the wire: RFC3339 UTC with millisecond precision, the shape the
+/// JSON Schema of spec 05 §1 requires (`…09:12:03.120Z`) and the one the
+/// TypeScript plugin writes.
+///
+/// Reading stays tolerant — a timestamp without milliseconds, or with an
+/// offset, is accepted — because ingestion must never reject a line a foreign
+/// writer produced; writing is exact, because the application records its own
+/// manual events in this format (`autosched_worklog::ManualEvent`).
+mod ts_millis {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(ts: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&ts.to_rfc3339_opts(SecondsFormat::Millis, true))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime<Utc>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let parsed = DateTime::parse_from_rfc3339(&text).map_err(serde::de::Error::custom)?;
+        Ok(parsed.with_timezone(&Utc))
+    }
 }
 
 impl WorkEvent {
@@ -329,6 +373,11 @@ struct SessionAcc {
     /// `(ts, key of the message batch)` of every accepted marker.
     markers: Vec<(DateTime<Utc>, String)>,
     ends: Vec<DateTime<Utc>>,
+    /// `(ts, ticket)` of every accepted manual marker: the spans the user
+    /// declared himself (spec 08 §Quick actions). They are not clustered by
+    /// the idle gap like observed activity — the declaration says how long the
+    /// work lasted, and an `end` (or the next marker) closes it.
+    spans: Vec<(DateTime<Utc>, String)>,
     batch_index: HashMap<String, Batch>,
     batches: Vec<Batch>,
 }
@@ -344,6 +393,7 @@ impl SessionAcc {
             activities: Vec::new(),
             markers: Vec::new(),
             ends: Vec::new(),
+            spans: Vec::new(),
             batch_index: HashMap::new(),
             batches: Vec::new(),
         }
@@ -417,6 +467,10 @@ struct MarkerInput {
     /// The message batch the marker joined, `None` when it is below the
     /// confidence threshold and never became part of a batch.
     batch: Option<String>,
+    /// Whether this is a manual marker (spec 08 §Quick actions). A manual
+    /// marker is the user's own declaration, so the suppressions S1–S4 the
+    /// detector applies to text do not apply to it: it is read on its own.
+    manual: bool,
 }
 
 /// The sessions of one rule pass and what the rules did with every marker.
@@ -467,6 +521,23 @@ fn analyse(events: &[WorkEvent], p: &IntervalParams) -> Analysis {
                 let Some(ticket) = e.ticket.as_deref() else {
                     continue;
                 };
+                // A manual marker is the application's own Start working
+                // command: it opens an explicit span instead of joining a
+                // message batch, so the suppressions that read a *message*
+                // (S1's ticket count above all) can never drop it.
+                if e.source == Some(MarkerSource::Manual) {
+                    if confident_ticket(e, p).is_some() && p.known_tickets.contains(ticket) {
+                        acc.spans.push((e.ts, ticket.to_owned()));
+                    }
+                    markers.push(MarkerInput {
+                        index,
+                        ticket: ticket.to_owned(),
+                        session,
+                        batch: None,
+                        manual: true,
+                    });
+                    continue;
+                }
                 let mut batch = None;
                 if confident_ticket(e, p).is_some() {
                     // Markers of the same message form one batch (markers
@@ -499,6 +570,7 @@ fn analyse(events: &[WorkEvent], p: &IntervalParams) -> Analysis {
                     ticket: ticket.to_owned(),
                     session,
                     batch,
+                    manual: false,
                 });
             }
         }
@@ -531,6 +603,17 @@ fn analyse(events: &[WorkEvent], p: &IntervalParams) -> Analysis {
             let event = &events[marker.index];
             let verdict = if sessions[&marker.session].excluded(&p.exclude_directories) {
                 MarkerVerdict::ExcludedDirectory
+            } else if marker.manual {
+                // A manual marker never went through the detector, so the only
+                // reasons it is not work are its own confidence and whether the
+                // ticket is cached.
+                if event.confidence.unwrap_or(0.0) < p.min_confidence {
+                    MarkerVerdict::LowConfidence
+                } else if !p.known_tickets.contains(&marker.ticket) {
+                    MarkerVerdict::UnknownTicket
+                } else {
+                    MarkerVerdict::Accepted
+                }
             } else {
                 match &marker.batch {
                     None => MarkerVerdict::LowConfidence,
@@ -640,6 +723,13 @@ pub fn marker_report(events: &[WorkEvent], p: &IntervalParams) -> Vec<MarkerRepo
 /// Activities and markers are attributed to the active tickets; attributed
 /// instants are grouped into runs whose gaps are ≤ `idle_gap` and padded by
 /// `trailing_pad`, never past a ticket-set switch or an `end` event.
+///
+/// A **manual** marker (the application's Start working command, spec 08 §Quick
+/// actions) is an explicit span instead: it runs from its own `ts` to the next
+/// manual marker of its session, or to the session's next `end` — no idle gap
+/// splitting, no padding past the end — because the user said how long he
+/// worked. A span nothing closes ends at `ts + trailing_pad`, like an observed
+/// run that nothing continued.
 pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInterval> {
     let sessions = analyse(events, p).sessions;
 
@@ -648,6 +738,26 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
 
     for key in &keys {
         let sd = &sessions[key];
+
+        // The spans the user declared himself: one per accepted manual marker,
+        // closed by the next one or by the session's next `end`.
+        for (start, ticket) in &sd.spans {
+            let closed_at = sd
+                .spans
+                .iter()
+                .map(|(ts, _)| *ts)
+                .chain(sd.ends.iter().copied())
+                .filter(|ts| *ts > *start)
+                .min();
+            let end = closed_at.unwrap_or(*start + p.trailing_pad);
+            out.push(WorkInterval {
+                ticket: ticket.clone(),
+                start: *start,
+                end,
+                session_id: sd.id.clone(),
+                machine: sd.machine.clone(),
+            });
+        }
 
         let initial: BTreeSet<String> = match &sd.parent {
             Some(parent) => active_at(
@@ -730,6 +840,40 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
             .then_with(|| a.machine.cmp(&b.machine))
     });
     out
+}
+
+/// Work the user declared himself and has not stopped (spec 08 §Quick
+/// actions): what the application's status panel and row tags call "working
+/// now".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualWork {
+    /// Ticket identifier the Start named.
+    pub ticket: String,
+    /// When the user started it.
+    pub started: DateTime<Utc>,
+}
+
+/// The work `machine` declared with **Start working** and never stopped.
+///
+/// The last event of the machine's manual session decides: a manual marker says
+/// the user is on that ticket, an `end` that he stopped. Reading the events
+/// themselves (rather than the derived intervals) is what makes the answer
+/// immediate and exact: a span that is still open is exactly the work in
+/// progress, and it does not depend on the idle gap or the trailing pad.
+pub fn current_manual(events: &[WorkEvent], machine: &str) -> Option<ManualWork> {
+    let last = events
+        .iter()
+        .filter(|event| event.machine == machine && event.session_id == MANUAL_SESSION)
+        .max_by(|left, right| (left.ts, &left.id).cmp(&(right.ts, &right.id)))?;
+    if last.kind != EventKind::Marker {
+        return None;
+    }
+    last.ticket
+        .clone()
+        .map(|ticket| ManualWork {
+            ticket,
+            started: last.ts,
+        })
 }
 
 /// Union overlapping or adjacent intervals per ticket (spec 05 §6 step 5).
@@ -1826,6 +1970,7 @@ mod tests {
             MarkerSource::GitBranch,
             MarkerSource::Commit,
             MarkerSource::UserMention,
+            MarkerSource::Manual,
             MarkerSource::Unknown,
         ] {
             assert_eq!(
@@ -1834,6 +1979,136 @@ mod tests {
                 "{source:?}"
             );
         }
+    }
+
+    // ----- the manual work the application declares (spec 08) -------------
+
+    /// A manual marker: what the **Start working** command appends
+    /// ([`MANUAL_SESSION`], confidence 1.0).
+    fn manual(machine: &str, ts: &str, ticket: &str, message: &str) -> WorkEvent {
+        WorkEvent {
+            v: WORK_EVENT_VERSION,
+            id: format!("manual-{message}-{ticket}"),
+            kind: EventKind::Marker,
+            ts: t(ts),
+            machine: machine.to_string(),
+            session_id: MANUAL_SESSION.to_string(),
+            parent_session_id: None,
+            directory: None,
+            role: None,
+            message_id: Some(message.to_string()),
+            ticket: Some(ticket.to_string()),
+            source: Some(MarkerSource::Manual),
+            confidence: Some(1.0),
+            evidence: Some("marked working from Autosched".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_manual_span_lasts_until_its_end_event() {
+        // Four hours of work: far more than the idle gap, and no activity in
+        // between — the declaration is the only evidence there will ever be.
+        let events = vec![
+            manual("zbook", "2026-10-20T09:00:00Z", "KFF-129", "start-1"),
+            end("zbook", MANUAL_SESSION, "2026-10-20T13:00:00Z"),
+        ];
+        let out = derive_intervals(&events, &params(&["KFF-129"]));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].ticket, "KFF-129");
+        assert_eq!(out[0].start, t("2026-10-20T09:00:00Z"));
+        assert_eq!(out[0].end, t("2026-10-20T13:00:00Z"));
+        assert_eq!(out[0].machine, "zbook");
+    }
+
+    #[test]
+    fn starting_another_issue_ends_the_previous_span() {
+        let events = vec![
+            manual("zbook", "2026-10-20T09:00:00Z", "KFF-129", "start-1"),
+            manual("zbook", "2026-10-20T09:30:00Z", "FAH-84", "start-2"),
+            end("zbook", MANUAL_SESSION, "2026-10-20T10:00:00Z"),
+        ];
+        let out = derive_intervals(&events, &params(&["KFF-129", "FAH-84"]));
+        let kff = out.iter().find(|i| i.ticket == "KFF-129").expect("KFF-129");
+        assert_eq!(kff.start, t("2026-10-20T09:00:00Z"));
+        assert_eq!(kff.end, t("2026-10-20T09:30:00Z"), "no pad past the switch");
+        let fah = out.iter().find(|i| i.ticket == "FAH-84").expect("FAH-84");
+        assert_eq!(fah.start, t("2026-10-20T09:30:00Z"));
+        assert_eq!(fah.end, t("2026-10-20T10:00:00Z"));
+    }
+
+    #[test]
+    fn an_unfinished_manual_span_ends_after_the_trailing_pad() {
+        let events = vec![manual("zbook", "2026-10-20T09:00:00Z", "KFF-129", "start")];
+        let out = derive_intervals(&events, &params(&["KFF-129"]));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].end, t("2026-10-20T09:05:00Z"));
+    }
+
+    /// S1 (a message listing more than three tickets) reads detector output;
+    /// the user's own declaration never goes through the detector, so it is
+    /// never dropped by it (spec 05 §2, spec 08 §Quick actions).
+    #[test]
+    fn manual_markers_are_not_suppressed_by_the_message_ticket_count() {
+        let events: Vec<WorkEvent> = ["KFF-1", "KFF-2", "KFF-3", "KFF-4"]
+            .into_iter()
+            .map(|ticket| manual("zbook", "2026-10-20T09:00:00Z", ticket, "one-message"))
+            .collect();
+        let known = ["KFF-1", "KFF-2", "KFF-3", "KFF-4"];
+        let p = params(&known);
+        assert_eq!(
+            verdicts(&events, &p)
+                .iter()
+                .map(|(_, verdict)| *verdict)
+                .collect::<Vec<_>>(),
+            vec![MarkerVerdict::Accepted; 4]
+        );
+        assert_eq!(derive_intervals(&events, &p).len(), 4);
+    }
+
+    #[test]
+    fn a_manual_marker_below_the_threshold_is_not_work() {
+        let mut low = manual("zbook", "2026-10-20T09:00:00Z", "KFF-129", "start");
+        low.confidence = Some(0.4);
+        let p = params(&["KFF-129"]);
+        assert_eq!(
+            verdicts(std::slice::from_ref(&low), &p),
+            vec![("KFF-129".to_string(), MarkerVerdict::LowConfidence)]
+        );
+        assert!(derive_intervals(&[low], &p).is_empty());
+    }
+
+    #[test]
+    fn current_manual_is_the_last_start_no_stop_followed() {
+        let start = manual("zbook", "2026-10-20T09:00:00Z", "KFF-129", "start");
+        let stop = end("zbook", MANUAL_SESSION, "2026-10-20T10:00:00Z");
+
+        assert_eq!(
+            current_manual(&[start.clone()], "zbook").map(|work| work.ticket),
+            Some("KFF-129".to_string())
+        );
+        assert_eq!(
+            current_manual(&[start.clone(), stop.clone()], "zbook"),
+            None,
+            "Stop working ends it"
+        );
+        assert_eq!(
+            current_manual(
+                &[
+                    start.clone(),
+                    stop,
+                    manual("zbook", "2026-10-20T11:00:00Z", "FAH-84", "start-2"),
+                ],
+                "zbook"
+            )
+            .map(|work| work.ticket),
+            Some("FAH-84".to_string()),
+            "the last Start wins"
+        );
+        assert_eq!(
+            current_manual(&[start], "laptop"),
+            None,
+            "another machine's declaration is not this one's"
+        );
     }
 
     // ----- the marker report of the Work log (spec 14) --------------------
