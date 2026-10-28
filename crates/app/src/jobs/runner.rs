@@ -655,6 +655,12 @@ impl JobDeps {
         let mut replaced = 0;
         for machine in machines {
             let sessions = match machine {
+                // A machine that has never written a report has no tree at all
+                // (the plugin creates it, spec 05 §1): there is nothing to
+                // replace, exactly like the "nothing to ingest yet" the
+                // ingestion reports for that machine. A tree that *exists* but
+                // cannot be read is an error, like everywhere else.
+                Machine::Local if !root.is_dir() => continue,
                 Machine::Local => autosched_worklog::covered_sessions(root)
                     .with_context(|| format!("reading the sessions of {}", root.display()))?,
                 Machine::Remote(remote) => {

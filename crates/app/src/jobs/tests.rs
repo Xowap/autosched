@@ -1378,6 +1378,33 @@ async fn importing_the_history_replaces_the_markers_of_an_older_detector() {
     std::fs::remove_dir_all(&root).expect("the report directory is removed again");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn importing_the_history_without_a_report_tree_imports_nothing() {
+    let machine = "t30-no-tree";
+    let root = std::env::temp_dir()
+        .join("autosched/work-reports")
+        .join(machine);
+    if root.is_dir() {
+        std::fs::remove_dir_all(&root).expect("the stale report directory is removed");
+    }
+    let (mut harness, _machines) = machines_harness(machine, vec![]).await;
+    assert!(!root.is_dir(), "this machine has no report tree");
+
+    harness.runner.import_history();
+    let event = harness
+        .wait_event("the history was imported", |event| {
+            event.job() == JobId::HistoryImport
+        })
+        .await;
+    let Outcome::Ok { summary } = event.outcome() else {
+        panic!("a machine with no report tree yet failed the import: {event:?}");
+    };
+    assert!(
+        summary.contains("no work reports to ingest yet"),
+        "{summary}"
+    );
+}
+
 /// The marker of a Linear write call, as the detector before S4 wrote it
 /// (research §12): a ticket that is only ever *managed*.
 fn stale_marker_line(machine: &str) -> String {

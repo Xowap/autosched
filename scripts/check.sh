@@ -11,6 +11,12 @@ if [[ "${1:-}" == "--no-app" ]]; then pkgs=(--workspace --exclude autosched-app)
 cargo fmt --all --check
 cargo clippy "${pkgs[@]}" --all-targets -- -D warnings
 cargo test "${pkgs[@]}" --exclude autosched-e2e
+if [[ "${1:-}" != "--no-app" ]]; then
+  # The UI suites (`crates/app/tests/ui_*.rs`) are `#![cfg(feature = "test-support")]`:
+  # without the feature they compile to *zero* tests, so the run above silently
+  # skips them (a broken Settings window went unnoticed that way once).
+  cargo test -p autosched-app --features test-support
+fi
 if [[ -d plugins/work-report && -f plugins/work-report/package.json ]]; then
   (cd plugins/work-report && bun install --frozen-lockfile >/dev/null 2>&1 || bun install >/dev/null; bun run typecheck && bun test)
 fi
