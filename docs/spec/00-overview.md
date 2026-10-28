@@ -115,4 +115,4 @@ clock for tests/demo). These, and the keyring, are read only in `main.rs`.
 ### Non-goals
 
 - No multi-user support, no server component.
-- Autosched never writes to Linear (read-only sync).
+- Autosched only writes to Linear through the "Mark done / Mark canceled" quick actions (spec 02 §Mutations); everything else is a read-only sync.
