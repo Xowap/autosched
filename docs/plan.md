@@ -131,7 +131,7 @@ Spec 11 + 13 (per Everhour account). New crate `crates/everhour` (Adapter) + `au
 Spec 10 (harness + "E0's smoke scenario"). AC: `tests/smoke.rs` opens every page and quits cleanly on the real binary over `FakeLinear`; `tests/fixtures.rs` drives every fake with the real client; `scripts/check.sh` excludes `autosched-e2e` and `scripts/e2e.sh` runs it; the user's display, session/accessibility buses, `/run/user/<uid>` and keyring are never touched, and no Xvfb, D-Bus daemon or container is left behind.
 ### E1 — E2E-1 conversations → Work log → Everhour — status: done — deps E0, T18, T21
 ### E2 — E2E-2 plan the work — status: todo — deps E0, T20, T22
-### E3 — E2E-3 disaster recovery — status: todo — deps E0, T15
+### E3 — E2E-3 disaster recovery — status: done — deps E0, T15
 
 Every later task that adds a user-visible feature keeps `scripts/e2e.sh` green.
 
