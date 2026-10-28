@@ -10,6 +10,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     link::Link,
+    menu::ContextMenuExt as _,
     scroll::ScrollableElement as _,
     tag::Tag,
     text::TextView,
@@ -21,7 +22,7 @@ use gpui_kit::{
     base::TestSupportExt as _, div, prelude::FluentBuilder as _, rems,
 };
 
-use crate::issue_state::{close_controls, close_issue};
+use crate::quick_actions;
 
 use super::TriageView;
 use super::list::{due_badge, priority_icon, priority_label};
@@ -33,6 +34,10 @@ pub const DETAILS_ID: &str = "triage-details";
 
 /// Element id of the flattened sequence.
 const MEMBERS_ID: &str = "triage-sequence";
+
+/// Element id of the details content that carries the quick actions' context
+/// menu (spec 08 §Quick actions).
+const DETAILS_ACTIONS_ID: &str = "triage-details-actions";
 
 /// Element id of the **Locate in buckets** button (spec 08 §Triage).
 pub const LOCATE_IN_BUCKETS_ID: &str = "locate-in-buckets";
@@ -103,8 +108,14 @@ impl TriageView {
         let theme = cx.theme();
         let locate_identifier = row.identifier.clone();
         let locate = row.in_buckets;
+        let menu_issue = row.quick.clone();
 
         v_flex()
+            // The whole pane carries the quick actions: a right click anywhere
+            // in the ticket offers the same commands as its buttons
+            // (spec 08 §Quick actions).
+            .id(DETAILS_ACTIONS_ID)
+            .context_menu(move |menu, _, _| quick_actions::menu(menu, &menu_issue))
             .w_full()
             .min_w_0()
             // A measure wide enough for a code sample, narrow enough to read:
@@ -202,36 +213,14 @@ impl TriageView {
                                 ))
                             }),
                     )
-                    .child(self.render_close(row, cx)),
+                    .child(quick_actions::action_row(
+                        &row.quick,
+                        &quick_actions::hard_deadline_label(&self.services),
+                        cx.weak_entity(),
+                    )),
             )
             .child(self.render_description(row, cx))
             .child(self.render_members(row, cx))
-            .into_any_element()
-    }
-
-    /// The quick actions that close the ticket (spec 08 §Triage, spec 02
-    /// §Mutations): **Mark done** and **Mark canceled**.
-    ///
-    /// Nothing is drawn for a ticket whose team's states the sync never cached:
-    /// the command would have nothing to send.
-    fn render_close(&self, row: &Sequence, cx: &mut Context<Self>) -> AnyElement {
-        let Some(commands) = row.close.clone() else {
-            return div().into_any_element();
-        };
-        let services = self.services.clone();
-        let for_run = commands.clone();
-
-        h_flex()
-            .w_full()
-            .flex_wrap()
-            .gap(rems(space::GROUP_GAP))
-            .children(close_controls(
-                &commands,
-                cx.weak_entity(),
-                move |_, window, cx, state| {
-                    close_issue(&services, window, cx, for_run.clone(), state);
-                },
-            ))
             .into_any_element()
     }
 

@@ -18,6 +18,10 @@
 //!   again: the events of the sessions the tree covers are dropped and its
 //!   cursor reset, which is how **Import history** applies a new detector to
 //!   already-ingested history (spec 05 §4).
+//! * [`ManualEvent`] is the application's own **Start working** / **Stop
+//!   working**: a `manual` marker or an `end` appended to this machine's live
+//!   report file (spec 08 §Quick actions), which the ordinary ingestion then
+//!   picks up like any captured event.
 //! * [`report`] renders the `autosched worklog report` lines.
 //! * [`backfill_command`] builds the `bun run backfill.ts …` argument vector of
 //!   spec 05 §4 and [`run_backfill`] runs it on a machine.
@@ -37,6 +41,7 @@ mod error;
 mod intervals;
 mod jsonl;
 mod local;
+mod manual;
 mod plugin;
 mod reimport;
 mod remote;
@@ -50,6 +55,7 @@ pub use backfill::{
 pub use error::{Error, Result};
 pub use intervals::{RecomputeSummary, recompute_intervals};
 pub use local::{IngestSummary, LOCAL_SOURCE, covered_sessions, ingest_local, work_reports_root};
+pub use manual::{ManualEvent, event_path};
 pub use plugin::{
     HEARTBEAT_FILE, Heartbeat, InstallReport, LoadedPlugin, NO_HEARTBEAT_MARKER, NO_PLUGIN_MARKER,
     PLUGIN_DIR_NAME, PLUGIN_GONE_MARKER, PluginSource, PluginStatus, REMOTE_PLUGIN_BACKUP_ROOT,

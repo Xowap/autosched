@@ -10,8 +10,9 @@ use std::collections::HashMap;
 
 use autosched_db::repo::{issues, relations, settings};
 use autosched_linear::{
-    Error, Organization, SyncMode, Viewer, fetch_by_identifiers, last_sync_key, set_issue_state,
-    sync, team_states, unknown_identifiers_key, viewer_key, workflow_states_key,
+    Error, HardDeadline, Organization, SyncMode, Viewer, fetch_by_identifiers, label_catalog,
+    labels_key, last_sync_key, set_hard_deadline, set_issue_state, sync, team_states,
+    unknown_identifiers_key, viewer_key, workflow_states_key,
 };
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use common::*;
@@ -958,6 +959,356 @@ fn workspace_viewer(user: &str, name: &str) -> Value {
         "id": user, "name": name,
         "organization": { "id": WORKSPACE, "urlKey": name }
     }}})
+}
+
+// ----- the hard-deadline write (spec 02 §Mutations) -----------------------
+
+/// The label a hard deadline uses, as `issueLabels` answers it.
+const HARD_LABEL: &str = "label-hard";
+
+/// Every `IssueLabel` of the recorded workspace: one workspace-level label and
+/// the team's own label of the same name (the team's wins, spec 02 §Mutations).
+fn issue_labels_page() -> Value {
+    json!({ "data": { "issueLabels": {
+        "pageInfo": { "hasNextPage": false, "endCursor": null },
+        "nodes": [
+            { "id": "label-global-hard", "name": "Hard Deadline", "team": null },
+            { "id": HARD_LABEL, "name": "Hard Deadline", "team": { "id": TEAM } },
+            { "id": "label-bug", "name": "Bug", "team": null }
+        ]
+    } } })
+}
+
+/// Answer the workspace label query: it is the one request whose variables
+/// are empty, so it is matched on its document, and exactly once.
+async fn mount_issue_labels(server: &wiremock::MockServer) {
+    use wiremock::matchers::body_string_contains;
+    Mock::given(method("POST"))
+        .and(path(GRAPHQL_PATH))
+        .and(body_string_contains("query IssueLabels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_labels_page()))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// The `issueUpdate` documents the server received, in order: what Linear was
+/// asked to select for the issue it answers a write with.
+///
+/// Linear answers only what a document selects, so the answer is only decodable
+/// when both fragments are in it — the real failure this guards against came
+/// from a fixture carrying `relations` the document had never asked for.
+async fn update_queries(server: &wiremock::MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("requests are recorded")
+        .iter()
+        .filter_map(|request| {
+            let body: Value = request.body_json().ok()?;
+            let query = body["query"].as_str()?;
+            query
+                .contains("mutation UpdateIssue")
+                .then(|| query.to_owned())
+        })
+        .collect()
+}
+
+/// The `issueUpdate(input: {…})` a command sent, as the server saw it.
+async fn update_inputs(server: &wiremock::MockServer) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .expect("requests are recorded")
+        .iter()
+        .filter_map(|request| {
+            let body: Value = request.body_json().ok()?;
+            body["query"]
+                .as_str()?
+                .contains("mutation UpdateIssue")
+                .then(|| body["variables"]["input"].clone())
+        })
+        .collect()
+}
+
+/// The node Linear answers a label write with: the ticket, its new label and
+/// its due date.
+fn labelled_issue(labels: Value, due: Value) -> Value {
+    let mut issue =
+        mine_page_of(A, "KFF-101", ME, "2027-01-12T11:00:00.000Z")["data"]["issues"]["nodes"][0]
+            .clone();
+    issue["labels"] = json!({ "nodes": labels });
+    issue["dueDate"] = due;
+    issue
+}
+
+/// The Hard deadline toggle adds the configured label **by name**, sends the
+/// due date with it, and caches Linear's own answer (spec 02 §Mutations).
+#[tokio::test]
+async fn the_hard_deadline_toggle_adds_the_label_and_the_due_date() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    let db = db().await;
+
+    // The catalog a previous read would have cached: the team's own label.
+    settings::set(
+        &db,
+        &labels_key(ACCOUNT),
+        &vec![
+            autosched_linear::WorkspaceLabel {
+                id: "label-global-hard".to_owned(),
+                name: "Hard Deadline".to_owned(),
+                team_id: None,
+            },
+            autosched_linear::WorkspaceLabel {
+                id: HARD_LABEL.to_owned(),
+                name: "Hard Deadline".to_owned(),
+                team_id: Some(TEAM.to_owned()),
+            },
+        ],
+    )
+    .await
+    .expect("seed the label catalog");
+    cache_states(&db).await;
+
+    let due = NaiveDate::from_ymd_opt(2027, 1, 22).expect("a date");
+    mount_graphql(
+        &server,
+        json!({ "id": A, "input": { "addedLabelIds": [HARD_LABEL], "dueDate": "2027-01-22" } }),
+        issue_update(
+            labelled_issue(json!([{ "name": "Hard Deadline" }]), json!("2027-01-22")),
+            true,
+        ),
+    )
+    .await;
+
+    let row = set_hard_deadline(
+        &db,
+        &client(&server),
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Hard Deadline",
+            hard: true,
+            due: Some(due),
+        },
+        now(),
+    )
+    .await
+    .expect("the write");
+
+    assert_eq!(
+        update_inputs(&server).await,
+        vec![json!({ "addedLabelIds": [HARD_LABEL], "dueDate": "2027-01-22" }),],
+        "one write, with the team's own label id and the date"
+    );
+    assert!(
+        update_queries(&server).await[0].contains("fragment RelationFields on Issue"),
+        "the write selects every fragment the issue it answers with is decoded from"
+    );
+    assert_eq!(
+        row.labels_json, r#"["Hard Deadline"]"#,
+        "the cache keeps Linear's own answer"
+    );
+    assert_eq!(row.due_date, Some(due));
+    assert_eq!(
+        issues::get(&db, A)
+            .await
+            .expect("get")
+            .expect("cached")
+            .due_date,
+        Some(due)
+    );
+}
+
+/// Removing the label sends only `removedLabelIds` and leaves the due date
+/// alone: a soft deadline is still one (spec 02 §Mutations).
+#[tokio::test]
+async fn removing_the_hard_deadline_leaves_the_due_date_alone() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    let db = db().await;
+    seed_label_catalog(&db).await;
+    cache_states(&db).await;
+
+    let keep = NaiveDate::from_ymd_opt(2027, 1, 22).expect("a date");
+    mount_graphql(
+        &server,
+        json!({ "id": A, "input": { "removedLabelIds": [HARD_LABEL] } }),
+        issue_update(labelled_issue(json!([]), json!("2027-01-22")), true),
+    )
+    .await;
+
+    let row = set_hard_deadline(
+        &db,
+        &client(&server),
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Hard Deadline",
+            hard: false,
+            // A date the page could have kept from its own model: a removal
+            // does not write one.
+            due: Some(keep),
+        },
+        now(),
+    )
+    .await
+    .expect("the write");
+
+    assert_eq!(
+        update_inputs(&server).await,
+        vec![json!({ "removedLabelIds": [HARD_LABEL] })]
+    );
+    assert_eq!(row.labels_json, "[]");
+    assert_eq!(row.due_date, Some(keep), "the due date is untouched");
+}
+
+/// A label the cached table does not know is looked up once, and the answer
+/// stays cached — the second toggle costs no extra request (spec 02
+/// §Mutations: "label id looked up by name … and cached").
+#[tokio::test]
+async fn an_unknown_label_is_looked_up_once_and_cached() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_issue_labels(&server).await;
+    let db = db().await;
+    // The teams the lookup resolves the team's own label against.
+    cache_states(&db).await;
+
+    let due = NaiveDate::from_ymd_opt(2027, 1, 22).expect("a date");
+    mount_graphql(
+        &server,
+        json!({ "id": A, "input": { "addedLabelIds": [HARD_LABEL], "dueDate": "2027-01-22" } }),
+        issue_update(
+            labelled_issue(json!([{ "name": "Hard Deadline" }]), json!("2027-01-22")),
+            true,
+        ),
+    )
+    .await;
+
+    set_hard_deadline(
+        &db,
+        &client(&server),
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Hard Deadline",
+            hard: true,
+            due: Some(due),
+        },
+        now(),
+    )
+    .await
+    .expect("the first write fills the catalog");
+
+    let catalog = label_catalog(&db, ACCOUNT).await.expect("the catalog");
+    assert_eq!(catalog.len(), 3, "the whole workspace table is cached");
+    assert_eq!(
+        catalog
+            .iter()
+            .find(|label| label.id == HARD_LABEL)
+            .expect("the team's label")
+            .team_id
+            .as_deref(),
+        Some(TEAM)
+    );
+}
+
+/// A name Linear does not have is an error, and nothing is written and nothing
+/// created (spec 02 §Mutations): the page says the label does not exist.
+#[tokio::test]
+async fn a_label_the_workspace_does_not_have_is_an_error() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    mount_issue_labels(&server).await;
+    let db = db().await;
+
+    let error = set_hard_deadline(
+        &db,
+        &client(&server),
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Very Hard Deadline",
+            hard: true,
+            due: None,
+        },
+        now(),
+    )
+    .await
+    .expect_err("the workspace has no such label");
+
+    assert!(
+        matches!(error, Error::MissingLabel { ref name } if name == "Very Hard Deadline"),
+        "{error:?}"
+    );
+    assert!(
+        update_inputs(&server).await.is_empty(),
+        "no label is created and no issue is written"
+    );
+}
+
+/// A write Linear refused is an error, like a refused state change.
+#[tokio::test]
+async fn a_hard_deadline_write_linear_refuses_is_an_error() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    let db = db().await;
+    seed_label_catalog(&db).await;
+    cache_states(&db).await;
+    mount_graphql(
+        &server,
+        json!({ "id": A, "input": { "addedLabelIds": [HARD_LABEL] } }),
+        issue_update(labelled_issue(json!([]), json!(null)), false),
+    )
+    .await;
+
+    let error = set_hard_deadline(
+        &db,
+        &client(&server),
+        &HardDeadline {
+            account_id: ACCOUNT,
+            issue_id: A,
+            team_key: TEAM_KEY,
+            label_name: "Hard Deadline",
+            hard: true,
+            due: None,
+        },
+        now(),
+    )
+    .await
+    .expect_err("Linear refused");
+
+    assert!(matches!(error, Error::UpdateRefused { .. }), "{error:?}");
+}
+
+/// The label catalog of the tests: the workspace and the team label of the
+/// same name, so a lookup has to pick the team's (which needs the team's own
+/// id from the workflow-states cache).
+async fn seed_label_catalog(db: &sea_orm::DatabaseConnection) {
+    settings::set(
+        db,
+        &labels_key(ACCOUNT),
+        &vec![
+            autosched_linear::WorkspaceLabel {
+                id: "label-global-hard".to_owned(),
+                name: "Hard Deadline".to_owned(),
+                team_id: None,
+            },
+            autosched_linear::WorkspaceLabel {
+                id: HARD_LABEL.to_owned(),
+                name: "Hard Deadline".to_owned(),
+                team_id: Some(TEAM.to_owned()),
+            },
+        ],
+    )
+    .await
+    .expect("seed the label catalog");
 }
 
 /// One page of mine issues holding the single issue `(id, identifier)`.

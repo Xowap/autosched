@@ -36,6 +36,14 @@ pub enum Error {
     #[error("the work-report backfill: {0}")]
     Backfill(String),
 
+    /// A manual event (the application's own Start working / Stop working,
+    /// spec 08 §Quick actions) could not be turned into a contract line.
+    #[error("the manual work event: {message}")]
+    Manual {
+        /// What went wrong.
+        message: String,
+    },
+
     /// Reading or walking the work-report tree.
     #[error("{path}: {source}")]
     Io {

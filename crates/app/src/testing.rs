@@ -94,6 +94,20 @@ pub fn demo_services() -> Services {
 /// Everhour export preview of spec 11 §3b only exists while an account is
 /// configured, so the screenshots and the UI tests need one.
 pub fn demo_services_with(clients: Arc<dyn crate::jobs::JobClients>) -> Services {
+    demo_services_in(data_dir(), clients)
+}
+
+/// The services of a seeded demo database whose **work-report tree** is
+/// `data_dir`.
+///
+/// A test that *writes* work reports — the manual Start/Stop markers of
+/// `docs/spec/08-ui.md` §Quick actions — owns the tree it writes in: the shared
+/// test directory is read by every other test's pages, which would then see the
+/// markers of a test that has nothing to do with them.
+pub fn demo_services_in(
+    data_dir: std::path::PathBuf,
+    clients: Arc<dyn crate::jobs::JobClients>,
+) -> Services {
     let runtime = runtime::start().expect("start the tokio runtime");
     let database = runtime.block_on(async {
         let db = autosched_db::testing::memory_db().await;
@@ -117,6 +131,7 @@ pub fn demo_services_with(clients: Arc<dyn crate::jobs::JobClients>) -> Services
         demo::settings(),
         secrets as Arc<dyn autosched_db::secrets::Secrets>,
         Arc::new(FakeConnections::demo()),
+        data_dir,
         clients,
     )
 }
@@ -149,6 +164,7 @@ pub fn services(
         settings,
         secrets,
         connections,
+        data_dir(),
         clients,
     )
 }
@@ -174,11 +190,13 @@ pub fn services_with_clients(
         settings,
         secrets,
         connections,
+        data_dir(),
         clients,
     )
 }
 
-/// The services of an in-memory database whose jobs reach `clients`.
+/// The services of an in-memory database whose jobs reach `clients`, with
+/// `data_dir` as the work-report tree.
 fn file_less_services(
     runtime: tokio::runtime::Handle,
     database: sea_orm::DatabaseConnection,
@@ -186,12 +204,13 @@ fn file_less_services(
     settings: Settings,
     secrets: Arc<dyn autosched_db::secrets::Secrets>,
     connections: Arc<dyn crate::connections::Connections>,
+    data_dir: std::path::PathBuf,
     clients: Arc<dyn crate::jobs::JobClients>,
 ) -> Services {
     let process = crate::services::Process::with_jobs(
         None,
         home(),
-        data_dir(),
+        data_dir,
         config_dir(),
         clients,
         Arc::new(crate::jobs::ManualTimer::new()),

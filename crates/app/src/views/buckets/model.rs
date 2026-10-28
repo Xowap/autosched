@@ -15,12 +15,14 @@ use autosched_core::schedule::{
 };
 use autosched_core::sequence::{self, Deadline, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
+use autosched_core::worklog::ManualWork;
 use autosched_db::position;
 use autosched_db::row::{BucketRow, PlacementRow};
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::data::{self, Accounts, BucketChild, BucketData, Placement, RowId, TicketFacts};
 use crate::issue_state::{CloseCommands, StateCatalog};
+use crate::quick_actions::QuickIssue;
 
 /// The aggregates of a bucket's subtree (spec 08 §Work buckets inspector).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -181,6 +183,9 @@ pub struct BucketModel {
     facts: HashMap<String, TicketFacts>,
     /// The workflow states the commands offer (spec 02 §Mutations).
     states: StateCatalog,
+    /// What this machine declared it is working on now, for the row tags and
+    /// the quick actions (spec 08 §Quick actions).
+    working: Option<ManualWork>,
     now: DateTime<Utc>,
     buckets: Vec<BucketRow>,
     placements: Vec<PlacementRow>,
@@ -202,6 +207,7 @@ impl BucketModel {
             projects: data.projects,
             facts: data.facts,
             states: data.states,
+            working: data.working,
             now: data.now,
             buckets: data.buckets,
             placements: data.placements,
@@ -767,6 +773,28 @@ impl BucketModel {
     /// The row is keyed by the issue the placement names, which is not always
     /// the root of the sequence it shows: the commands belong to the ticket the
     /// user selected, so they are resolved from that issue's own facts.
+    /// The quick actions of one cached ticket (spec 08 §Quick actions): the
+    /// inspector acts on exactly what its own model holds.
+    pub fn quick_issue(&self, issue_id: &str) -> Option<QuickIssue> {
+        let node = self.graph.node(issue_id)?;
+        let facts = self.facts.get(issue_id)?;
+        Some(
+            QuickIssue::new(node, facts, self.graph.config())
+                .with_close(self.close_commands(issue_id))
+                .with_working(self.working.as_ref()),
+        )
+    }
+
+    /// What this machine is working on now, for the row tag.
+    pub fn working(&self) -> Option<&ManualWork> {
+        self.working.as_ref()
+    }
+
+    /// The instant this model was computed at (the clock the pages are given).
+    pub fn now(&self) -> DateTime<Utc> {
+        self.now
+    }
+
     pub fn close_commands(&self, issue_id: &str) -> Option<CloseCommands> {
         let facts = self.facts.get(issue_id)?;
         let identifier = &self.graph.node(issue_id)?.identifier;

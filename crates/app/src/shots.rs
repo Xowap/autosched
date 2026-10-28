@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use autosched_core::sequence;
 use autosched_core::worklog::{
-    EventKind, MarkerSource, WORK_EVENT_VERSION, WorkEvent, WorkInterval,
+    EventKind, IntervalTuning, MarkerSource, WORK_EVENT_VERSION, WorkEvent, WorkInterval,
 };
 use autosched_db::repo;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -130,6 +130,27 @@ pub fn scenarios() -> &'static [Scenario] {
             drive: |window, cx, _| {
                 window.click(row_id(NESTED_TRIAGE), cx);
             },
+        },
+        // The work in progress of spec 08 §Quick actions: the manual marker of
+        // a ticket makes its row carry the tag, its details pane offer **Stop
+        // working**, and the status panel say what is being worked on now.
+        Scenario {
+            name: "triage-working",
+            page: Page::Triage,
+            setup: Some(work_in_progress),
+            ready: Some(triage_loaded),
+            drive: |window, cx, _| {
+                window.click(row_id(WORKING_TRIAGE), cx);
+            },
+        },
+        // The work the user declared himself, seen from the Scheduling page
+        // (spec 08 §Quick actions): the banner names the ticket and since when.
+        Scenario {
+            name: "schedule-declared-working",
+            page: Page::Schedule,
+            setup: Some(work_in_progress),
+            ready: Some(|window, _, _| window.try_find(WORKING_NOW_ID).is_some()),
+            drive: nothing,
         },
         // Two connected Linear workspaces (spec 13): the rows tag the account
         // each ticket comes from while more than one is configured.
@@ -1302,6 +1323,48 @@ fn work_just_ended(services: &Services) -> Undo {
 
     Box::new(move |services: &Services| {
         store_intervals(services, previous).expect("the shot cannot restore the work history");
+    })
+}
+
+/// The ticket the work-in-progress shot is working on: a triage row of the
+/// details pane, so the shot shows the row tag, the toggle and the panel row.
+const WORKING_TRIAGE: &str = "KFF-310";
+
+/// Stage the work in progress of spec 08 §Quick actions: a manual marker
+/// twelve minutes old on [`WORKING_TRIAGE`], exactly what **Start working**
+/// writes (spec 05 §1).
+fn work_in_progress(services: &Services) -> Undo {
+    let db = services.database().clone();
+    let now = services.now();
+    let machine = services
+        .settings()
+        .work_reports
+        .machine_name
+        .trim()
+        .to_owned();
+
+    blocking(services, async move {
+        let event = autosched_worklog::ManualEvent::start(
+            &machine,
+            WORKING_TRIAGE,
+            now - chrono::Duration::minutes(12),
+        );
+        repo::worklog::insert_events(&db, std::slice::from_ref(event.event())).await?;
+        autosched_worklog::recompute_intervals(&db, IntervalTuning::default(), now).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("the shot cannot stage the work in progress");
+
+    Box::new(move |services: &Services| {
+        let db = services.database().clone();
+        let now = services.now();
+        blocking(services, async move {
+            repo::worklog::delete_session_events(&db, autosched_core::worklog::MANUAL_SESSION)
+                .await?;
+            autosched_worklog::recompute_intervals(&db, IntervalTuning::default(), now).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("the shot cannot restore the work history");
     })
 }
 

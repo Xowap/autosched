@@ -16,15 +16,17 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use autosched_core::schedule::{StrategyParams, StrategyPreset, Suggestion};
+use autosched_core::worklog::ManualWork;
 use autosched_db::Settings;
 use autosched_db::repo;
 use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IndexPath, Sizable as _, StyledExt as _, WindowExt as _, alert::Alert,
-    button::Button, button::ButtonVariants as _, input::InputEvent, notification::Notification,
-    scroll::Scrollbar, searchable_list::SearchableVec, select::Select, select::SelectEvent,
-    select::SelectState, slider::SliderEvent, v_flex,
+    button::Button, button::ButtonVariants as _, date_picker::DatePickerState, input::InputEvent,
+    menu::ContextMenuExt as _, notification::Notification, scroll::Scrollbar,
+    searchable_list::SearchableVec, select::Select, select::SelectEvent, select::SelectState,
+    slider::SliderEvent, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
@@ -35,6 +37,8 @@ use gpui_kit::{
 use sea_orm::DatabaseConnection;
 
 use crate::data::{self, Scheduling, Unschedulable, WorkingNow};
+use crate::issue_state::CloseKind;
+use crate::quick_actions::{self, QuickCommand, QuickHost, QuickIssue};
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::space;
@@ -201,6 +205,14 @@ pub struct ScheduleView {
 
     /// The work interval that just ended, for the "Working now" banner.
     working_now: Option<WorkingNow>,
+    /// What this machine declared it is working on now (spec 08 §Quick
+    /// actions): it is the banner's first source, an interval is the fallback.
+    declared: Option<ManualWork>,
+    /// The quick actions of every cached ticket, by issue id (spec 08 §Quick
+    /// actions).
+    quick: HashMap<String, quick_actions::QuickIssue>,
+    /// The date picker the hard-deadline dialog edits.
+    due_date: Entity<DatePickerState>,
     /// Why the list is empty, when it is.
     unschedulable: Option<Unschedulable>,
     /// The selected suggestion.
@@ -301,6 +313,9 @@ impl ScheduleView {
             projects: HashMap::new(),
             urls: HashMap::new(),
             working_now: None,
+            declared: None,
+            quick: HashMap::new(),
+            due_date: quick_actions::due_date_picker(window, cx),
             unschedulable: None,
             selected: None,
             pending_pick: None,
@@ -590,6 +605,8 @@ impl ScheduleView {
                 self.urls = scheduling.urls;
                 self.projects = scheduling.projects;
                 self.working_now = scheduling.working_now;
+                self.declared = scheduling.working;
+                self.quick = scheduling.quick;
                 self.unschedulable = scheduling.unschedulable;
                 self.error = None;
                 self.sync_controls(window, cx);
@@ -620,6 +637,8 @@ impl ScheduleView {
                 self.urls.clear();
                 self.projects.clear();
                 self.working_now = None;
+                self.declared = None;
+                self.quick.clear();
                 self.unschedulable = None;
                 self.selected = None;
                 // A card click waits for a list that never arrived: nothing may
@@ -723,6 +742,62 @@ impl ScheduleView {
                 )
             }
         }
+    }
+
+    /// The banner of the work the user declared himself
+    /// (spec 08 §Quick actions): **Start working** on a ticket, and the Stop
+    /// not yet given.
+    ///
+    /// The same row as the interval banner: one banner, one fact — what is
+    /// being worked on now.
+    fn render_declared(
+        working: &ManualWork,
+        now: DateTime<Utc>,
+        cx: &Context<ScheduleView>,
+    ) -> AnyElement {
+        let ago = crate::shell::ago(working.started, now);
+        div()
+            .id(WORKING_NOW_ID)
+            .role(Role::Status)
+            .aria_label(format!(
+                "Working on {} now, started {}",
+                working.ticket, ago
+            ))
+            .test_support()
+            .h_flex()
+            .items_center()
+            .gap(rems(space::GROUP_GAP))
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().group_box)
+            .child(
+                Icon::new(IconName::Timer)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child("Working now"),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size)
+                    .child(working.ticket.clone()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(format!("started {ago}"))),
+            )
+            .into_any_element()
     }
 
     /// The "Working now" banner: a real work interval of a ticket ended less
@@ -836,6 +911,16 @@ impl ScheduleView {
                 this.focus_handle.focus(window, cx);
                 this.select(index, cx);
             }))
+            // The quick actions of the ticket, without leaving the list
+            // (spec 08 §Quick actions): the same commands as the explanation
+            // panel's buttons.
+            .context_menu({
+                let issue = self.quick.get(&suggestion.issue_id).cloned();
+                move |menu, _, _| match &issue {
+                    Some(issue) => quick_actions::menu(menu, issue),
+                    None => menu,
+                }
+            })
             .h_flex()
             .items_start()
             .gap(rems(space::BLOCK_GAP))
@@ -1064,9 +1149,17 @@ impl ScheduleView {
             .v_flex()
             .gap(rems(space::BLOCK_GAP))
             .p(rems(space::BLOCK_GAP))
-            // The banner describes "now": it stays while the list scrolls.
-            .when_some(self.working_now.clone(), |this, working| {
-                this.child(self.render_working_now(&working, now, cx))
+            // The banner describes "now": it stays while the list scrolls. The
+            // work the user declared himself comes first — it is exact and
+            // immediate — and the interval that just ended is the fallback
+            // (spec 08 §Quick actions).
+            .when_some(self.declared.clone(), |this, working| {
+                this.child(Self::render_declared(&working, now, cx))
+            })
+            .when(self.declared.is_none(), |this| {
+                this.when_some(self.working_now.clone(), |this, working| {
+                    this.child(self.render_working_now(&working, now, cx))
+                })
             })
             .child(
                 // The rows are the scrolled element's own children, so its
@@ -1127,6 +1220,38 @@ impl Render for ScheduleView {
                     _ => {}
                 }
             }))
+            // The quick actions of spec 08: the same commands as the
+            // explanation panel's buttons.
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleHardDeadline, window, cx| {
+                    quick_actions::run(this, QuickCommand::HardDeadline { due: None }, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
+                    quick_actions::run(this, QuickCommand::Working, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::MarkDone, window, cx| {
+                    quick_actions::run(this, QuickCommand::Close(CloseKind::Done), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::MarkCanceled, window, cx| {
+                    quick_actions::run(this, QuickCommand::Close(CloseKind::Canceled), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::CopyIdentifier, window, cx| {
+                    quick_actions::run(this, QuickCommand::CopyIdentifier, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::CopyStartPrompt, window, cx| {
+                    quick_actions::run(this, QuickCommand::CopyStartPrompt, window, cx);
+                }),
+            )
             .track_focus(&self.focus_handle)
             .size_full()
             .min_h_0()
@@ -1151,6 +1276,12 @@ impl Render for ScheduleView {
 
 /// Key context of the Scheduling tab.
 const KEY_CONTEXT: &str = "Schedule";
+
+/// Bind the tab's shortcuts: the quick actions every page shares
+/// (`docs/spec/08-ui.md` §Quick actions).
+pub fn bind_keys(cx: &mut gpui_kit::App) {
+    quick_actions::bind_keys(cx, KEY_CONTEXT);
+}
 
 /// The three panes of the page (spec 08 §Layout & balance).
 ///
@@ -1368,6 +1499,21 @@ async fn persisted_params(db: &DatabaseConnection, settings: &Settings) -> Resul
         Some(params) => params,
         None => settings.default_strategy()?.params(),
     })
+}
+
+impl QuickHost for ScheduleView {
+    fn services(&self) -> &Services {
+        &self.services
+    }
+
+    fn quick_issue(&self) -> Option<QuickIssue> {
+        let row = self.selected_row()?;
+        self.quick.get(&row.suggestion.issue_id).cloned()
+    }
+
+    fn due_date_picker(&self) -> &Entity<DatePickerState> {
+        &self.due_date
+    }
 }
 
 #[cfg(test)]

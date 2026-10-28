@@ -38,6 +38,7 @@ pub mod export;
 pub mod issue_state;
 pub mod jobs;
 pub mod machines;
+pub mod quick_actions;
 pub mod runtime;
 pub mod secrets;
 pub mod services;

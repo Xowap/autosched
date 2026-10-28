@@ -245,7 +245,9 @@ pub struct Services {
     /// (spec 05 §3).
     config_dir: PathBuf,
     /// The XDG data directory: the work reports live under it (spec 05 §1),
-    /// and with them the heartbeat a loaded plugin writes (spec 05 §3).
+    /// and with them the heartbeat a loaded plugin writes (spec 05 §3). The
+    /// **Start working** command appends this machine's own manual events
+    /// there too (spec 08 §Quick actions).
     data_dir: PathBuf,
     events: broadcast::Sender<DataChanged>,
     /// The configuration generation the background jobs watch (spec 12 §2).
@@ -343,8 +345,9 @@ impl Services {
     }
 
     /// The XDG data directory the work reports live under (spec 05 §1): the
-    /// local machine's report tree, and with it the heartbeat a loaded plugin
-    /// writes there (spec 05 §3).
+    /// local machine's report tree, where a loaded plugin writes its heartbeat
+    /// (spec 05 §3) and where **Start working** appends this machine's manual
+    /// events (spec 08 §Quick actions).
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }

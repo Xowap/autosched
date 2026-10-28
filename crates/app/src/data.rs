@@ -27,7 +27,9 @@ use autosched_core::schedule::{
 };
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
-use autosched_core::worklog::{Attribution, WorkInterval, worked_hours, worked_hours_between};
+use autosched_core::worklog::{
+    Attribution, ManualWork, WorkInterval, worked_hours, worked_hours_between,
+};
 use autosched_db::position;
 use autosched_db::repo::tree::ChildRef;
 use autosched_db::row::{BucketRow, IssueRow, LinearAccountRow, PlacementRow};
@@ -36,6 +38,7 @@ use chrono::{DateTime, Duration, Utc};
 use sea_orm::DatabaseConnection;
 
 use crate::issue_state::StateCatalog;
+use crate::quick_actions::QuickIssue;
 
 /// Bucket id of the implicit root of the scheduling tree (spec 04: weight 1,
 /// no name; database bucket ids start at 1).
@@ -195,6 +198,9 @@ pub struct Dataset {
     /// The workflow states the last sync cached: what "Mark done" and "Mark
     /// canceled" offer (spec 02 §Mutations).
     pub states: StateCatalog,
+    /// What this machine declared it is working on with **Start working**
+    /// (`docs/spec/08-ui.md` §Quick actions); `None` when nothing is.
+    pub working: Option<ManualWork>,
 }
 
 impl Dataset {
@@ -207,6 +213,8 @@ impl Dataset {
             graph: cache.graph,
             accounts: cache.accounts,
             states: cache.states,
+            working: crate::quick_actions::working_now(db, &settings.work_reports.machine_name)
+                .await?,
             estimates: mean,
             worked: worked(db).await?,
             placed: repo::placements::placed_issue_ids(db)
@@ -291,6 +299,12 @@ pub struct Scheduling {
     pub working_now: Option<WorkingNow>,
     /// Why nothing is schedulable; `None` whenever `suggestions` is not empty.
     pub unschedulable: Option<Unschedulable>,
+    /// What this machine declared it is working on now (spec 08 §Quick
+    /// actions), which the page shows above the list.
+    pub working: Option<ManualWork>,
+    /// The quick actions of every cached ticket, by issue id (spec 08 §Quick
+    /// actions): the explanation panel acts on the suggested ticket with them.
+    pub quick: HashMap<String, QuickIssue>,
 }
 
 /// What one strategy would suggest first (spec 08, "Top pick per strategy").
@@ -369,6 +383,8 @@ pub async fn scheduling(
 
     let (urls, projects) = issue_facts(db).await?;
     Ok(Scheduling {
+        working: data.working.clone(),
+        quick: data.quick_issues(),
         suggestions,
         top_picks,
         urls,
@@ -785,6 +801,8 @@ pub struct BucketData {
     pub facts: HashMap<String, TicketFacts>,
     /// The workflow states the last sync cached.
     pub states: StateCatalog,
+    /// What this machine declared it is working on (spec 08 §Quick actions).
+    pub working: Option<ManualWork>,
     /// The instant the data was loaded at.
     pub now: DateTime<Utc>,
 }
@@ -815,6 +833,8 @@ impl BucketData {
             projects: projects_of(&cache.issues),
             facts: ticket_facts(&cache.issues),
             states: cache.states,
+            working: crate::quick_actions::working_now(db, &settings.work_reports.machine_name)
+                .await?,
             estimates,
             estimates_p90,
             worked: worked_hours(&intervals, Attribution::Full),
@@ -823,6 +843,29 @@ impl BucketData {
             schedule: settings.work_schedule()?,
             now,
         })
+    }
+
+    /// The quick actions of every cached ticket, by issue id
+    /// (`docs/spec/08-ui.md` §Quick actions).
+    pub fn quick_issues(&self) -> HashMap<String, QuickIssue> {
+        self.facts
+            .iter()
+            .filter_map(|(issue_id, facts)| {
+                let node = self.graph.node(issue_id)?;
+                Some((
+                    issue_id.clone(),
+                    QuickIssue::new(node, facts, self.graph.config())
+                        .with_close(self.states.commands(
+                            issue_id,
+                            &node.identifier,
+                            Some(facts.account_id),
+                            &facts.team_key,
+                            facts.state_id.as_deref(),
+                        ))
+                        .with_working(self.working.as_ref()),
+                ))
+            })
+            .collect()
     }
 
     /// The scheduling tree of `docs/spec/04` §Inputs for `params`.

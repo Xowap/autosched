@@ -30,8 +30,10 @@ Tests and the e2e harness drive the libraries and the real UI, never a CLI.
   (badge = real count), Work buckets, Scheduling, Work log, Activity (badge =
   unacknowledged errors). `secondary-1…5`. Last page persisted
   (`setting["ui.last_page"]`). The three main pages are specified in 08.
-- **Status panel** at the bottom of the sidebar (id `status-panel`), one row
-  per background job (Linear sync — one row per Linear account, Work reports, Backup, Estimates; Everhour
+- **Status panel** at the bottom of the sidebar (id `status-panel`): its first
+  row is the work in progress — "Working on REMY-454 · 12 min ago" (id
+  `status-working`), the manual marker of spec 08 §Quick actions, when there is
+  one — then one row per background job (Linear sync — one row per Linear account, Work reports, Backup, Estimates; Everhour
   only if configured): coloured dot (ok / running / failing / not configured),
   label, relative time of last success ("2 min ago"), spinner while running.
   Clicking a row opens Activity filtered on that job. "Not configured" rows

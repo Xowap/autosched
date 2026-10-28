@@ -18,13 +18,15 @@
 
 use std::collections::HashMap;
 
+use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::client::{Envelope, LinearClient};
 use crate::error::{Error, GraphQlError, Result};
 use crate::model::{
-    Connection, IdOnly, InverseRelationRaw, IssueRaw, RelationRaw, TeamStates, WorkflowState,
+    Connection, IdOnly, InverseRelationRaw, IssueLabelRaw, IssueRaw, RelationRaw, TeamStates,
+    WorkflowState, WorkspaceLabel,
 };
 
 /// The authenticated user (`viewer { id name organization }`).
@@ -101,6 +103,16 @@ fragment RelationFields on Issue {
 }
 "#;
 
+/// The document of a mutation that answers with an issue: the operation plus
+/// the two fragments every field [`IssueRaw`] decodes lives in.
+///
+/// Linear answers only what the document selects, so a mutation that reads its
+/// payload as a whole issue must select both — an unselected fragment is a
+/// `missing field relations` on a real account.
+fn issue_document(operation: &str) -> String {
+    format!("{operation}{ISSUE_FIELDS}{RELATION_FIELDS}")
+}
+
 /// The workflow states of one team (`docs/spec/02-linear-sync.md` §Mutations).
 ///
 /// One request per team, and only for the teams the sync has not cached yet:
@@ -128,6 +140,38 @@ query TeamStates($id: String!, $after: String) {
 const SET_STATE_MUTATION: &str = r#"
 mutation SetState($id: String!, $stateId: String!) {
   issueUpdate(id: $id, input: { stateId: $stateId }) {
+    success
+    issue { ...IssueFields ...RelationFields }
+  }
+}
+"#;
+
+/// Every issue label of the workspace (`docs/spec/02-linear-sync.md`
+/// §Mutations).
+///
+/// A quick action looks a label up **by name** to send its id, so the sync
+/// caches this table: its nodes carry the id the write needs and the team the
+/// label belongs to (`null` = workspace-wide, `team.id` otherwise).
+const ISSUE_LABELS_QUERY: &str = r#"
+query IssueLabels($after: String) {
+  issueLabels(first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id name team { id } }
+  }
+}
+"#;
+
+/// The second write of the app (`docs/spec/02-linear-sync.md` §Mutations): the
+/// Hard deadline toggle, which adds or removes one label and — when the user
+/// picked a due date for it — sets `dueDate` in the same request.
+///
+/// `addedLabelIds` / `removedLabelIds` name the label to change without the
+/// caller having to know the issue's other labels, and Linear answers with the
+/// whole issue, so the cache follows Linear's own answer like it does for a
+/// state change.
+const UPDATE_ISSUE_MUTATION: &str = r#"
+mutation UpdateIssue($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) {
     success
     issue { ...IssueFields ...RelationFields }
   }
@@ -192,6 +236,13 @@ struct NestedPages {
 #[derive(Debug, Deserialize)]
 struct NestedData {
     issue: NestedPages,
+}
+
+/// `{ issueLabels: IssueLabelConnection! }`.
+#[derive(Debug, Deserialize)]
+struct IssueLabelsData {
+    #[serde(rename = "issueLabels")]
+    labels: Connection<IssueLabelRaw>,
 }
 
 /// `{ viewer: User! }`.
@@ -294,6 +345,71 @@ impl LinearClient {
         Ok(team.expect("the loop runs at least once"))
     }
 
+    /// Every issue label of the workspace, page by page
+    /// (`docs/spec/02-linear-sync.md` §Mutations).
+    ///
+    /// One request per 100 labels; the app caches the result per account and
+    /// looks a label up by name, never creating it.
+    pub async fn issue_labels(&self) -> Result<Vec<WorkspaceLabel>> {
+        let mut after: Option<String> = None;
+        let mut labels: Vec<WorkspaceLabel> = Vec::new();
+        loop {
+            let mut variables = serde_json::Map::new();
+            if let Some(cursor) = &after {
+                variables.insert("after".to_owned(), serde_json::json!(cursor));
+            }
+            let envelope: Envelope<IssueLabelsData> = self
+                .query("IssueLabels", ISSUE_LABELS_QUERY, Value::Object(variables))
+                .await?;
+            let page = envelope.into_data("IssueLabels")?.labels;
+            let next = page.page_info.clone();
+            labels.extend(page.nodes.into_iter().map(IssueLabelRaw::into_label));
+            if !next.has_next_page {
+                break;
+            }
+            after = Some(next.next_cursor(after.as_deref(), "IssueLabels")?);
+        }
+        Ok(labels)
+    }
+
+    /// Change the labels of `issue_id` (adding and removing one label each at
+    /// most) and optionally its due date, handing back the issue as Linear now
+    /// knows it (`docs/spec/02-linear-sync.md` §Mutations).
+    ///
+    /// A `success: false` is an error here like it is for a state change: the
+    /// caller must not tell the user the ticket changed.
+    pub(crate) async fn update_issue(
+        &self,
+        issue_id: &str,
+        added_label: Option<&str>,
+        removed_label: Option<&str>,
+        due_date: Option<NaiveDate>,
+    ) -> Result<IssueRaw> {
+        let mut input = serde_json::Map::new();
+        if let Some(label) = added_label {
+            input.insert("addedLabelIds".to_owned(), serde_json::json!([label]));
+        }
+        if let Some(label) = removed_label {
+            input.insert("removedLabelIds".to_owned(), serde_json::json!([label]));
+        }
+        if let Some(date) = due_date {
+            input.insert("dueDate".to_owned(), serde_json::json!(date.to_string()));
+        }
+        let variables = serde_json::json!({ "id": issue_id, "input": input });
+        let document = issue_document(UPDATE_ISSUE_MUTATION);
+        let envelope: Envelope<IssueUpdateData> =
+            self.query("UpdateIssue", &document, variables).await?;
+        let update = envelope.into_data("UpdateIssue")?.update;
+        if !update.success {
+            return Err(Error::UpdateRefused {
+                id: issue_id.to_owned(),
+            });
+        }
+        update.issue.ok_or(Error::Empty {
+            operation: "UpdateIssue",
+        })
+    }
+
     /// Move `issue_id` to `state_id` and hand back the issue as Linear knows
     /// it now (`docs/spec/02-linear-sync.md` §Mutations).
     ///
@@ -304,7 +420,7 @@ impl LinearClient {
     /// into the cache, which is the crate's own business.
     pub(crate) async fn set_issue_state(&self, issue_id: &str, state_id: &str) -> Result<IssueRaw> {
         let variables = serde_json::json!({ "id": issue_id, "stateId": state_id });
-        let document = format!("{SET_STATE_MUTATION}{ISSUE_FIELDS}{RELATION_FIELDS}");
+        let document = issue_document(SET_STATE_MUTATION);
         let envelope: Envelope<IssueUpdateData> =
             self.query("SetState", &document, variables).await?;
         let update = envelope.into_data("SetState")?.update;
@@ -594,11 +710,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_state_mutation_selects_everything_an_issue_is_decoded_from() {
-        // Linear answers only what the document selects: the payload is read
-        // as a whole issue, so it needs both fragments (a real `SetState`
-        // failed on `missing field relations`).
-        assert!(SET_STATE_MUTATION.contains("...IssueFields ...RelationFields"));
+    fn the_mutations_select_everything_an_issue_is_decoded_from() {
+        // Linear answers only what the document selects: every mutation whose
+        // payload is read as a whole issue needs both fragments (a real
+        // `SetState` and a real hard-deadline write failed on `missing field
+        // relations`, because their fixtures carried the field the document
+        // never asked for).
+        for operation in [SET_STATE_MUTATION, UPDATE_ISSUE_MUTATION] {
+            let document = issue_document(operation);
+            assert!(
+                document.contains("issue { ...IssueFields ...RelationFields }"),
+                "{document}"
+            );
+            assert!(
+                document.contains("fragment IssueFields on Issue"),
+                "{document}"
+            );
+            assert!(
+                document.contains("fragment RelationFields on Issue"),
+                "{document}"
+            );
+        }
     }
 
     #[test]

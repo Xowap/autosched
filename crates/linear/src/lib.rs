@@ -19,9 +19,10 @@
 //!   `last_sync` cursor.
 //! - [`fetch_by_identifiers`] resolves explicit identifiers (the historical
 //!   backfill of 06 §7), recording the ones Linear does not know.
-//! - [`LinearClient::set_issue_state`] is the one write: it moves an issue to a
-//!   workflow state of its team and hands back the issue as Linear now knows
-//!   it, so the cache is updated from Linear's own answer.
+//! - [`LinearClient::set_issue_state`] and [`set_hard_deadline`] are the only
+//!   writes: they move an issue to a workflow state of its team, or add/remove
+//!   the hard-deadline label and set its due date, and hand back the issue as
+//!   Linear now knows it, so the cache is updated from Linear's own answer.
 //!
 //! Repositories (`Repository` pattern) do all the SQL: issues, relations and
 //! settings are written through `autosched-db`.
@@ -35,8 +36,9 @@ mod sync;
 pub use api::{Organization, Viewer};
 pub use client::LinearClient;
 pub use error::{Error, GraphQlError, Result};
-pub use model::{TeamStates, WorkflowState};
+pub use model::{TeamStates, WorkflowState, WorkspaceLabel};
 pub use sync::{
-    FetchReport, SyncMode, SyncReport, fetch_by_identifiers, last_sync_key, set_issue_state, sync,
+    FetchReport, HardDeadline, SyncMode, SyncReport, fetch_by_identifiers, label_catalog,
+    labels_key, last_sync_key, refresh_labels, set_hard_deadline, set_issue_state, sync,
     team_states, unknown_identifiers_key, viewer_key, workflow_states_key,
 };

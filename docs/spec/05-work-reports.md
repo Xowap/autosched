@@ -30,11 +30,17 @@ answer whether an OpenCode really loaded the plugin there.
 { …, "kind": "activity", "role": "user" | "assistant", "message_id": "…" }
 // marker: work on `ticket` starts in this session at `ts`
 { …, "kind": "marker", "ticket": "KFF-129", "source": "linear_tool" | "user_intent" | "linear_url"
-     | "skill" | "git_branch" | "commit" | "user_mention", "confidence": 0.9,
-  "evidence": "short excerpt ≤ 200 chars", "message_id": "…" }
+     | "skill" | "git_branch" | "commit" | "user_mention" | "manual",
+  "confidence": 0.9, "evidence": "short excerpt ≤ 200 chars", "message_id": "…" }
 // end: explicit end of work in a session (session archived/deleted)
 { …, "kind": "end" }
 ```
+
+`manual` is not a detector source: it is what the application's own **Start
+working** command writes (spec 08 §Quick actions) — a marker at confidence 1.0
+in the session `manual`, or the `end` that closes it. Such an event has no
+OpenCode session behind it, so its `directory` is `null`, and an `end` carries
+no `ticket`, `message_id` or `role`, like every other `end`.
 
 `id = sha1(session_id + "|" + (message_id ?? "") + "|" + kind + "|" + (ticket ?? "") + "|" + (role ?? ""))`
 so live capture and backfill of the same message produce the **same id**
@@ -93,6 +99,11 @@ title becomes known (a late title emits the marker at the message's `ts`).
 The labelled cases in `docs/research/work-start-cases.jsonl` are the
 detector's acceptance test: precision ≥ 95 % and recall ≥ 65 % on the
 top-level cases, ≥ 95 % / 60 % on subagent cases, reported by the test.
+
+A **manual** marker never goes through the detector: it is the user's own
+declaration, so the suppressions S1–S4 (which read a *message*) cannot drop it,
+and switching to another ticket is one more marker — the previous span ends at
+that instant.
 
 Rules: assistant *text* never creates markers. If a message yields several
 tickets ≥ threshold, emit all of them (work on several things at once is
@@ -266,8 +277,16 @@ pub fn worked_hours(intervals, mode: Attribution /* Full | Split */) -> HashMap<
    consecutive gaps ≤ `idle_gap`; run → interval `[first, last + trailing_pad]`.
    When the active ticket set changes, the previous run ends at the switch
    instant (no pad past it). `end` events close all runs at their `ts`.
-5. `merge_by_ticket` unions overlapping/adjacent intervals across sessions and machines.
-6. `worked_hours(Full)` = union duration per ticket. `Split` divides any
+5. A **manual** marker (spec 08 §Quick actions) is an explicit span instead of
+   an observed instant: it runs from its own `ts` to the next manual marker of
+   its session, or to the session's next `end` — the idle gap never splits it
+   and nothing is padded past its close, because the user said how long he
+   worked. A span nothing closes ends at `ts + trailing_pad`, like a run nothing
+   continued. Markers whose source is `manual` are marked `Accepted` in the
+   report of [`marker_report`]; only their confidence and the ticket's presence
+   in `known_tickets` can keep them out.
+6. `merge_by_ticket` unions overlapping/adjacent intervals across sessions and machines.
+7. `worked_hours(Full)` = union duration per ticket. `Split` divides any
    instant where k tickets are simultaneously active by k (used for
    estimation training labels).
 

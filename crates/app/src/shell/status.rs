@@ -19,15 +19,20 @@ use gpui_kit::component::{
     spinner::Spinner,
 };
 use gpui_kit::{
-    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, rems,
+    AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, rems,
 };
 
 use crate::jobs::{JobId, JobState, StatusSnapshot};
 use crate::shell::space;
+use autosched_core::worklog::ManualWork;
 
 /// Element id of the panel.
 pub const STATUS_PANEL_ID: &str = "status-panel";
+
+/// Element id of the row that says what this machine is working on
+/// (`docs/spec/08-ui.md` §Quick actions).
+pub const WORKING_ROW_ID: &str = "status-working";
 
 /// Element id of the row of `job`.
 pub fn status_row_id(job: JobId) -> ElementId {
@@ -49,6 +54,7 @@ pub enum StatusAction {
 /// injected clock and not of the wall.
 pub fn status_panel(
     snapshot: &StatusSnapshot,
+    working: Option<&ManualWork>,
     now: DateTime<Utc>,
     cx: &App,
     on_click: impl Fn(StatusAction, &mut Window, &mut App) + Clone + 'static,
@@ -87,7 +93,52 @@ pub fn status_panel(
         .gap(rems(space::step::PARTS))
         .px(rems(space::GROUP_GAP))
         .pb(rems(space::GROUP_GAP))
+        // The manual work in progress comes first: it is the one fact of the
+        // panel that is about right now (spec 08 §Quick actions).
+        .children(working.map(|working| working_row(working, now, cx)))
         .children(rows)
+}
+
+/// The row of the work this machine declared it is doing now
+/// (`docs/spec/08-ui.md` §Quick actions: "visible status panel").
+///
+/// It is a status line, not a button: the panel's rows are controls that open
+/// something, and there is nothing to open for a work marker. It says which
+/// ticket and since when, in words next to its dot, like every other row — a
+/// plain dot, because nothing here is running (spec 12 §1: the spinner is the
+/// "running" state of a job).
+fn working_row(working: &ManualWork, now: DateTime<Utc>, cx: &App) -> AnyElement {
+    let since = ago(working.started, now);
+    div()
+        .id(WORKING_ROW_ID)
+        .aria_label(SharedString::from(format!(
+            "working on {} since {since}",
+            working.ticket
+        )))
+        .test_support()
+        .flex()
+        .items_center()
+        .gap(rems(space::GROUP_GAP))
+        .px(rems(space::GROUP_GAP))
+        .w_full()
+        .min_w_0()
+        .child(dot(false, DotColor::Ok, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .child(SharedString::from(format!("Working on {}", working.ticket))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(SharedString::from(since)),
+        )
+        .into_any_element()
 }
 
 /// One row: dot, name, state — a button, so it is reachable with the keyboard

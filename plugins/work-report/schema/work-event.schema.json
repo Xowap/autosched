@@ -44,7 +44,8 @@
       "type": ["string", "null"]
     },
     "directory": {
-      "type": "string"
+      "description": "Working directory of the OpenCode session; null for a manual event, which ran in no session (spec 08 §Quick actions).",
+      "type": ["string", "null"]
     },
     "role": {
       "enum": ["user", "assistant"]
@@ -58,6 +59,7 @@
       "pattern": "^[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}$"
     },
     "source": {
+      "description": "How the work start was detected. `manual` is written by the application's own Start working command (spec 08 §Quick actions), never by the detector.",
       "enum": [
         "linear_tool",
         "user_intent",
@@ -65,7 +67,8 @@
         "skill",
         "git_branch",
         "commit",
-        "user_mention"
+        "user_mention",
+        "manual"
       ]
     },
     "confidence": {
