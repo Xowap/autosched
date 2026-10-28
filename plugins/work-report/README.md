@@ -1,7 +1,7 @@
 # Autosched work-report plugin
 
 Captures **when** a Linear ticket was actually worked on from OpenCode
-conversations, as JSONL events that `autosched worklog` ingests. TypeScript,
+conversations, as JSONL events that the Autosched app ingests (Work reports job). TypeScript,
 runs on [bun], targets the **OpenCode V2** plugin API.
 
 Spec: `docs/spec/05-work-reports.md` §1–§4.
