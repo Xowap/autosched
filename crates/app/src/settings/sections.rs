@@ -38,8 +38,8 @@ use crate::machines::Machine;
 use crate::settings::field::{Field, FieldKind};
 use crate::settings::section::{SettingsSection, label_of};
 use crate::settings::window::{
-    ADD_REMOTE_ID, About, AccountKind, AccountRef, BACKUP_NOW_ID, CALL_PLAN_ID, FORM_ID,
-    IMPORT_HISTORY_ID, INSTALL_PLUGIN_ID, KEYRING_NOTICE_ID, LAST_IMPORT_ID, NAV_ID,
+    ADD_REMOTE_ID, About, AccountKind, AccountRef, BACKUP_NOW_ID, CALL_PLAN_ID, DEMO_NOTE_ID,
+    FORM_ID, IMPORT_HISTORY_ID, INSTALL_PLUGIN_ID, KEYRING_NOTICE_ID, LAST_IMPORT_ID, NAV_ID,
     OPEN_DATA_FOLDER_ID, PLUGIN_STATE_ID, PluginState, Plugins, RESTORE_ID, SETTINGS_WINDOW_ID,
     SettingsWindow, Status, StatusKey, TRAIN_ON_HISTORY_ID, account_button_id, account_card_id,
     account_input_id, account_key, add_id, install_plugin_id, one_line, plugin_state_id,
@@ -57,6 +57,15 @@ const FOCUS_PREVIEW_ID: &str = "settings-focus-preview";
 /// How much of a store's message the keyring notice shows: a notice band is not
 /// a log viewer, and the cause comes first.
 const KEYRING_NOTICE_CHARS: usize = 240;
+
+/// What a **demo** shows where the Work reports section's machine groups would
+/// be: `--demo` runs no command on the machine it is shown on
+/// (`docs/spec/09-testing.md` §Demo dataset), so it installs no plugin and
+/// imports no machine's history — the section says so instead of drawing the
+/// two controls.
+const DEMO_NOTE: &str = "A demo runs no command on a machine: its work reports are the dataset it \
+                          was seeded with, and it neither installs the plugin nor imports a machine's \
+                          history.";
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -326,9 +335,25 @@ impl SettingsWindow {
                 this.child(self.render_cache(cx))
             })
             .when(section == Section::WorkReports, |this| {
-                this.child(self.render_plugin(cx))
-                    .child(self.render_history(cx))
-                    .child(self.render_remote_machines(cx))
+                // A demo runs no command on a machine (spec 09 §Demo dataset):
+                // its plugin and its history are not machine facts but the
+                // fixture it was seeded with, and the actions that would ask the
+                // machine are not drawn (AGENTS.md, "No fake UI").
+                match self.services.is_demo() {
+                    true => this.child(
+                        div()
+                            .id(DEMO_NOTE_ID)
+                            .test_support()
+                            .aria_label(SharedString::from(DEMO_NOTE))
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(DEMO_NOTE)),
+                    ),
+                    false => this
+                        .child(self.render_plugin(cx))
+                        .child(self.render_history(cx))
+                        .child(self.render_remote_machines(cx)),
+                }
             });
 
         let mut parts: Vec<AnyElement> = Vec::new();
@@ -596,7 +621,10 @@ impl SettingsWindow {
             // **Back up now** and **Restore…** need a configured shipper: with
             // the backup off there is nothing to ship from and nothing to
             // restore into, so the actions are not drawn (AGENTS.md, "No fake
-            // UI": a control that cannot work does not exist).
+            // UI": a control that cannot work does not exist). **Restore…** is
+            // also not drawn in a demo, whose database is a throwaway file the
+            // process has no reason to reopen (`--demo` seeds a fresh one, spec
+            // 09 §Demo dataset).
             .when(section == Section::Backup && !backup_off, |this| {
                 this.child(
                     Button::new(BACKUP_NOW_ID)
@@ -607,15 +635,19 @@ impl SettingsWindow {
                             view.back_up_now(cx);
                         })),
                 )
-                .child(
-                    Button::new(RESTORE_ID)
-                        .outline()
-                        .label("Restore…")
-                        .disabled(self.working(StatusKey::Section(SettingsSection::from(section))))
-                        .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
-                            view.open_restore(window, cx);
-                        })),
-                )
+                .when(!self.services.is_demo(), |this| {
+                    this.child(
+                        Button::new(RESTORE_ID)
+                            .outline()
+                            .label("Restore…")
+                            .disabled(
+                                self.working(StatusKey::Section(SettingsSection::from(section))),
+                            )
+                            .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
+                                view.open_restore(window, cx);
+                            })),
+                    )
+                })
             })
     }
 

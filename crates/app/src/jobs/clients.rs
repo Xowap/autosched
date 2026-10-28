@@ -102,7 +102,31 @@ pub struct BackupSpecRef<'a> {
 }
 
 /// The production clients.
-pub struct LiveJobClients;
+pub struct LiveJobClients {
+    /// Whether this process is a demo: its work-report actions then run on
+    /// [`DemoShell`](crate::machines::DemoShell), which runs nothing
+    /// (`docs/spec/09-testing.md` §Demo dataset).
+    demo: bool,
+}
+
+impl LiveJobClients {
+    /// The clients of the running application.
+    pub fn new() -> Self {
+        Self { demo: false }
+    }
+
+    /// The clients of `--demo`: everything is the production client, except
+    /// that a machine is never asked to run a command.
+    pub fn demo() -> Self {
+        Self { demo: true }
+    }
+}
+
+impl Default for LiveJobClients {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait]
 impl JobClients for LiveJobClients {
@@ -127,7 +151,10 @@ impl JobClients for LiveJobClients {
     }
 
     fn machine(&self, machine: &Machine) -> Arc<dyn Shell> {
-        crate::machines::live_shell(machine)
+        match self.demo {
+            true => Arc::new(crate::machines::DemoShell),
+            false => crate::machines::live_shell(machine),
+        }
     }
 
     fn backup(&self, request: &BackupSpecRef<'_>) -> Result<Arc<dyn Backup>> {

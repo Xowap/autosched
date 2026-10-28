@@ -437,6 +437,11 @@ impl SettingsWindow {
     /// This is a *read* of the machines: the rows say what is really installed,
     /// so the "not installed" state is a fact and not a placeholder.
     pub(super) fn reload_machines(&mut self, cx: &mut Context<Self>) {
+        // A demo runs no command on a machine and draws no machine group: the
+        // read would only report the refusal (spec 09 §Demo dataset).
+        if self.services.is_demo() {
+            return;
+        }
         let clients = self.services.clients();
         let database = self.services.database().clone();
         let config_dir = self.services.config_dir().to_path_buf();

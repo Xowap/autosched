@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use autosched_app::app_view::OPEN_SETTINGS_ID;
 use autosched_app::connections::{Connections, FakeConnections};
-use autosched_app::jobs::{FakeBackup, FakeJobClients};
+use autosched_app::jobs::{FakeBackup, FakeJobClients, JobClients};
 use autosched_app::machines::{FAKE_HOME, FakeMachines, FakeShell, Machine};
 use autosched_app::runtime;
 use autosched_app::services::Services;
 use autosched_app::settings::window::{
-    AccountKind, AccountRef, CALL_PLAN_ID, FORM_ID, IMPORT_HISTORY_ID, LAST_IMPORT_ID,
-    OPEN_DATA_FOLDER_ID, PLUGIN_STATE_ID, Status, StatusKey, TRAIN_ON_HISTORY_ID,
-    install_plugin_id, plugin_state_id,
+    AccountKind, AccountRef, BACKUP_NOW_ID, CALL_PLAN_ID, DEMO_NOTE_ID, FORM_ID, IMPORT_HISTORY_ID,
+    INSTALL_PLUGIN_ID, LAST_IMPORT_ID, OPEN_DATA_FOLDER_ID, PLUGIN_STATE_ID, RESTORE_ID, Status,
+    StatusKey, TRAIN_ON_HISTORY_ID, install_plugin_id, plugin_state_id,
 };
 use autosched_app::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
 use autosched_app::testing::{open_app, wait_for_ui};
@@ -446,6 +446,90 @@ async fn the_estimation_test_button_calls_the_client(cx: &mut TestAppContext) {
             Some(Status::Done(message)) if message.contains("Connected")
         )
     });
+}
+
+#[gpui_kit::test]
+async fn a_demo_offers_no_restore_and_no_machine_action(cx: &mut TestAppContext) {
+    // The demo's own settings: the backup is configured (so the Backup actions
+    // would be drawn at all), and the jobs reach the test's fakes.
+    let mut settings = Settings::default();
+    settings.backup.enabled = true;
+    settings.backup.bucket = "autosched-demo".to_owned();
+    let clients: Arc<dyn JobClients> = Arc::new(FakeJobClients::new(
+        "http://127.0.0.1:9/graphql",
+        Arc::new(FakeBackup::new(
+            std::path::PathBuf::from("/nonexistent/autosched.db"),
+            Arc::new(FixedClock::new(fixed_now())),
+        )),
+    ));
+    let services = demo_services(settings, clients, Arc::new(FakeConnections::default()));
+
+    // **Restore…** is not drawn: a demo's database is a throwaway file the
+    // process never reopens (it seeds a fresh one), so the action could only
+    // quit the app (spec 09 §Demo dataset — `--demo` once did exactly that).
+    let (handle, view) = open_settings(cx, &services, SettingsSection::Backup);
+    loaded(cx, handle, &view);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(BACKUP_NOW_ID).is_some(),
+            "a configured demo backup still offers Back up now"
+        );
+        assert!(
+            window.try_find(RESTORE_ID).is_none(),
+            "a demo offers a restore that cannot reopen its database"
+        );
+    })
+    .expect("window update");
+
+    // The Work reports section's machine groups are not drawn either — the
+    // plugin row, the history actions and the remotes all ask a machine — and
+    // the section says why instead (AGENTS.md, "No fake UI").
+    click(cx, handle, SettingsSection::WorkReports.nav_id());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(DEMO_NOTE_ID).is_some(),
+            "the demo does not say why it holds no machine actions"
+        );
+        for id in [PLUGIN_STATE_ID, INSTALL_PLUGIN_ID, IMPORT_HISTORY_ID] {
+            assert!(
+                window.try_find(id).is_none(),
+                "{id} is drawn in a demo, where it can only fail"
+            );
+        }
+    })
+    .expect("window update");
+}
+
+/// The services of a **demo** process (`--demo`, spec 09 §Demo dataset): the
+/// binary's own composition — a `Process::demo` — with the test's fakes, so a
+/// test drives the demo's rules without a network, a keyring or a shell.
+fn demo_services(
+    settings: Settings,
+    clients: Arc<dyn JobClients>,
+    connections: Arc<dyn Connections>,
+) -> Services {
+    let runtime = runtime::start().expect("a tokio runtime");
+    let database = runtime.block_on(autosched_db::testing::memory_db());
+    let process = autosched_app::services::Process::with_jobs(
+        None,
+        std::env::temp_dir(),
+        std::env::temp_dir().join("autosched-tests-demo"),
+        std::env::temp_dir().join("autosched-tests-demo/config"),
+        clients,
+        Arc::new(autosched_app::jobs::ManualTimer::new()),
+    )
+    .as_demo();
+    Services::new(
+        runtime,
+        database,
+        Arc::new(FixedClock::new(fixed_now())),
+        settings,
+        Arc::new(MemorySecrets::new()) as Arc<dyn Secrets>,
+        connections,
+        process,
+    )
 }
 
 #[gpui_kit::test]

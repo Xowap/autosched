@@ -157,7 +157,13 @@ fn run() -> Result<()> {
     // so it starts once the database is open.
     init_tracing(&handle, &database, Arc::clone(&clock))?;
 
-    let process = Process::live(path.clone(), home.clone(), data_dir, config_dir);
+    let process = if args.demo {
+        // A demo runs on its own temporary directories and never asks the
+        // machine it is shown on to run anything (spec 09 §Demo dataset).
+        Process::demo(home.clone(), data_dir, config_dir)
+    } else {
+        Process::live(path.clone(), home.clone(), data_dir, config_dir)
+    };
     let reopen = process.reopen();
     let services = Services::new(
         handle,

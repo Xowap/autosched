@@ -1383,7 +1383,7 @@ impl WorklogView {
             // they are not it (spec 14 §Day list).
             .child(if detail.ignored.is_empty() {
                 section("Ignored signals", cx)
-                    .child(muted("No signal of this ticket was ignored.", cx))
+                    .child(muted("No signal was ignored for this ticket.", cx))
                     .into_any_element()
             } else {
                 let open = self.detail_ignored_open;

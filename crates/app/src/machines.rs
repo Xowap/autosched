@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use autosched_db::settings::RemoteMachine;
 use autosched_worklog::{
-    BackfillCommand, LocalShell, Shell, SshShell, backfill_script, plugin_backup_root, plugin_dir,
-    work_reports_root,
+    BackfillCommand, LocalShell, Shell, ShellFuture, SshShell, backfill_script, plugin_backup_root,
+    plugin_dir, work_reports_root,
 };
 
 /// One machine a work-report action runs on.
@@ -85,6 +85,39 @@ pub fn live_shell(machine: &Machine) -> Arc<dyn Shell> {
     match machine {
         Machine::Local => Arc::new(LocalShell::new()),
         Machine::Remote(remote) => Arc::new(SshShell::for_remote(remote)),
+    }
+}
+
+/// The shell of `--demo`: a demo runs *no* command on a machine
+/// (`docs/spec/09-testing.md` §Demo dataset).
+///
+/// A demo is a fixture — a throwaway database, a throwaway keyring, its own
+/// temporary reports directory — and the one thing it must never do is run a
+/// program on the machine it is shown on: a `bun run backfill` there reads the
+/// user's *real* OpenCode history and would write reports for tickets the demo
+/// has never seen, and an install would reach the user's config directory.
+/// Every such command fails, loudly, naming the program it refused to run.
+///
+/// The demo's machine groups are not drawn either (spec 12 §2): a control that
+/// can only fail is not a control (AGENTS.md, "No fake UI").
+pub struct DemoShell;
+
+impl Shell for DemoShell {
+    fn run(&self, command: &str) -> ShellFuture<'_> {
+        // The program the command would run, and nothing else: a work-report
+        // command carries the plugin's own source text in its arguments, and an
+        // error message is not a place to dump it.
+        let program = command
+            .split_whitespace()
+            .next()
+            .unwrap_or("a command")
+            .to_owned();
+        Box::pin(async move {
+            Err(autosched_worklog::RemoteFailure::new(
+                program,
+                "a demo runs no command on a machine",
+            ))
+        })
     }
 }
 
@@ -334,3 +367,70 @@ mod fake {
 
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{FAKE_HOME, FakeMachines, FakeShell};
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::path::{Path, PathBuf};
+
+    use autosched_worklog::BackfillCommand;
+
+    use super::*;
+
+    /// The commands a demo's work-report actions would run: the installer's
+    /// file writes and its `bun install`, and the history backfill.
+    #[tokio::test]
+    async fn a_demo_runs_no_command_on_a_machine() {
+        let shell = DemoShell;
+        let plugin_dir = "/home/someone/.config/opencode/plugins/autosched-work-report";
+        let backfill = BackfillCommand {
+            script: backfill_script(Path::new(plugin_dir)),
+            db_path: None,
+            out_dir: Some(PathBuf::from(
+                "/home/someone/.local/share/autosched/work-reports",
+            )),
+            since: None,
+            machine: Some("zbook".to_owned()),
+        };
+        for command in [
+            // The two that would run a program on the machine: `bun` reads the
+            // user's own OpenCode database.
+            "cd '/home/someone/.config/opencode/plugins/autosched-work-report' && bun install",
+            autosched_worklog::backfill_command_line(&backfill).as_str(),
+            // And the file operations: a demo writes nothing anywhere, not even
+            // in the directories its settings name.
+            "mkdir -p /home/someone/.config/opencode/plugins/autosched-work-report",
+            "printf %s '{\"version\":\"1.0.0\"}' > /home/someone/package.json",
+            "cat /home/someone/package.json 2>/dev/null || printf %s autosched-no-plugin",
+        ] {
+            let failure = shell
+                .run(command)
+                .await
+                .expect_err("a demo runs nothing, and says so");
+            assert!(
+                failure
+                    .message
+                    .contains("a demo runs no command on a machine"),
+                "{failure}"
+            );
+            assert!(
+                !failure.command.contains("package.json") && !command.contains("secret"),
+                "the failure names the program, never the command's arguments: {failure}"
+            );
+        }
+    }
+
+    /// The failure names the program the command would have run — and never the
+    /// command itself, whose arguments carry the plugin's whole source text.
+    #[tokio::test]
+    async fn the_refusal_names_the_program_and_not_the_command() {
+        let source = "printf %s 'a very long plugin source: bun, ssh, ...' > /tmp/x";
+        let failure = DemoShell.run(source).await.expect_err("refused");
+        assert_eq!(failure.command, "printf");
+        assert!(
+            !failure.to_string().contains("very long plugin source"),
+            "{failure}"
+        );
+    }
+}
