@@ -3,7 +3,7 @@
 Runs **per Linear account** (spec 13): each account has its own client,
 API key (keyring), viewer, cursor and unknown-identifier list.
 
-Read-only, except the one write of §Mutations. GraphQL endpoint `https://api.linear.app/graphql`, header
+Read-only, except the quick-action writes of §Mutations. GraphQL endpoint `https://api.linear.app/graphql`, header
 `Authorization: <LINEAR_API_KEY>` (personal API keys are sent without
 `Bearer`). HTTP via `reqwest` (rustls). Pagination with `first: N` (25 issues per page, 50 per nested connection, so a query stays under Linear's complexity limit of 10 000) +
 `pageInfo { hasNextPage endCursor }`. Respect rate limits: on HTTP 429 or a
@@ -46,8 +46,9 @@ children { nodes { id } }`.
 
 ## Mutations
 
-The only write to Linear is the one the pages' quick actions send: **Mark
-done** / **Mark canceled** on an issue.
+The writes to Linear are the ones the pages' quick actions send (spec 08
+§Quick actions): **Mark done** / **Mark canceled**, and the **Hard deadline**
+toggle.
 
 - `issueUpdate(id: $id, input: { stateId: $stateId }) { success issue { … } }`
   — the payload carries the whole issue (the same fragment as the sync), so the
@@ -64,6 +65,22 @@ done** / **Mark canceled** on an issue.
   states of a type (Done, In Production, Merged…) makes the action a **menu** of
   them, in Linear's own `position` order; with a single one it is a plain
   command. No cached states for the team ⇒ no action is offered (nothing fake).
+- **Hard deadline** (spec 08 §Quick actions) adds or removes the label the
+  Settings name (`config.scheduling.hard_deadline_label`, spec 00 §Glossary) and
+  sets the ticket's due date with it:
+  `issueUpdate(id:, input: { addedLabelIds | removedLabelIds, dueDate? })`,
+  which names the one label to change without the caller having to know the
+  issue's others. The label id is looked up **by name** for the issue's own
+  team: the workspace's labels are read from `issueLabels(first: 100, after:)`
+  (id, name, owning team) and cached in
+  `setting["linear.<account id>.labels"]`; the team's own label wins over a
+  workspace one of the same name, and a name the workspace does not have is an
+  error the page reports — **nothing is ever created in Linear**. Removing the
+  label leaves the due date alone. Undoable, like the state change.
+  A ticket that has no due date is asked for one (a date picker) before the
+  label is set: Linear makes `dueDate` a strict constraint of a hard deadline
+  (spec 00 §Glossary), and a hard deadline nothing can be measured against is
+  not one.
 - Linear is never asked to write anything else, and never from a background job:
   the mutation runs when the user asks for it, on the same view task as the
   other commands.
