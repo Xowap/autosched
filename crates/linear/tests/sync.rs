@@ -1150,3 +1150,36 @@ async fn two_accounts_sync_from_their_own_workspaces_despite_the_same_identifier
     known.sort_unstable();
     assert_eq!(known, vec!["LOG-7"]);
 }
+
+#[tokio::test]
+async fn the_states_of_a_team_follow_their_pages() {
+    let server = wiremock::MockServer::start().await;
+    let mut first = team_states_fixture(TEAM);
+    first["data"]["team"]["states"]["pageInfo"] =
+        json!({ "hasNextPage": true, "endCursor": "states-2" });
+    let mut second = team_states_fixture(TEAM);
+    second["data"]["team"]["states"]["nodes"] =
+        json!([{ "id": "state-merged", "name": "Merged", "type": "completed", "position": 6.0 }]);
+    Mock::given(method("POST"))
+        .and(path(GRAPHQL_PATH))
+        .and(body_partial_json(
+            json!({ "variables": { "id": TEAM, "after": "states-2" } }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(second))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(GRAPHQL_PATH))
+        .and(body_partial_json(json!({ "variables": { "id": TEAM } })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let team = client(&server).team_states(TEAM).await.expect("the states");
+    assert_eq!(team.states.len(), 7, "both pages: {:?}", team.states);
+    assert_eq!(team.states[6].name, "Merged");
+}

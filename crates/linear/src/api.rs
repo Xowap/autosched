@@ -107,12 +107,15 @@ fragment RelationFields on Issue {
 /// a team has a handful of states, so this stays far inside the complexity
 /// budget of §1 (a single `team` costs ~ 50).
 const TEAM_STATES_QUERY: &str = r#"
-query TeamStates($id: String!) {
+query TeamStates($id: String!, $after: String) {
   team(id: $id) {
     id
     key
     name
-    states { nodes { id name type position } }
+    states(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id name type position }
+    }
   }
 }
 "#;
@@ -267,11 +270,28 @@ impl LinearClient {
     /// the cache to offer "Mark done" / "Mark canceled"
     /// (`docs/spec/02-linear-sync.md` §Mutations).
     pub async fn team_states(&self, team_id: &str) -> Result<TeamStates> {
-        let variables = serde_json::json!({ "id": team_id });
-        let envelope: Envelope<TeamStatesData> = self
-            .query("TeamStates", TEAM_STATES_QUERY, variables)
-            .await?;
-        Ok(envelope.into_data("TeamStates")?.team.into_team())
+        let mut after: Option<String> = None;
+        let mut team: Option<TeamStates> = None;
+        loop {
+            let mut variables = serde_json::json!({ "id": team_id });
+            if let Some(cursor) = &after {
+                variables["after"] = serde_json::json!(cursor);
+            }
+            let envelope: Envelope<TeamStatesData> = self
+                .query("TeamStates", TEAM_STATES_QUERY, variables)
+                .await?;
+            let raw = envelope.into_data("TeamStates")?.team;
+            let page = raw.states.page_info.clone();
+            match team.as_mut() {
+                Some(team) => team.states.extend(raw.states.nodes),
+                None => team = Some(raw.into_team()),
+            }
+            if !page.has_next_page {
+                break;
+            }
+            after = Some(page.next_cursor(after.as_deref(), "TeamStates")?);
+        }
+        Ok(team.expect("the loop runs at least once"))
     }
 
     /// Move `issue_id` to `state_id` and hand back the issue as Linear knows
