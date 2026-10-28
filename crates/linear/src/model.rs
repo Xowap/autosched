@@ -53,9 +53,10 @@ pub(crate) struct IdOnly {
     pub(crate) id: String,
 }
 
-/// `team { key }`.
+/// `team { id key }`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TeamRaw {
+    pub(crate) id: String,
     pub(crate) key: String,
 }
 
@@ -65,12 +66,47 @@ pub(crate) struct ProjectRaw {
     pub(crate) name: String,
 }
 
-/// `state { name type }`.
+/// `state { id name type }`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StateRaw {
+    pub(crate) id: String,
     pub(crate) name: String,
     #[serde(rename = "type")]
     pub(crate) state_type: String,
+}
+
+/// One workflow state of a team (`docs/spec/02-linear-sync.md` §Mutations).
+///
+/// The states are what the "Mark done" and "Mark canceled" commands offer: the
+/// id is what an `issueUpdate` sends, the type says which of the two commands
+/// a state answers, and the position is Linear's own order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowState {
+    /// Linear UUID.
+    pub id: String,
+    /// Name as configured in Linear, e.g. `In Production`.
+    pub name: String,
+    /// `triage` / `backlog` / `unstarted` / `started` / `completed` /
+    /// `canceled` / `duplicate`.
+    #[serde(rename = "type")]
+    pub state_type: String,
+    /// Linear's order of the states inside the team.
+    pub position: f64,
+}
+
+/// The workflow states of one team, as the sync caches them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamStates {
+    /// Linear UUID of the team.
+    pub id: String,
+    /// Team key, e.g. `KFF`.
+    pub key: String,
+    /// Team name.
+    pub name: String,
+    /// Every state of the team, in Linear's order.
+    pub states: Vec<WorkflowState>,
 }
 
 /// `labels { nodes { name } }`.
@@ -184,6 +220,7 @@ impl IssueRaw {
             team_key: self.team.key.clone(),
             project_name: self.project.as_ref().map(|project| project.name.clone()),
             state_name: self.state.name.clone(),
+            state_id: Some(self.state.id.clone()),
             state_type: self.validated_state_type()?.to_owned(),
             priority,
             linear_estimate: self.estimate,

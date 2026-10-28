@@ -11,6 +11,8 @@
 //!   tree from the database for the views.
 //! - [`demo`]: the deterministic dataset of `docs/spec/09-testing.md`
 //!   (`--demo`).
+//! - [`issue_state`]: the "Mark done" / "Mark canceled" write of
+//!   `docs/spec/02-linear-sync.md` §Mutations and their controls.
 //! - [`export`]: the Export to Everhour preview window of
 //!   `docs/spec/11-everhour-export.md` §3b.
 //! - [`shell`]: the window chrome of `docs/spec/12-application.md` §1 — the
@@ -33,6 +35,7 @@ pub mod connections;
 pub mod data;
 pub mod demo;
 pub mod export;
+pub mod issue_state;
 pub mod jobs;
 pub mod machines;
 pub mod runtime;

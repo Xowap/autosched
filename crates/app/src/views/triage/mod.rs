@@ -23,7 +23,6 @@ pub use list::{
 };
 
 use std::future::Future;
-use std::time::Duration;
 
 use autosched_db::repo;
 use gpui_kit::component::{
@@ -45,9 +44,9 @@ use gpui_kit::{
 use crate::data::{self, RowId};
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
-use crate::shell::{Page, PageHeader};
+use crate::shell::{Page, PageHeader, undo};
 
-pub use details::DETAILS_ID;
+pub use details::{DETAILS_ID, LOCATE_IN_BUCKETS_ID};
 
 use model::{BucketPath, Snapshot, TriageData};
 
@@ -59,9 +58,6 @@ pub const KEY_CONTEXT: &str = "Triage";
 
 /// Element id of the pane group holding the list and the details.
 const PANES_ID: &str = "triage-panes";
-
-/// How long a discarded sequence can be put back (spec 08: "Undo for 8 s").
-const UNDO_WINDOW: Duration = Duration::from_secs(8);
 
 /// The two panes of the tab (spec 08 §Layout & balance).
 ///
@@ -104,12 +100,22 @@ pub fn bind_keys(cx: &mut App) {
 /// the offer when the write that produced it failed (`Notification::id1`).
 struct DiscardUndo;
 
+/// Marker type of the pending-placement notification (spec 08: "Undo for add to
+/// bucket too").
+struct PlaceUndo;
+
 /// What the tab asks the shell for (`docs/spec/12-application.md` §2): the
-/// empty state's button opens the Settings window on the Linear section.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// empty state's button opens the Settings window on the Linear section, and a
+/// row can ask to be shown in the bucket tree (spec 08: "Locate in buckets").
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TriageEvent {
     /// Open Settings › Linear.
     ConnectLinear,
+    /// Show the ticket in the Work buckets tree.
+    ShowInBuckets {
+        /// The ticket's identifier (e.g. `KFF-129`).
+        identifier: String,
+    },
 }
 
 impl EventEmitter<TriageEvent> for TriageView {}
@@ -172,6 +178,10 @@ pub struct TriageView {
     selected: Option<String>,
     /// Whether "Assign to bucket…" is open.
     picker_open: bool,
+    /// The filter the picker's search field held when it was last used, so the
+    /// next ticket can be assigned to the same bucket without typing it again
+    /// (spec 08 §Triage).
+    picker_kept: SharedString,
     /// The picker's search field and keyboard navigation.
     picker: Entity<CommandState>,
     /// Whether the discarded sequences are listed (spec 08 `show-discarded`).
@@ -195,6 +205,7 @@ impl TriageView {
             state: Load::Loading,
             selected: None,
             picker_open: false,
+            picker_kept: SharedString::default(),
             picker,
             show_discarded: false,
             panes,
@@ -418,6 +429,7 @@ impl TriageView {
         let Some((root_id, identifier)) = self.selected_row() else {
             return;
         };
+        self.picker_kept = self.picker.read(cx).query(cx);
         self.picker_open = false;
         let bucket_id = target.id;
         let label = target.label.clone();
@@ -440,6 +452,18 @@ impl TriageView {
         };
         self.change(|snapshot| snapshot.place(&root_id), cx);
         self.focus_handle.focus(window, cx);
+        let unplace_root = root_id.clone();
+        let unplace_identifier = identifier.clone();
+        undo::offer_undo::<Self, PlaceUndo>(
+            window,
+            cx,
+            place_undo_key(&root_id),
+            format!("{identifier} placed in {label}"),
+            undo_place_button_id(&root_id),
+            move |view, window, cx| {
+                view.undo_placement(&unplace_root, &unplace_identifier, window, cx)
+            },
+        );
 
         let database = self.services.database().clone();
         let placed = RowId::Sequence(root_id.clone());
@@ -459,7 +483,41 @@ impl TriageView {
                 written
             },
             move |snapshot| snapshot.unplace(&reverted),
-            OnFailure::report(format!("Couldn't place {identifier} in {label}.")),
+            OnFailure {
+                message: format!("Couldn't place {identifier} in {label}."),
+                withdraw: Some(place_undo_key(&root_id)),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Put a placed sequence back into triage: the placement goes, so the row
+    /// is in the list again (spec 08: **Undo** for "add to bucket"; the same
+    /// command as the bucket tree's "Move to triage").
+    fn undo_placement(
+        &mut self,
+        root_id: &str,
+        identifier: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.change(|snapshot| snapshot.unplace(root_id), cx);
+        self.focus_handle.focus(window, cx);
+
+        let database = self.services.database().clone();
+        let unplaced = root_id.to_owned();
+        let reverted = root_id.to_owned();
+        let services = self.services.clone();
+        self.persist(
+            async move {
+                repo::placements::remove(&database, &unplaced).await?;
+                // The placement was a row of the bucket tree (spec 08 §Shell).
+                services.notify(DataChanged::Buckets);
+                Ok(())
+            },
+            move |snapshot| snapshot.place(&reverted),
+            OnFailure::report(format!("Couldn't put {identifier} back in triage.")),
             window,
             cx,
         );
@@ -473,7 +531,15 @@ impl TriageView {
         self.picker_open = false;
         let now = self.services.now();
         self.change(|snapshot| snapshot.discard(&root_id, now), cx);
-        self.offer_undo(&identifier, &root_id, window, cx);
+        let restore_root = root_id.clone();
+        undo::offer_undo::<Self, DiscardUndo>(
+            window,
+            cx,
+            undo_key(&root_id),
+            format!("{identifier} discarded"),
+            undo_button_id(&root_id),
+            move |view, window, cx| view.restore_discard(&restore_root, window, cx),
+        );
         self.focus_handle.focus(window, cx);
 
         let database = self.services.database().clone();
@@ -492,54 +558,6 @@ impl TriageView {
             window,
             cx,
         );
-    }
-
-    /// Offer to put the sequence back for [`UNDO_WINDOW`] (spec 08).
-    fn offer_undo(
-        &self,
-        identifier: &str,
-        root_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = undo_key(root_id);
-        let weak = cx.weak_entity();
-        let root = root_id.to_owned();
-
-        window.push_notification(
-            Notification::new()
-                .id1::<DiscardUndo>(key.clone())
-                .message(format!("{identifier} discarded"))
-                .action({
-                    let weak = weak.clone();
-                    let root = root.clone();
-                    let key = key.clone();
-                    move |_: &mut Notification, _: &mut Window, _| {
-                        let weak = weak.clone();
-                        let root = root.clone();
-                        let key = key.clone();
-                        Button::new(undo_button_id(&root)).label("Undo").on_click(
-                            move |_, window, cx| {
-                                window.remove_notification1::<DiscardUndo>(key.clone(), cx);
-                                let _ = weak.update(cx, |view, cx| {
-                                    view.restore_discard(&root, window, cx);
-                                });
-                            },
-                        )
-                    }
-                }),
-            cx,
-        );
-
-        // The offer is a window of opportunity, not a standing action: after
-        // eight seconds the sequence is simply discarded.
-        cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor().timer(UNDO_WINDOW).await;
-            let _ = cx.update(|window, cx| {
-                window.remove_notification1::<DiscardUndo>(key, cx);
-            });
-        })
-        .detach();
     }
 
     /// Put a discarded sequence back into triage (spec 08 "Undo" / "Restore").
@@ -576,12 +594,38 @@ impl TriageView {
     }
 
     /// Open the "Assign to bucket…" picker (spec 08, shortcut `a`).
-    fn open_picker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// The filter the user last typed stays in the field: assigning several
+    /// tickets to the same bucket is one search and one Enter per ticket, not
+    /// one search per ticket (spec 08 §Triage).
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_row().is_none() || self.picker_open {
             return;
         }
         self.picker_open = true;
+        let query = self.picker_kept.clone();
+        self.picker.update(cx, |state, cx| {
+            state.set_query(query, window, cx);
+        });
         cx.notify();
+    }
+
+    /// The text the picker's search field holds. The UI tests reach for it; the
+    /// tab itself does not.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn picker_query(&self, cx: &App) -> SharedString {
+        self.picker.read(cx).query(cx)
+    }
+
+    /// How far the list can scroll and how far it has, in pixels: the UI tests
+    /// assert that a list longer than the pane keeps its rows and reaches its
+    /// last one (spec 08 §Layout & balance).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn list_scroll(&self) -> (f32, f32) {
+        (
+            self.list_scroll.max_offset().y.into(),
+            self.list_scroll.offset().y.into(),
+        )
     }
 
     fn render_loading(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -636,9 +680,20 @@ pub fn undo_button_id(root_id: &str) -> ElementId {
     (ElementId::from("undo-discard"), root_id.to_owned()).into()
 }
 
+/// Element id of the "Undo" button of a pending placement (spec 08: the same
+/// affordance for "add to bucket").
+pub fn undo_place_button_id(root_id: &str) -> ElementId {
+    (ElementId::from("undo-place"), root_id.to_owned()).into()
+}
+
 /// Notification key of a pending discard.
 fn undo_key(root_id: &str) -> ElementId {
     (ElementId::from("discard-undo"), root_id.to_owned()).into()
+}
+
+/// Notification key of a pending placement.
+fn place_undo_key(root_id: &str) -> ElementId {
+    (ElementId::from("place-undo"), root_id.to_owned()).into()
 }
 
 impl Render for TriageView {
@@ -676,6 +731,7 @@ impl Render for TriageView {
             // selected row, so they stay with the list they act on; the header
             // carries the page's own actions, and this page has none of its own.
             .child(PageHeader::new(Page::Triage))
-            .child(div().flex_1().min_h_0().child(content))
+            // The panes take what the header leaves ([`Panes::group`]).
+            .child(content)
     }
 }

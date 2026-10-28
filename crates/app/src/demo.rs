@@ -115,6 +115,79 @@ pub const EVERHOUR_USER_ID: &str = "9001";
 /// Display name of that user.
 const EVERHOUR_USER_NAME: &str = "Rémy";
 
+/// The workflow states of a demo team (`docs/spec/02-linear-sync.md`
+/// §Mutations): `(slug, name, type, position)`, the states the `team` query of
+/// a Linear workspace answers with.
+///
+/// Three `completed` states so the "Mark done" command is the **menu** the user
+/// with several done-states needs, and two `canceled` ones.
+const WORKFLOW_STATES: [(&str, &str, &str, f64); 10] = [
+    ("triage", "Triage", "triage", 0.0),
+    ("backlog", "Backlog", "backlog", 1.0),
+    ("todo", "Todo", "unstarted", 2.0),
+    ("in-progress", "In Progress", "started", 3.0),
+    ("in-review", "In Review", "started", 4.0),
+    ("done", "Done", "completed", 5.0),
+    ("in-production", "In Production", "completed", 6.0),
+    ("merged", "Merged", "completed", 7.0),
+    ("canceled", "Canceled", "canceled", 8.0),
+    ("duplicate", "Duplicate", "canceled", 9.0),
+];
+
+/// The Linear UUID of one state of a team: `<TEAM>-<slug>`, e.g. `KFF-done`.
+pub fn state_id(team_key: &str, slug: &str) -> String {
+    format!("{team_key}-{slug}")
+}
+
+/// The slug of the demo state a lifecycle is in (`Lifecycle::Completed` →
+/// `done`).
+fn state_slug(state: Lifecycle) -> &'static str {
+    match state {
+        Lifecycle::Triage => "triage",
+        Lifecycle::Backlog => "backlog",
+        Lifecycle::Unstarted => "todo",
+        Lifecycle::Started => "in-progress",
+        Lifecycle::InReview => "in-review",
+        Lifecycle::Completed => "done",
+        Lifecycle::Canceled => "canceled",
+    }
+}
+
+/// The teams of the demo workspace: the team keys its issues use.
+fn team_keys() -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = workspace()
+        .iter()
+        .map(|fixture| fixture.team_key())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// The workflow states of the demo teams, as the sync would have cached them
+/// (`setting["linear.<account id>.workflow_states"]`).
+fn team_states() -> Vec<autosched_linear::TeamStates> {
+    team_keys()
+        .into_iter()
+        .map(|key| autosched_linear::TeamStates {
+            id: format!("team-{key}"),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            states: WORKFLOW_STATES
+                .iter()
+                .map(
+                    |(slug, name, state_type, position)| autosched_linear::WorkflowState {
+                        id: state_id(key, slug),
+                        name: (*name).to_owned(),
+                        state_type: (*state_type).to_owned(),
+                        position: *position,
+                    },
+                )
+                .collect(),
+        })
+        .collect()
+}
+
 /// The demo tickets the Everhour account does **not** hold as tasks: their time
 /// is reported as "not in Everhour" and posted nowhere (spec 11 §3 step 3).
 ///
@@ -272,6 +345,9 @@ pub struct IssueFixture {
     pub title: &'static str,
     /// Markdown description, when the issue has one.
     pub description: Option<&'static str>,
+    /// The Linear project the issue belongs to, when it has one
+    /// (spec 01 `issue.project_name`).
+    pub project: Option<&'static str>,
     /// Lifecycle state.
     pub state: Lifecycle,
     /// Linear priority (`0` none … `4` low).
@@ -301,6 +377,7 @@ impl IssueFixture {
             identifier,
             title,
             description: None,
+            project: None,
             state: Lifecycle::Unstarted,
             priority: 0,
             parent: None,
@@ -379,6 +456,12 @@ impl IssueFixture {
         self
     }
 
+    /// The Linear project the issue belongs to.
+    const fn project(mut self, project: &'static str) -> Self {
+        self.project = Some(project);
+        self
+    }
+
     /// The team key of the identifier (`KFF-129` → `KFF`).
     pub fn team_key(&self) -> &'static str {
         self.identifier
@@ -401,6 +484,7 @@ pub fn workspace() -> &'static [IssueFixture] {
     static WORKSPACE: &[IssueFixture] = &[
         // ---- Kerfufoo (internal search engine), placed in Internal/Kerfufoo
         IssueFixture::new("KFF-300", "Kerfufoo : moteur de recherche interne")
+            .project("Kerfufoo")
             .state(Lifecycle::Started)
             .priority(2)
             .estimate(10.0)
@@ -441,6 +525,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .owned_by(Mine::Other)
             .about("Action de l'équipe plateforme : indispensable avant la mise en production."),
         IssueFixture::new("KFF-310", "L'export CSV sort un fichier vide")
+            .project("Kerfufoo")
             .state(Lifecycle::Unstarted)
             .priority(1)
             .estimate(4.0)
@@ -463,11 +548,13 @@ pub fn workspace() -> &'static [IssueFixture] {
             .estimate(2.0)
             .discarded("Doublon de KFF-301."),
         IssueFixture::new("KFF-290", "Migration Postgres 16")
+            .project("Kerfufoo")
             .state(Lifecycle::Completed)
             .priority(3)
             .worked(6.0),
         // ---- Primagaz, placed in Clients/Primagaz
         IssueFixture::new("GAZ-100", "Primagaz : refonte de la facturation")
+            .project("Primagaz")
             .state(Lifecycle::Started)
             .priority(2)
             .estimate(12.0)
@@ -504,6 +591,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .priority(3)
             .owned_by(Mine::Other),
         IssueFixture::new("GAZ-110", "TVA à 0 pour les clients espagnols")
+            .project("Primagaz")
             .state(Lifecycle::Unstarted)
             .priority(2)
             .estimate(3.0)
@@ -513,6 +601,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .priority(3)
             .about("Trois niveaux de relance, puis mise en demeure."),
         IssueFixture::new("GAZ-120", "Passerelle de paiement SEPA")
+            .project("Primagaz")
             .state(Lifecycle::Completed)
             .priority(2)
             .worked(8.0),
@@ -522,6 +611,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .worked(1.5),
         // ---- Food@Home, placed in Clients/Food@Home
         IssueFixture::new("FAH-50", "Food@Home : panier récurrent")
+            .project("Food@Home")
             .state(Lifecycle::Started)
             .priority(2)
             .estimate(14.0)
@@ -556,6 +646,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .estimate(3.0)
             .worked(1.0),
         IssueFixture::new("FAH-60", "Recette : le panier perd les options")
+            .project("Food@Home")
             .state(Lifecycle::Unstarted)
             .priority(1)
             .estimate(2.0)
@@ -580,6 +671,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .owned_by(Mine::Other)
             .about("Appel d'offres de la région : contexte fourni par le client."),
         IssueFixture::new("LOG-20", "Refonte des étiquettes de colis")
+            .project("Marché public")
             .child_of("LOG-10")
             .state(Lifecycle::Started)
             .priority(2)
@@ -614,6 +706,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .priority(4)
             .estimate(2.0),
         IssueFixture::new("LOG-30", "Suivi : transporteur GLS")
+            .project("Marché public")
             .state(Lifecycle::Unstarted)
             .priority(2)
             .estimate(4.0)
@@ -645,6 +738,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .at_root()
             .about("Nouvelle maquette, pages projets et formulaire de contact."),
         IssueFixture::new("REMY-6", "Portfolio : page projets")
+            .project("Portfolio")
             .state(Lifecycle::Unstarted)
             .priority(3)
             .estimate(3.0),
@@ -663,6 +757,7 @@ pub fn workspace() -> &'static [IssueFixture] {
             .priority(4)
             .worked(1.5),
         IssueFixture::new("REMY-22", "Blog : migration des articles")
+            .project("Portfolio")
             .state(Lifecycle::Completed)
             .priority(3)
             .worked(5.0),
@@ -975,6 +1070,9 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
     let account = accounts::create_linear(db, ACCOUNT_NAME, DEFAULT_LINEAR_BASE_URL, now).await?;
     accounts::set_linear_viewer(db, account.id, USER, USER_NAME).await?;
     accounts::set_linear_workspace(db, account.id, WORKSPACE_ID, WORKSPACE_URL_KEY).await?;
+    // The viewer a sync stores, so the account's own write (spec 02 §Mutations)
+    // does not have to ask Linear who its user is first.
+    repo::settings::set(db, &autosched_linear::viewer_key(account.id), &viewer()).await?;
 
     // The Everhour account the export posts to (spec 13): its key belongs to
     // the composition root, which is where a secret lives (spec 12 §2).
@@ -989,6 +1087,15 @@ pub async fn seed(db: &DatabaseConnection, seed: u64) -> Result<Summary> {
 
     let rows = issue_rows(account.id)?;
     issues::upsert_many(db, &rows).await?;
+    // The workflow states of the workspace's teams, as the sync caches them:
+    // the "Mark done" / "Mark canceled" commands are offered from them
+    // (spec 02 §Mutations).
+    autosched_db::repo::settings::set(
+        db,
+        &autosched_linear::workflow_states_key(account.id),
+        &team_states(),
+    )
+    .await?;
 
     let relation_rows: Vec<IssueRelationRow> = blockers()
         .iter()
@@ -1150,8 +1257,9 @@ fn issue_row(
         description: fixture.description.map(str::to_owned),
         url: format!("https://linear.app/autosched/issue/{}", fixture.identifier),
         team_key: fixture.team_key().to_owned(),
-        project_name: None,
+        project_name: fixture.project.map(str::to_owned),
         state_name: fixture.state.state_name().to_owned(),
+        state_id: Some(state_id(fixture.team_key(), state_slug(fixture.state))),
         state_type: fixture.state.state_type().to_owned(),
         priority: i32::from(fixture.priority),
         linear_estimate: None,

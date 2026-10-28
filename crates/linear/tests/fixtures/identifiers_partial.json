@@ -1,137 +1,141 @@
 {
-  "data": {
-    "i0": {
-      "id": "12222222-0000-4000-8000-000000000001",
-      "identifier": "KFF-1",
-      "title": "Linear integration",
-      "description": "Linear integration — see the linked design doc.",
-      "url": "https://linear.app/kff/issue/KFF-1/kff-1-title",
-      "priority": 3,
-      "estimate": null,
-      "dueDate": null,
-      "sortOrder": 1.0,
-      "subIssueSortOrder": null,
-      "createdAt": "2026-12-01T08:00:00.000Z",
-      "updatedAt": "2027-01-05T12:00:00.000Z",
-      "startedAt": null,
-      "completedAt": null,
-      "canceledAt": null,
-      "archivedAt": null,
-      "team": {
-        "key": "KFF"
-      },
-      "project": null,
-      "state": {
-        "name": "Backlog",
-        "type": "backlog"
-      },
-      "labels": {
-        "nodes": []
-      },
-      "parent": null,
-      "creator": {
-        "id": "00000000-0000-4000-8000-000000000002"
-      },
-      "assignee": null,
-      "children": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      },
-      "relations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      },
-      "inverseRelations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      }
+ "data": {
+  "i0": {
+   "id": "12222222-0000-4000-8000-000000000001",
+   "identifier": "KFF-1",
+   "title": "Linear integration",
+   "description": "Linear integration — see the linked design doc.",
+   "url": "https://linear.app/kff/issue/KFF-1/kff-1-title",
+   "priority": 3,
+   "estimate": null,
+   "dueDate": null,
+   "sortOrder": 1.0,
+   "subIssueSortOrder": null,
+   "createdAt": "2026-12-01T08:00:00.000Z",
+   "updatedAt": "2027-01-05T12:00:00.000Z",
+   "startedAt": null,
+   "completedAt": null,
+   "canceledAt": null,
+   "archivedAt": null,
+   "team": {
+    "key": "KFF",
+    "id": "team-KFF"
+   },
+   "project": null,
+   "state": {
+    "name": "Backlog",
+    "type": "backlog",
+    "id": "state-backlog"
+   },
+   "labels": {
+    "nodes": []
+   },
+   "parent": null,
+   "creator": {
+    "id": "00000000-0000-4000-8000-000000000002"
+   },
+   "assignee": null,
+   "children": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
     },
-    "i2": {
-      "id": "14444444-0000-4000-8000-000000000001",
-      "identifier": "KFF-2",
-      "title": "Not mine at all",
-      "description": "Not mine at all — see the linked design doc.",
-      "url": "https://linear.app/kff/issue/KFF-2/kff-2-title",
-      "priority": 3,
-      "estimate": null,
-      "dueDate": null,
-      "sortOrder": 1.0,
-      "subIssueSortOrder": null,
-      "createdAt": "2026-12-01T08:00:00.000Z",
-      "updatedAt": "2027-01-04T12:00:00.000Z",
-      "startedAt": null,
-      "completedAt": null,
-      "canceledAt": null,
-      "archivedAt": null,
-      "team": {
-        "key": "KFF"
-      },
-      "project": null,
-      "state": {
-        "name": "Todo",
-        "type": "unstarted"
-      },
-      "labels": {
-        "nodes": []
-      },
-      "parent": null,
-      "creator": {
-        "id": "00000000-0000-4000-8000-000000000002"
-      },
-      "assignee": null,
-      "children": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      },
-      "relations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      },
-      "inverseRelations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      }
-    }
+    "nodes": []
+   },
+   "relations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   },
+   "inverseRelations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   }
   },
-  "errors": [
-    {
-      "message": "Entity not found: KFF-404",
-      "path": [
-        "i1"
-      ],
-      "extensions": {
-        "code": "NOT_FOUND"
-      }
-    }
-  ]
+  "i2": {
+   "id": "14444444-0000-4000-8000-000000000001",
+   "identifier": "KFF-2",
+   "title": "Not mine at all",
+   "description": "Not mine at all — see the linked design doc.",
+   "url": "https://linear.app/kff/issue/KFF-2/kff-2-title",
+   "priority": 3,
+   "estimate": null,
+   "dueDate": null,
+   "sortOrder": 1.0,
+   "subIssueSortOrder": null,
+   "createdAt": "2026-12-01T08:00:00.000Z",
+   "updatedAt": "2027-01-04T12:00:00.000Z",
+   "startedAt": null,
+   "completedAt": null,
+   "canceledAt": null,
+   "archivedAt": null,
+   "team": {
+    "key": "KFF",
+    "id": "team-KFF"
+   },
+   "project": null,
+   "state": {
+    "name": "Todo",
+    "type": "unstarted",
+    "id": "state-todo"
+   },
+   "labels": {
+    "nodes": []
+   },
+   "parent": null,
+   "creator": {
+    "id": "00000000-0000-4000-8000-000000000002"
+   },
+   "assignee": null,
+   "children": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   },
+   "relations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   },
+   "inverseRelations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   }
+  }
+ },
+ "errors": [
+  {
+   "message": "Entity not found: KFF-404",
+   "path": [
+    "i1"
+   ],
+   "extensions": {
+    "code": "NOT_FOUND"
+   }
+  }
+ ]
 }

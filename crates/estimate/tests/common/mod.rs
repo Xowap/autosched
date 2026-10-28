@@ -37,6 +37,7 @@ pub fn issue(id: &str, identifier: &str) -> IssueRow {
         url: format!("https://linear.app/acme/issue/{identifier}"),
         team_key: identifier.split('-').next().unwrap_or("KFF").to_owned(),
         project_name: None,
+        state_id: None,
         state_name: "Done".to_owned(),
         state_type: "completed".to_owned(),
         priority: 3,

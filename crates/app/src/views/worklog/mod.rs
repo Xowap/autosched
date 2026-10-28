@@ -27,16 +27,15 @@ use gpui_kit::component::{
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
-    resizable::h_resizable,
     spinner::Spinner,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
-    rems,
+    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px, rems,
 };
 
 use crate::services::{DataChanged, Services};
@@ -80,6 +79,10 @@ pub const MACHINE_ID: &str = "worklog-machine";
 
 /// Element id of the ticket search.
 pub const SEARCH_ID: &str = "worklog-search";
+
+/// Element id of the **Locate in buckets** button of a ticket's detail
+/// (spec 08 §Work log page, item 7 of the user feedback).
+pub const LOCATE_IN_BUCKETS_ID: &str = "worklog-locate-in-buckets";
 
 /// Element id of the day list.
 pub const DAYS_ID: &str = "worklog-days";
@@ -188,6 +191,19 @@ enum Load {
     /// Loading failed; the "Try again" control runs it again.
     Failed(anyhow::Error),
 }
+
+/// What the page asks the shell for (spec 08: "Locate in buckets" reaches the
+/// Work log too).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorklogEvent {
+    /// Show the ticket in the Work buckets tree.
+    ShowInBuckets {
+        /// The ticket's identifier, e.g. `KFF-129`.
+        identifier: String,
+    },
+}
+
+impl EventEmitter<WorklogEvent> for WorklogView {}
 
 /// The Work log page.
 pub struct WorklogView {
@@ -328,12 +344,25 @@ impl WorklogView {
         }
     }
 
-    /// The first ticket the page lists. The screenshot driver selects it to
-    /// show a filled detail pane; the page itself does not read it.
+    /// Every ticket the page lists, in the order it lists them: the newest day
+    /// first, most time first inside a day. The screenshot driver picks from it
+    /// and the UI tests pick one to open; the page itself does not read it.
+    pub fn tickets(&self) -> Vec<(NaiveDate, String)> {
+        self.data()
+            .into_iter()
+            .flat_map(|data| {
+                data.days.iter().flat_map(|day| {
+                    day.tickets
+                        .iter()
+                        .map(move |ticket| (day.date, ticket.ticket.clone()))
+                })
+            })
+            .collect()
+    }
+
+    /// The first ticket the page lists.
     pub fn first_ticket(&self) -> Option<(NaiveDate, String)> {
-        let day = self.data()?.days.first()?;
-        let ticket = day.tickets.first()?;
-        Some((day.date, ticket.ticket.clone()))
+        self.tickets().into_iter().next()
     }
 
     /// The time zone the page shows its times in (spec 12 §2: the settings').
@@ -757,26 +786,15 @@ impl WorklogView {
                 .into_any_element()
         };
 
-        // The pane group takes what is left of the page and is clipped to it: a
-        // day of long report excerpts must not push the page out of the window
-        // or paint over its neighbour (spec 08 §Layout & balance).
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                h_resizable(PANES_ID)
-                    .with_state(self.panes.state())
-                    .on_resize(self.panes.on_resize())
-                    .child(self.panes.panel(0, window).child(list))
-                    .child(
-                        self.panes
-                            .panel(1, window)
-                            .child(self.render_detail(data, cx)),
-                    ),
-            )
-            .into_any_element()
+        self.panes.group(
+            PANES_ID,
+            vec![
+                self.panes.panel(0, window).child(list),
+                self.panes
+                    .panel(1, window)
+                    .child(self.render_detail(data, cx)),
+            ],
+        )
     }
 
     /// The empty state: no day of the range carries work, either because no
@@ -1183,6 +1201,22 @@ impl WorklogView {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(SharedString::from(summary_line(&detail))),
+                    )
+                    .child(
+                        h_flex().child(
+                            Button::new(LOCATE_IN_BUCKETS_ID)
+                                .ghost()
+                                .xsmall()
+                                .label("Locate in buckets")
+                                .on_click(cx.listener({
+                                    let identifier = detail.ticket.clone();
+                                    move |_, _: &ClickEvent, _, cx| {
+                                        cx.emit(WorklogEvent::ShowInBuckets {
+                                            identifier: identifier.clone(),
+                                        });
+                                    }
+                                })),
+                        ),
                     ),
             )
             // The one line the work reports are read for (spec 05 §6), as the

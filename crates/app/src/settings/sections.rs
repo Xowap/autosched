@@ -15,7 +15,6 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState},
     label::Label,
-    resizable::h_resizable,
     scroll::ScrollableElement as _,
     select::Select,
     sidebar::{Sidebar, SidebarCollapsible, SidebarItem, SidebarMenuItem},
@@ -68,7 +67,6 @@ impl Render for SettingsWindow {
         let body = self.render_active_section(cx);
         let scroll = self.form_scroll.clone();
         let sections = self.panes.panel(0, window).child(nav);
-        let on_resize = self.panes.on_resize();
         let form = self.panes.panel(1, window).child(
             div()
                 .id(FORM_ID)
@@ -98,19 +96,10 @@ impl Render for SettingsWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(title_bar)
-            // The split takes what is left of the window and clips it, so a
-            // section longer than the window scrolls instead of running off
-            // the bottom edge (spec 08 §Layout & balance; every page mounts
-            // its panes the same way).
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable(SPLIT_ID)
-                        .with_state(self.panes.state())
-                        .on_resize(on_resize)
-                        .child(sections)
-                        .child(form),
-                ),
-            )
+            // The split takes what is left of the window, so a section longer
+            // than the window scrolls instead of running off the bottom edge
+            // (spec 08 §Layout & balance).
+            .child(self.panes.group(SPLIT_ID, vec![sections, form]))
     }
 }
 

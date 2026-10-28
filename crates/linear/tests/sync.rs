@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use autosched_db::repo::{issues, relations, settings};
 use autosched_linear::{
-    Error, Organization, SyncMode, Viewer, fetch_by_identifiers, last_sync_key, sync,
-    unknown_identifiers_key, viewer_key,
+    Error, Organization, SyncMode, Viewer, fetch_by_identifiers, last_sync_key, set_issue_state,
+    sync, team_states, unknown_identifiers_key, viewer_key, workflow_states_key,
 };
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use common::*;
@@ -47,6 +47,7 @@ async fn mount_full_workspace(server: &wiremock::MockServer) {
         fixture("closure_level2.json"),
     )
     .await;
+    mount_team_states(server, &[TEAM]).await;
 }
 
 #[tokio::test]
@@ -148,7 +149,7 @@ async fn full_sync_pages_mine_and_follows_the_structure_closure() {
     );
     assert_eq!(
         authorizations(&server).await,
-        vec![API_KEY.to_owned(); 5],
+        vec![API_KEY.to_owned(); 6],
         "a personal API key is sent bare, without `Bearer` (spec 02)"
     );
 }
@@ -181,6 +182,7 @@ async fn a_full_sync_ignores_the_cursor() {
         fixture("closure_level2.json"),
     )
     .await;
+    mount_team_states(&server, &[TEAM]).await;
 
     let db = db().await;
     settings::set(
@@ -237,6 +239,7 @@ async fn an_incremental_sync_overlaps_the_cursor_by_five_minutes() {
         fixture("closure_level2.json"),
     )
     .await;
+    mount_team_states(&server, &[TEAM]).await;
 
     let db = db().await;
     settings::set(
@@ -281,6 +284,7 @@ async fn sync_follows_the_nested_pages_of_children_and_relations() {
         fixture("closure_nested.json"),
     )
     .await;
+    mount_team_states(&server, &[TEAM]).await;
 
     let db = db().await;
     let report = sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
@@ -312,6 +316,189 @@ async fn sync_follows_the_nested_pages_of_children_and_relations() {
     assert!(
         issues::get(&db, C2).await.expect("get").is_some(),
         "the child of the second page joins the closure"
+    );
+}
+
+/// The sync caches the workflow states of the teams it saw, which is what the
+/// pages offer "Mark done" / "Mark canceled" from (spec 02 §Mutations).
+#[tokio::test]
+async fn a_sync_caches_the_workflow_states_of_the_teams_it_saw() {
+    let server = server().await;
+    mount_full_workspace(&server).await;
+    let db = db().await;
+
+    sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
+        .await
+        .expect("sync");
+
+    let states = team_states(&db, ACCOUNT).await.expect("the states");
+    assert_eq!(states.len(), 1, "the sync saw one team");
+    assert_eq!(states[0].key, TEAM_KEY);
+    assert_eq!(
+        states[0]
+            .states
+            .iter()
+            .map(|state| state.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Triage",
+            "Todo",
+            "In Progress",
+            "Done",
+            "In Production",
+            "Canceled"
+        ],
+        "every state of the team, in Linear's order"
+    );
+    assert_eq!(
+        settings::get::<Vec<autosched_linear::TeamStates>>(&db, &workflow_states_key(ACCOUNT))
+            .await
+            .expect("the setting"),
+        Some(states),
+        "the cache is the setting the app reads"
+    );
+
+    // The cached tickets carry the UUID of the state they are in, which is what
+    // an `issueUpdate` sends and what an undo puts back.
+    let issue = issues::get(&db, A).await.expect("get").expect("cached");
+    assert_eq!(issue.state_name, "In Progress");
+    assert_eq!(issue.state_id.as_deref(), Some("state-in-progress"));
+}
+
+/// An incremental sync does not ask again for the states it already has: the
+/// states of a team change when the workspace is reconfigured, which is what a
+/// full resync is for.
+#[tokio::test]
+async fn an_incremental_sync_does_not_ask_again_for_the_states_it_has() {
+    let server = server().await;
+    mount_full_workspace(&server).await;
+    let db = db().await;
+    cache_states(&db).await;
+
+    sync(&db, &client(&server), ACCOUNT, SyncMode::Incremental, now())
+        .await
+        .expect("sync");
+
+    assert_eq!(
+        state_requests(&server).await,
+        0,
+        "the team's states are already cached"
+    );
+    assert_eq!(
+        team_states(&db, ACCOUNT).await.expect("the states").len(),
+        1,
+        "and the cache survived the sync"
+    );
+}
+
+/// A full resync re-reads them, so a state added in Linear shows up.
+#[tokio::test]
+async fn a_full_resync_re_reads_the_workflow_states() {
+    let server = server().await;
+    mount_full_workspace(&server).await;
+    let db = db().await;
+    cache_states(&db).await;
+
+    sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
+        .await
+        .expect("sync");
+
+    assert_eq!(state_requests(&server).await, 1);
+}
+
+/// How many workflow-states requests the server received.
+async fn state_requests(server: &wiremock::MockServer) -> usize {
+    received_variables(server)
+        .await
+        .into_iter()
+        .filter(|variables| variables.get("id") == Some(&json!(TEAM)))
+        .count()
+}
+
+/// The workflow-states cache as a previous sync would have left it.
+async fn cache_states(db: &sea_orm::DatabaseConnection) {
+    let team = team_states_fixture(TEAM)["data"]["team"].clone();
+    let states: autosched_linear::TeamStates = serde_json::from_value(json!({
+        "id": team["id"],
+        "key": team["key"],
+        "name": team["name"],
+        "states": team["states"]["nodes"],
+    }))
+    .expect("the fixture is a team's states");
+    settings::set(db, &workflow_states_key(ACCOUNT), &vec![states])
+        .await
+        .expect("seed the states");
+}
+
+/// The one Linear write: `issueUpdate(stateId)` moves the issue and the cache
+/// keeps Linear's own answer (spec 02 §Mutations).
+#[tokio::test]
+async fn set_issue_state_moves_the_issue_and_caches_what_linear_answered() {
+    let server = server().await;
+    mount_full_workspace(&server).await;
+    let db = db().await;
+    sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now())
+        .await
+        .expect("sync");
+
+    // The node Linear answers the write with: the same ticket, moved to Done.
+    let mut done =
+        mine_page_of(A, "KFF-101", ME, "2027-01-12T11:00:00.000Z")["data"]["issues"]["nodes"][0]
+            .clone();
+    done["state"] = json!({ "id": "state-done", "name": "Done", "type": "completed" });
+    mount_graphql(
+        &server,
+        json!({ "id": A, "stateId": "state-done" }),
+        issue_update(done, true),
+    )
+    .await;
+
+    let row = set_issue_state(
+        &db,
+        &client(&server),
+        ACCOUNT,
+        A,
+        "state-done",
+        at(NOW + 60),
+    )
+    .await
+    .expect("the write");
+
+    assert_eq!(row.state_name, "Done");
+    assert_eq!(row.state_id.as_deref(), Some("state-done"));
+    assert_eq!(row.state_type, "completed");
+    let cached = issues::get(&db, A).await.expect("get").expect("cached");
+    assert_eq!(cached.state_name, "Done", "the cache follows the write");
+    assert_eq!(cached.synced_at, at(NOW + 60));
+}
+
+/// A write Linear accepted and refused (`success: false`) is an error: the
+/// caller must not tell the user the ticket moved.
+#[tokio::test]
+async fn an_update_linear_refuses_is_an_error() {
+    let server = server().await;
+    mount_graphql(&server, json!(null), fixture("viewer.json")).await;
+    let refused =
+        mine_page_of(A, "KFF-101", ME, "2027-01-12T11:00:00.000Z")["data"]["issues"]["nodes"][0]
+            .clone();
+    mount_graphql(
+        &server,
+        json!({ "id": A, "stateId": "state-done" }),
+        issue_update(refused, false),
+    )
+    .await;
+
+    let db = db().await;
+    let error = set_issue_state(&db, &client(&server), ACCOUNT, A, "state-done", now())
+        .await
+        .expect_err("the write was refused");
+    assert!(
+        error.to_string().contains("refused to move issue"),
+        "error was {error}"
+    );
+    assert!(
+        issues::get(&db, A).await.expect("get").is_none(),
+        "nothing was cached from a refused write"
     );
 }
 
@@ -795,9 +982,9 @@ fn mine_page_of(id: &str, identifier: &str, assignee: &str, updated_at: &str) ->
         "completedAt": null,
         "canceledAt": null,
         "archivedAt": null,
-        "team": { "key": "KFF" },
+        "team": { "id": TEAM, "key": TEAM_KEY },
         "project": null,
-        "state": { "name": "Todo", "type": "unstarted" },
+        "state": { "id": "state-todo", "name": "Todo", "type": "unstarted" },
         "labels": { "nodes": [] },
         "parent": null,
         "creator": { "id": assignee },
@@ -830,6 +1017,8 @@ async fn two_accounts_sync_from_their_own_workspaces_despite_the_same_identifier
     )
     .await;
 
+    mount_team_states(&work_server, &[TEAM]).await;
+
     let personal_server = server().await;
     // The second workspace's *viewer* is another user: an issue assigned to the
     // first account's viewer is not mine here.
@@ -855,6 +1044,8 @@ async fn two_accounts_sync_from_their_own_workspaces_despite_the_same_identifier
         }}}),
     )
     .await;
+
+    mount_team_states(&personal_server, &[TEAM]).await;
 
     let db = db().await;
     let personal = second_account(&db, "personal").await;

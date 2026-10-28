@@ -693,6 +693,7 @@ fn issue_of_somebody_else() -> autosched_db::row::IssueRow {
         team_key: "KFF".to_owned(),
         project_name: None,
         state_name: "Todo".to_owned(),
+        state_id: None,
         state_type: "unstarted".to_owned(),
         priority: 3,
         linear_estimate: None,

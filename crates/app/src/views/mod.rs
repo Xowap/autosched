@@ -66,6 +66,19 @@ pub fn account_tag(account: &str) -> Tag {
         .child(SharedString::from(account.to_owned()))
 }
 
+/// The tag that names the Linear project an issue belongs to (spec 08: a mute
+/// tag next to the team key).
+///
+/// A project is a way of grouping work, not a state of the ticket, so it wears
+/// the same quiet treatment as the account tag: it is read once and then
+/// ignored while scanning a list.
+pub fn project_tag(project: &str) -> Tag {
+    Tag::new()
+        .outline()
+        .xsmall()
+        .child(SharedString::from(project.to_owned()))
+}
+
 /// The accessible name of a row that shows a ticket: the identity its lines
 /// show (spec 08 §Triage), plus the account it comes from while more than one
 /// Linear account is configured (spec 13) — where the tag is the only thing

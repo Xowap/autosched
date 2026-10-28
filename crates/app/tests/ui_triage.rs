@@ -12,15 +12,22 @@
 // with the feature, so the file compiles to nothing without it.
 #![cfg(feature = "test-support")]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use autosched_app::app_view::AppView;
 use autosched_app::data::Dataset;
 use autosched_app::demo;
+use autosched_app::issue_state::{MARK_DONE_ID, undo_button_id as undo_state};
+use autosched_app::jobs::{FakeBackup, FakeJobClients, JobClients};
 use autosched_app::services::{DataChanged, Services};
-use autosched_app::testing::open_demo_app;
-use autosched_app::views::triage::{TRIAGE_VIEW_ID, restore_id, row_id, undo_button_id};
+use autosched_app::testing::{demo_services_with, open_app, open_demo_app};
+use autosched_app::views::buckets::sequence_row_id;
+use autosched_app::views::triage::LOCATE_IN_BUCKETS_ID;
+use autosched_app::views::triage::{
+    LIST_ID, TRIAGE_VIEW_ID, restore_id, row_id, undo_button_id, undo_place_button_id,
+};
 use autosched_core::sequence;
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
@@ -215,6 +222,100 @@ fn the_list_shows_the_triage_set(cx: &mut TestAppContext) {
     .expect("window update");
 }
 
+/// A list longer than the pane scrolls to its end: every row keeps its own
+/// height, so the last one is below the fold and reachable with ↓
+/// (spec 08 §Layout & balance, item 6 of the user feedback).
+#[gpui_kit::test]
+async fn a_long_list_keeps_its_rows_and_scrolls_to_the_last_one(cx: &mut TestAppContext) {
+    let (handle, app_view, services) = open_loaded(cx);
+    grow_triage(&services, 30).await;
+
+    let identifiers = wait_for_db(|| triage_identifiers(&services), |ids| ids.len() == 38);
+    let last = identifiers[identifiers.len() - 1].clone();
+
+    drive_until(cx, handle, |_, cx| {
+        app_view.read(cx).triage_view().read(cx).count() == Some(identifiers.len())
+    });
+    // The list is longer than the pane: the last row is laid out below it,
+    // instead of the rows being squeezed into the viewport.
+    let (list_bottom, last_top) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.find(LIST_ID).bounds().bottom(),
+                window.find(row(&last)).bounds().origin.y,
+            )
+        })
+        .expect("window update");
+    assert!(
+        last_top >= list_bottom,
+        "a list of {} rows does not fit in the pane ({} vs {list_bottom})",
+        identifiers.len(),
+        last_top
+    );
+
+    // ↓ walks the list and keeps the selected row in view: the last row of the
+    // list is reachable.
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..identifiers.len() {
+            window.press("down", cx);
+        }
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(row(&last)).selected(),
+            Some(true),
+            "the keyboard reaches the last row"
+        );
+        let last_row = window.find(row(&last)).bounds();
+        assert!(last_row.origin.y < list_bottom, "and brings it into view");
+        // The whole row, not just its top, and on screen: a list whose last row
+        // is cut by the pane or by the window is exactly what the user reported
+        // (spec 08 §Layout & balance).
+        assert!(
+            last_row.bottom() <= window.find(LIST_ID).bounds().bottom() + gpui_kit::px(1.),
+            "the last row is fully inside the list ({last_row:?})"
+        );
+        assert!(
+            last_row.bottom() <= window.bounds().bottom(),
+            "and the list itself is inside the window ({last_row:?})"
+        );
+    })
+    .expect("window update");
+    let (_, scrolled) = cx.update(|cx| app_view.read(cx).triage_view().read(cx).list_scroll());
+    assert!(scrolled != 0.0, "the list scrolled by {scrolled}");
+}
+
+/// Add `count` tickets to the triage set: mine, open and unplaced, so the list
+/// is longer than the pane.
+async fn grow_triage(services: &Services, count: usize) {
+    let database = services.database().clone();
+    let now = services.now();
+    let receiver = services.spawn(async move {
+        let template = repo::issues::get(&database, &demo::issue_id("REMY-6"))
+            .await?
+            .expect("the demo ticket");
+        let mut rows = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut row = template.clone();
+            row.id = format!("long-list-{index}");
+            row.identifier = format!("LONG-{index}");
+            row.title = format!("Long list ticket {index}");
+            row.parent_id = None;
+            row.priority = 0;
+            row.due_date = None;
+            row.labels_json = "[]".to_owned();
+            row.synced_at = now;
+            rows.push(row);
+        }
+        repo::issues::upsert_many(&database, &rows).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the tickets are written");
+    services.notify(DataChanged::Issues);
+}
+
 #[gpui_kit::test]
 fn the_keyboard_walks_the_list(cx: &mut TestAppContext) {
     let (handle, _app_view, services) = open_loaded(cx);
@@ -322,6 +423,416 @@ fn assigning_a_row_places_the_sequence(cx: &mut TestAppContext) {
         expected - 1,
         "the sequence is out of triage"
     );
+}
+
+/// A shell whose Linear account answers from `server`, so a test can watch the
+/// one write of the app (`docs/spec/02-linear-sync.md` §Mutations).
+fn open_with_linear(
+    cx: &mut TestAppContext,
+    server: &wiremock::MockServer,
+) -> (AnyWindowHandle, Entity<AppView>, Services) {
+    let clients: Arc<dyn JobClients> = Arc::new(FakeJobClients::new(
+        format!("{}/graphql", server.uri()),
+        Arc::new(FakeBackup::new(
+            std::path::PathBuf::from("/nonexistent/autosched.db"),
+            Arc::new(autosched_core::clock::FixedClock::new(demo::now())),
+        )),
+    ));
+    let services = demo_services_with(clients);
+    let (handle, app_view) = open_app(services.clone(), cx);
+    let identifiers = triage_identifiers(&services);
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row(&identifiers[0])).is_some()
+    });
+    (handle, app_view, services)
+}
+
+/// The Linear account's `issueUpdate(stateId)` call, as the mock server saw it.
+fn state_updates(server: &wiremock::MockServer) -> Vec<(String, String)> {
+    futures::executor::block_on(server.received_requests())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|request| {
+            let body: serde_json::Value = request.body_json().ok()?;
+            let query = body["query"].as_str()?;
+            if !query.contains("issueUpdate") {
+                return None;
+            }
+            Some((
+                body["variables"]["id"].as_str()?.to_owned(),
+                body["variables"]["stateId"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// **Mark done** writes to Linear, the cache follows Linear's own answer, the
+/// ticket leaves Triage and the previous state can be put back
+/// (spec 02 §Mutations, item 3 of the user feedback).
+#[gpui_kit::test]
+fn marking_a_ticket_done_writes_to_linear_and_can_be_undone(cx: &mut TestAppContext) {
+    let runtime = autosched_app::runtime::start().expect("a tokio runtime");
+    let server = runtime.block_on(wiremock::MockServer::start());
+    let identifier = "KFF-310".to_owned();
+    let issue_id = demo::issue_id(&identifier);
+    let done = demo::state_id("KFF", "done");
+    let previous = demo::state_id("KFF", "todo");
+    // Linear answers the write with the issue in its new state.
+    runtime.block_on(mount_issue_update(&server, &issue_id, &done, &done));
+    // The account's viewer, in case the cache has to be filled.
+    runtime.block_on(async {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(serde_json::json!({ "variables": null })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "viewer": {
+                    "id": demo::USER,
+                    "name": "Rémy",
+                    "organization": {
+                        "id": demo::viewer().organization.id,
+                        "urlKey": demo::WORKSPACE_URL_KEY
+                    }
+                }}
+            })))
+            .mount(&server)
+            .await;
+    });
+
+    let (handle, _app_view, services) = open_with_linear(cx, &server);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row(&identifier), cx);
+        window.render_frame(cx);
+        // The team has several completed states, so the command is a menu
+        // (spec 08: "a menu of them").
+        window.click(MARK_DONE_ID, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("popup-menu").focused(),
+            Some(true),
+            "the menu takes the keyboard"
+        );
+        assert!(
+            window
+                .within("popup-menu")
+                .try_find_by_label("Done")
+                .is_some(),
+            "the menu names the team's completed states"
+        );
+        window.within("popup-menu").click(0usize, cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    let updates = wait_for_db(|| state_updates(&server), |updates| !updates.is_empty());
+    assert_eq!(
+        updates,
+        vec![(issue_id.clone(), done.clone())],
+        "one issueUpdate, to the state the menu named"
+    );
+
+    // The cache follows the answer, so the ticket left Triage (it is closed).
+    wait_for_db(
+        || stored_state(&services, &issue_id),
+        |state| state.as_deref() == Some("Done"),
+    );
+    drive_until(cx, handle, |window, _| {
+        window.try_find(row(&identifier)).is_none()
+    });
+
+    // The notification offers the previous state back.
+    drive_until(cx, handle, |window, _| {
+        window
+            .try_find(undo_state(&issue_id))
+            .is_some_and(|element| element.visible())
+    });
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(undo_state(&issue_id), cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    let updates = wait_for_db(|| state_updates(&server), |updates| updates.len() == 2);
+    assert_eq!(
+        updates[1],
+        (issue_id.clone(), previous),
+        "the undo puts the state the ticket was in back"
+    );
+}
+
+/// The `issue` row of `issue_id`: its state name and id.
+fn stored_state(services: &Services, issue_id: &str) -> Option<String> {
+    let database = services.database().clone();
+    let issue_id = issue_id.to_owned();
+    let receiver = services.spawn(async move {
+        Ok::<_, anyhow::Error>(
+            repo::issues::get(&database, &issue_id)
+                .await?
+                .map(|issue| issue.state_name),
+        )
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the issue loads")
+}
+
+/// Mount Linear's answer to the write: the issue in its new state.
+async fn mount_issue_update(
+    server: &wiremock::MockServer,
+    issue_id: &str,
+    state_id: &str,
+    answer_state: &str,
+) {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let issue = serde_json::json!({
+        "id": issue_id,
+        "identifier": "KFF-310",
+        "title": "L'export CSV sort un fichier vide",
+        "description": null,
+        "url": "https://linear.app/autosched/issue/KFF-310",
+        "priority": 3,
+        "estimate": null,
+        "dueDate": null,
+        "sortOrder": 310.0,
+        "subIssueSortOrder": null,
+        "createdAt": "2026-06-01T08:00:00.000Z",
+        "updatedAt": "2026-10-27T10:00:00.000Z",
+        "startedAt": null,
+        "completedAt": null,
+        "canceledAt": null,
+        "archivedAt": null,
+        "team": { "id": "team-KFF", "key": "KFF" },
+        "project": null,
+        "state": { "id": answer_state, "name": "Done", "type": "completed" },
+        "labels": { "nodes": [] },
+        "parent": null,
+        "creator": { "id": demo::USER },
+        "assignee": { "id": demo::USER },
+        "children": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+        "relations": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+        "inverseRelations": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_partial_json(serde_json::json!({
+            "variables": { "id": issue_id, "stateId": state_id }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "issueUpdate": { "success": true, "issue": issue } }
+        })))
+        .mount(server)
+        .await;
+}
+
+/// **Locate in buckets** offers itself for a ticket of a placed sub-sequence
+/// and switches to the tree with the row revealed (spec 08, item 7 of the user
+/// feedback).
+#[gpui_kit::test]
+fn locating_a_ticket_of_a_placed_sub_sequence(cx: &mut TestAppContext) {
+    let (handle, app_view, services) = open_loaded(cx);
+    // A sub-issue of KFF-310 is placed while KFF-310 itself waits in Triage:
+    // that is the one case the tree holds a ticket whose own sequence is not
+    // placed (spec 03 §Triage set), and what "Locate in buckets" is for.
+    let child = demo::issue_id("KFF-311");
+    let parent = demo::issue_id("KFF-310");
+    let kerfufoo = bucket_id(&services, "Kerfufoo");
+    let database = services.database().clone();
+    let child_for_write = child.clone();
+    let receiver = services.spawn(async move {
+        let mut issue = repo::issues::get(&database, &child_for_write)
+            .await?
+            .expect("the demo has that ticket");
+        issue.parent_id = Some(parent);
+        repo::issues::upsert(&database, &issue).await?;
+        repo::placements::append(&database, &child_for_write, Some(kerfufoo), demo::now()).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the sub-issue is placed");
+
+    // The tab reloads on the change and the details pane offers the command.
+    services.notify(DataChanged::Buckets);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row("KFF-310"), cx);
+    })
+    .expect("window update");
+    // Both pages read the change on their own task: wait for the tree to know
+    // the placement as well as the details pane, or the command would be asked
+    // to reveal a row that is not in the tree yet.
+    let placed = demo::issue_id("KFF-311");
+    drive_until(cx, handle, |window, cx| {
+        window.try_find(LOCATE_IN_BUCKETS_ID).is_some()
+            && app_view
+                .read(cx)
+                .buckets_view()
+                .read(cx)
+                .model()
+                .is_some_and(|model| model.sequence(&placed).is_some())
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click(LOCATE_IN_BUCKETS_ID, cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    let _ = app_view;
+    // The shell switched to the tree, with the row of the placement selected:
+    // the row is named by the identifier of the issue that was placed (spec 08
+    // §Work buckets).
+    drive_until(cx, handle, |window, _| {
+        window
+            .try_find(sequence_row_id("KFF-311"))
+            .is_some_and(|row| row.selected() == Some(true))
+    });
+}
+
+/// The "Assign to bucket…" picker keeps the filter it was used with: assigning
+/// several tickets to one bucket is one search, not one per ticket
+/// (spec 08 §Triage, item 1 of the user feedback).
+#[gpui_kit::test]
+fn the_picker_keeps_the_filter_for_the_next_ticket(cx: &mut TestAppContext) {
+    let (handle, app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    let first = identifiers[0].clone();
+    let second = identifiers[1].clone();
+    let primagaz = bucket_id(&services, "Primagaz");
+
+    // First ticket: open the picker, filter it, take the target.
+    assign_with_filter(cx, handle, "primagaz");
+    wait_for_db(|| placements(&services), |ids| ids.len() == 9);
+    assert!(
+        window_has_query(cx, handle, &app_view, "primagaz"),
+        "the filter stays in the field"
+    );
+
+    // Second ticket: `a` opens the picker on the same filter, so Enter takes
+    // the same bucket without typing anything.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("a", cx);
+    })
+    .expect("window update");
+    drive_until(cx, handle, |window, _| window.try_find("command").is_some());
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+
+    let placed = wait_for_db(|| placements(&services), |ids| ids.len() == 10);
+    assert_eq!(placed.len(), 10, "both tickets are placed");
+    let bucket_of = |identifier: &str| {
+        let root = identifiers_root(&services, identifier);
+        let database = services.database().clone();
+        let receiver = services.spawn(async move {
+            Ok::<_, anyhow::Error>(
+                repo::placements::list(&database)
+                    .await?
+                    .into_iter()
+                    .find(|placement| placement.issue_id == root)
+                    .map(|placement| placement.bucket_id),
+            )
+        });
+        futures::executor::block_on(receiver)
+            .expect("the query task runs")
+            .expect("the placement list loads")
+    };
+    assert_eq!(bucket_of(&first), Some(Some(primagaz)));
+    assert_eq!(
+        bucket_of(&second),
+        Some(Some(primagaz)),
+        "the second ticket went into the bucket the filter still names"
+    );
+}
+
+/// Open the picker, type `filter` and take the highlighted target.
+fn assign_with_filter(cx: &mut TestAppContext, handle: AnyWindowHandle, filter: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("a", cx);
+    })
+    .expect("window update");
+    drive_until(cx, handle, |window, _| window.try_find("command").is_some());
+    cx.update_window(handle, |_, window, cx| window.input(filter, cx))
+        .expect("window update");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .expect("window update");
+}
+
+/// The filter the picker's field holds.
+fn window_has_query(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    app_view: &Entity<AppView>,
+    filter: &str,
+) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        app_view
+            .read(cx)
+            .triage_view()
+            .read(cx)
+            .picker_query(cx)
+            .as_ref()
+            == filter
+    })
+    .expect("window update")
+}
+
+/// Assigning a ticket offers the same undo as discarding: it takes the
+/// placement away and puts the ticket back in Triage (spec 08 §Triage, item 2
+/// of the user feedback).
+#[gpui_kit::test]
+fn assigning_offers_an_undo_that_puts_the_row_back(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifiers = triage_identifiers(&services);
+    let first = identifiers[0].clone();
+    let root_id = identifiers_root(&services, &first);
+
+    assign_with_filter(cx, handle, "primagaz");
+    wait_for_db(|| placements(&services), |ids| ids.contains(&root_id));
+    drive_until(cx, handle, |window, _| {
+        window
+            .try_find(undo_place_button_id(&root_id))
+            .is_some_and(|element| element.visible())
+    });
+    settle(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(undo_place_button_id(&root_id), cx);
+        window.render_frame(cx);
+        assert!(
+            window.find(row(&first)).visible(),
+            "{first} is back in Triage"
+        );
+    })
+    .expect("window update");
+
+    wait_for_db(|| placements(&services), |ids| !ids.contains(&root_id));
+    assert_eq!(
+        triage_identifiers(&services).len(),
+        8,
+        "the sequence is in triage again"
+    );
+    // The offer goes with the click that used it (the toast slides out over
+    // the executor's clock, so the test advances it).
+    cx.executor().advance_clock(Duration::from_secs(1));
+    drive_until(cx, handle, |window, _| {
+        window.try_find(undo_place_button_id(&root_id)).is_none()
+    });
 }
 
 /// A ticket assigned from triage takes its priority slot in the bucket's

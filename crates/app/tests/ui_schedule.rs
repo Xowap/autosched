@@ -17,10 +17,11 @@ use autosched_app::services::DataChanged;
 use autosched_app::shell::Page;
 use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::BUCKETS_VIEW_ID;
+use autosched_app::views::buckets::sequence_row_id;
 use autosched_app::views::schedule::{
-    EXPLAIN_ID, LOADING_ID, PARAMS_SETTING, Param, RAIL_ID, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID,
-    SHOW_IN_BUCKETS_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID, TUNE_ID, TUNE_PANEL_ID,
-    WORKING_NOW_ID, pick_id,
+    EXPLAIN_ID, LIST_ID, LOADING_ID, LOCATE_IN_BUCKETS_ID, PARAMS_SETTING, Param, RAIL_ID,
+    RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID, TUNE_ID,
+    TUNE_PANEL_ID, WORKING_NOW_ID, pick_id,
 };
 use autosched_core::schedule::{StrategyParams, StrategyPreset};
 use autosched_db::repo;
@@ -357,6 +358,64 @@ fn the_schedule_tab_lists_the_ranked_suggestions(cx: &mut TestAppContext) {
     .expect("window update");
 }
 
+/// The suggestion list reaches its end: walked to the bottom with ↑/↓, its
+/// last row is fully inside the pane rather than cut by the window (spec 08
+/// §Layout & balance, item 6 of the user feedback).
+#[gpui_kit::test]
+fn the_last_suggestion_is_reachable(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_schedule(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // The list is longer than its pane: the last row is laid out below it,
+        // which is what makes reaching the end of the list a real question.
+        let last = suggestion_count(window);
+        assert!(last >= 2, "the demo lists several suggestions, not {last}");
+        let list_bottom = window.find(LIST_ID).bounds().bottom();
+        assert!(
+            window.find(row(last)).bounds().origin.y >= list_bottom,
+            "the {last} suggestions do not fit in the pane"
+        );
+
+        // ↓ walks the list from the row the click selected, which keeps the
+        // selected row in view: the last one is fully on screen, not cut by
+        // the pane's bottom edge.
+        window.click(row(1), cx);
+        window.render_frame(cx);
+        for _ in 1..last {
+            window.press("down", cx);
+        }
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(row(last)).selected(),
+            Some(true),
+            "the keyboard reaches the last row"
+        );
+        let list = window.find(LIST_ID).bounds();
+        let last_row = window.find(row(last)).bounds();
+        // The whole row, inside its list and on screen: a row cut by the pane
+        // or by the window is exactly what the user reported (spec 08
+        // §Layout & balance).
+        assert!(
+            last_row.bottom() <= list.bottom() + gpui_kit::px(1.),
+            "the last suggestion (row {last}, {last_row:?}) is cut by the list ({list:?})"
+        );
+        assert!(
+            last_row.bottom() <= window.bounds().bottom(),
+            "and it is on screen ({last_row:?})"
+        );
+    })
+    .expect("window update");
+}
+
+/// How many suggestion rows the page lists: the ranks start at 1 (spec 08).
+fn suggestion_count(window: &Window) -> usize {
+    (1..)
+        .take_while(|rank| window.try_find(row(*rank)).is_some())
+        .count()
+}
+
 #[gpui_kit::test]
 fn switching_the_strategy_changes_the_suggestion_order(cx: &mut TestAppContext) {
     let (handle, app_view) = open_schedule(cx);
@@ -487,7 +546,7 @@ fn selecting_a_suggestion_shows_the_explanation_and_opens_linear(cx: &mut TestAp
             window.find("open-in-linear").visible(),
             "the panel offers the Linear link of the selected ticket"
         );
-        assert!(window.find(SHOW_IN_BUCKETS_ID).visible());
+        assert!(window.find(LOCATE_IN_BUCKETS_ID).visible());
 
         window.click("open-in-linear", cx);
     })
@@ -507,14 +566,14 @@ fn selecting_a_suggestion_shows_the_explanation_and_opens_linear(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn show_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
+fn locate_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
     let (handle, app_view) = open_schedule(cx);
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(row(1), cx);
         window.render_frame(cx);
-        window.click(SHOW_IN_BUCKETS_ID, cx);
+        window.click(LOCATE_IN_BUCKETS_ID, cx);
     })
     .expect("window update");
 
@@ -545,6 +604,17 @@ fn show_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
             .map(|issue| issue.id)
     });
     assert_eq!(selected, root, "the buckets tree selects the sequence");
+
+    // The row is on screen and selected: the shell reveals it, which means
+    // expanding the buckets it lives in (spec 08: "Locate in buckets").
+    cx.update_window(handle, |_, window, _| {
+        let row = window
+            .try_find(sequence_row_id("LOG-20"))
+            .expect("the row of the sequence is in the tree");
+        assert_eq!(row.selected(), Some(true), "and it is the selected row");
+        assert!(row.visible(), "scrolled into view");
+    })
+    .expect("window update");
 }
 
 #[gpui_kit::test]

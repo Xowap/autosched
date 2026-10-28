@@ -15,10 +15,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _, rems,
 };
 
-use super::SHOW_IN_BUCKETS_ID;
+use super::LOCATE_IN_BUCKETS_ID;
 use super::ScheduleEvent;
 use super::ScheduleView;
 use crate::shell::space;
+
+/// Element id of the panel's scroll container (spec 08 §Layout & balance: the
+/// explanation is read top to bottom however long it got).
+pub const EXPLAIN_SCROLL_ID: &str = "schedule-explain-scroll";
 
 /// The tag vocabulary of spec 08: `Hard deadline`, `Deadline`, `Overlooked`,
 /// the Linear priorities and `Quick win`.
@@ -156,6 +160,10 @@ impl ScheduleView {
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_size(cx.theme().mono_font_size)
                                     .child(suggestion.identifier.clone()),
+                            )
+                            .when_some(
+                                self.projects.get(&suggestion.issue_id).cloned(),
+                                |this, project| this.child(crate::views::project_tag(&project)),
                             ),
                     )
                     .child(div().text_sm().child(suggestion.title.clone()))
@@ -249,15 +257,36 @@ impl ScheduleView {
                         .text_color(cx.theme().muted_foreground)
                         .child(reason.clone())
                 })),
+            );
+
+        // The explanation scrolls; the actions of the suggestion it describes
+        // stay under it, where they can be reached however long the breakdown
+        // got (spec 08 §Layout & balance; the Work buckets inspector does the
+        // same).
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                div()
+                    .id(EXPLAIN_SCROLL_ID)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(panel),
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     // The two actions wrap onto a second line in a pane dragged
                     // narrow, instead of painting outside it (spec 08 §Layout &
                     // balance: "content never clipped ... at the minimum").
                     .flex_wrap()
                     .items_center()
                     .gap(rems(space::BLOCK_GAP))
+                    .px(rems(space::PANE_PAD))
+                    .py(rems(space::BLOCK_GAP))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .children(self.urls.get(&suggestion.issue_id).map(|url| {
                         // The Link itself is not observable; the lane around it
                         // is, so a test can click the control of spec 08.
@@ -273,20 +302,19 @@ impl ScheduleView {
                             .into_any_element()
                     }))
                     .child(
-                        Button::new(SHOW_IN_BUCKETS_ID)
+                        Button::new(LOCATE_IN_BUCKETS_ID)
                             .outline()
-                            .label("Show in buckets")
+                            .label("Locate in buckets")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let Some(row) = this.selected_row() else {
                                     return;
                                 };
-                                let sequence_root_id = row.suggestion.sequence_root_id.clone();
-                                cx.emit(ScheduleEvent::ShowInBuckets { sequence_root_id });
+                                let identifier = row.suggestion.identifier.clone();
+                                cx.emit(ScheduleEvent::ShowInBuckets { identifier });
                             })),
                     ),
-            );
-
-        panel.into_any_element()
+            )
+            .into_any_element()
     }
 }
 

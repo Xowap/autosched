@@ -20,8 +20,13 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use autosched_db::repo;
-use gpui_kit::component::resizable::{ResizablePanel, ResizableState, resizable_panel};
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Context, Entity, Pixels, Window, px, rems};
+use gpui_kit::component::resizable::{
+    ResizablePanel, ResizableState, h_resizable, resizable_panel,
+};
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement as _,
+    ParentElement as _, Pixels, Styled as _, Window, div, px, rems,
+};
 use sea_orm::ConnectionTrait;
 
 use crate::services::Services;
@@ -262,18 +267,40 @@ impl Panes {
         cx: &mut Context<T>,
     ) -> Self {
         Self {
-            screen,
             remembered: vec![None; panes.len()],
+            screen,
             panes,
             state: cx.new(|_| ResizableState::default()),
             services: services.clone(),
         }
     }
 
-    /// The state the panel group runs on. The page mounts its group with
-    /// `h_resizable(id).with_state(panes.state())`.
+    /// The state the panel group runs on. [`Panes::group`] mounts it.
     pub fn state(&self) -> &Entity<ResizableState> {
         &self.state
+    }
+
+    /// The pane group of a page, as every page and the Settings window mounts
+    /// it: inside the room the page's own header leaves.
+    ///
+    /// The kit's group is `size_full`, so a page that put it under a header
+    /// would be taller than the window by the header's height: its panes would
+    /// run past the bottom edge and the last rows of a list would be drawn off
+    /// the window — unreachable, whatever the list's own scrolling says
+    /// (spec 08 §Layout & balance: "lists reach their end").
+    pub fn group(&self, id: &'static str, panels: Vec<ResizablePanel>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                h_resizable(id)
+                    .with_state(&self.state)
+                    .on_resize(self.on_resize())
+                    .children(panels),
+            )
+            .into_any_element()
     }
 
     /// The setting these widths are remembered in (spec 08:

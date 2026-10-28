@@ -17,6 +17,7 @@ use chrono::NaiveDate;
 use sea_orm::DatabaseConnection;
 
 use crate::data::{self, Accounts, Dataset};
+use crate::issue_state::{CloseCommands, StateCatalog};
 
 /// The parts of a cached issue the details pane shows that the issue graph
 /// does not carry (`docs/spec/01`): where the ticket lives in Linear, its team
@@ -33,6 +34,13 @@ pub struct IssueDetail {
     /// Name of the Linear account the ticket comes from, for the row tag
     /// (spec 13); `None` while at most one account is configured.
     pub account: Option<String>,
+    /// The Linear project the ticket belongs to, when it has one (spec 08).
+    pub project_name: Option<String>,
+    /// The Linear account the ticket belongs to (spec 13); `None` for a row
+    /// cached before accounts existed.
+    pub account_id: Option<i32>,
+    /// Linear UUID of the workflow state the ticket is in (spec 02 §Mutations).
+    pub state_id: Option<String>,
 }
 
 impl IssueDetail {
@@ -43,6 +51,9 @@ impl IssueDetail {
             team_key: row.team_key.clone(),
             description: row.description.clone(),
             account: accounts.tag(&row.id).map(str::to_owned),
+            project_name: row.project_name.clone().filter(|name| !name.is_empty()),
+            account_id: row.account_id,
+            state_id: row.state_id.clone(),
         }
     }
 }
@@ -96,6 +107,8 @@ pub struct Sequence {
     /// Name of the Linear account the sequence comes from, shown as a row tag
     /// when several accounts are configured (spec 13); `None` otherwise.
     pub account: Option<String>,
+    /// The Linear project the root belongs to, when it has one (spec 08).
+    pub project_name: Option<String>,
     /// Linear web URL of the root, for the details pane's link.
     pub url: String,
     /// Markdown description of the root.
@@ -117,6 +130,15 @@ pub struct Sequence {
     /// Remaining hours of the sequence, when at least one of its open leaves
     /// has an estimate (`docs/spec/06`); `None` means "not known yet".
     pub estimate_hours: Option<f64>,
+    /// Whether a sub-issue of this sequence is placed in a bucket (spec 03
+    /// §Triage set: a placed sub-sequence under a root that came back to
+    /// triage). It is what "Locate in buckets" has to show; without it the
+    /// ticket is in no bucket and the command is not offered (spec 08).
+    pub in_buckets: bool,
+    /// The "Mark done" / "Mark canceled" commands of the ticket
+    /// (spec 02 §Mutations); `None` when the sync never cached its team's
+    /// states, and nothing is drawn then.
+    pub close: Option<CloseCommands>,
     /// Every member, in the sequence's own order, the head among them
     /// ([`Member::is_head`], `docs/spec/03`).
     pub members: Vec<Member>,
@@ -171,6 +193,8 @@ impl TriageData {
             details: &details,
             estimates: &dataset.estimates,
             worked: &dataset.worked,
+            placed: &dataset.placed,
+            states: &dataset.states,
         };
 
         let sequences = sequence::triage(graph, &dataset.placed, &dataset.discarded)
@@ -291,6 +315,10 @@ struct Rows<'a> {
     details: &'a HashMap<&'a str, IssueDetail>,
     estimates: &'a HashMap<String, f64>,
     worked: &'a HashMap<String, f64>,
+    /// Every issue a placement names (spec 03, spec 08).
+    placed: &'a HashSet<String>,
+    /// The workflow states the commands offer (spec 02 §Mutations).
+    states: &'a StateCatalog,
 }
 
 impl Rows<'_> {
@@ -312,6 +340,7 @@ impl Rows<'_> {
             title: root.title.clone(),
             team_key: detail.team_key.clone(),
             account: detail.account.clone(),
+            project_name: detail.project_name.clone(),
             url: detail.url.clone(),
             description: detail.description.clone(),
             priority: root.priority,
@@ -321,6 +350,17 @@ impl Rows<'_> {
             labels: root.labels.clone(),
             due: due(self.graph, seq),
             sub_issues: self.graph.children_of(&root.id).len(),
+            in_buckets: seq
+                .members
+                .iter()
+                .any(|member| self.placed.contains(member)),
+            close: self.states.commands(
+                &root.id,
+                &root.identifier,
+                detail.account_id,
+                &detail.team_key,
+                detail.state_id.as_deref(),
+            ),
             estimate_hours: estimate_hours(self.graph, seq, self.estimates, self.worked),
             members: members(self.graph, seq, head.as_deref())?,
         })
@@ -635,6 +675,52 @@ mod tests {
             .expect("FAH-50 is back in triage");
 
         assert_eq!(food.estimate_hours, None);
+    }
+
+    /// A ticket whose *sub-issue* is placed sits in Triage while the tree holds
+    /// the sub-issue (spec 03 §Triage set): that is what "Locate in buckets" is
+    /// offered for (spec 08).
+    #[tokio::test]
+    async fn a_placed_sub_issue_marks_its_sequence_as_locating_in_buckets() {
+        let db = autosched_db::testing::memory_db().await;
+        demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
+
+        // KFF-311 becomes a child of KFF-310, which waits in Triage, and is
+        // placed in a bucket.
+        let child = demo::issue_id("KFF-311");
+        let mut row = repo::issues::get(&db, &child)
+            .await
+            .expect("get")
+            .expect("the demo has that ticket");
+        row.parent_id = Some(demo::issue_id("KFF-310"));
+        repo::issues::upsert(&db, &row).await.expect("upsert");
+        let kerfufoo = repo::buckets::list(&db)
+            .await
+            .expect("buckets")
+            .into_iter()
+            .find(|bucket| bucket.name == "Kerfufoo")
+            .expect("the demo has Kerfufoo")
+            .id;
+        repo::placements::append(&db, &child, Some(kerfufoo), demo::now())
+            .await
+            .expect("place");
+
+        let data = Snapshot::load(&db, &demo::settings())
+            .await
+            .expect("the demo dataset loads")
+            .model()
+            .expect("the demo dataset derives its rows");
+        let parent = data
+            .sequence(&demo::issue_id("KFF-310"))
+            .expect("KFF-310 waits in Triage");
+
+        assert!(parent.in_buckets, "the sequence holds a placed sub-issue");
+        assert!(
+            !data
+                .sequence(&demo::issue_id("KFF-311"))
+                .is_some_and(|row| row.in_buckets),
+            "and the placed child is not a Triage row at all"
+        );
     }
 
     #[tokio::test]

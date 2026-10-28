@@ -49,6 +49,28 @@ struct Workspace {
 }
 
 /// One issue of the workspace, in the shape the GraphQL fragments select.
+/// The workflow states the fake workspace has (`name`, Linear `type`,
+/// `position` — spec 02 §Mutations).
+const STATES: [(&str, &str, f64); 6] = [
+    ("Triage", "triage", 0.),
+    ("Backlog", "backlog", 1.),
+    ("Todo", "unstarted", 2.),
+    ("In Progress", "started", 3.),
+    ("Done", "completed", 4.),
+    ("Canceled", "canceled", 5.),
+];
+
+/// The Linear UUID this fake gives one of the workspace's teams.
+fn team_id_of(team_key: &str) -> String {
+    format!("team-{team_key}")
+}
+
+/// The Linear UUID this fake gives one state of one team: `<TEAM>-<name>` with
+/// the spaces taken out, e.g. `KFF-InProgress`.
+fn state_id(team_key: &str, state_name: &str) -> String {
+    format!("{team_key}-{}", state_name.replace(' ', ""))
+}
+
 struct Issue {
     id: String,
     identifier: String,
@@ -317,6 +339,75 @@ impl Workspace {
         })
     }
 
+    /// The workflow states of the team `team_id` names (spec 02 §Mutations):
+    /// the states its issues are in, plus the two a ticket can be moved to.
+    fn team_states(&self, team_id: &str) -> Value {
+        let key = self
+            .issues
+            .iter()
+            .map(|issue| issue.team_key.as_str())
+            .find(|key| team_id_of(key) == team_id)
+            .unwrap_or_default();
+        json!({
+            "id": team_id,
+            "key": key,
+            "name": key,
+            "states": {
+                "pageInfo": { "hasNextPage": false, "endCursor": Value::Null },
+                "nodes": STATES
+                    .iter()
+                    .map(|(name, state_type, position)| json!({
+                        "id": state_id(key, name),
+                        "name": name,
+                        "type": state_type,
+                        "position": position,
+                    }))
+                    .collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    /// `issueUpdate(id:, input: { stateId: })`: move an issue to another state
+    /// of its team and answer the issue as Linear would (spec 02 §Mutations).
+    fn set_state(&mut self, variables: &Value) -> std::result::Result<Value, String> {
+        let id = variables
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("the mutation carries no issue id")?;
+        let state = variables
+            .get("stateId")
+            .and_then(Value::as_str)
+            .ok_or("the mutation carries no state id")?;
+        let name = STATES
+            .iter()
+            .find(|(candidate, _, _)| {
+                self.issues
+                    .iter()
+                    .find(|issue| issue.id == id)
+                    .is_some_and(|issue| state_id(&issue.team_key, candidate) == state)
+            })
+            .map(|(name, _, _)| *name)
+            .ok_or_else(|| format!("no state {state} belongs to the issue {id}"))?;
+        let state_type = STATES
+            .iter()
+            .find(|(candidate, _, _)| *candidate == name)
+            .map(|(_, state_type, _)| *state_type)
+            .ok_or_else(|| format!("unknown state {name}"))?;
+
+        let index = self
+            .issues
+            .iter()
+            .position(|issue| issue.id == id)
+            .ok_or_else(|| format!("no issue {id} is cached"))?;
+        self.issues[index].state_name = name.to_owned();
+        self.issues[index].state_type = state_type.to_owned();
+        let issue = &self.issues[index];
+        let limit = self.page_size;
+        Ok(json!({
+            "data": { "issueUpdate": { "success": true, "issue": self.node(issue, limit) } }
+        }))
+    }
+
     fn issue_mut(&mut self, identifier: &str) -> Option<&mut Issue> {
         self.issues
             .iter_mut()
@@ -343,6 +434,16 @@ impl Workspace {
         }
         if document.contains("query Issues") {
             return self.batch(document, &variables, limit);
+        }
+        if document.contains("query TeamStates") {
+            let team = variables
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("the TeamStates query carries no team id")?;
+            return Ok(json!({ "data": { "team": self.team_states(team) } }));
+        }
+        if document.contains("mutation SetState") {
+            return self.set_state(&variables);
         }
         Err(format!(
             "FakeLinear does not implement this document: {}",
@@ -486,9 +587,13 @@ impl Workspace {
             "completedAt": issue.completed_at,
             "canceledAt": issue.canceled_at,
             "archivedAt": issue.archived_at,
-            "team": { "key": issue.team_key },
+            "team": { "id": team_id_of(&issue.team_key), "key": issue.team_key },
             "project": Value::Null,
-            "state": { "name": issue.state_name, "type": issue.state_type },
+            "state": {
+                "id": state_id(&issue.team_key, &issue.state_name),
+                "name": issue.state_name,
+                "type": issue.state_type,
+            },
             "labels": {
                 "nodes": issue
                     .labels

@@ -19,7 +19,8 @@ use autosched_db::position;
 use autosched_db::row::{BucketRow, PlacementRow};
 use chrono::{DateTime, NaiveDate, Utc};
 
-use crate::data::{self, Accounts, BucketChild, BucketData, Placement, RowId};
+use crate::data::{self, Accounts, BucketChild, BucketData, Placement, RowId, TicketFacts};
+use crate::issue_state::{CloseCommands, StateCatalog};
 
 /// The aggregates of a bucket's subtree (spec 08 §Work buckets inspector).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -47,6 +48,8 @@ pub struct PlacedSequence {
     /// Name of the Linear account the sequence comes from, shown as a row tag
     /// when several accounts are configured (spec 13); `None` otherwise.
     pub account: Option<String>,
+    /// The Linear project the root belongs to, when it has one (spec 08).
+    pub project_name: Option<String>,
     /// Linear URL of the root, for the link back to the issue.
     pub url: String,
     /// State of the root as configured in Linear, e.g. `In Progress`.
@@ -102,6 +105,8 @@ pub struct SequenceMember {
     /// Name of the Linear account the member comes from, shown as a row tag
     /// when several accounts are configured (spec 13); `None` otherwise.
     pub account: Option<String>,
+    /// The Linear project the member belongs to, when it has one (spec 08).
+    pub project_name: Option<String>,
     /// State kind (`Started`, `In Review`, …).
     pub state_type: StateType,
     /// State name as configured in Linear.
@@ -164,6 +169,13 @@ pub struct BucketModel {
     schedule: WorkSchedule,
     /// The connected Linear accounts, for the rows' account tag (spec 13).
     accounts: Accounts,
+    /// The Linear project of every ticket that has one, by issue id (spec 08).
+    projects: HashMap<String, String>,
+    /// The Linear account, team and state of every cached ticket
+    /// (spec 02 §Mutations).
+    facts: HashMap<String, TicketFacts>,
+    /// The workflow states the commands offer (spec 02 §Mutations).
+    states: StateCatalog,
     now: DateTime<Utc>,
     buckets: Vec<BucketRow>,
     placements: Vec<PlacementRow>,
@@ -181,6 +193,9 @@ impl BucketModel {
             worked_recent: data.worked_recent,
             schedule: data.schedule,
             accounts: data.accounts,
+            projects: data.projects,
+            facts: data.facts,
+            states: data.states,
             now: data.now,
             buckets: data.buckets,
             placements: data.placements,
@@ -226,6 +241,74 @@ impl BucketModel {
     /// The placed sequence rooted at `root_id`, if it is placed.
     pub fn sequence(&self, root_id: &str) -> Option<&PlacedSequence> {
         self.sequences.get(root_id)
+    }
+
+    /// The row of the ticket `identifier`, when the tree holds it: the
+    /// placement of the ticket, of the sequence root it was placed as, or of a
+    /// placed sub-issue below it (spec 08: "Locate in buckets").
+    ///
+    /// A placement names the issue that was placed, and the tree renders a row
+    /// for exactly that issue (`BucketModel::placed`). Spec 03 §Triage set is
+    /// why this is not one lookup: a placement survives a re-parenting in
+    /// Linear, so the ticket may be the new root of a placed sequence, or a
+    /// sub-issue of a root that came back to Triage.
+    pub fn row_of(&self, identifier: &str) -> Option<RowId> {
+        let issue_id = &self
+            .graph
+            .nodes()
+            .find(|node| node.identifier == identifier)?
+            .id;
+
+        // The ticket itself, then the root it was placed as, then any older
+        // root the placement is still names.
+        for id in self.lineage(issue_id) {
+            if let Some(row) = self.placed_row(&id) {
+                return Some(row);
+            }
+        }
+
+        // Or a placement below it: a placed sub-sequence whose root waits in
+        // Triage is shown by the row of the issue that was placed.
+        self.placements.iter().find_map(|placement| {
+            let row = self.placed_row(&placement.issue_id)?;
+            self.lineage(&placement.issue_id)
+                .iter()
+                .any(|id| id == issue_id)
+                .then_some(row)
+        })
+    }
+
+    /// The ticket and its ancestors inside its own work sequence, the ticket
+    /// first (spec 03 §Root of an issue: the walk stops at a parent that is not
+    /// mine).
+    fn lineage(&self, issue_id: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut current = Some(issue_id.to_owned());
+        while let Some(id) = current {
+            let Some(node) = self.graph.node(&id) else {
+                break;
+            };
+            let parent = node
+                .parent_id
+                .as_deref()
+                .filter(|parent_id| {
+                    self.graph
+                        .node(parent_id)
+                        .is_some_and(|parent| parent.is_mine)
+                })
+                .map(str::to_owned);
+            chain.push(id);
+            current = parent;
+        }
+        chain
+    }
+
+    /// The row of the placement that names `issue_id`, when the tree renders
+    /// one: a placement whose sequence is not cached anymore has no row.
+    fn placed_row(&self, issue_id: &str) -> Option<RowId> {
+        self.sequences
+            .contains_key(issue_id)
+            .then(|| RowId::Sequence(issue_id.to_owned()))
     }
 
     /// Every placed sequence, in no particular order.
@@ -402,6 +485,17 @@ impl BucketModel {
         if let Some(bucket) = self.buckets.iter_mut().find(|bucket| bucket.id == id) {
             bucket.name = name;
         }
+    }
+
+    /// Add a bucket the database just created, so its row is on screen without
+    /// reading the whole tree again (spec 08 §Work buckets: `New bucket`).
+    ///
+    /// The row arrives exactly as the write returned it — id, parent and
+    /// position included — so the tree the user sees is the tree the next load
+    /// would read.
+    pub fn insert_bucket(&mut self, bucket: BucketRow) {
+        self.buckets.push(bucket);
+        self.rebuild();
     }
 
     /// Move a row inside `parent` (`None` = the implicit root) at `position`:
@@ -599,6 +693,7 @@ impl BucketModel {
                 identifier: root.identifier.clone(),
                 title: root.title.clone(),
                 account: self.accounts.tag(root_id).map(str::to_owned),
+                project_name: self.project(&root.id),
                 url: root.url.clone(),
                 state_name: root.state_name.clone(),
                 state_type: root.state_type,
@@ -636,6 +731,7 @@ impl BucketModel {
             identifier: node.identifier.clone(),
             title: node.title.clone(),
             account: self.accounts.tag(&node.id).map(str::to_owned),
+            project_name: self.project(&node.id),
             state_type: node.state_type,
             state_name: node.state_name.clone(),
             depth: self.depth(sequence, issue_id),
@@ -645,6 +741,29 @@ impl BucketModel {
             is_head: head.is_some_and(|head| head.issue_id == node.id),
             is_done_ish: self.graph.is_done_ish(&node.id),
         })
+    }
+
+    /// The Linear project of a ticket, when it has one (spec 08).
+    pub fn project(&self, issue_id: &str) -> Option<String> {
+        self.projects.get(issue_id).cloned()
+    }
+
+    /// The **Mark done** / **Mark canceled** commands of the ticket a sequence
+    /// row names (spec 02 §Mutations).
+    ///
+    /// The row is keyed by the issue the placement names, which is not always
+    /// the root of the sequence it shows: the commands belong to the ticket the
+    /// user selected, so they are resolved from that issue's own facts.
+    pub fn close_commands(&self, issue_id: &str) -> Option<CloseCommands> {
+        let facts = self.facts.get(issue_id)?;
+        let identifier = &self.graph.node(issue_id)?.identifier;
+        self.states.commands(
+            issue_id,
+            identifier,
+            Some(facts.account_id),
+            &facts.team_key,
+            facts.state_id.as_deref(),
+        )
     }
 
     /// Depth of a member below the sequence root (the root is `0`).

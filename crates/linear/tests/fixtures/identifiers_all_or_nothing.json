@@ -1,14 +1,14 @@
 {
-  "data": null,
-  "errors": [
-    {
-      "message": "Entity not found: KFF-404",
-      "path": [
-        "i1"
-      ],
-      "extensions": {
-        "code": "NOT_FOUND"
-      }
-    }
-  ]
+ "data": null,
+ "errors": [
+  {
+   "message": "Entity not found: KFF-404",
+   "path": [
+    "i1"
+   ],
+   "extensions": {
+    "code": "NOT_FOUND"
+   }
+  }
+ ]
 }

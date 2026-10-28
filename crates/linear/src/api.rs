@@ -23,7 +23,9 @@ use serde_json::Value;
 
 use crate::client::{Envelope, LinearClient};
 use crate::error::{Error, GraphQlError, Result};
-use crate::model::{Connection, IdOnly, InverseRelationRaw, IssueRaw, RelationRaw};
+use crate::model::{
+    Connection, IdOnly, InverseRelationRaw, IssueRaw, RelationRaw, TeamStates, WorkflowState,
+};
 
 /// The authenticated user (`viewer { id name organization }`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -74,9 +76,9 @@ fragment IssueFields on Issue {
   completedAt
   canceledAt
   archivedAt
-  team { key }
+  team { id key }
   project { name }
-  state { name type }
+  state { id name type }
   labels(first: 50) { nodes { name } }
   parent { id }
   creator { id }
@@ -95,6 +97,36 @@ fragment RelationFields on Issue {
   inverseRelations(first: 50) {
     pageInfo { hasNextPage endCursor }
     nodes { id type issue { id } }
+  }
+}
+"#;
+
+/// The workflow states of one team (`docs/spec/02-linear-sync.md` §Mutations).
+///
+/// One request per team, and only for the teams the sync has not cached yet:
+/// a team has a handful of states, so this stays far inside the complexity
+/// budget of §1 (a single `team` costs ~ 50).
+const TEAM_STATES_QUERY: &str = r#"
+query TeamStates($id: String!) {
+  team(id: $id) {
+    id
+    key
+    name
+    states { nodes { id name type position } }
+  }
+}
+"#;
+
+/// The first write of the sync (`docs/spec/02-linear-sync.md` §Mutations): move
+/// an issue to another workflow state of its team.
+///
+/// The payload is the whole issue, so the cache is updated from what Linear
+/// answers instead of guessing what the write did.
+const SET_STATE_MUTATION: &str = r#"
+mutation SetState($id: String!, $stateId: String!) {
+  issueUpdate(id: $id, input: { stateId: $stateId }) {
+    success
+    issue { ...IssueFields }
   }
 }
 "#;
@@ -165,6 +197,49 @@ struct ViewerData {
     viewer: Viewer,
 }
 
+/// `{ team: { id key name states { nodes } } }`.
+#[derive(Debug, Deserialize)]
+struct TeamStatesData {
+    team: TeamStatesRaw,
+}
+
+/// One team as [`TEAM_STATES_QUERY`] selects it: the states are a connection on
+/// the wire and a list in the cache.
+#[derive(Debug, Deserialize)]
+struct TeamStatesRaw {
+    id: String,
+    key: String,
+    name: String,
+    states: Connection<WorkflowState>,
+}
+
+impl TeamStatesRaw {
+    fn into_team(self) -> TeamStates {
+        TeamStates {
+            id: self.id,
+            key: self.key,
+            name: self.name,
+            states: self.states.nodes,
+        }
+    }
+}
+
+/// `{ issueUpdate: { success issue } }`.
+#[derive(Debug, Deserialize)]
+struct IssueUpdateData {
+    #[serde(rename = "issueUpdate")]
+    update: IssueUpdate,
+}
+
+/// The payload of an `issueUpdate` (`success` is `false` when Linear refused
+/// the change without an error).
+#[derive(Debug, Deserialize)]
+struct IssueUpdate {
+    success: bool,
+    #[serde(default)]
+    issue: Option<IssueRaw>,
+}
+
 /// A value of an aliased batch lookup that Linear could not return.
 #[derive(Debug, Clone)]
 pub(crate) struct Unavailable {
@@ -184,6 +259,44 @@ impl LinearClient {
         let envelope: Envelope<ViewerData> =
             self.query("Viewer", VIEWER_QUERY, Value::Null).await?;
         Ok(envelope.into_data("Viewer")?.viewer)
+    }
+
+    /// The workflow states of one team, by Linear team UUID.
+    ///
+    /// The sync caches them (`linear.<account>.workflow_states`); the app reads
+    /// the cache to offer "Mark done" / "Mark canceled"
+    /// (`docs/spec/02-linear-sync.md` §Mutations).
+    pub async fn team_states(&self, team_id: &str) -> Result<TeamStates> {
+        let variables = serde_json::json!({ "id": team_id });
+        let envelope: Envelope<TeamStatesData> = self
+            .query("TeamStates", TEAM_STATES_QUERY, variables)
+            .await?;
+        Ok(envelope.into_data("TeamStates")?.team.into_team())
+    }
+
+    /// Move `issue_id` to `state_id` and hand back the issue as Linear knows
+    /// it now (`docs/spec/02-linear-sync.md` §Mutations).
+    ///
+    /// A `success: false` — Linear accepted the query and refused the change —
+    /// is an error here: the caller must not tell the user the ticket moved.
+    ///
+    /// [`crate::set_issue_state`] is what the app calls: it writes the answer
+    /// into the cache, which is the crate's own business.
+    pub(crate) async fn set_issue_state(&self, issue_id: &str, state_id: &str) -> Result<IssueRaw> {
+        let variables = serde_json::json!({ "id": issue_id, "stateId": state_id });
+        let document = format!("{SET_STATE_MUTATION}{ISSUE_FIELDS}");
+        let envelope: Envelope<IssueUpdateData> =
+            self.query("SetState", &document, variables).await?;
+        let update = envelope.into_data("SetState")?.update;
+        if !update.success {
+            return Err(Error::StateUpdateRefused {
+                id: issue_id.to_owned(),
+                state_id: state_id.to_owned(),
+            });
+        }
+        update.issue.ok_or(Error::Empty {
+            operation: "SetState",
+        })
     }
 
     /// One page of the "mine" issue filter.

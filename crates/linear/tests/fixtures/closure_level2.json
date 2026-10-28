@@ -1,132 +1,136 @@
 {
-  "data": {
-    "i0": {
-      "id": "33333333-0000-4000-8000-000000000001",
-      "identifier": "KFF-0",
-      "title": "Integrations epic",
-      "description": "Integrations epic — see the linked design doc.",
-      "url": "https://linear.app/kff/issue/KFF-0/kff-0-title",
-      "priority": 3,
-      "estimate": null,
-      "dueDate": null,
-      "sortOrder": 1.0,
-      "subIssueSortOrder": null,
-      "createdAt": "2026-12-01T08:00:00.000Z",
-      "updatedAt": "2027-01-03T12:00:00.000Z",
-      "startedAt": null,
-      "completedAt": null,
-      "canceledAt": null,
-      "archivedAt": null,
-      "team": {
-        "key": "KFF"
-      },
-      "project": null,
-      "state": {
-        "name": "Backlog",
-        "type": "backlog"
-      },
-      "labels": {
-        "nodes": []
-      },
-      "parent": null,
-      "creator": {
-        "id": "00000000-0000-4000-8000-000000000002"
-      },
-      "assignee": null,
-      "children": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": [
-          {
-            "id": "22222222-0000-4000-8000-000000000001"
-          }
-        ]
-      },
-      "relations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      },
-      "inverseRelations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      }
+ "data": {
+  "i0": {
+   "id": "33333333-0000-4000-8000-000000000001",
+   "identifier": "KFF-0",
+   "title": "Integrations epic",
+   "description": "Integrations epic — see the linked design doc.",
+   "url": "https://linear.app/kff/issue/KFF-0/kff-0-title",
+   "priority": 3,
+   "estimate": null,
+   "dueDate": null,
+   "sortOrder": 1.0,
+   "subIssueSortOrder": null,
+   "createdAt": "2026-12-01T08:00:00.000Z",
+   "updatedAt": "2027-01-03T12:00:00.000Z",
+   "startedAt": null,
+   "completedAt": null,
+   "canceledAt": null,
+   "archivedAt": null,
+   "team": {
+    "key": "KFF",
+    "id": "team-KFF"
+   },
+   "project": null,
+   "state": {
+    "name": "Backlog",
+    "type": "backlog",
+    "id": "state-backlog"
+   },
+   "labels": {
+    "nodes": []
+   },
+   "parent": null,
+   "creator": {
+    "id": "00000000-0000-4000-8000-000000000002"
+   },
+   "assignee": null,
+   "children": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
     },
-    "i1": {
-      "id": "55555555-0000-4000-8000-000000000001",
-      "identifier": "KFF-103",
-      "title": "Follow nested pageInfo",
-      "description": "Follow nested pageInfo — see the linked design doc.",
-      "url": "https://linear.app/kff/issue/KFF-103/kff-103-title",
-      "priority": 4,
-      "estimate": null,
-      "dueDate": null,
-      "sortOrder": 1.0,
-      "subIssueSortOrder": 1.0,
-      "createdAt": "2026-12-01T08:00:00.000Z",
-      "updatedAt": "2027-01-07T08:15:00.000Z",
-      "startedAt": null,
-      "completedAt": null,
-      "canceledAt": null,
-      "archivedAt": null,
-      "team": {
-        "key": "KFF"
-      },
-      "project": null,
-      "state": {
-        "name": "Todo",
-        "type": "unstarted"
-      },
-      "labels": {
-        "nodes": []
-      },
-      "parent": {
-        "id": "44444444-0000-4000-8000-000000000001"
-      },
-      "creator": null,
-      "assignee": {
-        "id": "00000000-0000-4000-8000-000000000002"
-      },
-      "children": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      },
-      "relations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      },
-      "inverseRelations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
-      }
-    }
+    "nodes": [
+     {
+      "id": "22222222-0000-4000-8000-000000000001"
+     }
+    ]
+   },
+   "relations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   },
+   "inverseRelations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   }
+  },
+  "i1": {
+   "id": "55555555-0000-4000-8000-000000000001",
+   "identifier": "KFF-103",
+   "title": "Follow nested pageInfo",
+   "description": "Follow nested pageInfo — see the linked design doc.",
+   "url": "https://linear.app/kff/issue/KFF-103/kff-103-title",
+   "priority": 4,
+   "estimate": null,
+   "dueDate": null,
+   "sortOrder": 1.0,
+   "subIssueSortOrder": 1.0,
+   "createdAt": "2026-12-01T08:00:00.000Z",
+   "updatedAt": "2027-01-07T08:15:00.000Z",
+   "startedAt": null,
+   "completedAt": null,
+   "canceledAt": null,
+   "archivedAt": null,
+   "team": {
+    "key": "KFF",
+    "id": "team-KFF"
+   },
+   "project": null,
+   "state": {
+    "name": "Todo",
+    "type": "unstarted",
+    "id": "state-todo"
+   },
+   "labels": {
+    "nodes": []
+   },
+   "parent": {
+    "id": "44444444-0000-4000-8000-000000000001"
+   },
+   "creator": null,
+   "assignee": {
+    "id": "00000000-0000-4000-8000-000000000002"
+   },
+   "children": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   },
+   "relations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   },
+   "inverseRelations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   }
   }
+ }
 }

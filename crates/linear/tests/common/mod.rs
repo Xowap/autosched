@@ -151,8 +151,9 @@ pub async fn authorizations(server: &MockServer) -> Vec<String> {
 /// Sync one "mine" page (the fixture's `pageInfo` is forced to a single page)
 /// against a fresh server and database.
 ///
-/// The viewer query is answered for you; there is no closure, so a page whose
-/// issues have neighbours would need more mocks.
+/// The viewer query and the workflow states of the page's team are answered for
+/// you; there is no closure, so a page whose issues have neighbours would need
+/// more mocks.
 pub async fn sync_one_mine_page(page: Value) -> Result<SyncReport, autosched_linear::Error> {
     let mut page = page;
     page["data"]["issues"]["pageInfo"]["hasNextPage"] = json!(false);
@@ -160,7 +161,54 @@ pub async fn sync_one_mine_page(page: Value) -> Result<SyncReport, autosched_lin
     let server = server().await;
     mount_graphql(&server, json!(null), fixture("viewer.json")).await;
     mount_graphql(&server, json!({ "after": null }), page).await;
+    mount_team_states(&server, &[TEAM]).await;
 
     let db = db().await;
     sync(&db, &client(&server), ACCOUNT, SyncMode::Full, now()).await
+}
+
+/// The team of the recorded workspace: the fixtures' team UUID and key.
+pub const TEAM: &str = "team-KFF";
+/// The team key of the recorded workspace.
+pub const TEAM_KEY: &str = "KFF";
+
+/// Answer the workflow-states query of every team of `teams` (spec 02
+/// §Mutations): the sync asks each team it saw once.
+///
+/// The mock matches any number of requests, so a test that never syncs a team
+/// does not have to mount it.
+pub async fn mount_team_states(server: &MockServer, teams: &[&str]) {
+    for team in teams {
+        Mock::given(method("POST"))
+            .and(path(GRAPHQL_PATH))
+            .and(body_partial_json(json!({ "variables": { "id": team } })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(team_states_fixture(team)))
+            .mount(server)
+            .await;
+    }
+}
+
+/// The `issueUpdate` payload of `docs/spec/02-linear-sync.md` §Mutations: the
+/// issue as Linear answers it after the write.
+pub fn issue_update(issue: Value, success: bool) -> Value {
+    json!({ "data": { "issueUpdate": { "success": success, "issue": issue } } })
+}
+
+/// The workflow states of `team_id`, as Linear answers `team(id:)`: the
+/// states of one team of the recorded workspace, including the *two* completed
+/// ones a "Mark done" menu has to offer (spec 02 §Mutations).
+pub fn team_states_fixture(team_id: &str) -> Value {
+    json!({ "data": { "team": {
+        "id": team_id,
+        "key": TEAM_KEY,
+        "name": "Kerfufoo",
+        "states": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [
+            { "id": "state-triage", "name": "Triage", "type": "triage", "position": 0.0 },
+            { "id": "state-todo", "name": "Todo", "type": "unstarted", "position": 1.0 },
+            { "id": "state-in-progress", "name": "In Progress", "type": "started", "position": 2.0 },
+            { "id": "state-done", "name": "Done", "type": "completed", "position": 3.0 },
+            { "id": "state-in-production", "name": "In Production", "type": "completed", "position": 4.0 },
+            { "id": "state-canceled", "name": "Canceled", "type": "canceled", "position": 5.0 }
+        ] }
+    } } })
 }

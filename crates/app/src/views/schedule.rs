@@ -23,14 +23,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IndexPath, Sizable as _, StyledExt as _, WindowExt as _, alert::Alert,
     button::Button, button::ButtonVariants as _, input::InputEvent, notification::Notification,
-    resizable::h_resizable, scroll::ScrollableElement as _, searchable_list::SearchableVec,
-    select::Select, select::SelectEvent, select::SelectState, slider::SliderEvent,
+    scroll::Scrollbar, searchable_list::SearchableVec, select::Select, select::SelectEvent,
+    select::SelectState, slider::SliderEvent, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    base::TestSupportExt as _, div, prelude::FluentBuilder as _, rems,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, base::TestSupportExt as _, div, prelude::FluentBuilder as _, rems,
 };
 use sea_orm::DatabaseConnection;
 
@@ -72,8 +72,13 @@ pub const TUNE_PANEL_ID: &str = "tune-panel";
 /// Element id of the explanation panel (spec 08).
 pub const EXPLAIN_ID: &str = "schedule-explain";
 
-/// Element id of the "Show in buckets" button (spec 08).
-pub const SHOW_IN_BUCKETS_ID: &str = "show-in-buckets";
+/// Element id of the **Locate in buckets** button of the explanation panel
+/// (spec 08 §Scheduling).
+pub const LOCATE_IN_BUCKETS_ID: &str = "show-in-buckets";
+
+/// Element id of the suggestion list's scroll container (spec 08
+/// §Layout & balance: its last row is reachable).
+pub const LIST_ID: &str = "schedule-list";
 
 /// Element id of the loading hint.
 pub const LOADING_ID: &str = "schedule-loading";
@@ -96,11 +101,12 @@ pub const RECOMPUTE_DEBOUNCE: Duration = Duration::from_millis(200);
 /// What the Scheduling tab asks the shell to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleEvent {
-    /// Switch to the Work buckets tab and reveal this sequence (spec 08, the
-    /// explanation panel's "Show in buckets").
+    /// Switch to the Work buckets tab and reveal this ticket (spec 08, the
+    /// explanation panel's "Locate in buckets").
     ShowInBuckets {
-        /// Root issue id of the sequence to reveal.
-        sequence_root_id: String,
+        /// Identifier of the suggested ticket, e.g. `KFF-129` (spec 08
+        /// §Scheduling: "Locate in buckets").
+        identifier: String,
     },
 }
 
@@ -188,6 +194,10 @@ pub struct ScheduleView {
     picks: Vec<PickCard>,
     /// Linear url per issue id, for "Open in Linear".
     urls: HashMap<String, String>,
+    /// The Linear project of every ticket that has one, by issue id
+    /// (spec 08: the rows and the explanation name it).
+    projects: HashMap<String, String>,
+
     /// The work interval that just ended, for the "Working now" banner.
     working_now: Option<WorkingNow>,
     /// Why the list is empty, when it is.
@@ -207,6 +217,8 @@ pub struct ScheduleView {
     /// The top picks, the list and the explanation panes, with the widths the
     /// user left behind (spec 08 §Layout & balance).
     panes: Panes,
+    /// Keeps the suggestion list's scrollbar on the rows it scrolls.
+    list_scroll: ScrollHandle,
     /// Keeps the control subscriptions alive for as long as the view lives.
     _subscriptions: Vec<Subscription>,
 }
@@ -285,6 +297,7 @@ impl ScheduleView {
             tune_open: false,
             rows: Vec::new(),
             picks: Vec::new(),
+            projects: HashMap::new(),
             urls: HashMap::new(),
             working_now: None,
             unschedulable: None,
@@ -294,6 +307,7 @@ impl ScheduleView {
             error: None,
             recompute: None,
             panes,
+            list_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         view.observe_changes(window, cx);
@@ -327,8 +341,24 @@ impl ScheduleView {
         self.rows.iter().find(|row| selection.matches(row))
     }
 
+    /// How far the suggestion list can scroll and how far it has, in pixels:
+    /// the UI tests assert that a list longer than the pane reaches its last
+    /// row (spec 08 §Layout & balance). The view itself does not read it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn list_scroll(&self) -> (f32, f32) {
+        (
+            self.list_scroll.max_offset().y.into(),
+            self.list_scroll.offset().y.into(),
+        )
+    }
+
     /// Select the row at `index` of the list.
+    ///
+    /// The list follows the selection: the explanation panel describes the row
+    /// on screen, and a row the keyboard walks to is brought into view
+    /// (spec 08 §Layout & balance).
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.list_scroll.scroll_to_item(index);
         let selected = self.rows.get(index).map(Selection::of);
         if self.selected != selected {
             self.selected = selected;
@@ -557,6 +587,7 @@ impl ScheduleView {
                 self.rows = rows_of(scheduling.suggestions);
                 self.picks = picks::cards(&scheduling.top_picks);
                 self.urls = scheduling.urls;
+                self.projects = scheduling.projects;
                 self.working_now = scheduling.working_now;
                 self.unschedulable = scheduling.unschedulable;
                 self.error = None;
@@ -586,6 +617,7 @@ impl ScheduleView {
                 self.rows.clear();
                 self.picks.clear();
                 self.urls.clear();
+                self.projects.clear();
                 self.working_now = None;
                 self.unschedulable = None;
                 self.selected = None;
@@ -788,6 +820,10 @@ impl ScheduleView {
             .aria_label(label)
             .aria_selected(selected)
             .cursor_pointer()
+            // A row keeps its own height: a list longer than the window
+            // scrolls, it does not squash its rows and cut the last ones off
+            // (spec 08 §Layout & balance).
+            .flex_none()
             .px(rems(space::ROW_PAD_X))
             .py(rems(space::ROW_PAD_Y))
             .rounded(cx.theme().radius)
@@ -908,6 +944,10 @@ impl ScheduleView {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(bucket),
                             )
+                            .when_some(
+                                self.projects.get(&suggestion.issue_id).cloned(),
+                                |this, project| this.child(crate::views::project_tag(&project)),
+                            )
                             .children(row.tags.iter().map(|tag| tag.element().into_any_element()))
                             // The weight sits at the row's trailing edge, under
                             // the start it adds up into. Its lane is as wide as
@@ -1014,16 +1054,34 @@ impl ScheduleView {
                 this.child(self.render_working_now(&working, now, cx))
             })
             .child(
+                // The rows are the scrolled element's own children, so its
+                // scroll handle indexes exactly them; the themed bar is an
+                // overlay beside it rather than a child of it (which would
+                // shift every index by one).
                 div()
                     .flex_1()
                     .min_h_0()
-                    .v_flex()
-                    .overflow_y_scrollbar()
-                    .children(
-                        self.rows
-                            .iter()
-                            .enumerate()
-                            .map(|(index, row)| self.render_row(index, row, cx)),
+                    .relative()
+                    .child(
+                        v_flex()
+                            .id(LIST_ID)
+                            .role(Role::List)
+                            .test_support()
+                            .size_full()
+                            .track_scroll(&self.list_scroll)
+                            .overflow_y_scroll()
+                            .children(
+                                self.rows
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, row)| self.render_row(index, row, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(Scrollbar::vertical(&self.list_scroll).viewport_from_layout()),
                     ),
             )
             .into_any_element()
@@ -1064,12 +1122,14 @@ impl Render for ScheduleView {
                 // and the explanation of the selected one (spec 08 §Layout &
                 // balance). The list is the primary pane, so it takes what is
                 // left of the window.
-                h_resizable(PANES_ID)
-                    .with_state(self.panes.state())
-                    .on_resize(self.panes.on_resize())
-                    .child(self.panes.panel(0, window).child(picks))
-                    .child(self.panes.panel(1, window).child(list))
-                    .child(self.panes.panel(2, window).child(explanation)),
+                self.panes.group(
+                    PANES_ID,
+                    vec![
+                        self.panes.panel(0, window).child(picks),
+                        self.panes.panel(1, window).child(list),
+                        self.panes.panel(2, window).child(explanation),
+                    ],
+                ),
             )
     }
 }

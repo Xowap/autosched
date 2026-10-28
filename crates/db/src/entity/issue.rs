@@ -19,6 +19,10 @@ pub struct Model {
     pub team_key: String,
     pub project_name: Option<String>,
     pub state_name: String,
+    /// Linear UUID of the workflow state (spec 02 §Mutations): what the "Mark
+    /// done" / "Mark canceled" commands send. `None` for a row synced before
+    /// the column existed.
+    pub state_id: Option<String>,
     /// `triage` / `backlog` / `unstarted` / `started` / `completed` / `canceled`.
     pub state_type: String,
     /// Linear priority: 0 none, 1 urgent, 2 high, 3 medium, 4 low.

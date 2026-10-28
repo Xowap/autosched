@@ -1,7 +1,10 @@
 //! `autosched-linear` — the Linear GraphQL client and the sync into the local
 //! cache (`docs/spec/02-linear-sync.md`).
 //!
-//! Read-only: Autosched never writes to Linear.
+//! Read-only except for one operation: the `issueUpdate` that moves an issue to
+//! another workflow state of its team (`docs/spec/02-linear-sync.md`
+//! §Mutations), which the pages' "Mark done" and "Mark canceled" commands
+//! send.
 //!
 //! # Layers
 //!
@@ -16,6 +19,9 @@
 //!   `last_sync` cursor.
 //! - [`fetch_by_identifiers`] resolves explicit identifiers (the historical
 //!   backfill of 06 §7), recording the ones Linear does not know.
+//! - [`LinearClient::set_issue_state`] is the one write: it moves an issue to a
+//!   workflow state of its team and hands back the issue as Linear now knows
+//!   it, so the cache is updated from Linear's own answer.
 //!
 //! Repositories (`Repository` pattern) do all the SQL: issues, relations and
 //! settings are written through `autosched-db`.
@@ -29,7 +35,8 @@ mod sync;
 pub use api::{Organization, Viewer};
 pub use client::LinearClient;
 pub use error::{Error, GraphQlError, Result};
+pub use model::{TeamStates, WorkflowState};
 pub use sync::{
-    FetchReport, SyncMode, SyncReport, fetch_by_identifiers, last_sync_key, sync,
-    unknown_identifiers_key, viewer_key,
+    FetchReport, SyncMode, SyncReport, fetch_by_identifiers, last_sync_key, set_issue_state, sync,
+    team_states, unknown_identifiers_key, viewer_key, workflow_states_key,
 };
