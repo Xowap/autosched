@@ -351,6 +351,24 @@ impl UiDriver {
             .with_context(|| format!("clicking the {role} named {name:?}"))
     }
 
+    /// Click a control that may not be actionable **yet**: the app disables an
+    /// action while its job or its check runs (spec 12 §2), and a disabled
+    /// control exposes no `click` action — so the driver waits for the action to
+    /// come back rather than clicking something close enough.
+    pub fn click_when_ready(&self, role: &str, name: &str, timeout: Duration) -> Result<Node> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.click(role, name) {
+                Ok(node) => return Ok(node),
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    return Err(error)
+                        .with_context(|| format!("clicking the {role} named {name:?}"));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+    }
+
     /// Run one driver command and return its JSON answer.
     fn call(&self, command: &str, args: &[&str]) -> Result<serde_json::Value> {
         let out = Command::new("timeout")

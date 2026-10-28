@@ -123,8 +123,16 @@ fn probe(ui: &UiDriver, page: Page) -> Result<()> {
         Page::Schedule => ui.has("list", "Top pick per strategy")? && found("list item", "at +")?,
         // A day of the demo's three weeks of work history.
         Page::Worklog => found("list item", "Oct ·")?,
-        // The Activity page lists the run the app just did.
-        Page::Activity => found("push button", "ok synced")?,
+        // The Activity page lists the run the app just did. The row carries the
+        // state in the page's own word (`ok` is *Succeeded* on screen,
+        // spec 12 §3: a word beside the dot, never a colour or a status code).
+        Page::Activity => found(
+            "push button",
+            &format!(
+                "{} synced",
+                autosched_app::views::activity::status_label(repo::jobs::OK)
+            ),
+        )?,
     };
     if !ok {
         bail!(

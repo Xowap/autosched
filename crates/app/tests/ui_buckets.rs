@@ -524,6 +524,66 @@ async fn a_load_does_not_overwrite_the_name_being_typed(cx: &mut TestAppContext)
     .expect("window update");
 }
 
+/// A load that has the same name to put in the field leaves it alone: rewriting
+/// it puts the cursor at the end of the text and drops the selection, so a load
+/// landing between `ctrl-a` and the first character would append the rename to
+/// the old name — one half of the race that made
+/// `every_bucket_mutation_announces_the_change` flaky (the other half was the
+/// Triage page taking the keyboard, `ui_triage`).
+#[gpui_kit::test]
+async fn a_reload_that_has_the_same_name_leaves_the_fields_selection_alone(
+    cx: &mut TestAppContext,
+) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let services = services(cx, &app_view);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+        window.render_frame(cx);
+        window.click(BUCKET_NAME_ID, cx);
+        assert_eq!(
+            window.find(BUCKET_NAME_ID).focused(),
+            Some(true),
+            "the field takes the keyboard"
+        );
+        window.press("ctrl-a", cx);
+    })
+    .expect("window update");
+
+    // A reload lands while the whole name is selected. What changed is the
+    // weight, so the load has the same name to put in the field — and the
+    // weight it takes is the signal that the load really landed.
+    for kind in [DataChanged::Issues, DataChanged::Buckets] {
+        services.notify(kind);
+        for _ in 0..40 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            eprintln!(
+                "ZZ after {kind:?}: name_focused={:?}",
+                window.find(BUCKET_NAME_ID).focused()
+            );
+        })
+        .expect("window update");
+    }
+    let _ = clients;
+
+    // The keystroke replaces the selected name instead of being appended to it.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("Cust", cx);
+        assert_eq!(
+            window.find(BUCKET_NAME_ID).value(),
+            Some("Cust"),
+            "the reload dropped the selection and the typing was appended"
+        );
+    })
+    .expect("window update");
+}
+
 /// [`wait_until`], for a check that reports whether it saw what it waited for.
 fn wait_until_true(
     cx: &mut TestAppContext,
@@ -1450,6 +1510,10 @@ async fn every_bucket_mutation_announces_the_change(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click(BUCKET_DELETE_ID, cx);
         window.render_frame(cx);
+        assert!(
+            window.try_find("dialog").is_some(),
+            "the confirmation dialog is open"
+        );
     })
     .expect("window update");
     cx.update_window(handle, |_, window, cx| {

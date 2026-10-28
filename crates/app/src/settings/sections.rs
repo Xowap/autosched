@@ -356,32 +356,31 @@ impl SettingsWindow {
                 }
             });
 
-        let mut parts: Vec<AnyElement> = Vec::new();
-        if section == Section::Backup {
-            parts.push(self.render_section_actions(section, cx).into_any_element());
-            parts.push(self.render_status(key, cx).into_any_element());
-        }
-        if backup_off {
-            parts.push(
-                Label::new(
-                    "The backup is off: nothing is shipped to the bucket, and the \
-                     credentials are not needed yet.",
-                )
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .into_any_element(),
-            );
-        }
-        parts.push(fields.into_any_element());
-        if section != Section::Backup {
-            parts.push(self.render_section_actions(section, cx).into_any_element());
-            parts.push(self.render_status(key, cx).into_any_element());
-        }
-
+        // Backup is the one section whose actions come before its fields (see
+        // the doc above): for every other section they close the form.
+        let actions_first = section == Section::Backup;
         v_flex()
             .gap(rems(space::SECTION_GAP))
             .w_full()
-            .children(parts)
+            .when(actions_first, |this| {
+                this.child(self.render_section_actions(section, cx))
+                    .child(self.render_status(key, cx))
+            })
+            .when(backup_off, |this| {
+                this.child(
+                    Label::new(
+                        "The backup is off: nothing is shipped to the bucket, and the \
+                         credentials are not needed yet.",
+                    )
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+                )
+            })
+            .child(fields)
+            .when(!actions_first, |this| {
+                this.child(self.render_section_actions(section, cx))
+                    .child(self.render_status(key, cx))
+            })
     }
 
     /// The live preview of the working week (spec 12 §2, Work hours): how many
@@ -1153,24 +1152,25 @@ impl SettingsWindow {
             .child(facts(
                 "Database",
                 database_facts(&about),
-                // A database in memory has no folder to open: the action is not
-                // drawn rather than drawn and failing (AGENTS.md, "No fake UI";
-                // the tests run on an in-memory database, so this is the branch
-                // they see).
-                about.path.as_ref().map(|path| {
-                    let folder = path
-                        .parent()
-                        .expect("a database file lives in a folder")
-                        .to_path_buf();
-                    Button::new(OPEN_DATA_FOLDER_ID)
-                        .outline()
-                        .label("Open data folder")
-                        .on_click(
-                            cx.listener(move |view: &mut SettingsWindow, _, window, cx| {
-                                view.open_data_folder(folder.clone(), window, cx);
-                            }),
-                        )
-                }),
+                // A database in memory has no folder to open (and neither has a
+                // path with no parent): the action is not drawn rather than
+                // drawn and failing (AGENTS.md, "No fake UI"; the tests run on
+                // an in-memory database, so this is the branch they see).
+                about
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .map(|folder| {
+                        Button::new(OPEN_DATA_FOLDER_ID)
+                            .outline()
+                            .label("Open data folder")
+                            .on_click(cx.listener(
+                                move |view: &mut SettingsWindow, _, window, cx| {
+                                    view.open_data_folder(folder.clone(), window, cx);
+                                },
+                            ))
+                    }),
                 cx,
             ))
             .child(facts("Data", data_facts(&about), None, cx))

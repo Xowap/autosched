@@ -23,7 +23,9 @@ use autosched_app::settings::{SettingsSection, SettingsWindow};
 use autosched_app::shell::Page;
 use autosched_app::shell::panes::{SIDEBAR_WIDTH, Screen, handle_id, setting_key};
 use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
-use autosched_app::views::activity::{ACTIVITY_VIEW_ID, LOG_ID, run_id};
+use autosched_app::views::activity::{
+    ACTIVITY_VIEW_ID, LOG_ID, SEARCH_ID as LOG_SEARCH_ID, run_id, run_status_id,
+};
 use autosched_app::views::buckets::{BUCKET_NAME_ID, TREE_ID, bucket_row_id};
 use autosched_app::views::schedule::{
     EXPLAIN_EMPTY_ID, EXPLAIN_ID, HIDE_PICKS_ID, RAIL_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID,
@@ -703,6 +705,62 @@ async fn every_page_fits_the_minimum_window(cx: &mut TestAppContext) {
         stored_widths(&services, Screen::Triage).is_empty(),
         "fitting a page to the minimum window wrote pane widths"
     );
+}
+
+/// The Activity page at the window's minimum: its run table and its log keep
+/// their columns inside the column that holds them.
+///
+/// The page's two columns are not a divider group — they are not resizable —
+/// and the run table declares its own minimum width, so nothing here may be
+/// painted past the pane's trailing edge (spec 08 §Layout & balance: "content
+/// never clipped or overlapped at the minimum"). What the window-relative check
+/// of [`every_page_fits_the_minimum_window`] cannot see is exactly this: a
+/// column clipped by *its pane* is still inside the window.
+#[gpui_kit::test]
+async fn the_activity_columns_keep_to_their_panes_at_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, _) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    click_page(handle, Page::Activity, cx);
+    wait_for_ui(cx, handle, "the runs", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(run_id(1)).is_some() && window.try_find(LOG_ID).is_some()
+    });
+    cx.simulate_window_resize(handle, size(px(MIN_WINDOW.0), px(MIN_WINDOW.1)));
+
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        // The run table's status lane is the last column of the row: it is the
+        // one a table narrower than its columns loses first, and it is the one
+        // the reader cannot guess from the dot's colour. The pane declares the
+        // width its six columns need, so the lane keeps enough of it to read
+        // ("Succeeded" is ~3.4 rem at this size): the summary column is what
+        // gives way, and the whole of it is in the detail pane.
+        let row = window.find(run_id(1)).bounds();
+        let status = window.find(run_status_id(1)).bounds();
+        assert!(
+            status.right() <= row.right() + px(0.5),
+            "the status column is painted past its row: {:?} of {:?}",
+            status,
+            row
+        );
+        assert!(
+            status.size.width >= px(64.),
+            "the status column is squeezed to {:?} at {:?}: the word does not fit",
+            status.size.width,
+            MIN_WINDOW
+        );
+        let log = window.find(LOG_ID).bounds();
+        let search = window.find(LOG_SEARCH_ID).bounds();
+        assert!(
+            search.right() <= log.right() + px(0.5),
+            "the log search field is painted past the log column: {:?} of {:?}",
+            search,
+            log
+        );
+    })
+    .expect("window update");
 }
 
 /// The Scheduling page with nothing selected: the explanation's empty note

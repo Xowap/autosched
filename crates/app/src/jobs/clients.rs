@@ -110,8 +110,9 @@ pub struct LiveJobClients {
 }
 
 impl LiveJobClients {
-    /// The clients of the running application.
-    pub fn new() -> Self {
+    /// The clients of the running application: a work-report action runs on the
+    /// machine's own shell ([`live_shell`](crate::machines::live_shell)).
+    pub fn live() -> Self {
         Self { demo: false }
     }
 
@@ -119,12 +120,6 @@ impl LiveJobClients {
     /// that a machine is never asked to run a command.
     pub fn demo() -> Self {
         Self { demo: true }
-    }
-}
-
-impl Default for LiveJobClients {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

@@ -86,13 +86,19 @@ pub struct Generation {
     pub id: String,
     /// When its newest object was written.
     pub newest_at: DateTime<Utc>,
-    /// The size of its snapshot (`snapshot.db.zst`).
-    pub snapshot_bytes: u64,
+    /// The size of its snapshot (`snapshot.db.zst`), when the listing holds one:
+    /// a generation whose snapshot the bucket does not hold has nothing to
+    /// restore, and the row does not invent a size for it.
+    pub snapshot_bytes: Option<u64>,
 }
 
 impl Generation {
     /// A generation with the facts a test stages.
-    pub fn new(id: impl Into<String>, newest_at: DateTime<Utc>, snapshot_bytes: u64) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        newest_at: DateTime<Utc>,
+        snapshot_bytes: Option<u64>,
+    ) -> Self {
         Self {
             id: id.into(),
             newest_at,
@@ -252,13 +258,13 @@ impl Backup for LiveBackup {
                 .or_insert_with(|| Generation {
                     id: id.to_owned(),
                     newest_at: object.last_modified,
-                    snapshot_bytes: 0,
+                    snapshot_bytes: None,
                 });
             // The listing is not ordered by time: every object of a generation
             // may carry the newest stamp, and the snapshot may be any of them.
             entry.newest_at = entry.newest_at.max(object.last_modified);
             if snapshot {
-                entry.snapshot_bytes = object.size;
+                entry.snapshot_bytes = Some(object.size);
             }
         }
 

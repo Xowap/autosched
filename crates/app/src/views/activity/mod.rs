@@ -95,6 +95,15 @@ fn health_card_id(name: &'static str) -> ElementId {
     (ElementId::from("activity-health"), name).into()
 }
 
+/// The width the run table needs at the smallest window the shell allows, in
+/// rem: the dot, the five lanes of spec 12 §3 and the one gap between them, with
+/// what is left going to the summary.
+///
+/// A lane narrower than this does not fit its own word ("Succeeded" is not a
+/// colour a reader can guess), and the summary is the column that gives way: the
+/// whole of it is in the detail pane of the run the user selects.
+const RUNS_MIN_REMS: f32 = 24.;
+
 /// The filters of the job-run list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RunSelection {
@@ -535,7 +544,13 @@ impl ActivityView {
 
         v_flex()
             .flex_1()
-            .min_w_0()
+            // The pane holds a six-column table (spec 12 §3): at the smallest
+            // window the shell allows it declares the width those columns need,
+            // and the detail column beside it takes what is left — a table
+            // squeezed past this paints its trailing column outside the pane
+            // (spec 08 §Layout & balance: "content never clipped or overlapped
+            // at the minimum").
+            .min_w(rems(RUNS_MIN_REMS))
             .min_h_0()
             .gap(rems(space::GROUP_GAP))
             .child(section_title("Job runs", cx))
@@ -603,6 +618,10 @@ impl ActivityView {
                 div()
                     .w(rems(6.))
                     .flex_none()
+                    // A lane keeps its column and gives its width back to a
+                    // pane narrower than the table: `min_w_0` is what lets it
+                    // truncate instead of being painted outside the pane.
+                    .min_w_0()
                     .truncate()
                     .text_sm()
                     .child(SharedString::from(label)),
@@ -611,6 +630,7 @@ impl ActivityView {
                 div()
                     .w(rems(3.))
                     .flex_none()
+                    .min_w_0()
                     .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -620,6 +640,7 @@ impl ActivityView {
                 div()
                     .w(rems(4.))
                     .flex_none()
+                    .min_w_0()
                     .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -629,6 +650,7 @@ impl ActivityView {
                 div()
                     .w(rems(3.5))
                     .flex_none()
+                    .min_w_0()
                     .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -647,6 +669,7 @@ impl ActivityView {
                     .aria_label(SharedString::from(status_label(&run.status)))
                     .w(rems(4.5))
                     .flex_none()
+                    .min_w_0()
                     .truncate()
                     .text_xs()
                     .when(run.status == autosched_db::repo::jobs::ERROR, |word| {
@@ -818,7 +841,8 @@ impl ActivityView {
                     .child(
                         div()
                             .flex_none()
-                            .w(rems(4.))
+                            .w(rems(3.5))
+                            .min_w_0()
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .child(SharedString::from(clock_time_fine(line.ts, tz))),
@@ -827,12 +851,19 @@ impl ActivityView {
                         div()
                             .flex_none()
                             .w(rems(2.5))
+                            .min_w_0()
+                            .truncate()
                             .child(SharedString::from(line.level.clone())),
                     )
                     .child(
+                        // The module name shares the row's spare width with the
+                        // message and stops at its declared lane: it is a path
+                        // that truncates at every window size anyway, and the
+                        // message beside it is what the line is read for.
                         div()
-                            .flex_none()
-                            .w(rems(6.))
+                            .flex_1()
+                            .min_w(rems(2.5))
+                            .max_w(rems(6.))
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .child(SharedString::from(line.target.clone())),
@@ -862,9 +893,15 @@ impl ActivityView {
                     .gap(rems(space::BLOCK_GAP))
                     .child(h_wrap(levels))
                     .child(
+                        // The field shares the row with the chips and gives its
+                        // width back with the pane (spec 08 §Layout & balance):
+                        // a fixed one is painted past the pane at the smallest
+                        // window.
                         div()
-                            .w(rems(15.))
-                            .child(Input::new(&self.search_input).small()),
+                            .flex_1()
+                            .min_w(rems(8.))
+                            .max_w(rems(15.))
+                            .child(Input::new(&self.search_input).id(SEARCH_ID).small()),
                     ),
             )
             .child(

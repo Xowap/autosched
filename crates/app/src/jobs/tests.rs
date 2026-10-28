@@ -1121,7 +1121,7 @@ async fn a_restore_is_staged_beside_the_database_in_use_and_the_next_start_appli
         .find(|listed| listed.id == generation)
         .expect("the generation the shipper started is listed");
     assert!(
-        listed.snapshot_bytes > 0,
+        listed.snapshot_bytes.is_some_and(|bytes| bytes > 0),
         "the snapshot's size comes from the listing: {listed:?}"
     );
     assert!(
@@ -1300,7 +1300,8 @@ async fn a_restore_is_a_run_and_asks_the_process_to_reopen() {
     assert_eq!(generations.len(), 2);
     assert_eq!(generations[0].id, "20261027T090000-bbbbbbbb");
     assert_eq!(
-        generations[0].snapshot_bytes, 1_048_576,
+        generations[0].snapshot_bytes,
+        Some(1_048_576),
         "the dialog names the size of the snapshot it would restore"
     );
 
@@ -1403,8 +1404,8 @@ async fn configured_backup_harness() -> (Harness, Arc<FakeBackup>, tempfile::Tem
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("autosched.db");
     let backup = Arc::new(FakeBackup::new(&target, clock).with_generations(&[
-        Generation::new("20261027T090000-bbbbbbbb", now(), 1_048_576),
-        Generation::new("20261027T080000-aaaaaaaa", now(), 512),
+        Generation::new("20261027T090000-bbbbbbbb", now(), Some(1_048_576)),
+        Generation::new("20261027T080000-aaaaaaaa", now(), Some(512)),
     ]));
     let secrets = Arc::new(MemorySecrets::new());
     secrets

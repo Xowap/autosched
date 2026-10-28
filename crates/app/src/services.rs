@@ -144,7 +144,7 @@ impl Process {
             home,
             data_dir,
             config_dir,
-            clients: Arc::new(crate::jobs::LiveJobClients::new()),
+            clients: Arc::new(crate::jobs::LiveJobClients::live()),
             timer: Arc::new(crate::jobs::SystemTimer),
             reopen: Arc::new(ReopenRequest::new()),
             demo: false,
@@ -155,6 +155,10 @@ impl Process {
     /// throwaway ones the composition root made, its keyring is its own, and
     /// its work-report actions run on a machine that runs nothing
     /// (`crate::machines::DemoShell`).
+    ///
+    /// It names no database file: the demo's database is a temporary one the
+    /// user has no reason to open — or to restore, which is why the window
+    /// offers neither (spec 09 §Demo dataset).
     pub fn demo(home: PathBuf, data_dir: PathBuf, config_dir: PathBuf) -> Self {
         Self {
             database_path: None,
@@ -197,11 +201,6 @@ impl Process {
     pub fn as_demo(mut self) -> Self {
         self.demo = true;
         self
-    }
-
-    /// Whether this process is a demo.
-    pub fn is_demo(&self) -> bool {
-        self.demo
     }
 
     /// The file the database was opened from.

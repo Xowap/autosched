@@ -40,23 +40,29 @@ use sea_orm::DatabaseConnection;
 /// How long a test waits for the runner to record a run.
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The two generations the fake bucket holds, newest first: two runs of the
+/// The three generations the fake bucket holds, newest first: two runs of the
 /// same second, told apart by their random suffix — which is why a row names
-/// the facts beside the id (spec 07 §Restore).
-fn generations() -> [Generation; 2] {
+/// the facts beside the id (spec 07 §Restore) — and one whose snapshot the
+/// listing does not hold, so a row never invents a size for it.
+fn generations() -> [Generation; 3] {
     [
-        Generation::new("20261027T090000-bbbbbbbb", fixed_now(), 1_048_576),
+        Generation::new("20261027T090000-bbbbbbbb", fixed_now(), Some(1_048_576)),
         Generation::new(
             "20261027T080000-aaaaaaaa",
             fixed_now() - chrono::TimeDelta::hours(1),
-            512,
+            Some(512),
         ),
+        Generation::new("20261027T070000-cccccccc", fixed_now(), None),
     ]
 }
 
 /// The ids of [`generations`], newest first.
-fn generation_ids() -> [&'static str; 2] {
-    ["20261027T090000-bbbbbbbb", "20261027T080000-aaaaaaaa"]
+fn generation_ids() -> [&'static str; 3] {
+    [
+        "20261027T090000-bbbbbbbb",
+        "20261027T080000-aaaaaaaa",
+        "20261027T070000-cccccccc",
+    ]
 }
 
 /// A file-backed database whose backup is configured and whose shipper is the
@@ -323,6 +329,15 @@ fn restore_offers_the_generations_the_bucket_holds(cx: &mut TestAppContext) {
                 .unwrap_or_default(),
             "Restore 20261027T080000-aaaaaaaa · 27 Oct 09:00 · 512 B"
         );
+        // A generation the listing holds without its snapshot names the facts
+        // there are: the row does not invent a size for it.
+        assert_eq!(
+            window
+                .find(restore_generation_id("20261027T070000-cccccccc"))
+                .label()
+                .unwrap_or_default(),
+            "Restore 20261027T070000-cccccccc · 27 Oct 10:00"
+        );
     })
     .expect("window update");
 
@@ -332,7 +347,7 @@ fn restore_offers_the_generations_the_bucket_holds(cx: &mut TestAppContext) {
     wait_until(cx, |cx| {
         matches!(
             view.read_with(cx, |view, _| view.status(key).cloned()),
-            Some(Status::Done(message)) if message.contains("2 generations")
+            Some(Status::Done(message)) if message.contains("3 generations")
         )
     });
 }

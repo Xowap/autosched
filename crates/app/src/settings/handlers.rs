@@ -39,6 +39,23 @@ fn restore_note(target: &str) -> String {
     )
 }
 
+/// The label of one **Restore…** row (spec 07 §Restore): the verb, the
+/// generation, when its newest object was written and how big its snapshot is —
+/// the facts the listing holds and nothing else. A generation whose snapshot the
+/// bucket does not hold names the facts there are rather than a size it does not
+/// have.
+fn restore_label(generation: &Generation, tz: chrono_tz::Tz) -> String {
+    let mut label = format!(
+        "Restore {} · {}",
+        generation.id,
+        crate::text::stamp(generation.newest_at, tz),
+    );
+    if let Some(bytes) = generation.snapshot_bytes {
+        label.push_str(&format!(" · {}", crate::text::file_size(bytes)));
+    }
+    label
+}
+
 impl SettingsWindow {
     /// Follow the manual runs the Settings window asks for: the backup
     /// section reports the backup runs, the Work reports section the plugin
@@ -725,12 +742,7 @@ impl SettingsWindow {
                         .map(|generation| {
                             let view = view.clone();
                             let chosen = generation.id.clone();
-                            let label = format!(
-                                "Restore {} · {} · {}",
-                                generation.id,
-                                crate::text::stamp(generation.newest_at, tz),
-                                crate::text::file_size(generation.snapshot_bytes),
-                            );
+                            let label = restore_label(generation, tz);
                             Button::new(restore_generation_id(&generation.id))
                                 .outline()
                                 .small()

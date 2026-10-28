@@ -16,12 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use autosched_app::app_view::AppView;
+use autosched_app::app_view::{APP_VIEW_ID, AppView};
 use autosched_app::data::Dataset;
 use autosched_app::demo;
 use autosched_app::issue_state::{MARK_DONE_ID, undo_button_id as undo_state};
 use autosched_app::jobs::{FakeBackup, FakeJobClients, JobClients};
 use autosched_app::services::{DataChanged, Services};
+use autosched_app::shell::Page;
 use autosched_app::testing::{demo_services_with, open_app, open_demo_app};
 use autosched_app::views::buckets::sequence_row_id;
 use autosched_app::views::triage::LOCATE_IN_BUCKETS_ID;
@@ -366,6 +367,37 @@ async fn an_estimate_the_job_produced_reaches_the_row(cx: &mut TestAppContext) {
     drive_until(cx, handle, |window, _| {
         window.try_find(estimate_id("LONG-0")).is_some()
     });
+}
+
+/// A page the shell does not draw owns no keyboard — the Triage page included.
+///
+/// Its list takes the keyboard once its rows are there, and it is the page's
+/// keyboard owner while the shell draws it; a load that lands after the user
+/// moved on must not take the keyboard from the page they are on. It did: the
+/// list was focused while not on screen, which leaves the window with *no*
+/// focused element at all — the shell's body loses it too — so the next
+/// keystroke went nowhere (the race that made the bucket inspector lose the
+/// text being typed into it).
+#[gpui_kit::test]
+fn the_first_load_of_a_page_the_shell_does_not_draw_takes_no_keyboard(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_demo_app(cx);
+
+    // The shell opens on Triage, whose first load is on its way; the user is
+    // already on the page the settings remembered when that load lands.
+    app_view.update(cx, |view, cx| view.select_page(Page::Buckets, cx));
+    drive_until(cx, handle, |_, cx| {
+        app_view.read(cx).triage_view().read(cx).count().is_some()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(APP_VIEW_ID).focused(),
+            Some(true),
+            "a page the shell does not draw took the keyboard from it"
+        );
+    })
+    .expect("window update");
 }
 
 #[gpui_kit::test]

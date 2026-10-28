@@ -75,9 +75,9 @@ fn fixed_now() -> DateTime<Utc> {
 
 /// Run one database task on the app's runtime and wait for its result.
 ///
-/// The tests never start a runtime of their own: each `runtime::start()` lives
-/// for the rest of the process, so they go through [`Services::spawn`] exactly
-/// as the views do.
+/// The queries go through [`Services::spawn`] rather than through a runtime of
+/// their own: each `runtime::start()` lives for the rest of the process, so
+/// only the fixtures that build a database start one.
 fn run<T: Send + 'static>(
     services: &Services,
     work: impl Future<Output = T> + Send + 'static,

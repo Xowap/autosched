@@ -185,6 +185,10 @@ pub struct BucketsView {
     loading: bool,
     /// Whether a change asked for a load while one was in flight.
     reload_queued: bool,
+    /// How many writes have changed the rows in memory: a load that started
+    /// before one of them answers with the rows as they were, and publishing
+    /// them would undo it (see [`Self::apply_load`]).
+    writes: u64,
     /// The tree and inspector panes, with the widths the user left behind
     /// (spec 08 §Layout & balance).
     panes: Panes,
@@ -250,6 +254,7 @@ impl BucketsView {
             weight_written: SharedString::default(),
             loading: false,
             reload_queued: false,
+            writes: 0,
             panes,
             _subscriptions: subscriptions,
         };
@@ -345,6 +350,10 @@ impl BucketsView {
             return;
         }
         self.loading = true;
+        // The writes the rows in memory have seen when this load starts: an
+        // answer that comes back after one of them is a stale one, and
+        // [`Self::apply_load`] drops it.
+        let writes = self.writes;
         let services = self.services.clone();
         let db = services.database().clone();
         let settings = services.settings();
@@ -359,7 +368,7 @@ impl BucketsView {
             let loaded = receiver.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |view, cx| {
-                    view.apply_load(loaded, window, cx);
+                    view.apply_load(loaded, writes, window, cx);
                     view.loading = false;
                     // A change that arrived while this load ran asked for
                     // another one, and the rows on screen are older than that
@@ -374,13 +383,25 @@ impl BucketsView {
     }
 
     /// Apply a finished load: [`Self::reload`] runs one at a time, so a load
-    /// that lands is always the newest one.
+    /// that lands is always the newest one — but it may be **older than a
+    /// write** that started after it did, and the rows it carries then are the
+    /// ones the user has already changed. Publishing them would put the row
+    /// they just created — or renamed, re-weighted, moved — back to what it was
+    /// a moment ago, and a selection that names it is dropped with it (the
+    /// inspector goes blank).
     pub(super) fn apply_load(
         &mut self,
         loaded: Result<Loaded, oneshot::Canceled>,
+        writes: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The write announces its change when it lands, and that announcement
+        // asks for the load that brings the new rows: the answer that was
+        // already on its way is the one to drop.
+        if writes != self.writes {
+            return;
+        }
         match loaded {
             Ok(Ok((rows, expanded))) => {
                 let model = BucketModel::new(rows);
@@ -481,13 +502,21 @@ impl BucketsView {
         // put a stored value back under the cursor.
         let edited =
             |value: &SharedString, written: &SharedString| keep_editing && value != written;
-        let name_edited = edited(&self.name_input.read(cx).value(), &self.name_written);
-        let weight_edited = edited(&self.weight_input.read(cx).value(), &self.weight_written);
+        let name_field = self.name_input.read(cx).value();
+        let weight_field = self.weight_input.read(cx).value();
+        let name_edited = edited(&name_field, &self.name_written);
+        let weight_edited = edited(&weight_field, &self.weight_written);
 
-        if !name_edited {
+        // A field that already reads the value it would be given is left alone.
+        // Writing it anyway is not a no-op: `InputState::set_value` puts the
+        // cursor at the end of the text it writes and drops the selection, so a
+        // load landing while the user has selected the whole field (about to
+        // type over it) appends what they type to the old value instead of
+        // replacing it.
+        if !name_edited && name_field.as_ref() != name.as_str() {
             self.write_name(SharedString::from(name), window, cx);
         }
-        if !weight_edited {
+        if !weight_edited && weight_field.as_ref() != weight.as_str() {
             self.write_weight(SharedString::from(weight), window, cx);
         }
     }
@@ -1097,6 +1126,10 @@ impl BucketsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A write changed the rows in memory: a load that started before it is
+        // answering with the rows as they were, and [`Self::apply_load`] drops
+        // that answer instead of the write.
+        self.writes = self.writes.wrapping_add(1);
         cx.spawn_in(window, async move |this, cx| {
             let written = receiver.await;
             let _ = cx.update(|window, cx| {

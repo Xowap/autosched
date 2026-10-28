@@ -127,8 +127,9 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
     let settings_window = app.window_titled(autosched_app::settings::window::TITLE, STEP)?;
     ui.click("tree item", "Backup")?;
     ui.wait_for("push button", "Back up now", STEP)?;
-    scroll_backup_actions(&app, settings_window)?;
-    ui.click("push button", "Back up now")?;
+    // The action is disabled while the shipper of the start-up cycle runs
+    // (spec 12 §2), so the click waits for its action to come back.
+    ui.click_when_ready("push button", "Back up now", STEP)?;
     let shipped =
         scenario.wait_for_run(scenario.db_path(), &JobId::Backup.key(), Some(before), JOB)?;
     let generation = shipped_generation(&shipped)?;
@@ -171,7 +172,6 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
     let settings_window = app.window_titled(autosched_app::settings::window::TITLE, STEP)?;
     ui.click("tree item", "Backup")?;
     ui.wait_for("push button", "Restore…", STEP)?;
-    scroll_backup_actions(&app, settings_window)?;
     scenario.screenshot(&app, 3, "settings-fresh", settings_window)?;
 
     // The fresh database is a process start too (`docs/spec/07-replication.md`
@@ -180,7 +180,7 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
     // changes*"). **Back up now** names it in a run of this database, the way
     // step 1 named the lost one, so the scenario knows which generation is the
     // replaced database's — and can prove that none of its rows came back.
-    ui.click("push button", "Back up now")?;
+    ui.click_when_ready("push button", "Back up now", STEP)?;
     let fresh_generation =
         shipped_generation(&scenario.wait_for_run(&fresh, &JobId::Backup.key(), None, JOB)?)?;
     assert_ne!(
@@ -188,11 +188,22 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
         "the two databases shipped the same generation"
     );
 
-    ui.click("push button", "Restore…")?;
+    // **Restore…** is disabled while the run of **Back up now** is still
+    // reported as running in this window (spec 12 §2: the buttons of an action
+    // that is running are disabled), so the click waits for its action.
+    ui.click_when_ready("push button", "Restore…", STEP)?;
 
     // The dialog offers the generations the bucket holds; the scenario restores
-    // the one the lost database shipped.
-    let row = ui.wait_for("push button", &format!("Restore {generation}"), STEP)?;
+    // the one the lost database shipped. Each row names the generation, when its
+    // newest object was written and how big its snapshot is (spec 07 §Restore),
+    // so the lookup is on the generation it restores — the facts beside it are
+    // the bucket's and not the scenario's to spell out.
+    let row = ui.wait_for_name(
+        "push button",
+        &format!("the row restoring {generation}"),
+        STEP,
+        |name| name.starts_with(&format!("Restore {generation} ")),
+    )?;
     scenario.screenshot(&app, 4, "restore-dialog", settings_window)?;
     ui.click("push button", &row.name)?;
 
@@ -290,8 +301,11 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
     );
     ui.click("tree item", "Activity")?;
     ui.wait_for("heading", "Activity", STEP)?;
+    // The row carries the state in the page's own words (`ok` is *Succeeded*
+    // on screen, spec 12 §3).
+    let succeeded = autosched_app::views::activity::status_label(repo::jobs::OK);
     ui.wait_for_name("push button", "the restore run", STEP, |name| {
-        name.starts_with("Restore ok restored generation")
+        name.starts_with(&format!("Restore {succeeded} restored generation"))
     })?;
     scenario.screenshot(&app, 7, "activity", window)?;
 
@@ -308,19 +322,6 @@ fn a_crash_is_recovered_from_the_backup() -> Result<()> {
         "the application logged errors: {errors:?}"
     );
     Ok(())
-}
-
-/// Wheel the Backup section's form down to its actions.
-///
-/// `docs/spec/12-application.md` §2 gives the section seven fields before
-/// **Back up now** and **Restore…**: in a 960×680 window they sit below the
-/// fold, and a control outside the visible form is not where a click lands.
-/// A user wheels the form; the scenario does the same
-/// (`App::scroll` — the wheel is one of the things AT-SPI does not carry).
-fn scroll_backup_actions(app: &App, window: u32) -> Result<()> {
-    // Inside the form pane (the section list keeps the left ~190 px) and below
-    // its header band.
-    app.scroll(window, 480, 400, 12)
 }
 
 /// The generation a **Back up now** run shipped, from the line Activity shows
