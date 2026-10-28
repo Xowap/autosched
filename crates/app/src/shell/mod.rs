@@ -36,5 +36,6 @@ pub use page::{
     ShowSchedule, ShowTriage, ShowWorklog,
 };
 pub use status::{
-    DotColor, STATUS_PANEL_ID, StatusAction, ago, dot, state_text, status_panel, status_row_id,
+    DotColor, STATUS_PANEL_ID, StatusAction, WORKING_ROW_ID, ago, dot, state_text,
+    status_panel, status_row_id,
 };

@@ -40,7 +40,7 @@ use autosched_db::repo;
 
 use crate::export::{ExportWindow, TITLE as EXPORT_TITLE};
 use crate::jobs::{JobId, JobState, Outcome, StatusSnapshot};
-use crate::services::Services;
+use crate::services::{DataChanged, Services};
 use crate::settings::{LAST_SECTION_KEY, SettingsSection, SettingsWindow, section_from_key};
 use crate::shell::{
     KEY_CONTEXT, LAST_PAGE_KEY, NavItem, OpenSettings, Page, ShowActivity, ShowBuckets,
@@ -117,6 +117,9 @@ pub struct AppView {
     activity_view: Entity<ActivityView>,
     /// What every background job is doing (spec 12 §1: the status panel).
     status: tokio::sync::watch::Receiver<StatusSnapshot>,
+    /// What this machine declared it is working on now, drawn as the status
+    /// panel's first row (`docs/spec/08-ui.md` §Quick actions).
+    working: Option<crate::quick_actions::Working>,
     /// Failures the user has not looked at yet: the Activity badge
     /// (spec 12 §1: "unacknowledged errors"). Cleared when Activity is shown.
     unacknowledged: usize,
@@ -204,12 +207,14 @@ impl AppView {
             worklog_view,
             activity_view,
             status,
+            working: None,
             unacknowledged: 0,
             settings_window: None,
             export_window: None,
             _subscriptions: subscriptions,
         };
         view.watch_jobs(window, cx);
+        view.watch_work(cx);
         view.tell_triage_the_page(cx);
         view.restore_page(cx);
         view.open_first_start_settings(window, cx);
@@ -288,6 +293,46 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             while status.changed().await.is_ok() {
                 if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Keep the status panel's work row on what this machine is working on
+    /// (`docs/spec/08-ui.md` §Quick actions).
+    ///
+    /// The marker is written by a page and read here, so the panel says the
+    /// same thing the row tags do. Nothing is polled: the row follows the work
+    /// events the pages announce.
+    fn watch_work(&self, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        let mut events = services.subscribe();
+
+        cx.spawn(async move |this, cx| {
+            let mut working = load_working(&services).await;
+            if this
+                .update(cx, |view, cx| {
+                    view.working = working.clone();
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            while let Ok(kind) = events.recv().await {
+                if kind != DataChanged::Work {
+                    continue;
+                }
+                working = load_working(&services).await;
+                if this
+                    .update(cx, |view, cx| {
+                        view.working = working.clone();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -661,6 +706,7 @@ impl AppView {
         let snapshot = self.status.borrow().clone();
         let panel = status_panel(
             &snapshot,
+            self.working.as_ref(),
             self.services.now(),
             cx,
             move |action, window, cx| {
@@ -756,5 +802,31 @@ impl Render for AppView {
                     // content (Design Guides §Layout patterns).
                     .child(div().flex_1().min_w_0().min_h_0().child(content)),
             )
+    }
+}
+
+/// Read what this machine is working on now (`docs/spec/08-ui.md` §Quick
+/// actions), on the runtime the caller's services own.
+async fn load_working(services: &Services) -> Option<crate::quick_actions::Working> {
+    let machine = services
+        .settings()
+        .work_reports
+        .machine_name
+        .trim()
+        .to_owned();
+    if machine.is_empty() {
+        return None;
+    }
+    let database = services.database().clone();
+    let receiver = services.spawn(async move {
+        crate::quick_actions::working_now(&database, &machine).await
+    });
+    match receiver.await {
+        Ok(Ok(working)) => working,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "cannot read the manual work in progress");
+            None
+        }
+        Err(_) => None,
     }
 }
