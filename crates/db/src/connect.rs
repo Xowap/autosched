@@ -38,8 +38,12 @@ pub async fn connect(path: impl AsRef<Path>) -> Result<DatabaseConnection> {
 /// Like [`connect`], but for an explicit URL (e.g. `sqlite::memory:`).
 pub async fn connect_url(url: &str) -> Result<DatabaseConnection> {
     let mut options = ConnectOptions::new(url.to_owned());
-    // One connection: the app is the only writer and the pool must stay
-    // predictable for the WAL shipper.
+    // One connection: the app is the only writer, so writers serialize at the
+    // pool instead of at SQLite, and what must stay serialized — the WAL
+    // shipper's checkpoints, spec 07 — keeps its invariants. A reader waits for
+    // the query in flight; what it must never wait for is an async worker busy
+    // in sync code, because sqlx hands a released connection back from a *task*
+    // of its own (spec 06 §6, spec 08 §Async).
     options.max_connections(1);
     options.map_sqlx_sqlite_opts(apply_pragmas);
 

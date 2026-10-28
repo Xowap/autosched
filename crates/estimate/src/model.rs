@@ -21,28 +21,52 @@ pub const ARTIFACT_KIND: &str = "estimate-model-v1";
 /// Version of the feature code (spec 06 §0).
 ///
 /// It is part of `model_version`: bump it whenever the features, the PCA, the
-/// regressors or the cross-validation change, so the next run trains again
-/// instead of reusing an artefact that was built by other code.
-pub const FEATURE_VERSION: &str = "features-v1";
+/// regressors, the cross-validation or *what `model_version` hashes* change,
+/// so the next run trains again instead of reusing an artefact that was built
+/// by other code or under another version scheme.
+pub const FEATURE_VERSION: &str = "features-v2";
 
-/// The `model_version` of spec 06 §0: the hash of the training set — the
-/// identifier, the label and the embedding hashes of every example — plus
-/// [`FEATURE_VERSION`].
+/// The grid the labels are quantised to in `model_version`: `ln(hours)` is
+/// rounded to a multiple of `1 / LABEL_GRID` (spec 06 §0).
 ///
-/// The artefact is only reused when this hash is unchanged, so a new work
-/// interval (a new label), a re-extracted issue (new aspect texts) or another
-/// embedding model (other vectors for the same texts) retrains.
-pub fn model_version(examples: &[TrainingExample], embedding_model: &str) -> String {
-    // The examples of `training_examples` are already ordered by identifier;
-    // sorting here keeps the hash stable for any caller.
+/// A label that moved by less than half a step is the same label: re-derived
+/// work intervals move by seconds, and refitting a model over minutes of CPU
+/// for that would make every re-ingest a retrain. `16` is a ≈6.4 % relative
+/// step, so a real edit (moving time between tickets, fixing an interval) still
+/// retrains.
+pub const LABEL_GRID: f64 = 16.0;
+
+/// The `model_version` of spec 06 §0: what makes an artefact reusable.
+///
+/// It is the hash of the **training set** — the identifier and the quantised
+/// label of every example — plus everything that decides what the features
+/// *mean*: [`FEATURE_VERSION`], the embedding model, and the extraction
+/// contract (chat model + [`PROMPT_VERSION`], which is what makes two runs
+/// produce the same aspect texts at all).
+///
+/// It is deliberately *not* keyed by the aspect texts of the examples: editing
+/// one ticket re-extracts it and recomputes *its own* prediction (the
+/// prediction is keyed by the issue's content hash, spec 06 §0), which is a
+/// cache miss for that ticket only. Refitting the whole model because one
+/// ticket's wording moved costs minutes of CPU and changes nothing a user
+/// asked for. A change of the contract that re-derives *every* text (another
+/// chat model, another prompt version) or another embedding model is in the
+/// hash, so the artefact is rebuilt then.
+///
+/// The examples of `training_examples` are already ordered by identifier;
+/// sorting here keeps the hash stable for any caller.
+pub fn model_version(
+    examples: &[TrainingExample],
+    embedding_model: &str,
+    chat_model: &str,
+) -> String {
     let mut entries: Vec<String> = examples
         .iter()
         .map(|example| {
             format!(
-                "{}|{:.6}|{}",
+                "{}|{}",
                 example.issue.identifier(),
-                example.hours,
-                example.issue.aspect_text_hashes().join(",")
+                label_token(example.hours)
             )
         })
         .collect();
@@ -54,12 +78,22 @@ pub fn model_version(examples: &[TrainingExample], embedding_model: &str) -> Str
     // The vectors, not just the texts: the same text embedded by another
     // model is another vector (spec 06 §0).
     hasher.update(embedding_model.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(chat_model.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(crate::aspects::PROMPT_VERSION.as_bytes());
     for entry in entries {
         hasher.update(b"\n");
         hasher.update(entry.as_bytes());
     }
     let digest = hex::encode(hasher.finalize());
     format!("{FEATURE_VERSION}-{}", &digest[..16])
+}
+
+/// The label of one example as `model_version` sees it: a positive hour count
+/// on the coarse grid of [`LABEL_GRID`].
+fn label_token(hours: f64) -> i64 {
+    (hours.ln() * LABEL_GRID).round() as i64
 }
 
 /// The concatenation of the five normalized aspect embeddings: the space the
@@ -242,4 +276,128 @@ pub async fn active(db: &DatabaseConnection) -> Result<Option<ActiveModel>> {
         model,
         metrics,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::aspects::{Aspects, SizeHint, Uncertainty};
+    use crate::dataset::CachedIssue;
+
+    /// A training example of `identifier`, `hours` worked, with `text` as its
+    /// outcome aspect.
+    fn example(identifier: &str, hours: f64, text: &str) -> TrainingExample {
+        let cached = CachedIssue {
+            content: crate::aspects::IssueContent {
+                issue_id: identifier.to_owned(),
+                identifier: identifier.to_owned(),
+                title: format!("Issue {identifier}"),
+                description: None,
+                labels: Vec::new(),
+                team_key: "KFF".to_owned(),
+                project_name: None,
+                parent_title: None,
+                children_titles: Vec::new(),
+                linear_estimate: None,
+            },
+            priority: 3,
+            due_date: None,
+            completed: true,
+            open: false,
+        };
+        TrainingExample {
+            issue: IssueFeatures {
+                issue: cached,
+                aspects: Aspects {
+                    outcome: text.to_owned(),
+                    work_type: "feature".to_owned(),
+                    technical_scope: "a form".to_owned(),
+                    complexity: "none".to_owned(),
+                    domain: "internal".to_owned(),
+                    size_hint: SizeHint::M,
+                    uncertainty: Uncertainty::Low,
+                },
+                embeddings: std::array::from_fn(|_| vec![0.0, 1.0]),
+            },
+            hours,
+            y: hours.ln(),
+        }
+    }
+
+    fn version(examples: &[TrainingExample]) -> String {
+        model_version(examples, "openai/text-embedding-3-small", "some/chat-model")
+    }
+
+    #[test]
+    fn a_label_that_barely_moved_is_the_same_label() {
+        // A re-derived interval moves a label by seconds: the grid of
+        // `LABEL_GRID` absorbs it, so an ingest that re-computes the intervals
+        // does not retrain.
+        let mut jittered = vec![example("KFF-1", 4.0, "a")];
+        assert_eq!(version(&jittered), version(&[example("KFF-1", 4.0, "a")]));
+        jittered[0] = example("KFF-1", 4.0 + 36.0 / 3600.0, "a");
+        assert_eq!(
+            version(&jittered),
+            version(&[example("KFF-1", 4.0, "a")]),
+            "36 seconds on a four-hour label is the same label"
+        );
+        // A change of the order of the step is a different label.
+        assert_ne!(
+            version(&[example("KFF-1", 4.5, "a")]),
+            version(&[example("KFF-1", 4.0, "a")])
+        );
+    }
+
+    #[test]
+    fn the_version_holds_the_examples_and_their_labels() {
+        let base = vec![example("KFF-1", 4.0, "a"), example("KFF-2", 2.0, "b")];
+        // Another example, another version.
+        let mut added = base.clone();
+        added.push(example("KFF-3", 1.0, "c"));
+        assert_ne!(version(&base), version(&added));
+        // The order of the examples does not matter.
+        let mut reordered = base.clone();
+        reordered.reverse();
+        assert_eq!(version(&base), version(&reordered));
+        // Another label, another version (far beyond the grid).
+        let mut relabelled = base.clone();
+        relabelled[0] = example("KFF-1", 9.0, "a");
+        assert_ne!(version(&base), version(&relabelled));
+    }
+
+    #[test]
+    fn the_text_of_an_example_is_not_part_of_the_version() {
+        // Editing one ticket re-extracts it and recomputes its own prediction;
+        // it does not refit the model for every ticket (spec 06 §0).
+        let base = vec![example("KFF-1", 4.0, "a form is validated")];
+        let edited = vec![example("KFF-1", 4.0, "a form is validated twice")];
+        assert_eq!(version(&base), version(&edited));
+    }
+
+    #[test]
+    fn what_makes_the_features_meaningful_is_part_of_the_version() {
+        let examples = vec![example("KFF-1", 4.0, "a")];
+        let chat = model_version(
+            &examples,
+            "openai/text-embedding-3-small",
+            "some/chat-model",
+        );
+        assert_ne!(
+            chat,
+            model_version(
+                &examples,
+                "openai/text-embedding-3-small",
+                "other/chat-model"
+            ),
+            "another chat model re-extracts every text"
+        );
+        assert_ne!(
+            chat,
+            model_version(&examples, "another/embedding-model", "some/chat-model"),
+            "another embedding model is another vector space"
+        );
+        assert!(chat.starts_with(FEATURE_VERSION), "{chat}");
+    }
 }

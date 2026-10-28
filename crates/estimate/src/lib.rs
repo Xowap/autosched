@@ -42,7 +42,7 @@
 //! | --- | --- |
 //! | Extraction | [`IssueContent::extraction_key`]: content + chat model + [`PROMPT_VERSION`] |
 //! | Embedding | [`text_hash`] (the aspect text) + embedding model — identical texts are embedded once, across issues and after edits that left the text alone |
-//! | Model | [`model_version`]: the training set (identifiers, labels, embedding hashes) + [`FEATURE_VERSION`] — an unchanged model is not retrained |
+//! | Model | [`model_version`]: the training set (identifiers + labels on a coarse grid), the chat model and prompt version, the embedding model and [`FEATURE_VERSION`] — an unchanged model is not retrained, and editing one ticket is not a retrain |
 //! | Prediction | `(content_hash, model_version)`, stored on the `estimate` row |
 //!
 //! [`RunOptions::max_calls`] (`[openrouter] max_calls_per_run`, default
@@ -51,6 +51,13 @@
 //! the calls a run would make right now — what Settings › Estimation shows
 //! before **Train on history** (spec 06 §0, §7) — and every [`RunReport`] says
 //! what the run called and what came from the cache.
+//!
+//! The cross-validation, the fit and the prediction loop are CPU-bound
+//! (minutes on a real history) and run on the blocking pool with data they
+//! own: an async worker kept busy in sync code stops the tasks queued behind
+//! it — including the task sqlx spawns to return a released connection to the
+//! pool — so a page load would wait for the whole run (spec 06 §6, spec 08
+//! §Async).
 
 mod aspects;
 mod dataset;

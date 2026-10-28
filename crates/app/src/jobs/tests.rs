@@ -1994,3 +1994,192 @@ async fn training_on_the_history_without_an_account_fails_loudly() {
     );
     assert!(message.contains("Settings › Linear"), "{message}");
 }
+
+// ------------------------------------------- the estimation and the pages
+
+/// Tickets the responsiveness corpus holds: enough that the cross-validation
+/// and the fit of spec 06 §5 take seconds, which is what a page load has to
+/// live through.
+const SLOW_CORPUS: usize = 200;
+
+/// Dimensions of the corpus embeddings: the per-fold PCA is the expensive part
+/// of a fit, and its cost grows with the square of this.
+const SLOW_EMBED_DIM: usize = 256;
+
+/// What one page load may take while the estimation runs.
+///
+/// A page load of this corpus reads a few hundred rows and is served in
+/// milliseconds; the budget is orders of magnitude above that, so it can only
+/// be missed by a load that *waits* on the job.
+const PAGE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Store `count` completed tickets with the intervals that make them labels
+/// (spec 06 §3).
+///
+/// The text of every ticket carries a word of the shared vocabulary and its
+/// hours follow it, so the corpus has something to learn and its embeddings
+/// are not degenerate.
+async fn seed_labelled_corpus(db: &DatabaseConnection, count: usize) {
+    const WORDS: [&str; 8] = [
+        "validation",
+        "export",
+        "table",
+        "pipeline",
+        "deploy",
+        "billing",
+        "rewrite",
+        "tooltip",
+    ];
+    let mut issues = Vec::with_capacity(count);
+    let mut intervals = Vec::with_capacity(count);
+    for index in 0..count {
+        let identifier = format!("KFF-{}", 1000 + index);
+        let word = WORDS[index % WORDS.len()];
+        let hours = 0.5 + (index % 20) as f64 / 2.0;
+        let start = now() - TimeDelta::hours(3 * index as i64 + 1);
+        issues.push(autosched_db::row::IssueRow {
+            id: format!("issue-{index}"),
+            identifier: identifier.clone(),
+            title: format!("{word} the {word} of the {word} page"),
+            description: Some(format!(
+                "The {word} of the {word} must work; the current {word} is broken. \
+                 Reproduce the {word}, then fix the {word} of the {word}."
+            )),
+            url: format!("https://linear.app/autosched/issue/{identifier}"),
+            team_key: "KFF".to_owned(),
+            project_name: Some("Portal".to_owned()),
+            state_name: "Done".to_owned(),
+            state_id: Some("KFF-done".to_owned()),
+            state_type: "completed".to_owned(),
+            priority: 3,
+            linear_estimate: None,
+            due_date: None,
+            labels_json: "[]".to_owned(),
+            parent_id: None,
+            sort_order: index as f64,
+            sub_issue_sort_order: None,
+            creator_id: None,
+            assignee_id: None,
+            created_at: now() - TimeDelta::days(30),
+            updated_at: now() - TimeDelta::days(2),
+            started_at: None,
+            completed_at: Some(now() - TimeDelta::days(1)),
+            canceled_at: None,
+            archived_at: None,
+            is_mine: true,
+            account_id: None,
+            raw_json: "{}".to_owned(),
+            synced_at: now(),
+        });
+        intervals.push(autosched_core::worklog::WorkInterval {
+            ticket: identifier,
+            start,
+            end: start + TimeDelta::minutes((hours * 60.0) as i64),
+            session_id: format!("session-{index}"),
+            machine: "testmachine".to_owned(),
+        });
+    }
+    repo::issues::upsert_many(db, &issues)
+        .await
+        .expect("the corpus tickets");
+    repo::worklog::replace_intervals(db, &intervals, now())
+        .await
+        .expect("the corpus intervals");
+}
+
+/// The Scheduling page (spec 08, "Scheduling tab") is served while a slow
+/// estimation runs (spec 06 §6, spec 08 §Async): the cross-validation, the fit
+/// and the predictions run on the blocking pool, so the async workers — and
+/// with them sqlx, whose release of a pooled connection is a spawned task —
+/// keep running.
+///
+/// A page load that *waits* on the job is what the user saw: `Failed to
+/// acquire connection from pool: Connection pool timed out` on the Scheduling
+/// page, because the one pooled connection was never given back while the
+/// estimation held a worker in its fit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_load_is_served_while_a_slow_estimation_runs() {
+    let server = fake_linear(None).await;
+    let (db, mut settings) = database().await;
+    // This machine has no work report: the ingestion job is not configured and
+    // never runs, so the labels of the corpus stay what they are (spec 05, 12
+    // §5: an unconfigured job does not run).
+    settings.work_reports.machine_name = String::new();
+    seed_labelled_corpus(&db, SLOW_CORPUS).await;
+
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(secret::OPENROUTER, "test-key")
+        .await
+        .expect("the key is stored");
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let clients = Arc::new(
+        FakeJobClients::new(
+            format!("{}/graphql", server.uri()),
+            no_backup(Arc::clone(&clock)),
+        )
+        .with_estimation(
+            Arc::new(autosched_estimate::FakeExtractor::new()),
+            Arc::new(autosched_estimate::FakeEmbedder::with_dim(SLOW_EMBED_DIM)),
+        ),
+    );
+    let mut harness = Harness::start(db, None, settings.clone(), clients, secrets);
+    harness
+        .wait_status("the job set", |status| !status.is_empty())
+        .await;
+
+    harness.runner.run_now(JobId::Estimates);
+    harness
+        .wait_run("estimates", "started", |run| run.is_running())
+        .await;
+
+    // Until the run is over, every page load must be served — and none of them
+    // may wait for the job.
+    let params = settings.default_strategy().expect("the strategy").params();
+    let mut loads = 0usize;
+    loop {
+        let loaded = tokio::time::timeout(
+            PAGE_DEADLINE,
+            crate::data::scheduling(&harness.database, &settings, &params, now()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the Scheduling page waited more than {PAGE_DEADLINE:?} on the estimation \
+                 ({loads} loads served before)"
+            )
+        });
+        loaded.expect("the Scheduling page loads");
+        loads += 1;
+
+        let finished = repo::jobs::latest(&harness.database, "estimates")
+            .await
+            .expect("the runs are readable")
+            .is_some_and(|run| !run.is_running());
+        if finished {
+            break;
+        }
+    }
+
+    let run = harness
+        .wait_run("estimates", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::OK, "{run:?}");
+    let summary = run.summary_json.as_deref().unwrap_or_default();
+    assert!(
+        summary.contains("\"trained\":true"),
+        "the corpus was cross-validated and fitted: {summary}"
+    );
+    assert!(
+        loads > 1,
+        "the page loads are served while the job runs: {loads}"
+    );
+    assert_eq!(
+        repo::estimates::estimates(&harness.database)
+            .await
+            .expect("the estimates are readable")
+            .len(),
+        SLOW_CORPUS,
+        "every ticket of the corpus is estimated"
+    );
+}

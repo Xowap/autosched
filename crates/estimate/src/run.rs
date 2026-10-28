@@ -328,9 +328,20 @@ pub async fn run(
         embedded += repo::estimates::upsert_embeddings(db, &rows).await?;
     }
 
-    // 4. Train — unless the active artefact already is this model.
-    let examples = crate::eval::training_set(db, embedder.model()).await?;
-    let version = model::model_version(&examples, embedder.model());
+    // 4. Train — unless the active artefact already is this model. The
+    // cross-validation and the fit are pure CPU (minutes on a real history)
+    // and must not run on an async worker: a worker stuck in sync code stops
+    // the whole task tree it is running, including sqlx's own task that puts a
+    // released connection back into the pool (spec 06 §0, §6; spec 08
+    // §Async). They run on the blocking pool with owned data.
+    //
+    // The complete issues are read once: the training examples are the
+    // labelled ones among them, and step 5 predicts all of them.
+    let complete: Vec<IssueFeatures> = dataset::complete_issues(db, embedder.model()).await?;
+    let hours = dataset::worked_hours_split(db).await?;
+    let examples = dataset::training_examples(&complete, &hours);
+    let training_examples = examples.len();
+    let version = model::model_version(&examples, embedder.model(), extractor.model());
     let stored: HashMap<String, EstimateRow> = repo::estimates::estimates(db)
         .await?
         .into_iter()
@@ -340,41 +351,53 @@ pub async fn run(
     let (fitted, metrics, trained) = match model::active(db).await? {
         Some(active) if active.version == version => (active.model, active.metrics, false),
         _ => {
-            let metrics = cross_validate(&examples, FOLDS)?;
-            let fitted = FittedModel::fit(&examples, metrics.selected)?;
+            let (fitted, metrics) = blocking("the cross-validation and the fit", move || {
+                let metrics = cross_validate(&examples, FOLDS)?;
+                let fitted = FittedModel::fit(&examples, metrics.selected)?;
+                Ok((fitted, metrics))
+            })
+            .await?;
             model::save(db, &fitted, &metrics, &version, now).await?;
             (fitted, metrics, true)
         }
     };
 
     // 5. Estimate, reusing the predictions of an unchanged
-    // (content_hash, model_version).
-    let complete: Vec<IssueFeatures> = dataset::complete_issues(db, embedder.model()).await?;
-    let mut predictions_cached = 0;
-    let mut rows = Vec::with_capacity(complete.len());
-    for issue in &complete {
-        let key = issue.issue.content.extraction_key(extractor.model());
-        if prediction_is_current(stored.get(issue.issue_id()), &version, &key) {
-            predictions_cached += 1;
-            continue;
+    // (content_hash, model_version). One prediction is milliseconds; the loop
+    // over a real corpus projects every vector through the PCA and is sync CPU
+    // like the fit, so it is blocking work too.
+    let method = fitted.method();
+    let chat_model = extractor.model().to_owned();
+    let predicted_version = version.clone();
+    let (rows, predictions_cached) = blocking("the predictions", move || {
+        let mut predictions_cached = 0;
+        let mut rows = Vec::with_capacity(complete.len());
+        for issue in &complete {
+            let key = issue.issue.content.extraction_key(&chat_model);
+            if prediction_is_current(stored.get(issue.issue_id()), &predicted_version, &key) {
+                predictions_cached += 1;
+                continue;
+            }
+            let prediction = match (fitted.method(), issue.issue.content.linear_estimate) {
+                // Spec 06 §5: with Linear points and the prior, the points
+                // mapping replaces the size hint.
+                (Method::Prior, Some(points)) => prior_prediction(points_hours(points)),
+                _ => fitted.predict(issue)?,
+            };
+            rows.push(EstimateRow {
+                issue_id: issue.issue_id().to_owned(),
+                hours: prediction.mean_hours(),
+                p10: prediction.p10_hours(),
+                p90: prediction.p90_hours(),
+                model_version: predicted_version.clone(),
+                method: fitted.method().name().to_owned(),
+                content_hash: key,
+                created_at: now,
+            });
         }
-        let prediction = match (fitted.method(), issue.issue.content.linear_estimate) {
-            // Spec 06 §5: with Linear points and the prior, the points
-            // mapping replaces the size hint.
-            (Method::Prior, Some(points)) => prior_prediction(points_hours(points)),
-            _ => fitted.predict(issue)?,
-        };
-        rows.push(EstimateRow {
-            issue_id: issue.issue_id().to_owned(),
-            hours: prediction.mean_hours(),
-            p10: prediction.p10_hours(),
-            p90: prediction.p90_hours(),
-            model_version: version.clone(),
-            method: fitted.method().name().to_owned(),
-            content_hash: key,
-            created_at: now,
-        });
-    }
+        Ok((rows, predictions_cached))
+    })
+    .await?;
     let predicted = repo::estimates::upsert_estimates(db, &rows).await?;
 
     Ok(RunReport {
@@ -386,14 +409,35 @@ pub async fn run(
         embedding_input_tokens: work.tokens,
         embeddings_cached: work.current,
         embedded,
-        training_examples: examples.len(),
+        training_examples,
         trained,
-        method: Some(fitted.method()),
+        method: Some(method),
         model_version: version,
         metrics,
         predicted,
         predictions_cached,
     })
+}
+
+/// Run a CPU-bound step of the pipeline on the blocking pool, with data it
+/// owns, so no async worker is taken by it (spec 06 §6, spec 08 §Async).
+///
+/// A worker busy in sync code cannot run the tasks queued behind it — starting
+/// with the one sqlx spawns to put a released connection back into the pool,
+/// which is what makes a database read wait for its whole duration.
+async fn blocking<T>(
+    what: &'static str,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T>
+where
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| Error::Task {
+            stage: what,
+            message: error.to_string(),
+        })?
 }
 
 /// `true` when the stored estimate was computed from the same

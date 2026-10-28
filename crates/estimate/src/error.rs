@@ -124,6 +124,16 @@ pub enum Error {
         message: String,
     },
 
+    /// A blocking step of the pipeline (the cross-validation, the fit, the
+    /// predictions) did not finish — it panicked or was cancelled.
+    #[error("the estimation task for {stage} did not finish: {message}")]
+    Task {
+        /// What the task was doing.
+        stage: &'static str,
+        /// What the join reported.
+        message: String,
+    },
+
     /// Anything the database rejected.
     #[error(transparent)]
     Db(#[from] autosched_db::Error),
