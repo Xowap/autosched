@@ -736,7 +736,6 @@ fn the_remy_454_fixture_is_served_first_from_the_super_bucket() {
 
     let params = StrategyParams::default();
     let out = schedule(&tree, &params, &focus);
-    println!("T34 fixture plan: {:?}", ids(&out));
 
     let first = &out[0];
     assert_eq!(
@@ -949,13 +948,8 @@ fn a_promoted_packet_is_charged_to_its_regular_bucket_chain() {
             .sum::<f64>()
     };
     let (a, b) = (hours_in("A"), hours_in("B"));
-    println!(
-        "T34 charged chain: A = {a:.1}h, B = {b:.1}h over {:.0}h",
-        a + b
-    );
     assert_eq!(out[0].identifier, "A-1", "the promise goes first");
     let ratio = a / b;
-    println!("T34 charged chain ratio = {ratio:.4}");
     assert!(
         (ratio - 3.0).abs() <= 0.3,
         "A and B still share the horizon 3:1, super bucket included: {a}h vs {b}h"
