@@ -2087,21 +2087,11 @@ async fn seed_labelled_corpus(db: &DatabaseConnection, count: usize) {
         .expect("the corpus intervals");
 }
 
-/// One Scheduling page load (spec 08, "Scheduling tab"): the rows the page
-/// reads and renders.
-async fn scheduling_page_load(
-    db: &DatabaseConnection,
-    settings: &Settings,
-) -> anyhow::Result<usize> {
-    let params = settings.default_strategy()?.params();
-    let page = crate::data::scheduling(db, settings, &params, now()).await?;
-    Ok(page.suggestions.len() + page.top_picks.len())
-}
-
-/// A page load is served while a slow estimation runs (spec 06 §6, spec 08
-/// §Async): the cross-validation, the fit and the predictions run on the
-/// blocking pool, so the async workers — and with them sqlx, whose release of
-/// a pooled connection is a spawned task — keep running.
+/// The Scheduling page (spec 08, "Scheduling tab") is served while a slow
+/// estimation runs (spec 06 §6, spec 08 §Async): the cross-validation, the fit
+/// and the predictions run on the blocking pool, so the async workers — and
+/// with them sqlx, whose release of a pooled connection is a spawned task —
+/// keep running.
 ///
 /// A page load that *waits* on the job is what the user saw: `Failed to
 /// acquire connection from pool: Connection pool timed out` on the Scheduling
@@ -2145,13 +2135,12 @@ async fn a_page_load_is_served_while_a_slow_estimation_runs() {
 
     // Until the run is over, every page load must be served — and none of them
     // may wait for the job.
+    let params = settings.default_strategy().expect("the strategy").params();
     let mut loads = 0usize;
-    let mut worst = Duration::ZERO;
     loop {
-        let started = std::time::Instant::now();
         let loaded = tokio::time::timeout(
             PAGE_DEADLINE,
-            scheduling_page_load(&harness.database, &settings),
+            crate::data::scheduling(&harness.database, &settings, &params, now()),
         )
         .await
         .unwrap_or_else(|_| {
@@ -2161,7 +2150,6 @@ async fn a_page_load_is_served_while_a_slow_estimation_runs() {
             )
         });
         loaded.expect("the Scheduling page loads");
-        worst = worst.max(started.elapsed());
         loads += 1;
 
         let finished = repo::jobs::latest(&harness.database, "estimates")
@@ -2185,10 +2173,6 @@ async fn a_page_load_is_served_while_a_slow_estimation_runs() {
     assert!(
         loads > 1,
         "the page loads are served while the job runs: {loads}"
-    );
-    assert!(
-        worst < PAGE_DEADLINE,
-        "the worst page load took {worst:?} of {PAGE_DEADLINE:?}"
     );
     assert_eq!(
         repo::estimates::estimates(&harness.database)

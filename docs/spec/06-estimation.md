@@ -33,9 +33,10 @@ GBM fit: minutes on a real history), so `model_version` moves only when the
 training set changed *meaningfully*:
 
 - **Labels** enter it quantised: `ln(hours)` rounded to a `1/16` step
-  (≈6.4 % relative, `LABEL_GRID`). A re-derived interval that moves a label by
-  seconds or a couple of minutes is the same label and does not retrain; hours
-  genuinely moved between tickets do.
+  (`LABEL_GRID`, ≈6.4 % relative). A re-derived interval whose hours land in
+  the same step is the same label and does not retrain; hours genuinely moved
+  between tickets do. The tolerance is relative like the step: about ±2 min on
+  a one-hour label, ±30 s on a fifteen-minute one.
 - **The set of examples** enters it: a new label, a lost label, a ticket that
   became completed, all retrain.
 - **The aspect texts of the examples do not enter it.** Editing one ticket
@@ -43,7 +44,10 @@ training set changed *meaningfully*:
   recomputes *its own* prediction — the prediction cache key is that ticket's
   content hash, so an edit is a cache miss for that ticket only. Refitting the
   model for every other ticket because one wording moved costs minutes of CPU
-  and is not what the user asked for.
+  and is not what the user asked for. The model then keeps the feature row the
+  last fit saw for that example: a bounded drift, ended by the next retrain —
+  which any change to the labels or to the set of examples brings — and the
+  price of one edit costing one extraction and one prediction.
 - **Everything that decides what the features mean** enters it: the chat model
   and the prompt version (they re-derive *every* aspect text), the embedding
   model (every vector is redone) and the feature code version. An artefact

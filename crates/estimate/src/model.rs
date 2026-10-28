@@ -21,8 +21,9 @@ pub const ARTIFACT_KIND: &str = "estimate-model-v1";
 /// Version of the feature code (spec 06 §0).
 ///
 /// It is part of `model_version`: bump it whenever the features, the PCA, the
-/// regressors or the cross-validation change, so the next run trains again
-/// instead of reusing an artefact that was built by other code.
+/// regressors, the cross-validation or *what `model_version` hashes* change,
+/// so the next run trains again instead of reusing an artefact that was built
+/// by other code or under another version scheme.
 pub const FEATURE_VERSION: &str = "features-v2";
 
 /// The grid the labels are quantised to in `model_version`: `ln(hours)` is

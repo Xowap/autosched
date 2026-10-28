@@ -334,7 +334,12 @@ pub async fn run(
     // the whole task tree it is running, including sqlx's own task that puts a
     // released connection back into the pool (spec 06 §0, §6; spec 08
     // §Async). They run on the blocking pool with owned data.
-    let examples = crate::eval::training_set(db, embedder.model()).await?;
+    //
+    // The complete issues are read once: the training examples are the
+    // labelled ones among them, and step 5 predicts all of them.
+    let complete: Vec<IssueFeatures> = dataset::complete_issues(db, embedder.model()).await?;
+    let hours = dataset::worked_hours_split(db).await?;
+    let examples = dataset::training_examples(&complete, &hours);
     let training_examples = examples.len();
     let version = model::model_version(&examples, embedder.model(), extractor.model());
     let stored: HashMap<String, EstimateRow> = repo::estimates::estimates(db)
@@ -358,9 +363,9 @@ pub async fn run(
     };
 
     // 5. Estimate, reusing the predictions of an unchanged
-    // (content_hash, model_version). One prediction at a time is cheap; 339 of
-    // them (a model change) are not, so the whole loop is blocking work too.
-    let complete: Vec<IssueFeatures> = dataset::complete_issues(db, embedder.model()).await?;
+    // (content_hash, model_version). One prediction is milliseconds; the loop
+    // over a real corpus projects every vector through the PCA and is sync CPU
+    // like the fit, so it is blocking work too.
     let method = fitted.method();
     let chat_model = extractor.model().to_owned();
     let predicted_version = version.clone();

@@ -181,7 +181,8 @@ use autosched_estimate::{FakeEmbedder, FakeExtractor};
 /// [`FakeJobClients::own_linear_endpoints`] leaves each account on its own
 /// endpoint instead, so several accounts can run against several servers
 /// (spec 13) — the estimation pair is the deterministic offline one unless a
-/// test points at a local endpoint, and the backup is the fake shipper of
+/// test points at a local endpoint or stages its own
+/// ([`FakeJobClients::with_estimation`]), and the backup is the fake shipper of
 /// [`crate::jobs::backup`].
 #[cfg(any(test, feature = "test-support"))]
 pub struct FakeJobClients {
