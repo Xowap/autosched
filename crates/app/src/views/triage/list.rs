@@ -143,6 +143,7 @@ impl TriageView {
                                 div()
                                     .id(DISCARDED_ID)
                                     .test_support()
+                                    .flex_shrink_0()
                                     .px(rems(space::ROW_PAD_X))
                                     .pt(rems(space::SECTION_GAP))
                                     .pb(rems(space::LABEL_GAP))
@@ -272,6 +273,10 @@ impl TriageView {
             .test_support()
             .w_full()
             .min_w_0()
+            // A row keeps its own height: a long list scrolls, it does not
+            // squash its rows into the viewport and cut the last ones off
+            // (spec 08 §Layout & balance).
+            .flex_none()
             .gap(rems(space::LABEL_GAP))
             .px(rems(space::ROW_PAD_X))
             .py(rems(space::ROW_PAD_Y))
@@ -333,6 +338,9 @@ impl TriageView {
                     .when_some(row.account.clone(), |this, account| {
                         this.child(crate::views::account_tag(&account))
                     })
+                    .when_some(row.project_name.clone(), |this, project| {
+                        this.child(crate::views::project_tag(&project))
+                    })
                     .when_some(row.due, |this, due| this.child(due_badge(due, cx)))
                     .when(row.sub_issues > 0, |this| {
                         this.child(SharedString::from(format!(
@@ -357,6 +365,10 @@ impl TriageView {
             .test_support()
             .w_full()
             .min_w_0()
+            // A row keeps its own height inside the scrolling list (spec 08
+            // §Layout & balance): the discarded rows are the last ones, so a
+            // squashed list would cut exactly them off.
+            .flex_none()
             .gap(rems(space::GROUP_GAP))
             .px(rems(space::ROW_PAD_X))
             .py(rems(space::ROW_PAD_Y))

@@ -35,6 +35,8 @@ use autosched_db::{Settings, repo};
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::DatabaseConnection;
 
+use crate::issue_state::StateCatalog;
+
 /// Bucket id of the implicit root of the scheduling tree (spec 04: weight 1,
 /// no name; database bucket ids start at 1).
 const ROOT_BUCKET_ID: i64 = 0;
@@ -105,9 +107,40 @@ impl Accounts {
     }
 }
 
+/// The Linear facts of one cached ticket that the issue graph does not carry
+/// (`docs/spec/01`): the account it was synced from, its team key and the UUID
+/// of the workflow state it is in (spec 02 §Mutations).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketFacts {
+    /// Linear account the ticket belongs to (spec 13).
+    pub account_id: i32,
+    /// Team key, e.g. `KFF`.
+    pub team_key: String,
+    /// Linear UUID of the workflow state, when the cache has one.
+    pub state_id: Option<String>,
+}
+
+/// The facts of every ticket an account claims, by issue id.
+pub fn ticket_facts(issues: &[IssueRow]) -> HashMap<String, TicketFacts> {
+    issues
+        .iter()
+        .filter_map(|issue| {
+            Some((
+                issue.id.clone(),
+                TicketFacts {
+                    account_id: issue.account_id?,
+                    team_key: issue.team_key.clone(),
+                    state_id: issue.state_id.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
 /// Everything that comes from the `issue` table, read once: the cached tickets
-/// (spec 01), the graph of spec 03 built from them and the Linear account each
-/// comes from (spec 13).
+/// (spec 01), the graph of spec 03 built from them, the Linear account each
+/// comes from (spec 13) and the workflow states their commands offer
+/// (spec 02 §Mutations).
 struct Cache {
     /// Every cached ticket, ordered by identifier.
     issues: Vec<IssueRow>,
@@ -115,6 +148,8 @@ struct Cache {
     graph: IssueGraph,
     /// Where each ticket comes from.
     accounts: Accounts,
+    /// The workflow states the last sync cached, per account and team.
+    states: StateCatalog,
 }
 
 /// Read the `issue` table once and derive what the views render from it.
@@ -125,11 +160,14 @@ async fn load_cache(db: &DatabaseConnection, settings: &Settings) -> Result<Cach
         &repo::relations::list(db).await?,
         &graph_config(db, settings).await?,
     )?;
-    let accounts = Accounts::new(&issues, &repo::accounts::linear(db).await?);
+    let account_rows = repo::accounts::linear(db).await?;
+    let accounts = Accounts::new(&issues, &account_rows);
+    let states = StateCatalog::load(db, &account_rows).await?;
     Ok(Cache {
         issues,
         graph,
         accounts,
+        states,
     })
 }
 
@@ -154,6 +192,9 @@ pub struct Dataset {
     /// when there are none (spec 12 §2), and their rows tag a ticket's account
     /// when several are configured.
     pub accounts: Accounts,
+    /// The workflow states the last sync cached: what "Mark done" and "Mark
+    /// canceled" offer (spec 02 §Mutations).
+    pub states: StateCatalog,
 }
 
 impl Dataset {
@@ -164,6 +205,7 @@ impl Dataset {
             issues: cache.issues,
             graph: cache.graph,
             accounts: cache.accounts,
+            states: cache.states,
             estimates: estimates(db).await?,
             worked: worked(db).await?,
             placed: repo::placements::placed_issue_ids(db)
@@ -231,6 +273,8 @@ pub struct Scheduling {
     pub top_picks: Vec<TopPick>,
     /// Linear url per issue id, for "Open in Linear".
     pub urls: HashMap<String, String>,
+    /// Linear project per issue id, when the ticket has one (spec 08).
+    pub projects: HashMap<String, String>,
     /// The work interval that just ended, when the user is probably still on
     /// that ticket (spec 08, "Working now" banner).
     pub working_now: Option<WorkingNow>,
@@ -312,10 +356,12 @@ pub async fn scheduling(
         None
     };
 
+    let (urls, projects) = issue_facts(db).await?;
     Ok(Scheduling {
         suggestions,
         top_picks,
-        urls: issue_urls(db).await?,
+        urls,
+        projects,
         working_now: working_now(&data.intervals, &data.graph, now),
         unschedulable,
     })
@@ -420,13 +466,31 @@ fn has_actionable_head(graph: &IssueGraph, root_id: &str) -> bool {
     })
 }
 
-/// Linear url per issue id.
-async fn issue_urls(db: &DatabaseConnection) -> Result<HashMap<String, String>> {
-    Ok(repo::issues::list(db)
-        .await?
-        .into_iter()
-        .map(|issue| (issue.id, issue.url))
-        .collect())
+/// The Linear url and the project of every cached ticket, by issue id: one
+/// read of the `issue` table for the two things the Scheduling tab names
+/// (spec 08).
+async fn issue_facts(
+    db: &DatabaseConnection,
+) -> Result<(HashMap<String, String>, HashMap<String, String>)> {
+    let issues = repo::issues::list(db).await?;
+    let urls = issues
+        .iter()
+        .map(|issue| (issue.id.clone(), issue.url.clone()))
+        .collect();
+    Ok((urls, projects_of(&issues)))
+}
+
+/// The Linear project of every ticket that has one, by issue id.
+pub fn projects_of(issues: &[IssueRow]) -> HashMap<String, String> {
+    issues
+        .iter()
+        .filter_map(|issue| {
+            Some((
+                issue.id.clone(),
+                issue.project_name.clone().filter(|name| !name.is_empty())?,
+            ))
+        })
+        .collect()
 }
 
 /// The interval that ended less than [`WORKING_NOW_MINUTES`] before `now`.
@@ -698,6 +762,15 @@ pub struct BucketData {
     /// The connected Linear accounts and where each ticket comes from
     /// (spec 13): the rows of the tree tag them when several are configured.
     pub accounts: Accounts,
+    /// The Linear project of every cached ticket, by issue id (`docs/spec/01`,
+    /// `issue.project_name`): the rows and the inspectors name it when the
+    /// ticket has one (spec 08).
+    pub projects: HashMap<String, String>,
+    /// The Linear account, team and workflow state of every cached ticket
+    /// (spec 02 §Mutations): what "Mark done" / "Mark canceled" send.
+    pub facts: HashMap<String, TicketFacts>,
+    /// The workflow states the last sync cached.
+    pub states: StateCatalog,
     /// The instant the data was loaded at.
     pub now: DateTime<Utc>,
 }
@@ -724,6 +797,9 @@ impl BucketData {
             placements: repo::placements::list(db).await?,
             graph: cache.graph,
             accounts: cache.accounts,
+            projects: projects_of(&cache.issues),
+            facts: ticket_facts(&cache.issues),
+            states: cache.states,
             estimates: estimates(db).await?,
             worked: worked_hours(&intervals, Attribution::Full),
             worked_recent: worked_hours_between(&intervals, from, now),

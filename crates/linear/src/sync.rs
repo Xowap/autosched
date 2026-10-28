@@ -29,7 +29,7 @@ use sea_orm::DatabaseConnection;
 use crate::api::{Unavailable, Viewer};
 use crate::client::LinearClient;
 use crate::error::Result;
-use crate::model::IssueRaw;
+use crate::model::{IssueRaw, TeamStates};
 
 /// `setting` key holding the `viewer { id name }` of one account's last sync
 /// (`docs/spec/13-multi-account.md`: every account has its own viewer).
@@ -49,6 +49,23 @@ pub fn last_sync_key(account_id: i32) -> String {
 /// return.
 pub fn unknown_identifiers_key(account_id: i32) -> String {
     format!("linear.{account_id}.unknown_identifiers")
+}
+
+/// `setting` key holding the workflow states of the teams one account's sync
+/// has seen (`docs/spec/02-linear-sync.md` §Mutations).
+pub fn workflow_states_key(account_id: i32) -> String {
+    format!("linear.{account_id}.workflow_states")
+}
+
+/// The workflow states of `account_id`'s teams, as the last sync cached them.
+///
+/// The pages read this to offer "Mark done" / "Mark canceled"
+/// (`docs/spec/02-linear-sync.md` §Mutations); a team the sync never saw has no
+/// entry, and no command is offered for its tickets.
+pub async fn team_states(db: &DatabaseConnection, account_id: i32) -> Result<Vec<TeamStates>> {
+    Ok(settings::get(db, &workflow_states_key(account_id))
+        .await?
+        .unwrap_or_default())
 }
 
 /// Overlap of the incremental cursor, for clock skew (spec 02).
@@ -154,6 +171,7 @@ pub async fn sync(
     // blockers that this sync has not seen yet, stopping at what a previous
     // sync already cached (spec 02 §3).
     let cached = cached_ids(db).await?;
+    let mut fetched: Vec<IssueRaw> = Vec::new();
     let mut visited: HashSet<String> = mine.iter().map(|issue| issue.id.clone()).collect();
     let mut frontier = closure_frontier(&cached, &mine, &visited);
     while !frontier.is_empty() {
@@ -168,9 +186,21 @@ pub async fn sync(
 
         visited.extend(nodes.iter().map(|issue| issue.id.clone()));
         frontier = closure_frontier(&cached, &nodes, &visited);
+        fetched.extend(nodes);
     }
 
-    // 4. The cursor is the greatest `updatedAt` seen (spec 02 §Incremental).
+    // 4. The workflow states of the teams this run saw: the pages offer
+    // "Mark done" / "Mark canceled" from them (spec 02 §Mutations). A team
+    // whose states are already cached is not asked again — the states of a team
+    // change when the workspace is reconfigured, which a full resync picks up.
+    let teams = teams_of(mine.iter().chain(fetched.iter()));
+    let refresh = match mode {
+        SyncMode::Full => TeamsRefresh::All,
+        SyncMode::Incremental => TeamsRefresh::Missing,
+    };
+    cache_team_states(db, client, account_id, &teams, refresh).await?;
+
+    // 5. The cursor is the greatest `updatedAt` seen (spec 02 §Incremental).
     if let Some(last_sync) = last_seen {
         settings::set(db, &last_sync_key(account_id), &last_sync).await?;
     }
@@ -360,6 +390,80 @@ fn max_updated_at(current: Option<DateTime<Utc>>, nodes: &[IssueRaw]) -> Option<
         .map(|node| node.updated_at)
         .chain(current)
         .max()
+}
+
+/// Move an issue to another workflow state of its team, and update the cache
+/// from what Linear answers (`docs/spec/02-linear-sync.md` §Mutations).
+///
+/// This is the one write of the crate. The issue row is written from the
+/// `issueUpdate` payload — Linear's own answer — so the cache cannot drift from
+/// what the workspace holds; the relations the payload carries are written too.
+pub async fn set_issue_state(
+    db: &DatabaseConnection,
+    client: &LinearClient,
+    account_id: i32,
+    issue_id: &str,
+    state_id: &str,
+    now: DateTime<Utc>,
+) -> Result<autosched_db::row::IssueRow> {
+    let viewer = viewer(db, client, account_id).await?;
+    let issue = client.set_issue_state(issue_id, state_id).await?;
+    let row = issue.to_row(&viewer.id, account_id, now)?;
+    issues::upsert(db, &row).await?;
+    relations::upsert_many(db, &issue.relation_rows()).await?;
+    Ok(row)
+}
+
+/// Which teams a sync asks Linear about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeamsRefresh {
+    /// Only the teams the cache does not hold yet.
+    Missing,
+    /// Every team this run saw, states re-read (`SyncMode::Full`).
+    All,
+}
+
+/// The teams `nodes` belong to, as `(team id, team key)`.
+fn teams_of<'a>(nodes: impl Iterator<Item = &'a IssueRaw>) -> BTreeSet<(String, String)> {
+    nodes
+        .map(|node| (node.team.id.clone(), node.team.key.clone()))
+        .collect()
+}
+
+/// Read the workflow states of `teams` and store them in the account's cache
+/// (`docs/spec/02-linear-sync.md` §Mutations).
+///
+/// One request per team that needs it: a team's states are a short list, so a
+/// sync costs as many extra requests as it saw new teams.
+async fn cache_team_states(
+    db: &DatabaseConnection,
+    client: &LinearClient,
+    account_id: i32,
+    teams: &BTreeSet<(String, String)>,
+    refresh: TeamsRefresh,
+) -> Result<usize> {
+    let cached = team_states(db, account_id).await?;
+    let mut states: Vec<TeamStates> = cached.clone();
+    let mut fetched = 0;
+
+    for (id, key) in teams {
+        let known = cached.iter().any(|team| &team.id == id);
+        if known && refresh == TeamsRefresh::Missing {
+            continue;
+        }
+        let team = client.team_states(id).await?;
+        tracing::debug!(team = %key, states = team.states.len(), "cached the workflow states of a team");
+        match states.iter_mut().find(|candidate| &candidate.id == id) {
+            Some(slot) => *slot = team,
+            None => states.push(team),
+        }
+        fetched += 1;
+    }
+
+    if fetched > 0 {
+        settings::set(db, &workflow_states_key(account_id), &states).await?;
+    }
+    Ok(fetched)
 }
 
 /// Identifiers are matched case-insensitively by Linear; the record is

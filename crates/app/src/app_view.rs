@@ -32,12 +32,11 @@ use gpui_kit::{
 use crate::views::activity::ActivityView;
 use crate::views::schedule::ScheduleEvent;
 use crate::views::triage::TriageEvent;
-use crate::views::worklog::WorklogView;
+use crate::views::worklog::{WorklogEvent, WorklogView};
 use crate::views::{BucketsView, ScheduleView, TriageView};
 
 use autosched_db::repo;
 
-use crate::data::RowId;
 use crate::export::{ExportWindow, TITLE as EXPORT_TITLE};
 use crate::jobs::{JobId, JobState, Outcome, StatusSnapshot};
 use crate::services::Services;
@@ -156,8 +155,8 @@ impl AppView {
                 &schedule_view,
                 window,
                 |this, _, event: &ScheduleEvent, window, cx| match event {
-                    ScheduleEvent::ShowInBuckets { sequence_root_id } => {
-                        this.show_sequence_in_buckets(sequence_root_id, window, cx);
+                    ScheduleEvent::ShowInBuckets { identifier } => {
+                        this.show_in_buckets(identifier, window, cx);
                     }
                 },
             ),
@@ -169,6 +168,20 @@ impl AppView {
                 |this, _, event: &TriageEvent, window, cx| match event {
                     TriageEvent::ConnectLinear => {
                         this.open_settings(SettingsSection::Linear, window, cx);
+                    }
+                    TriageEvent::ShowInBuckets { identifier } => {
+                        this.show_in_buckets(identifier, window, cx);
+                    }
+                },
+            ),
+            // The Work log's "Locate in buckets": the same shell command as the
+            // other pages' (spec 08).
+            cx.subscribe_in(
+                &worklog_view,
+                window,
+                |this, _, event: &WorklogEvent, window, cx| match event {
+                    WorklogEvent::ShowInBuckets { identifier } => {
+                        this.show_in_buckets(identifier, window, cx);
                     }
                 },
             ),
@@ -386,20 +399,18 @@ impl AppView {
         .detach();
     }
 
-    /// Show the Work buckets page and select `sequence_root_id` in its tree
-    /// (spec 08, the explanation panel's "Show in buckets").
+    /// Show the Work buckets page with the row of `identifier` revealed: its
+    /// buckets expanded, the row selected and scrolled into view (spec 08:
+    /// "Locate in buckets", from Triage, Scheduling and the Work log).
     ///
     /// The pages are separate views that never talk to each other; the shell
     /// owns both, so it is the one that can answer the request.
-    fn show_sequence_in_buckets(
-        &mut self,
-        sequence_root_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let selection = RowId::Sequence(sequence_root_id.to_owned());
+    fn show_in_buckets(&mut self, identifier: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // The page is what the command promises, so it is shown whatever the
+        // tree can find; the row is revealed when the tree holds it
+        // (spec 08: "Locate in buckets").
         self.buckets_view
-            .update(cx, |view, cx| view.select(Some(selection), window, cx));
+            .update(cx, |view, cx| view.reveal(identifier, window, cx));
         self.select_page(Page::Buckets, cx);
     }
 
@@ -412,6 +423,13 @@ impl AppView {
     /// scenario up; the page itself does not.
     pub fn buckets_view(&self) -> &Entity<BucketsView> {
         &self.buckets_view
+    }
+
+    /// The Triage page. The UI tests reach into it to read what the tab keeps
+    /// (the picker's filter); the shell itself only reads its count.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn triage_view(&self) -> &Entity<TriageView> {
+        &self.triage_view
     }
 
     /// The Work log page. The screenshot driver asks it which ticket to select

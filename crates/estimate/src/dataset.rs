@@ -375,6 +375,7 @@ mod tests {
             team_key: identifier.split('-').next().unwrap_or("KFF").to_owned(),
             project_name: Some("Portal".to_owned()),
             state_name: "Done".to_owned(),
+            state_id: None,
             state_type: "completed".to_owned(),
             priority: 2,
             linear_estimate: Some(3.0),

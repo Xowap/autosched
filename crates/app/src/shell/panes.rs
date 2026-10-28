@@ -16,8 +16,10 @@
 //! (Design Guides §Proportion and layer hierarchy: "clamp restored values
 //! against the current window").
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 use autosched_db::repo;
 use gpui_kit::component::resizable::{ResizablePanel, ResizableState, resizable_panel};
@@ -239,6 +241,11 @@ impl Pane {
 pub struct Panes {
     screen: Screen,
     panes: Vec<Pane>,
+    /// Set while [`Panes::refit`] moves the dividers: what it does is the
+    /// layout giving room back to a window that cannot hold the panes, not a
+    /// width the user chose, so it is never written to the settings
+    /// (spec 08 §Layout & balance: the widths the user left behind come back).
+    fitting: Rc<Cell<bool>>,
     /// The widths the user has given the panes, in rem; `None` for a pane that
     /// still opens the way it declares.
     remembered: Vec<Option<f32>>,
@@ -262,8 +269,9 @@ impl Panes {
         cx: &mut Context<T>,
     ) -> Self {
         Self {
-            screen,
+            fitting: Rc::new(Cell::new(false)),
             remembered: vec![None; panes.len()],
+            screen,
             panes,
             state: cx.new(|_| ResizableState::default()),
             services: services.clone(),
@@ -457,11 +465,13 @@ impl Panes {
                 (want + 0.5 < current).then_some((ix, want))
             })
             .collect();
+        self.fitting.set(true);
         for (ix, want) in shrink {
             self.state.update(cx, |state, cx| {
                 state.resize_panel(ix, rems(want) * rem, window, cx)
             });
         }
+        self.fitting.set(false);
     }
 
     /// The callback that remembers the widths the user drags:
@@ -473,8 +483,15 @@ impl Panes {
         let services = self.services.clone();
         let key = self.key();
         let names = self.names();
+        let fitting = Rc::clone(&self.fitting);
 
         move |state: &Entity<ResizableState>, window: &mut Window, cx: &mut App| {
+            // A fit is not a width the user chose: writing it would replace the
+            // layout they left behind with the one the window could hold
+            // (spec 08 §Layout & balance).
+            if fitting.get() {
+                return;
+            }
             let widths = widths_of(state.read(cx), &names, window.rem_size().as_f32());
             remember_widths(&services, key.clone(), widths);
         }

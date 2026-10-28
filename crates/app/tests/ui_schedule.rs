@@ -17,6 +17,7 @@ use autosched_app::services::DataChanged;
 use autosched_app::shell::Page;
 use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::BUCKETS_VIEW_ID;
+use autosched_app::views::buckets::sequence_row_id;
 use autosched_app::views::schedule::{
     EXPLAIN_ID, LOADING_ID, PARAMS_SETTING, Param, RAIL_ID, RECOMPUTE_DEBOUNCE, SCHEDULE_VIEW_ID,
     SHOW_IN_BUCKETS_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID, TUNE_ID, TUNE_PANEL_ID,
@@ -545,6 +546,17 @@ fn show_in_buckets_asks_the_shell_for_the_sequence(cx: &mut TestAppContext) {
             .map(|issue| issue.id)
     });
     assert_eq!(selected, root, "the buckets tree selects the sequence");
+
+    // The row is on screen and selected: the shell reveals it, which means
+    // expanding the buckets it lives in (spec 08: "Locate in buckets").
+    cx.update_window(handle, |_, window, _| {
+        let row = window
+            .try_find(sequence_row_id("LOG-20"))
+            .expect("the row of the sequence is in the tree");
+        assert_eq!(row.selected(), Some(true), "and it is the selected row");
+        assert!(row.visible(), "scrolled into view");
+    })
+    .expect("window update");
 }
 
 #[gpui_kit::test]

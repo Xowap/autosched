@@ -79,6 +79,16 @@ pub enum Error {
         message: String,
     },
 
+    /// Linear accepted an `issueUpdate` and refused the change
+    /// (`success: false`), so the issue did not move.
+    #[error("linear refused to move issue {id} to state {state_id}")]
+    StateUpdateRefused {
+        /// Linear UUID of the issue.
+        id: String,
+        /// Linear UUID of the state the write asked for.
+        state_id: String,
+    },
+
     /// A node that Linear sent cannot be cached as-is (unknown workflow state
     /// type, priority outside `0..=4`, `dueDate` that is not `YYYY-MM-DD`).
     #[error("linear issue {identifier}: {message}")]

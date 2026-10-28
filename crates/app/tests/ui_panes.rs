@@ -246,6 +246,48 @@ async fn a_dragged_divider_is_remembered_and_restored(cx: &mut TestAppContext) {
     );
 }
 
+/// A window that cannot hold the panes gives them room back without writing the
+/// squeezed widths to the settings: the sizes the user chose come back when the
+/// window grows again (spec 08 §Layout & balance, item 5 of the user feedback).
+#[gpui_kit::test]
+async fn a_window_too_small_does_not_overwrite_the_chosen_widths(cx: &mut TestAppContext) {
+    let services = autosched_app::testing::demo_services();
+    let (handle, _) = open_app(services.clone(), cx);
+    wait_for_ui(cx, handle, "the triage rows", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(row_id("FAH-60")).is_some()
+    });
+
+    // The user drags the details pane to its widest, which is what the settings
+    // remember.
+    let (before, _) = edges(cx, handle, 1);
+    let moved = drag_divider(cx, handle, 0, before[1] + px(400.));
+    let chosen = stored_widths(&services, Screen::Triage);
+    assert!(
+        !chosen.is_empty(),
+        "the drag was remembered (from {before:?} to {moved:?})"
+    );
+
+    // The window becomes too small for both panes and is drawn again: the tab
+    // fits them (refit) — which is not a width the user chose.
+    // Narrower than the panes' minima together: the layout has to give them
+    // room back.
+    cx.simulate_window_resize(handle, size(px(760.), px(MIN_WINDOW.1)));
+    cx.executor().run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+    })
+    .expect("window update");
+
+    assert_eq!(
+        stored_widths(&services, Screen::Triage),
+        chosen,
+        "fitting the panes to a small window must not replace their widths"
+    );
+}
+
 #[gpui_kit::test]
 async fn the_triage_panes_keep_their_content_inside_the_window(cx: &mut TestAppContext) {
     let (handle, _) = open_triage(cx);

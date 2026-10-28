@@ -46,6 +46,7 @@ pub fn issue(identifier: &str) -> IssueRow {
             .unwrap_or(identifier)
             .to_owned(),
         project_name: None,
+        state_id: None,
         state_name: "Todo".to_owned(),
         state_type: "unstarted".to_owned(),
         priority: 3,

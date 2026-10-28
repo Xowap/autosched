@@ -156,6 +156,10 @@ impl ScheduleView {
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_size(cx.theme().mono_font_size)
                                     .child(suggestion.identifier.clone()),
+                            )
+                            .when_some(
+                                self.projects.get(&suggestion.issue_id).cloned(),
+                                |this, project| this.child(crate::views::project_tag(&project)),
                             ),
                     )
                     .child(div().text_sm().child(suggestion.title.clone()))
@@ -280,8 +284,8 @@ impl ScheduleView {
                                 let Some(row) = this.selected_row() else {
                                     return;
                                 };
-                                let sequence_root_id = row.suggestion.sequence_root_id.clone();
-                                cx.emit(ScheduleEvent::ShowInBuckets { sequence_root_id });
+                                let identifier = row.suggestion.identifier.clone();
+                                cx.emit(ScheduleEvent::ShowInBuckets { identifier });
                             })),
                     ),
             );

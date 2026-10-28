@@ -89,9 +89,9 @@ fn mine_page() -> serde_json::Value {
             "completedAt": null,
             "canceledAt": null,
             "archivedAt": null,
-            "team": { "key": "KFF" },
+            "team": { "id": "team-KFF", "key": "KFF" },
             "project": null,
-            "state": { "name": "Todo", "type": "unstarted" },
+            "state": { "id": "state-todo", "name": "Todo", "type": "unstarted" },
             "labels": { "nodes": [] },
             "parent": null,
             "creator": { "id": ME },
@@ -100,6 +100,36 @@ fn mine_page() -> serde_json::Value {
             "relations": { "pageInfo": page_info.clone(), "nodes": [] },
             "inverseRelations": { "pageInfo": page_info, "nodes": [] }
         }]}}
+    })
+}
+
+/// The workflow states of a fake workspace's team, as `team(id:)` answers:
+/// one `completed` state, one `canceled` one, and the state the issues are in
+/// (`docs/spec/02-linear-sync.md` §Mutations).
+fn team_states(team_key: &str) -> serde_json::Value {
+    let state = |slug: &str, name: &str, kind: &str, position: f64| {
+        serde_json::json!({
+            "id": format!("{team_key}-{slug}"),
+            "name": name,
+            "type": kind,
+            "position": position,
+        })
+    };
+    serde_json::json!({
+        "data": { "team": {
+            "id": format!("team-{team_key}"),
+            "key": team_key,
+            "name": "Kerfufoo",
+            "states": {
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                "nodes": [
+                    state("todo", "Todo", "unstarted", 1.0),
+                    state("in-progress", "In Progress", "started", 2.0),
+                    state("done", "Done", "completed", 3.0),
+                    state("canceled", "Canceled", "canceled", 4.0),
+                ]
+            }
+        } }
     })
 }
 
@@ -118,6 +148,10 @@ async fn fake_linear(fail_status: Option<u16>) -> MockServer {
             let query = body["query"].as_str().unwrap_or_default();
             if query.contains("viewer") {
                 ResponseTemplate::new(200).set_body_json(viewer())
+            } else if query.contains("TeamStates") {
+                // The workflow states of the workspace's team (spec 02
+                // §Mutations), which every sync caches.
+                ResponseTemplate::new(200).set_body_json(team_states("KFF"))
             } else {
                 ResponseTemplate::new(200).set_body_json(mine_page())
             }
@@ -153,6 +187,14 @@ async fn fake_workspace(viewer: &str, assignee: &str, name: &str, identifier: &s
                     }}
                 }));
             }
+            if query.contains("TeamStates") {
+                return ResponseTemplate::new(200).set_body_json(team_states(
+                    &body["variables"]["id"]
+                        .as_str()
+                        .unwrap_or("KFF")
+                        .replace("team-", ""),
+                ));
+            }
             let page_info = serde_json::json!({
                 "hasNextPage": false, "hasPreviousPage": false,
                 "startCursor": null, "endCursor": null
@@ -175,9 +217,9 @@ async fn fake_workspace(viewer: &str, assignee: &str, name: &str, identifier: &s
                     "completedAt": null,
                     "canceledAt": null,
                     "archivedAt": null,
-                    "team": { "key": "KFF" },
+                    "team": { "id": "team-KFF", "key": "KFF" },
                     "project": null,
-                    "state": { "name": "Todo", "type": "unstarted" },
+                    "state": { "id": "state-todo", "name": "Todo", "type": "unstarted" },
                     "labels": { "nodes": [] },
                     "parent": null,
                     "creator": { "id": assignee },

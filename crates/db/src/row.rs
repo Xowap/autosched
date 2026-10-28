@@ -26,6 +26,8 @@ row_dto! {
         team_key: String,
         project_name: Option<String>,
         state_name: String,
+        /// Linear UUID of the workflow state (spec 02 §Mutations).
+        state_id: Option<String>,
         /// `triage` / `backlog` / `unstarted` / `started` / `completed` / `canceled`.
         state_type: String,
         /// Linear priority: 0 none, 1 urgent, 2 high, 3 medium, 4 low.

@@ -145,20 +145,31 @@ pub struct BucketsView {
     /// Whether the expansion was read from the settings; until then the first
     /// load decides (everything expanded).
     expanded_loaded: bool,
+    /// A "Locate in buckets" the tree could not answer yet because its own
+    /// load was still running: it runs as soon as the rows are there, so the
+    /// command is never lost (spec 08 §Triage).
+    pending_reveal: Option<String>,
     /// Where a drag in progress would land (spec 08 §Work buckets).
     drop_target: Option<DropTarget>,
     /// The tree's scroll position.
     scroll_handle: ScrollHandle,
     /// Name of the selected bucket.
     name_input: Entity<InputState>,
+    /// The name the tab last put in the field: a value the user typed is
+    /// anything the field holds that this is not (`docs/spec/08` §Async &
+    /// state rules — a load never overwrites what they are typing).
+    name_written: SharedString,
+    /// The weight the tab last put in the field, for the same reason.
+    weight_written: SharedString,
     /// Weight of the selected bucket.
     weight_input: Entity<InputState>,
     /// Generation of the newest load, so a slow earlier load cannot overwrite
     /// a newer one.
     load_generation: u64,
-    /// Set when a freshly created bucket's name should be selected as soon as
-    /// its row exists (spec 08 §Work buckets).
-    edit_new_bucket_name: bool,
+    /// Whether a load is in flight.
+    loading: bool,
+    /// Whether a change asked for a load while one was in flight.
+    reload_queued: bool,
     /// The tree and inspector panes, with the widths the user left behind
     /// (spec 08 §Layout & balance).
     panes: Panes,
@@ -214,12 +225,16 @@ impl BucketsView {
             selection: None,
             expanded: HashSet::new(),
             expanded_loaded: false,
+            pending_reveal: None,
             drop_target: None,
             scroll_handle: ScrollHandle::new(),
             name_input,
+            name_written: SharedString::default(),
             weight_input,
+            weight_written: SharedString::default(),
             load_generation: 0,
-            edit_new_bucket_name: false,
+            loading: false,
+            reload_queued: false,
             panes,
             _subscriptions: subscriptions,
         };
@@ -303,7 +318,18 @@ impl BucketsView {
     ///
     /// A load that fails while rows are already on screen keeps them and says
     /// so: the tab stays usable, it is just not up to date.
+    ///
+    /// One load runs at a time and at most one more is queued behind it: a
+    /// burst of changes — the keystrokes of a weight, a drop, the tab's own
+    /// write coming back as a [`DataChanged`] — costs one read of the data
+    /// instead of one per change, and the tab never waits for a queue of loads
+    /// that all describe the same rows.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading {
+            self.reload_queued = true;
+            return;
+        }
+        self.loading = true;
         let services = self.services.clone();
         let db = services.database().clone();
         let settings = services.settings();
@@ -321,7 +347,14 @@ impl BucketsView {
             let loaded = receiver.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |view, cx| {
-                    view.apply_load(generation, loaded, window, cx)
+                    view.apply_load(generation, loaded, window, cx);
+                    view.loading = false;
+                    // A change that arrived while this load ran asked for
+                    // another one, and the rows on screen are older than that
+                    // change: it is queued, not dropped.
+                    if std::mem::take(&mut view.reload_queued) {
+                        view.reload(window, cx);
+                    }
                 })
             });
         })
@@ -356,9 +389,9 @@ impl BucketsView {
                     self.selection = None;
                 }
                 self.state = LoadState::Loaded(Box::new(model));
-                self.sync_editors(window, cx);
-                if std::mem::take(&mut self.edit_new_bucket_name) {
-                    self.edit_name(window, cx);
+                self.reload_editors(window, cx);
+                if let Some(pending) = self.pending_reveal.take() {
+                    self.reveal(&pending, window, cx);
                 }
                 cx.notify();
             }
@@ -403,15 +436,64 @@ impl BucketsView {
     }
 
     /// Put the selected bucket's name and weight into the inline editors.
+    ///
+    /// The fields belong to the selection: when it changes — the user picked
+    /// another row, a bucket was created — they take its values whatever they
+    /// held.
     pub(super) fn sync_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let bucket = self.selected_bucket().and_then(|id| {
-            self.model()
-                .and_then(|model| model.bucket(id))
-                .map(|bucket| (bucket.name.clone(), bucket.weight.to_string()))
-        });
-        let (name, weight) = bucket.unwrap_or_default();
+        self.fill_editors(window, cx, false);
+    }
+
+    /// The same, for a load that landed under the user's cursor: a field they
+    /// are editing keeps what they typed.
+    ///
+    /// That is what used to make an old name reappear in the middle of a
+    /// rename — the tab's own write announces a change, the reload comes back
+    /// with the row as it was, and the field was overwritten with it
+    /// (spec 08 §Async & state rules).
+    pub(super) fn reload_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_editors(window, cx, true);
+    }
+
+    /// The name and weight the selected bucket has, as its editors show them
+    /// (`""` when the selection is not a bucket).
+    fn editor_values(&self) -> (String, String) {
+        self.selected_bucket()
+            .and_then(|id| {
+                self.model()
+                    .and_then(|model| model.bucket(id))
+                    .map(|bucket| (bucket.name.clone(), bucket.weight.to_string()))
+            })
+            .unwrap_or_default()
+    }
+
+    fn fill_editors(&mut self, window: &mut Window, cx: &mut Context<Self>, keep_editing: bool) {
+        let (name, weight) = self.editor_values();
+        // A field the user changed holds their text, not ours: a load must not
+        // put a stored value back under the cursor.
+        let edited =
+            |value: &SharedString, written: &SharedString| keep_editing && value != written;
+        let name_edited = edited(&self.name_input.read(cx).value(), &self.name_written);
+        let weight_edited = edited(&self.weight_input.read(cx).value(), &self.weight_written);
+
+        if !name_edited {
+            self.write_name(SharedString::from(name), window, cx);
+        }
+        if !weight_edited {
+            self.write_weight(SharedString::from(weight), window, cx);
+        }
+    }
+
+    /// Put `name` in the name field and remember it as the tab's own value.
+    fn write_name(&mut self, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.name_written = name.clone();
         self.name_input
             .update(cx, |input, cx| input.set_value(name, window, cx));
+    }
+
+    /// Put `weight` in the weight field and remember it as the tab's own value.
+    fn write_weight(&mut self, weight: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.weight_written = weight.clone();
         self.weight_input
             .update(cx, |input, cx| input.set_value(weight, window, cx));
     }
@@ -424,6 +506,68 @@ impl BucketsView {
             input.select_all(window, cx);
             input.focus(window, cx);
         });
+    }
+
+    /// Scroll a row of the tree into view: the row a command just made or
+    /// found is the one the user looks at next (spec 08 §Work buckets).
+    pub(super) fn reveal_row(&self, row: &RowId) {
+        let Some(model) = self.model() else {
+            return;
+        };
+        if let Some(index) = model
+            .rows(&self.expanded)
+            .iter()
+            .position(|candidate| &candidate.id == row)
+        {
+            self.scroll_handle.scroll_to_item(index);
+        }
+    }
+
+    /// Show the row of the ticket `identifier` in the tree: expand every
+    /// ancestor bucket of its placement, select the row and scroll it into
+    /// view (spec 08: "Locate in buckets", from Triage, Scheduling and the
+    /// Work log).
+    ///
+    /// `false` when the ticket is in no bucket: the caller only offers the
+    /// command where there is a row to show.
+    pub fn reveal(
+        &mut self,
+        identifier: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // The tree may still be loading: the command is kept and run as soon
+        // as the rows are there, rather than doing nothing.
+        let Some(model) = self.model() else {
+            self.pending_reveal = Some(identifier.to_owned());
+            return false;
+        };
+        // [`BucketModel::row_of`] only names a row the tree renders, so there
+        // is nothing left to check here.
+        let Some(row) = model.row_of(identifier) else {
+            return false;
+        };
+
+        // Every ancestor bucket of the row opens: a row inside a collapsed
+        // bucket cannot be shown.
+        let mut parent = self
+            .model()
+            .and_then(|model| model.parent_of(&row))
+            .flatten();
+        while let Some(bucket) = parent {
+            self.expanded.insert(bucket);
+            parent = self
+                .model()
+                .and_then(|model| model.parent_of(&RowId::Bucket(bucket)))
+                .flatten();
+        }
+        self.persist_expanded();
+
+        self.selection = Some(row.clone());
+        self.sync_editors(window, cx);
+        self.reveal_row(&row);
+        cx.notify();
+        true
     }
 
     /// The bucket the inspector's fields edit.
@@ -687,8 +831,10 @@ impl BucketsView {
     /// §Work buckets toolbar).
     ///
     /// The new bucket's id comes from the database, so its row appears when the
-    /// write lands: the model is reloaded and the new bucket selected with its
-    /// name in edit mode.
+    /// write lands: what the write returns is put into the tree as it is, the
+    /// bucket is selected with its name in edit mode, and no second read of the
+    /// whole dataset stands between the click and the row (spec 08
+    /// §Async & state rules).
     pub(super) fn create_bucket(
         &mut self,
         parent: Option<i32>,
@@ -708,12 +854,26 @@ impl BucketsView {
             |view, bucket, window, cx| {
                 // A new sub-bucket inside a collapsed parent would be
                 // invisible; the user asked for it, so show it.
-                if let Some(parent) = bucket.parent_id {
-                    view.expanded.insert(parent);
+                if let Some(parent) = bucket.parent_id
+                    && view.expanded.insert(parent)
+                {
+                    view.persist_expanded();
                 }
-                view.selection = Some(RowId::Bucket(bucket.id));
-                view.edit_new_bucket_name = true;
-                view.reload(window, cx);
+                let id = bucket.id;
+                // The row is built from what the write returned instead of a
+                // whole read of the tree: the user asked for a bucket, not for
+                // the graph, and the row is on screen on this very frame
+                // (spec 08 §Work buckets).
+                if let Some(model) = view.model_mut() {
+                    model.insert_bucket(bucket);
+                }
+                view.selection = Some(RowId::Bucket(id));
+                view.sync_editors(window, cx);
+                view.reveal_row(&RowId::Bucket(id));
+                // The name field takes the keyboard straight away: it is what
+                // the command is for.
+                view.edit_name(window, cx);
+                cx.notify();
             },
             window,
             cx,
@@ -969,8 +1129,7 @@ impl BucketsView {
         };
         let name = self.name_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.name_input
-                .update(cx, |input, cx| input.set_value(current, window, cx));
+            self.write_name(SharedString::from(current), window, cx);
             return;
         }
         self.rename(id, name, window, cx);
@@ -992,9 +1151,7 @@ impl BucketsView {
             return;
         };
         if text.as_ref() != weight.to_string() {
-            let clamped = weight.to_string();
-            self.weight_input
-                .update(cx, |input, cx| input.set_value(clamped, window, cx));
+            self.write_weight(SharedString::from(weight.to_string()), window, cx);
         }
         self.set_weight(id, weight, window, cx);
     }
@@ -1008,9 +1165,7 @@ impl BucketsView {
             return;
         };
         if weight_from(&self.weight_input.read(cx).value()).is_none() {
-            let text = weight.to_string();
-            self.weight_input
-                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.write_weight(SharedString::from(weight.to_string()), window, cx);
         }
     }
 

@@ -1,46 +1,46 @@
 {
-  "data": {
-    "issue": {
-      "id": "bbbbbbbb-0000-4000-8000-000000000001",
-      "children": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": [
-          {
-            "id": "dddddddd-0000-4000-8000-000000000001"
-          }
-        ]
-      },
-      "relations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": [
-          {
-            "id": "rel-9",
-            "type": "blocks",
-            "relatedIssue": {
-              "id": "eeeeeeee-0000-4000-8000-000000000001"
-            }
-          }
-        ]
-      },
-      "inverseRelations": {
-        "pageInfo": {
-          "hasNextPage": false,
-          "hasPreviousPage": false,
-          "startCursor": null,
-          "endCursor": null
-        },
-        "nodes": []
+ "data": {
+  "issue": {
+   "id": "bbbbbbbb-0000-4000-8000-000000000001",
+   "children": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": [
+     {
+      "id": "dddddddd-0000-4000-8000-000000000001"
+     }
+    ]
+   },
+   "relations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": [
+     {
+      "id": "rel-9",
+      "type": "blocks",
+      "relatedIssue": {
+       "id": "eeeeeeee-0000-4000-8000-000000000001"
       }
-    }
+     }
+    ]
+   },
+   "inverseRelations": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "hasPreviousPage": false,
+     "startCursor": null,
+     "endCursor": null
+    },
+    "nodes": []
+   }
   }
+ }
 }

@@ -36,6 +36,7 @@ fn issue(id: &str, identifier: &str, account_id: i32) -> IssueRow {
         url: format!("https://linear.app/acme/issue/{identifier}"),
         team_key: "KFF".to_owned(),
         project_name: None,
+        state_id: None,
         state_name: "Todo".to_owned(),
         state_type: "unstarted".to_owned(),
         priority: 3,

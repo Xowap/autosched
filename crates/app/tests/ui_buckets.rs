@@ -19,7 +19,7 @@ use autosched_app::demo;
 use autosched_app::runtime;
 use autosched_app::services::{DataChanged, Services};
 use autosched_app::shell::Page;
-use autosched_app::testing::{click_page, open_demo_app};
+use autosched_app::testing::{apply_settings, click_page, open_demo_app};
 use autosched_app::views::buckets::{
     BUCKET_DELETE_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, NEW_BUCKET_ID, RETRY_ID, SEQ_TO_TRIAGE_ID,
     TREE_ID, bucket_row_id, quarter_point, sequence_row_id,
@@ -403,6 +403,140 @@ async fn the_toolbar_creates_a_bucket_inside_the_selection(cx: &mut TestAppConte
         );
     })
     .expect("window update");
+}
+
+/// A bucket is created from what the write returned: the row and the editor do
+/// not wait for a read of the whole tree (spec 08 §Work buckets, item 4 of the
+/// user feedback).
+///
+/// The working week is made invalid *after* the tab loaded, so every later
+/// `BucketData::load` fails: a create that needed one would leave the user
+/// without their bucket.
+#[gpui_kit::test]
+async fn a_created_bucket_does_not_wait_for_a_read_of_the_tree(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let mut broken = demo::settings();
+    broken.work_hours.end = "08:00".to_owned();
+    apply_settings(cx, &app_view, broken);
+    wait_until(cx, |cx| {
+        cx.update(|cx| app_view.read(cx).buckets_view().read(cx).model().is_some())
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+        window.click(NEW_BUCKET_ID, cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    // The row is there and the name is in the field, although no read of the
+    // tree can succeed anymore.
+    wait_until(cx, |cx| {
+        selected_bucket(cx, &app_view).is_some_and(|created| {
+            created != clients
+                && cx.update(|cx| {
+                    app_view
+                        .read(cx)
+                        .buckets_view()
+                        .read(cx)
+                        .model()
+                        .expect("the rows are loaded")
+                        .bucket(created)
+                        .is_some()
+                })
+        })
+    });
+    let created = selected_bucket(cx, &app_view).expect("the new bucket is selected");
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find(BUCKET_NAME_ID).value(),
+            Some("New bucket"),
+            "the name is ready to be edited"
+        );
+        assert!(
+            window.try_find(bucket_row_id(created)).is_some(),
+            "its row is in the tree"
+        );
+    })
+    .expect("window update");
+    assert_eq!(stored_parent(cx, &app_view, created), Some(clients));
+}
+
+/// A load that lands while the name is being typed does not put the stored name
+/// back under the cursor (spec 08 §Work buckets, item 4 of the user feedback).
+#[gpui_kit::test]
+async fn a_load_does_not_overwrite_the_name_being_typed(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let services = services(cx, &app_view);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(bucket_row_id(clients), cx);
+        window.render_frame(cx);
+        window.click(BUCKET_NAME_ID, cx);
+        assert_eq!(
+            window.find(BUCKET_NAME_ID).focused(),
+            Some(true),
+            "the field takes the keyboard"
+        );
+        window.press("ctrl-a", cx);
+        window.input("Cust", cx);
+        assert_eq!(
+            window.find(BUCKET_NAME_ID).value(),
+            Some("Cust"),
+            "the user is typing"
+        );
+    })
+    .expect("window update");
+
+    // Somebody else renames the bucket in the database and the tree reloads.
+    let database = services.database().clone();
+    let receiver = services.spawn(async move {
+        repo::buckets::rename(&database, clients, "Customers", demo::now()).await
+    });
+    futures::executor::block_on(receiver)
+        .expect("the write task runs")
+        .expect("the bucket is renamed");
+    services.notify(DataChanged::Buckets);
+
+    // The reload lands (the model takes the stored name) and the field keeps
+    // what the user typed.
+    let stored = wait_until_true(cx, |cx| {
+        cx.update(|cx| {
+            app_view
+                .read(cx)
+                .buckets_view()
+                .read(cx)
+                .model()
+                .and_then(|model| model.bucket(clients))
+                .is_some_and(|bucket| bucket.name == "Customers")
+        })
+    });
+    assert!(stored, "the reload landed");
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find(BUCKET_NAME_ID).value(),
+            Some("Cust"),
+            "the text being typed stays"
+        );
+    })
+    .expect("window update");
+}
+
+/// [`wait_until`], for a check that reports whether it saw what it waited for.
+fn wait_until_true(
+    cx: &mut TestAppContext,
+    mut check: impl FnMut(&mut TestAppContext) -> bool,
+) -> bool {
+    for _ in 0..TIMEOUT.as_millis() {
+        if check(cx) {
+            return true;
+        }
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
 }
 
 #[gpui_kit::test]

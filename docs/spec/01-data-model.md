@@ -25,6 +25,7 @@
 | `team_key` | text | |
 | `project_name` | text null | |
 | `state_name` | text | |
+| `state_id` | text null | Linear UUID of the workflow state (02 §Mutations); null for rows cached before the column existed |
 | `state_type` | text | `triage`/`backlog`/`unstarted`/`started`/`completed`/`canceled`/`duplicate` (duplicate = canceled) |
 | `priority` | int | Linear: 0 none, 1 urgent, 2 high, 3 medium, 4 low |
 | `linear_estimate` | real null | points declared in Linear |

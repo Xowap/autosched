@@ -1,10 +1,10 @@
 {
-  "errors": [
-    {
-      "message": "Rate limit exceeded, try again later",
-      "extensions": {
-        "code": "RATELIMITED"
-      }
-    }
-  ]
+ "errors": [
+  {
+   "message": "Rate limit exceeded, try again later",
+   "extensions": {
+    "code": "RATELIMITED"
+   }
+  }
+ ]
 }

@@ -27,6 +27,7 @@ use autosched_core::issue::StateType;
 use autosched_core::sequence::Deadline;
 
 use crate::data::RowId;
+use crate::issue_state::{close_controls, close_issue};
 use crate::shell::space;
 use crate::views::buckets::model::{BucketModel, PlacedSequence, SequenceMember};
 use crate::views::buckets::{
@@ -69,7 +70,7 @@ pub(super) fn render_inspector(
         Some(RowId::Root) => render_bucket(view, model, super::tree::ROOT_ROW_ID, cx),
         Some(RowId::Sequence(root_id)) => model
             .sequence(root_id)
-            .map(|sequence| render_sequence(model, sequence, cx))
+            .map(|sequence| render_sequence(view, model, sequence, cx))
             .unwrap_or_else(|| (render_nothing(cx), None)),
         None => (render_nothing(cx), None),
     };
@@ -195,6 +196,7 @@ fn stats_section(stats: crate::views::buckets::model::BucketStats, cx: &App) -> 
 /// inspector).
 #[allow(clippy::type_complexity)]
 fn render_sequence(
+    view: &BucketsView,
     model: &BucketModel,
     sequence: &PlacedSequence,
     cx: &mut Context<BucketsView>,
@@ -215,12 +217,16 @@ fn render_sequence(
         )
         .child(
             h_flex()
+                .flex_wrap()
                 .gap(rems(space::GROUP_GAP))
                 .child(
                     Link::new(link_id(&sequence.identifier))
                         .href(sequence.url.clone())
                         .child(sequence.identifier.clone()),
                 )
+                .when_some(sequence.project_name.clone(), |this, project| {
+                    this.child(crate::views::project_tag(&project))
+                })
                 .child(
                     h_flex()
                         .gap(rems(space::LABEL_GAP))
@@ -248,6 +254,7 @@ fn render_sequence(
                     .child(format!("Labels: {}", sequence.labels.join(", "))),
             )
         })
+        .child(close_section(view, model, sequence, cx))
         .child(work_section(sequence, cx))
         .child(deadline_section(model, sequence, cx))
         .child(members_section(sequence, cx));
@@ -262,6 +269,38 @@ fn render_sequence(
         .into_any_element();
 
     (panel.into_any_element(), Some(move_to_triage))
+}
+
+/// The quick actions that close the ticket (spec 08 §Work buckets, spec 02
+/// §Mutations): **Mark done** and **Mark canceled**, with the team's states when
+/// it has several of a kind.
+///
+/// Nothing is drawn for a ticket whose team's states the sync never cached.
+fn close_section(
+    view: &BucketsView,
+    model: &BucketModel,
+    sequence: &PlacedSequence,
+    cx: &mut Context<BucketsView>,
+) -> AnyElement {
+    let issue_id = sequence.root_id.as_str();
+    let Some(commands) = model.close_commands(issue_id) else {
+        return div().into_any_element();
+    };
+    let services = view.services.clone();
+    let for_run = commands.clone();
+
+    h_flex()
+        .w_full()
+        .flex_wrap()
+        .gap(rems(space::GROUP_GAP))
+        .children(close_controls(
+            &commands,
+            cx.weak_entity(),
+            move |_, window, cx, state| {
+                close_issue(&services, window, cx, for_run.clone(), state);
+            },
+        ))
+        .into_any_element()
 }
 
 /// The head and the estimate of a sequence.

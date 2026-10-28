@@ -34,6 +34,7 @@ pub fn issue(id: &str, identifier: &str) -> IssueRow {
         team_key,
         project_name: None,
         state_name: "Todo".to_owned(),
+        state_id: None,
         state_type: "unstarted".to_owned(),
         priority: 3,
         linear_estimate: None,

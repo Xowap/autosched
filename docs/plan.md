@@ -83,7 +83,7 @@ Spec 08 §Layout & balance. User feedback: "the panels/columns don't feel very b
 ### T27 — UI polish backlog — status: todo — deps T21
 After a restore, the reopened DB records the restore run and does not show the snapshot's in-flight backup row as "stopped while running"; Status panel + Activity on the `shell::space` scale; Activity run status as word + dot (not colour only); status rows keyboard-focusable; Tune option columns flexible; Settings Save/Test disabled while running; "Open data folder" hidden for in-memory DBs; ui_backup test scrolls instead of a tall window; scheduling usable at 960 px (raise MIN_SIZE or collapsible explanation pane).
 
-### T28 — Triage & buckets feedback (user, 2026-10-28) — status: todo — deps T12, T13
+### T28 — Triage & buckets feedback (user, 2026-10-28) — status: done — deps T12, T13
 User feedback on the real app:
 1. Triage: after assigning a ticket to a bucket, the bucket picker's filter text resets (empty), ready for the next ticket.
 2. Undo for "add to bucket" (placement), not only for discard — same undo affordance (toast/button + shortcut) as discard, restoring the ticket to Triage.

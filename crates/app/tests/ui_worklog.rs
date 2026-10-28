@@ -19,10 +19,12 @@ use autosched_app::app_view::AppView;
 use autosched_app::services::{DataChanged, Services};
 use autosched_app::shell::Page;
 use autosched_app::testing::{click_page, open_demo_app, wait_for_ui};
+use autosched_app::views::BUCKETS_VIEW_ID;
 use autosched_app::views::activity::ACTIVITY_VIEW_ID;
+use autosched_app::views::buckets::sequence_row_id;
 use autosched_app::views::worklog::{
-    DAYS_ID, DETAIL_ID, EMPTY_ID, RANGE_ID, RANGE_LABEL_ID, SEARCH_ID, TOTAL_ID, WORKLOG_VIEW_ID,
-    day_id, ignored_id, lane_id, ticket_id, timeline_id,
+    DAYS_ID, DETAIL_ID, EMPTY_ID, LOCATE_IN_BUCKETS_ID, RANGE_ID, RANGE_LABEL_ID, SEARCH_ID,
+    TOTAL_ID, WORKLOG_VIEW_ID, day_id, ignored_id, lane_id, ticket_id, timeline_id,
 };
 use autosched_core::worklog::{
     EventKind, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent, WorkInterval,
@@ -35,6 +37,46 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppConte
 /// The ticket the empty-state test searches for: it matches nothing.
 const NO_TICKET: &str = "ZZZ-9";
 
+/// **Locate in buckets** from a ticket's detail switches to the Work buckets
+/// tree with the ticket's row revealed (spec 08, item 7 of the user feedback).
+#[gpui_kit::test]
+async fn locating_a_ticket_in_the_tree(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = first_ticket(cx, &app_view);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ticket_id(date, &ticket), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the ticket detail", |window, _| {
+        window.try_find(LOCATE_IN_BUCKETS_ID).is_some()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click(LOCATE_IN_BUCKETS_ID, cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    // The shell switches to the tree, which reveals the ticket's row once its
+    // own load has it (spec 08 §Layout & balance).
+    wait_for_ui(cx, handle, "the Work buckets page", |window, _| {
+        window.try_find(BUCKETS_VIEW_ID).is_some()
+    });
+    let selected = wait_for_ui_selection(cx, handle, &app_view, &ticket);
+    assert!(
+        selected.is_some(),
+        "the tree selected the sequence of {ticket}"
+    );
+    cx.update_window(handle, |_, window, _| {
+        let row = window
+            .try_find(sequence_row_id(&ticket))
+            .expect("the row of the ticket is in the tree");
+        assert_eq!(row.selected(), Some(true), "and it is the selected row");
+        assert!(row.visible(), "scrolled into view");
+    })
+    .expect("window update");
+}
+
 /// Open the shell on the demo dataset and show the Work log.
 fn open_worklog(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (handle, app_view) = open_demo_app(cx);
@@ -44,6 +86,27 @@ fn open_worklog(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
             && (window.try_find(DAYS_ID).is_some() || window.try_find(EMPTY_ID).is_some())
     });
     (handle, app_view)
+}
+
+/// The row the tree selected, once it holds the ticket.
+fn wait_for_ui_selection(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    app_view: &Entity<AppView>,
+    ticket: &str,
+) -> Option<String> {
+    let mut selected = None;
+    wait_for_ui(cx, handle, "the revealed row", |window, cx| {
+        window.render_frame(cx);
+        selected = app_view
+            .read(cx)
+            .buckets_view()
+            .read(cx)
+            .selected_sequence()
+            .map(str::to_owned);
+        selected.is_some() && window.try_find(sequence_row_id(ticket)).is_some()
+    });
+    selected
 }
 
 /// The accessible name of an element, after a frame.

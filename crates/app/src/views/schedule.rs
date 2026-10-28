@@ -96,11 +96,12 @@ pub const RECOMPUTE_DEBOUNCE: Duration = Duration::from_millis(200);
 /// What the Scheduling tab asks the shell to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleEvent {
-    /// Switch to the Work buckets tab and reveal this sequence (spec 08, the
+    /// Switch to the Work buckets tab and reveal this ticket (spec 08, the
     /// explanation panel's "Show in buckets").
     ShowInBuckets {
-        /// Root issue id of the sequence to reveal.
-        sequence_root_id: String,
+        /// Identifier of the suggested ticket, e.g. `KFF-129` (spec 08
+        /// §Scheduling: "Locate in buckets").
+        identifier: String,
     },
 }
 
@@ -188,6 +189,9 @@ pub struct ScheduleView {
     picks: Vec<PickCard>,
     /// Linear url per issue id, for "Open in Linear".
     urls: HashMap<String, String>,
+    /// The Linear project of every ticket that has one, by issue id
+    /// (spec 08: the rows and the explanation name it).
+    projects: HashMap<String, String>,
     /// The work interval that just ended, for the "Working now" banner.
     working_now: Option<WorkingNow>,
     /// Why the list is empty, when it is.
@@ -285,6 +289,7 @@ impl ScheduleView {
             tune_open: false,
             rows: Vec::new(),
             picks: Vec::new(),
+            projects: HashMap::new(),
             urls: HashMap::new(),
             working_now: None,
             unschedulable: None,
@@ -557,6 +562,7 @@ impl ScheduleView {
                 self.rows = rows_of(scheduling.suggestions);
                 self.picks = picks::cards(&scheduling.top_picks);
                 self.urls = scheduling.urls;
+                self.projects = scheduling.projects;
                 self.working_now = scheduling.working_now;
                 self.unschedulable = scheduling.unschedulable;
                 self.error = None;
@@ -586,6 +592,7 @@ impl ScheduleView {
                 self.rows.clear();
                 self.picks.clear();
                 self.urls.clear();
+                self.projects.clear();
                 self.working_now = None;
                 self.unschedulable = None;
                 self.selected = None;
@@ -788,6 +795,10 @@ impl ScheduleView {
             .aria_label(label)
             .aria_selected(selected)
             .cursor_pointer()
+            // A row keeps its own height: a list longer than the window
+            // scrolls, it does not squash its rows and cut the last ones off
+            // (spec 08 §Layout & balance).
+            .flex_none()
             .px(rems(space::ROW_PAD_X))
             .py(rems(space::ROW_PAD_Y))
             .rounded(cx.theme().radius)
@@ -907,6 +918,10 @@ impl ScheduleView {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(bucket),
+                            )
+                            .when_some(
+                                self.projects.get(&suggestion.issue_id).cloned(),
+                                |this, project| this.child(crate::views::project_tag(&project)),
                             )
                             .children(row.tags.iter().map(|tag| tag.element().into_any_element()))
                             // The weight sits at the row's trailing edge, under

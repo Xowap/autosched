@@ -89,7 +89,11 @@ async fn issue_columns_match_the_spec() {
             "is_mine",
             "raw_json",
             "synced_at",
+            // The columns the later migrations added come last: SQLite appends
+            // an `ALTER TABLE ... ADD COLUMN` (spec 01 §Tables lists them where
+            // they belong to the model, not where the migration put them).
             "account_id",
+            "state_id",
         ]
     );
     assert_eq!(

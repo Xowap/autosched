@@ -20,7 +20,7 @@ use chrono_tz::Tz;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, ThemeStyled as _,
-    button::{Button, Toggle},
+    button::{Button, ButtonVariants as _, Toggle},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -30,10 +30,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
-    rems,
+    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px, rems,
 };
 
 use crate::services::{DataChanged, Services};
@@ -57,6 +57,10 @@ pub const MACHINE_ID: &str = "worklog-machine";
 
 /// Element id of the ticket search.
 pub const SEARCH_ID: &str = "worklog-search";
+
+/// Element id of the **Locate in buckets** button of a ticket's detail
+/// (spec 08 §Work log page, item 7 of the user feedback).
+pub const LOCATE_IN_BUCKETS_ID: &str = "worklog-locate-in-buckets";
 
 /// Element id of the day list.
 pub const DAYS_ID: &str = "worklog-days";
@@ -145,6 +149,19 @@ enum Load {
     /// Loading failed; the "Try again" control runs it again.
     Failed(anyhow::Error),
 }
+
+/// What the page asks the shell for (spec 08: "Locate in buckets" reaches the
+/// Work log too).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorklogEvent {
+    /// Show the ticket in the Work buckets tree.
+    ShowInBuckets {
+        /// The ticket's identifier, e.g. `KFF-129`.
+        identifier: String,
+    },
+}
+
+impl EventEmitter<WorklogEvent> for WorklogView {}
 
 /// The Work log page.
 pub struct WorklogView {
@@ -945,6 +962,22 @@ impl WorklogView {
                                 day_label(detail.date),
                                 hours_text(detail.range_hours),
                             ))),
+                    )
+                    .child(
+                        h_flex().child(
+                            Button::new(LOCATE_IN_BUCKETS_ID)
+                                .ghost()
+                                .xsmall()
+                                .label("Locate in buckets")
+                                .on_click(cx.listener({
+                                    let identifier = detail.ticket.clone();
+                                    move |_, _: &ClickEvent, _, cx| {
+                                        cx.emit(WorklogEvent::ShowInBuckets {
+                                            identifier: identifier.clone(),
+                                        });
+                                    }
+                                })),
+                        ),
                     ),
             )
             // The report line of spec 05 §6 for the whole range: the one line

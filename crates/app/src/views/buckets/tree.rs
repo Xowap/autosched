@@ -427,6 +427,9 @@ fn sequence_content(
         .when_some(sequence.account.clone(), |this, account| {
             this.child(crate::views::account_tag(&account))
         })
+        .when_some(sequence.project_name.clone(), |this, project| {
+            this.child(crate::views::project_tag(&project))
+        })
         .when(sequence.hard_deadline().is_some(), |this| {
             this.child(Tag::danger().xsmall().child("Hard"))
         })

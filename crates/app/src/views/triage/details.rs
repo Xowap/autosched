@@ -6,14 +6,22 @@
 
 use autosched_core::issue::StateType;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, link::Link,
-    scroll::ScrollableElement as _, tag::Tag, text::TextView, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    link::Link,
+    scroll::ScrollableElement as _,
+    tag::Tag,
+    text::TextView,
+    v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, base::TestSupportExt as _,
-    div, prelude::FluentBuilder as _, rems,
+    AnyElement, ClickEvent, Context, ElementId, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    base::TestSupportExt as _, div, prelude::FluentBuilder as _, rems,
 };
+
+use crate::issue_state::{close_controls, close_issue};
 
 use super::TriageView;
 use super::list::{due_badge, priority_icon, priority_label};
@@ -25,6 +33,9 @@ pub const DETAILS_ID: &str = "triage-details";
 
 /// Element id of the flattened sequence.
 const MEMBERS_ID: &str = "triage-sequence";
+
+/// Element id of the **Locate in buckets** button (spec 08 §Triage).
+pub const LOCATE_IN_BUCKETS_ID: &str = "locate-in-buckets";
 
 /// Element id of the Linear link of a sequence's root.
 fn link_id(root_id: &str) -> ElementId {
@@ -90,6 +101,8 @@ impl TriageView {
     /// Everything the tab knows about one sequence, in reading order.
     fn render_sequence(&self, row: &Sequence, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let locate_identifier = row.identifier.clone();
+        let locate = row.in_buckets;
 
         v_flex()
             .w_full()
@@ -106,6 +119,9 @@ impl TriageView {
                     .gap(rems(space::GROUP_GAP))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
                             .gap(rems(space::GROUP_GAP))
                             .items_center()
                             .child(
@@ -118,7 +134,27 @@ impl TriageView {
                                 Tag::secondary()
                                     .xsmall()
                                     .child(SharedString::from(row.team_key.clone())),
-                            ),
+                            )
+                            .when_some(row.project_name.clone(), |this, project| {
+                                this.child(crate::views::project_tag(&project))
+                            })
+                            // A ticket of a placed sub-sequence is in the tree
+                            // even though its own sequence waits in triage
+                            // (spec 03 §Triage set): the command is offered
+                            // exactly then.
+                            .when(locate, |this| {
+                                this.child(
+                                    Button::new(LOCATE_IN_BUCKETS_ID)
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Locate in buckets")
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.emit(super::TriageEvent::ShowInBuckets {
+                                                identifier: locate_identifier.clone(),
+                                            });
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -161,10 +197,37 @@ impl TriageView {
                                     }),
                                 ))
                             }),
-                    ),
+                    )
+                    .child(self.render_close(row, cx)),
             )
             .child(self.render_description(row, cx))
             .child(self.render_members(row, cx))
+            .into_any_element()
+    }
+
+    /// The quick actions that close the ticket (spec 08 §Triage, spec 02
+    /// §Mutations): **Mark done** and **Mark canceled**.
+    ///
+    /// Nothing is drawn for a ticket whose team's states the sync never cached:
+    /// the command would have nothing to send.
+    fn render_close(&self, row: &Sequence, cx: &mut Context<Self>) -> AnyElement {
+        let Some(commands) = row.close.clone() else {
+            return div().into_any_element();
+        };
+        let services = self.services.clone();
+        let for_run = commands.clone();
+
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(rems(space::GROUP_GAP))
+            .children(close_controls(
+                &commands,
+                cx.weak_entity(),
+                move |_, window, cx, state| {
+                    close_issue(&services, window, cx, for_run.clone(), state);
+                },
+            ))
             .into_any_element()
     }
 
