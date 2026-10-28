@@ -102,7 +102,7 @@ pub const RECOMPUTE_DEBOUNCE: Duration = Duration::from_millis(200);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleEvent {
     /// Switch to the Work buckets tab and reveal this ticket (spec 08, the
-    /// explanation panel's "Show in buckets").
+    /// explanation panel's "Locate in buckets").
     ShowInBuckets {
         /// Identifier of the suggested ticket, e.g. `KFF-129` (spec 08
         /// §Scheduling: "Locate in buckets").
