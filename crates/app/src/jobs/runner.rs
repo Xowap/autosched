@@ -40,7 +40,7 @@ use sea_orm::DatabaseConnection;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::Instrument as _;
 
-use crate::jobs::backup::{Backup, BackupSpec};
+use crate::jobs::backup::{Backup, BackupSpec, Generation};
 use crate::jobs::clients::{BackupSpecRef, JobClients};
 use crate::jobs::diagnose::diagnose;
 use crate::jobs::id::{JobId, Trigger};
@@ -213,7 +213,7 @@ impl JobRunner {
 
     /// The generations the bucket holds, newest first (the **Restore…**
     /// dialog's list).
-    pub fn generations(&self) -> oneshot::Receiver<Result<Vec<String>>> {
+    pub fn generations(&self) -> oneshot::Receiver<Result<Vec<Generation>>> {
         let (reply, answer) = oneshot::channel();
         self.send(Command::Generations { reply });
         answer
@@ -247,7 +247,7 @@ enum Command {
     Restore { generation: Option<String> },
     /// The generations of the bucket.
     Generations {
-        reply: oneshot::Sender<Result<Vec<String>>>,
+        reply: oneshot::Sender<Result<Vec<Generation>>>,
     },
     /// Rebuild the job set.
     Reconcile,
@@ -1726,7 +1726,7 @@ impl Runner {
 }
 
 /// The generations the bucket holds (the **Restore…** dialog).
-async fn generations_of(backup: Option<Arc<dyn Backup>>) -> Result<Vec<String>> {
+async fn generations_of(backup: Option<Arc<dyn Backup>>) -> Result<Vec<Generation>> {
     match backup {
         Some(backup) => backup.generations().await,
         None => Err(anyhow!("no backup is configured")),

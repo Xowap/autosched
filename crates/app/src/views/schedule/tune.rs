@@ -249,7 +249,19 @@ impl ScheduleView {
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)
-            .children(rows.map(|row| div().w_64().flex_none().child(row).into_any_element()))
+            .children(rows.map(|row| {
+                // A flexible column: the panel fits as many as the page holds and
+                // they share the line, instead of a fixed width that leaves a
+                // ragged edge on a wide window and overflows a narrow one. The
+                // maximum keeps one control from stretching across the page when
+                // it is the only one on its line.
+                div()
+                    .flex_1()
+                    .min_w(rems(14.))
+                    .max_w(rems(24.))
+                    .child(row)
+                    .into_any_element()
+            }))
             // Last: `hidden` must win over the `h_flex` display above.
             .when(!self.tune_open, |this| this.hidden())
     }

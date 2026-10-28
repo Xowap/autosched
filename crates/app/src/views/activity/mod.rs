@@ -32,11 +32,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, rems,
 };
 
 use crate::services::Services;
-use crate::shell::{self, DotColor, Page, PageHeader};
+use crate::shell::{self, DotColor, Page, PageHeader, space};
+use crate::text::file_size;
 use crate::views::timezone;
 
 use model::{ActivityData, Health, LOG_LIMIT, RUN_LIMIT};
@@ -62,6 +63,11 @@ pub const CHAIN_ID: &str = "activity-run-chain";
 /// Element id of the row of a run.
 pub fn run_id(id: i32) -> ElementId {
     (ElementId::from("activity-run"), id.to_string()).into()
+}
+
+/// Element id of the status word of the row of a run (spec 12 §3).
+pub fn run_status_id(id: i32) -> ElementId {
+    (ElementId::from("activity-run-status"), id.to_string()).into()
 }
 
 /// Element id of a log line.
@@ -331,7 +337,7 @@ impl Render for ActivityView {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .gap_2()
+                .gap(rems(space::GROUP_GAP))
                 .child(div().text_sm().child(SharedString::from(format!(
                     "The activity could not be read: {error}"
                 ))))
@@ -350,19 +356,25 @@ impl Render for ActivityView {
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .gap_4()
-                    .p_4()
+                    .gap(rems(space::PANE_PAD))
+                    .p(rems(space::PANE_PAD))
                     .child(health)
                     .child(
-                        div().flex_1().min_h_0().flex().gap_4().child(runs).child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .gap_3()
-                                .child(detail)
-                                .child(logs),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .gap(rems(space::PANE_PAD))
+                            .child(runs)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .gap(rems(space::BLOCK_GAP))
+                                    .child(detail)
+                                    .child(logs),
+                            ),
                     )
                     .into_any_element()
             }
@@ -442,12 +454,16 @@ impl ActivityView {
             None => "no run yet".to_owned(),
         };
 
-        div().flex_none().flex().gap_3().children([
-            health_card(cx, "linear", "Linear", &linear),
-            health_card(cx, "reports", "Work reports", &machines),
-            health_card(cx, "backup", "Backup", &backup),
-            health_card(cx, "estimates", "Estimates", &estimates),
-        ])
+        div()
+            .flex_none()
+            .flex()
+            .gap(rems(space::BLOCK_GAP))
+            .children([
+                health_card(cx, "linear", "Linear", &linear),
+                health_card(cx, "reports", "Work reports", &machines),
+                health_card(cx, "backup", "Backup", &backup),
+                health_card(cx, "estimates", "Estimates", &estimates),
+            ])
     }
 
     /// The job-run list of spec 12 §3, with its filters.
@@ -477,17 +493,17 @@ impl ActivityView {
             ("all", "Any status", None),
             (
                 autosched_db::repo::jobs::OK,
-                "Succeeded",
+                status_label(autosched_db::repo::jobs::OK),
                 Some(autosched_db::repo::jobs::OK),
             ),
             (
                 autosched_db::repo::jobs::ERROR,
-                "Failed",
+                status_label(autosched_db::repo::jobs::ERROR),
                 Some(autosched_db::repo::jobs::ERROR),
             ),
             (
                 autosched_db::repo::jobs::RUNNING,
-                "Running",
+                status_label(autosched_db::repo::jobs::RUNNING),
                 Some(autosched_db::repo::jobs::RUNNING),
             ),
         ]
@@ -521,7 +537,7 @@ impl ActivityView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .gap_2()
+            .gap(rems(space::GROUP_GAP))
             .child(section_title("Job runs", cx))
             .child(h_wrap(jobs))
             .child(h_wrap(statuses))
@@ -564,14 +580,14 @@ impl ActivityView {
             .role(Role::Button)
             .aria_label(SharedString::from(format!(
                 "{label} {} {}",
-                run.status,
+                status_label(&run.status),
                 run.summary().unwrap_or_default()
             )))
             .flex()
             .items_center()
-            .gap_3()
-            .px_3()
-            .py_1p5()
+            .gap(rems(space::BLOCK_GAP))
+            .px(rems(space::ROW_PAD_X))
+            .py(rems(space::ROW_PAD_Y))
             .border_b_1()
             .border_color(cx.theme().border)
             .cursor_pointer()
@@ -581,7 +597,7 @@ impl ActivityView {
             .child(run_dot(&run.status, cx))
             .child(
                 div()
-                    .w_24()
+                    .w(rems(6.))
                     .flex_none()
                     .truncate()
                     .text_sm()
@@ -589,7 +605,7 @@ impl ActivityView {
             )
             .child(
                 div()
-                    .w_12()
+                    .w(rems(3.))
                     .flex_none()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -597,7 +613,7 @@ impl ActivityView {
             )
             .child(
                 div()
-                    .w_20()
+                    .w(rems(5.))
                     .flex_none()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -605,7 +621,7 @@ impl ActivityView {
             )
             .child(
                 div()
-                    .w_12()
+                    .w(rems(3.))
                     .flex_none()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -613,6 +629,26 @@ impl ActivityView {
                         Some(duration) => duration_text(duration),
                         None => "running…".to_owned(),
                     })),
+            )
+            // The status in words, beside the dot that colours it: the state of
+            // a run is never only a colour (spec 12 §3; Design Guides
+            // §Accessibility).
+            .child(
+                div()
+                    .id(run_status_id(run.id))
+                    .test_support()
+                    .aria_label(SharedString::from(status_label(&run.status)))
+                    .w(rems(5.))
+                    .flex_none()
+                    .truncate()
+                    .text_xs()
+                    .when(run.status == autosched_db::repo::jobs::ERROR, |word| {
+                        word.text_color(cx.theme().danger)
+                    })
+                    .when(run.status != autosched_db::repo::jobs::ERROR, |word| {
+                        word.text_color(cx.theme().muted_foreground)
+                    })
+                    .child(SharedString::from(status_label(&run.status))),
             )
             .child(
                 div()
@@ -653,7 +689,7 @@ impl ActivityView {
         let mut body = v_flex()
             .id(DETAIL_ID)
             .test_support()
-            .gap_2()
+            .gap(rems(space::GROUP_GAP))
             .child(
                 div()
                     .text_sm()
@@ -693,7 +729,7 @@ impl ActivityView {
                     // The chain is one block for a screen reader, not a
                     // paragraph of English (spec 12 §3).
                     .aria_label(SharedString::from(chain.clone()))
-                    .p_3()
+                    .p(rems(space::BLOCK_GAP))
                     .rounded_md()
                     .bg(cx.theme().group_box)
                     .font_family("monospace")
@@ -732,9 +768,9 @@ impl ActivityView {
                 .collect();
             body = body.child(section_title("Log of this run", cx)).child(
                 v_flex()
-                    .max_h(px(120.))
+                    .max_h(rems(7.5))
                     .overflow_y_scrollbar()
-                    .gap_0p5()
+                    .gap(rems(space::step::PARTS))
                     .children(lines),
             );
         }
@@ -768,9 +804,9 @@ impl ActivityView {
                     .id(log_line_id(line.id))
                     .test_support()
                     .flex()
-                    .gap_2()
-                    .px_3()
-                    .py_0p5()
+                    .gap(rems(space::GROUP_GAP))
+                    .px(rems(space::ROW_PAD_X))
+                    .py(rems(space::step::PARTS))
                     .text_xs()
                     .child(
                         div()
@@ -810,17 +846,17 @@ impl ActivityView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .gap_2()
+            .gap(rems(space::GROUP_GAP))
             .child(section_title("Log", cx))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(rems(space::BLOCK_GAP))
                     .child(h_wrap(levels))
                     .child(
                         div()
-                            .w(px(240.))
+                            .w(rems(15.))
                             .child(Input::new(&self.search_input).small()),
                     ),
             )
@@ -858,8 +894,8 @@ fn health_card(cx: &App, name: &'static str, title: &str, value: &str) -> impl I
         .test_support()
         .flex_1()
         .min_w_0()
-        .gap_1()
-        .p_3()
+        .gap(rems(space::LABEL_GAP))
+        .p(rems(space::BLOCK_GAP))
         .border_1()
         .border_color(cx.theme().border)
         .rounded_lg()
@@ -889,7 +925,7 @@ fn section_title(title: &str, cx: &App) -> impl IntoElement {
 /// What a section says when it has nothing to show.
 fn empty_note(note: &str, cx: &App) -> impl IntoElement {
     div()
-        .p_3()
+        .p(rems(space::BLOCK_GAP))
         .text_sm()
         .text_color(cx.theme().muted_foreground)
         .child(SharedString::from(note.to_owned()))
@@ -897,7 +933,11 @@ fn empty_note(note: &str, cx: &App) -> impl IntoElement {
 
 /// A wrapping row of filter chips.
 fn h_wrap(children: Vec<AnyElement>) -> impl IntoElement {
-    div().flex().flex_wrap().gap_1().children(children)
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(rems(space::LABEL_GAP))
+        .children(children)
 }
 
 /// The status dot of a run: a spinner while it runs, red when it failed.
@@ -907,6 +947,18 @@ fn run_dot(status: &str, cx: &App) -> AnyElement {
         _ => DotColor::Ok,
     };
     shell::dot(status == autosched_db::repo::jobs::RUNNING, colour, cx).into_any_element()
+}
+
+/// The status of a run in words (spec 12 §3: the row's status is a column, and
+/// a colour is never the only signal). The filter chips and the row name a
+/// state the same way.
+pub fn status_label(status: &str) -> &str {
+    match status {
+        autosched_db::repo::jobs::OK => "Succeeded",
+        autosched_db::repo::jobs::ERROR => "Failed",
+        autosched_db::repo::jobs::RUNNING => "Running",
+        other => other,
+    }
 }
 
 /// A job filter chip.
@@ -992,14 +1044,5 @@ pub fn duration_text(duration: TimeDelta) -> String {
             duration.num_minutes(),
             duration.num_seconds() % 60
         ),
-    }
-}
-
-/// `12 KB`, `3.4 MB`.
-pub fn file_size(size: u64) -> String {
-    match size {
-        0..1024 => format!("{size} B"),
-        1024..1_048_576 => format!("{:.0} KB", size as f64 / 1024.0),
-        _ => format!("{:.1} MB", size as f64 / 1_048_576.0),
     }
 }

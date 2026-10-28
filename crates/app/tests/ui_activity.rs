@@ -21,7 +21,9 @@ use autosched_app::settings::SettingsSection;
 use autosched_app::settings::window::test_id;
 use autosched_app::shell::{Page, STATUS_PANEL_ID, count_id, nav_id, status_row_id};
 use autosched_app::testing::{open_demo_app, wait_for_ui};
-use autosched_app::views::activity::{ACTIVITY_VIEW_ID, CHAIN_ID, DETAIL_ID, log_line_id, run_id};
+use autosched_app::views::activity::{
+    ACTIVITY_VIEW_ID, CHAIN_ID, DETAIL_ID, log_line_id, run_id, run_status_id,
+};
 use autosched_app::views::schedule::SCHEDULE_VIEW_ID;
 use autosched_app::views::triage::TRIAGE_VIEW_ID;
 use autosched_db::repo;
@@ -208,6 +210,45 @@ fn a_not_configured_row_opens_the_settings_that_would_fix_it(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_status_row_answers_the_keyboard(cx: &mut TestAppContext) {
+    let (handle, _app_view) = open_demo_app(cx);
+    wait_for_ui(cx, handle, "the status panel", |window, _| {
+        window.try_find(STATUS_PANEL_ID).is_some()
+    });
+    wait_for_row(cx, handle, JobId::WorkReports);
+
+    // The rows are controls, not pictures: Tab reaches them (they are tab
+    // stops) and Enter does what a click does (spec 12 §1; Design Guides
+    // §Accessibility: everything operable with the pointer is operable with the
+    // keyboard).
+    let row = status_row_id(JobId::WorkReports);
+    let focused = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for _ in 0..32 {
+                if window.find(row.clone()).focused() == Some(true) {
+                    return true;
+                }
+                window.press("tab", cx);
+            }
+            false
+        })
+        .expect("window update");
+    assert!(focused, "Tab never reached the status panel's rows");
+
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .expect("window update");
+
+    wait_for_ui(cx, handle, "the Activity page", |window, _| {
+        window.try_find(ACTIVITY_VIEW_ID).is_some()
+    });
+    wait_for_ui(cx, handle, "the work-report runs", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(run_id(2)).is_some() && window.try_find(run_id(1)).is_none()
+    });
+}
+
+#[gpui_kit::test]
 fn clicking_a_job_row_opens_activity(cx: &mut TestAppContext) {
     let (handle, _app_view) = open_demo_app(cx);
     wait_for_ui(cx, handle, "the status panel", |window, _| {
@@ -277,6 +318,20 @@ fn the_activity_page_lists_the_runs_the_log_and_the_error_chain(cx: &mut TestApp
         );
     })
     .expect("window update");
+
+    // The status of a run is a word as well as a colour (spec 12 §3): the row
+    // carries the state in its own lane, so the list is readable without the
+    // dot.
+    assert_eq!(
+        label_of(cx, handle, run_status_id(1)),
+        "Succeeded",
+        "a successful run says so in words"
+    );
+    assert_eq!(
+        label_of(cx, handle, run_status_id(FAILED_RUN)),
+        "Failed",
+        "the failed run says so in words"
+    );
 
     // Selecting the failed run shows its error chain and the hint of §4.
     cx.update_window(handle, |_, window, cx| {

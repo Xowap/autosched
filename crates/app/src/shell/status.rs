@@ -13,13 +13,18 @@
 
 use chrono::{DateTime, Utc};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, spinner::Spinner};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    spinner::Spinner,
+};
 use gpui_kit::{
-    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, rems,
 };
 
 use crate::jobs::{JobId, JobState, StatusSnapshot};
+use crate::shell::space;
 
 /// Element id of the panel.
 pub const STATUS_PANEL_ID: &str = "status-panel";
@@ -77,13 +82,17 @@ pub fn status_panel(
         // The panel fills the sidebar footer: a row is then as wide as the
         // sidebar, so its label truncates instead of running past it.
         .w_full()
-        .gap_0p5()
-        .px_2()
-        .pb_2()
+        // The one spacing scale of the app (`crate::shell::space`): the rows of
+        // one footer, and the panel's inset from the sidebar's edge.
+        .gap(rems(space::step::PARTS))
+        .px(rems(space::GROUP_GAP))
+        .pb(rems(space::GROUP_GAP))
         .children(rows)
 }
 
-/// One row: dot, name, state.
+/// One row: dot, name, state — a button, so it is reachable with the keyboard
+/// and answers Enter and Space the way its click does (spec 12 §1: the row is a
+/// control; Design Guides §Accessibility).
 fn status_row(
     job: JobId,
     label: &str,
@@ -94,38 +103,38 @@ fn status_row(
 ) -> impl IntoElement {
     let text = state_text(state, now);
 
-    div()
-        .id(status_row_id(job))
-        .test_support()
-        .role(Role::Button)
-        .aria_label(SharedString::from(format!(
+    Button::new(status_row_id(job))
+        .ghost()
+        .small()
+        .w_full()
+        .accessibility_label(SharedString::from(format!(
             "{label}: {}",
             state_description(state, now)
         )))
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_1p5()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|style| style.bg(cx.theme().list_hover))
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(state_dot(state, cx))
         .child(
             div()
-                .flex_1()
+                .flex()
+                .items_center()
+                .gap(rems(space::GROUP_GAP))
+                .w_full()
                 .min_w_0()
-                .truncate()
-                .text_sm()
-                .child(SharedString::from(label.to_owned())),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(SharedString::from(text)),
+                .child(state_dot(state, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(SharedString::from(label.to_owned())),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(text)),
+                ),
         )
 }
 

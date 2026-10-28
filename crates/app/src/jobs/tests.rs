@@ -30,7 +30,7 @@ use tokio::sync::{broadcast, watch};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::jobs::backup::FakeBackup;
+use crate::jobs::backup::{FakeBackup, Generation};
 use crate::jobs::clients::{BackupSpecRef, Estimation, FakeJobClients, JobClients};
 use crate::jobs::id::JobId;
 use crate::jobs::runner::{JobDeps, JobRunner, ReopenRequest, start};
@@ -1106,6 +1106,29 @@ async fn a_restore_is_staged_beside_the_database_in_use_and_the_next_start_appli
         })
         .await;
 
+    // The listing the **Restore…** dialog reads carries the facts of each
+    // generation — the size of its snapshot and the time of its newest object —
+    // not only its id (spec 07 §Restore: the id of a generation ends in a
+    // random suffix, so it is nothing to choose on).
+    let generations = harness
+        .runner
+        .generations()
+        .await
+        .expect("the query runs")
+        .expect("the generations are listed");
+    let listed = generations
+        .iter()
+        .find(|listed| listed.id == generation)
+        .expect("the generation the shipper started is listed");
+    assert!(
+        listed.snapshot_bytes > 0,
+        "the snapshot's size comes from the listing: {listed:?}"
+    );
+    assert!(
+        listed.newest_at.timestamp() > 0,
+        "the newest object's time comes from the listing: {listed:?}"
+    );
+
     // **Restore…** the generation of the lost database.
     harness.runner.restore(Some(generation.clone()));
     let event = harness
@@ -1275,7 +1298,11 @@ async fn a_restore_is_a_run_and_asks_the_process_to_reopen() {
         .expect("the query runs")
         .expect("the generations are listed");
     assert_eq!(generations.len(), 2);
-    assert_eq!(generations[0], "20261027T090000-bbbbbbbb");
+    assert_eq!(generations[0].id, "20261027T090000-bbbbbbbb");
+    assert_eq!(
+        generations[0].snapshot_bytes, 1_048_576,
+        "the dialog names the size of the snapshot it would restore"
+    );
 
     harness
         .runner
@@ -1375,10 +1402,10 @@ async fn configured_backup_harness() -> (Harness, Arc<FakeBackup>, tempfile::Tem
     // test.
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("autosched.db");
-    let backup = Arc::new(
-        FakeBackup::new(&target, clock)
-            .with_generations(&["20261027T090000-bbbbbbbb", "20261027T080000-aaaaaaaa"]),
-    );
+    let backup = Arc::new(FakeBackup::new(&target, clock).with_generations(&[
+        Generation::new("20261027T090000-bbbbbbbb", now(), 1_048_576),
+        Generation::new("20261027T080000-aaaaaaaa", now(), 512),
+    ]));
     let secrets = Arc::new(MemorySecrets::new());
     secrets
         .set(secret::BACKUP_ACCESS_KEY, "access")

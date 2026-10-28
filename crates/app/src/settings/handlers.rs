@@ -6,6 +6,8 @@
 //! the work on the runtime, and report the outcome on the card or form it
 //! belongs to — never only in a log (spec 12 §4).
 
+use std::path::PathBuf;
+
 use anyhow::{Context as _, Result, bail};
 use autosched_db::repo;
 use autosched_db::secrets::Secrets;
@@ -18,6 +20,7 @@ use gpui_kit::{
 };
 
 use crate::connections::{EverhourUser, LinearViewer};
+use crate::jobs::backup::Generation;
 use crate::jobs::{JobId, Outcome};
 use crate::machines::Machine;
 use crate::services::DataChanged;
@@ -689,14 +692,18 @@ impl SettingsWindow {
     }
 
     /// The dialog of **Restore…**: one row per generation, each naming the
-    /// verb and the object it restores.
+    /// verb, the generation and the two facts that tell one generation from
+    /// another — when its newest object was written and how big its snapshot is
+    /// (spec 07 §Restore: two generations of the same second differ only in a
+    /// random suffix, so the id alone is nothing to choose on).
     fn restore_dialog(
         &mut self,
-        generations: Vec<String>,
+        generations: Vec<Generation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = cx.entity().downgrade();
+        let tz = crate::views::timezone(&self.services.settings());
         let target = self
             .services
             .database_path()
@@ -712,11 +719,17 @@ impl SettingsWindow {
                         .iter()
                         .map(|generation| {
                             let view = view.clone();
-                            let chosen = generation.clone();
-                            Button::new(restore_generation_id(generation))
+                            let chosen = generation.id.clone();
+                            let label = format!(
+                                "Restore {} · {} · {}",
+                                generation.id,
+                                crate::text::stamp(generation.newest_at, tz),
+                                crate::text::file_size(generation.snapshot_bytes),
+                            );
+                            Button::new(restore_generation_id(&generation.id))
                                 .outline()
                                 .small()
-                                .label(SharedString::from(format!("Restore {generation}")))
+                                .label(SharedString::from(label))
                                 .on_click(move |_, window, cx| {
                                     let chosen = chosen.clone();
                                     let _ = view.update(cx, |view, cx| {
@@ -824,21 +837,15 @@ impl SettingsWindow {
     // ----- About ----------------------------------------------------------
 
     /// Open the folder the database lives in, in the desktop's file manager.
-    pub(super) fn open_data_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let folder = self
-            .about
-            .as_ref()
-            .and_then(|about| about.path.as_ref())
-            .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
-        let Some(folder) = folder else {
-            self.set_status(
-                StatusKey::Section(SettingsSection::About),
-                Status::Failed("this database is not a file".to_owned()),
-                cx,
-            );
-            return;
-        };
-
+    ///
+    /// Only the About section draws the control that calls this, and only when
+    /// the database *is* a file: there is no folder to open for one in memory.
+    pub(super) fn open_data_folder(
+        &mut self,
+        folder: PathBuf,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let receiver = self.services.spawn(async move {
             std::process::Command::new("xdg-open")
                 .arg(&folder)

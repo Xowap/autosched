@@ -642,6 +642,11 @@ impl SettingsWindow {
         &self.accounts
     }
 
+    /// What the About section reports about the open database.
+    pub fn about(&self) -> Option<&About> {
+        self.about.as_ref()
+    }
+
     /// Record what a Save or Test reported.
     pub(super) fn set_status(&mut self, key: StatusKey, status: Status, cx: &mut Context<Self>) {
         self.status.insert(key, status);

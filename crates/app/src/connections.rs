@@ -150,8 +150,14 @@ impl Connections for LiveConnections {
 /// a network, so a UI test never depends on a real service — and never needs
 /// a real secret.
 #[cfg(any(test, feature = "test-support"))]
+use std::time::Duration;
+
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug)]
 pub struct FakeConnections {
+    /// How long every check takes before it answers: a test that asserts what
+    /// the window does *while* an action runs sets it (0 by default).
+    pub delay: Duration,
     /// What every Linear test answers.
     pub linear: std::result::Result<LinearViewer, String>,
     /// What every Everhour test answers.
@@ -169,6 +175,7 @@ impl Default for FakeConnections {
     /// Every check succeeds, with values that name themselves as fakes.
     fn default() -> Self {
         Self {
+            delay: Duration::ZERO,
             linear: Ok(LinearViewer {
                 id: "viewer-fake".to_owned(),
                 name: "Fake Viewer".to_owned(),
@@ -216,7 +223,15 @@ impl FakeConnections {
             openrouter: Err(message.to_owned()),
             backup: Err(message.to_owned()),
             reports: Err(message.to_owned()),
+            ..Self::default()
         }
+    }
+
+    /// Every check takes `delay` to answer: what the window does while an
+    /// action is running.
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 }
 
@@ -224,14 +239,17 @@ impl FakeConnections {
 #[async_trait]
 impl Connections for FakeConnections {
     async fn linear(&self, _base_url: &str, _api_key: &str) -> Result<LinearViewer> {
+        self.wait().await;
         fake(self.linear.clone())
     }
 
     async fn everhour(&self, _base_url: &str, _api_key: &str) -> Result<EverhourUser> {
+        self.wait().await;
         fake(self.everhour.clone())
     }
 
     async fn openrouter(&self, _base_url: &str, _api_key: &str, _model: &str) -> Result<String> {
+        self.wait().await;
         fake(self.openrouter.clone())
     }
 
@@ -241,11 +259,23 @@ impl Connections for FakeConnections {
         _access_key: &str,
         _secret_key: &str,
     ) -> Result<usize> {
+        self.wait().await;
         fake(self.backup.clone())
     }
 
     async fn reports(&self, _machine: &RemoteMachine) -> Result<ReportsCheck> {
+        self.wait().await;
         fake(self.reports.clone())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl FakeConnections {
+    /// Wait out [`FakeConnections::delay`] before answering.
+    async fn wait(&self) {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
     }
 }
 

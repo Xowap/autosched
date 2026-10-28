@@ -19,6 +19,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use autosched_app::jobs::backup::Generation;
 use autosched_app::jobs::{Backup, FakeBackup, FakeJobClients, JobClients, JobId, JobState};
 use autosched_app::runtime;
 use autosched_app::services::Services;
@@ -39,8 +40,24 @@ use sea_orm::DatabaseConnection;
 /// How long a test waits for the runner to record a run.
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The generations the fake bucket holds, newest first.
-const GENERATIONS: [&str; 2] = ["20261027T090000-bbbbbbbb", "20261027T080000-aaaaaaaa"];
+/// The two generations the fake bucket holds, newest first: two runs of the
+/// same second, told apart by their random suffix — which is why a row names
+/// the facts beside the id (spec 07 §Restore).
+fn generations() -> [Generation; 2] {
+    [
+        Generation::new("20261027T090000-bbbbbbbb", fixed_now(), 1_048_576),
+        Generation::new(
+            "20261027T080000-aaaaaaaa",
+            fixed_now() - chrono::TimeDelta::hours(1),
+            512,
+        ),
+    ]
+}
+
+/// The ids of [`generations`], newest first.
+fn generation_ids() -> [&'static str; 2] {
+    ["20261027T090000-bbbbbbbb", "20261027T080000-aaaaaaaa"]
+}
 
 /// A file-backed database whose backup is configured and whose shipper is the
 /// fake one.
@@ -66,7 +83,7 @@ impl Fixture {
         let clock: Arc<FixedClock> = Arc::new(FixedClock::new(fixed_now()));
         let backup = Arc::new(
             FakeBackup::new(&path, Arc::clone(&clock) as Arc<dyn Clock>)
-                .with_generations(&GENERATIONS),
+                .with_generations(&generations()),
         );
 
         let mut settings = Settings::default();
@@ -144,6 +161,10 @@ fn wait_until(cx: &mut TestAppContext, mut check: impl FnMut(&mut TestAppContext
 }
 
 /// Open the Settings window on the Backup section, in a test window.
+///
+/// The window is the production one (960×680): the section's actions belong
+/// above its fields, so a test — like the user — reaches them without a taller
+/// window and without scrolling.
 fn open_backup_settings(
     cx: &mut TestAppContext,
     services: &Services,
@@ -152,16 +173,11 @@ fn open_backup_settings(
     cx.update(gpui_kit::init);
     let (handle, view) = cx
         .update(|cx| {
-            // Tall enough that the Backup section's actions sit above the fold.
-            gpui_kit::open_window(
-                autosched_app::settings::options_at((1280., 1400.)),
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        SettingsWindow::new(services.clone(), SettingsSection::Backup, window, cx)
-                    })
-                },
-            )
+            gpui_kit::open_window(autosched_app::settings::options(), cx, |window, cx| {
+                cx.new(|cx| {
+                    SettingsWindow::new(services.clone(), SettingsSection::Backup, window, cx)
+                })
+            })
         })
         .expect("open the Settings window");
     wait_for_ui(cx, handle, "the settings load", |window, cx| {
@@ -192,11 +208,25 @@ fn back_up_now_runs_the_shipper_and_records_the_run(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (handle, view) = open_backup_settings(cx, &fixture.services);
 
-    // With the backup on, the section offers the two actions of spec 12 §2.
+    // With the backup on, the section offers the two actions of spec 12 §2 —
+    // above its fields, so the production window shows them (they are what the
+    // section is opened for).
     wait_for_ui(cx, handle, "the two actions", |window, cx| {
         window.render_frame(cx);
         window.try_find(BACKUP_NOW_ID).is_some() && window.try_find(RESTORE_ID).is_some()
     });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find(BACKUP_NOW_ID).visible(),
+            "Back up now is below the fold of the production Settings window"
+        );
+        assert!(
+            window.find(RESTORE_ID).visible(),
+            "Restore… is below the fold of the production Settings window"
+        );
+    })
+    .expect("window update");
     assert!(
         fixture.backup.is_started(),
         "the configured backup is shipping"
@@ -269,22 +299,30 @@ fn restore_offers_the_generations_the_bucket_holds(cx: &mut TestAppContext) {
     // One row per generation, each naming the verb and the object it restores.
     wait_for_ui(cx, handle, "the generations", |window, cx| {
         window.render_frame(cx);
-        GENERATIONS
+        generation_ids()
             .iter()
             .all(|generation| window.try_find(restore_generation_id(generation)).is_some())
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("dialog").is_some(), "the dialog is open");
-        for generation in GENERATIONS {
-            assert_eq!(
-                window
-                    .find(restore_generation_id(generation))
-                    .label()
-                    .unwrap_or_default(),
-                format!("Restore {generation}")
-            );
-        }
+        // Each row names the generation, when its newest object was written
+        // and how big its snapshot is: the id alone carries a random suffix, so
+        // it is nothing to choose on.
+        assert_eq!(
+            window
+                .find(restore_generation_id("20261027T090000-bbbbbbbb"))
+                .label()
+                .unwrap_or_default(),
+            "Restore 20261027T090000-bbbbbbbb · 27 Oct 10:00 · 1.0 MB"
+        );
+        assert_eq!(
+            window
+                .find(restore_generation_id("20261027T080000-aaaaaaaa"))
+                .label()
+                .unwrap_or_default(),
+            "Restore 20261027T080000-aaaaaaaa · 27 Oct 09:00 · 512 B"
+        );
     })
     .expect("window update");
 

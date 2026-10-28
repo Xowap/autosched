@@ -8,6 +8,7 @@
 //! [`LiveBackup`] the adapter over `autosched-replicate`, and the manual
 //! actions of spec 12 §2 — **Back up now**, **Restore…** — go through it.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,6 +73,34 @@ impl std::fmt::Debug for BackupSpec {
     }
 }
 
+/// One generation of the bucket, with the facts the listing holds about it
+/// (spec 07 §Restore): what **Restore…** offers, and what tells one generation
+/// from another.
+///
+/// The id alone does not: two generations of the same second differ only in the
+/// random suffix of [`generation_of`](autosched_replicate::generation_of), so a
+/// row that names only the id offers nothing to choose on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Generation {
+    /// The generation id (`<UTC yyyymmddThhmmss>-<8 hex random>`).
+    pub id: String,
+    /// When its newest object was written.
+    pub newest_at: DateTime<Utc>,
+    /// The size of its snapshot (`snapshot.db.zst`).
+    pub snapshot_bytes: u64,
+}
+
+impl Generation {
+    /// A generation with the facts a test stages.
+    pub fn new(id: impl Into<String>, newest_at: DateTime<Utc>, snapshot_bytes: u64) -> Self {
+        Self {
+            id: id.into(),
+            newest_at,
+            snapshot_bytes,
+        }
+    }
+}
+
 /// The WAL shipper of one configuration.
 #[async_trait]
 pub trait Backup: Send + Sync + 'static {
@@ -88,9 +117,9 @@ pub trait Backup: Send + Sync + 'static {
     /// Stop shipping (the backup was turned off): ship what is pending first.
     async fn stop(&self);
 
-    /// The generations in the bucket, newest first — what **Restore…** offers
-    /// (spec 07 §Restore).
-    async fn generations(&self) -> Result<Vec<String>>;
+    /// The generations in the bucket, newest first, with what the listing knows
+    /// about them — what **Restore…** offers (spec 07 §Restore).
+    async fn generations(&self) -> Result<Vec<Generation>>;
 
     /// Restore one generation (the newest when `None`) **beside** the database
     /// in use; the run's own start is `started`
@@ -196,7 +225,11 @@ impl Backup for LiveBackup {
         }
     }
 
-    async fn generations(&self) -> Result<Vec<String>> {
+    /// The generations in the bucket, newest first, each with the facts the
+    /// listing holds: its snapshot's size and the time of its newest object
+    /// (spec 07 §Restore — the id alone tells two generations of one second
+    /// apart by a random suffix).
+    async fn generations(&self) -> Result<Vec<Generation>> {
         use futures::TryStreamExt as _;
 
         let prefix = object_store::path::Path::from(generations_prefix(&self.prefix));
@@ -207,16 +240,31 @@ impl Backup for LiveBackup {
             .await
             .with_context(|| format!("listing {} in the bucket", self.prefix))?;
 
-        let mut generations: Vec<String> = objects
-            .iter()
-            .filter_map(|object| generation_of(object.location.as_ref()).map(str::to_owned))
-            .collect();
-        generations.sort();
-        generations.dedup();
+        let mut generations: BTreeMap<String, Generation> = BTreeMap::new();
+        for object in &objects {
+            let key = object.location.as_ref();
+            let Some(id) = generation_of(key) else {
+                continue;
+            };
+            let snapshot = key == autosched_replicate::snapshot_key(&self.prefix, id);
+            let entry = generations
+                .entry(id.to_owned())
+                .or_insert_with(|| Generation {
+                    id: id.to_owned(),
+                    newest_at: object.last_modified,
+                    snapshot_bytes: 0,
+                });
+            // The listing is not ordered by time: every object of a generation
+            // may carry the newest stamp, and the snapshot may be any of them.
+            entry.newest_at = entry.newest_at.max(object.last_modified);
+            if snapshot {
+                entry.snapshot_bytes = object.size;
+            }
+        }
+
         // `gen_id` is `<UTC yyyymmddThhmmss>-<8 hex>`, so lexicographic order
         // is time order: newest first.
-        generations.reverse();
-        Ok(generations)
+        Ok(generations.into_values().rev().collect())
     }
 
     /// Restore one generation (the newest when `None`) **beside** the database
@@ -257,7 +305,7 @@ pub struct FakeBackup {
     clock: Arc<dyn Clock>,
     status: watch::Sender<Status>,
     started: Mutex<bool>,
-    generations: Mutex<Vec<String>>,
+    generations: Mutex<Vec<Generation>>,
     /// What `restore` does: the generation it reports, or the failure it has.
     restore_outcome: Mutex<std::result::Result<String, String>>,
 }
@@ -297,14 +345,11 @@ impl FakeBackup {
     }
 
     /// The generations **Restore…** will offer.
-    pub fn with_generations(self, generations: &[&str]) -> Self {
+    pub fn with_generations(self, generations: &[Generation]) -> Self {
         *self
             .generations
             .lock()
-            .expect("the generations lock is not poisoned") = generations
-            .iter()
-            .map(|generation| (*generation).to_owned())
-            .collect();
+            .expect("the generations lock is not poisoned") = generations.to_vec();
         self
     }
 
@@ -352,7 +397,7 @@ impl Backup for FakeBackup {
             .expect("the started lock is not poisoned") = false;
     }
 
-    async fn generations(&self) -> Result<Vec<String>> {
+    async fn generations(&self) -> Result<Vec<Generation>> {
         Ok(self
             .generations
             .lock()

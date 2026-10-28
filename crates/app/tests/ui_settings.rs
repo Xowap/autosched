@@ -19,19 +19,20 @@ use autosched_app::machines::{FAKE_HOME, FakeMachines, FakeShell, Machine};
 use autosched_app::runtime;
 use autosched_app::services::Services;
 use autosched_app::settings::window::{
-    AccountKind, AccountRef, CALL_PLAN_ID, IMPORT_HISTORY_ID, LAST_IMPORT_ID, PLUGIN_STATE_ID,
-    Status, StatusKey, TRAIN_ON_HISTORY_ID, install_plugin_id, plugin_state_id,
+    AccountKind, AccountRef, CALL_PLAN_ID, FORM_ID, IMPORT_HISTORY_ID, LAST_IMPORT_ID,
+    OPEN_DATA_FOLDER_ID, PLUGIN_STATE_ID, Status, StatusKey, TRAIN_ON_HISTORY_ID,
+    install_plugin_id, plugin_state_id,
 };
 use autosched_app::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
 use autosched_app::testing::{open_app, wait_for_ui};
 use autosched_app::views::triage::{CONNECT_LINEAR_ID, EMPTY_ID};
-use autosched_core::clock::FixedClock;
+use autosched_core::clock::{Clock, FixedClock};
 use autosched_db::secrets::{MemorySecrets, SecretError, SecretResult, Secrets};
 use autosched_db::settings::RemoteMachine;
 use autosched_db::{Settings, repo};
 use chrono::{DateTime, TimeZone as _, Utc};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext, px};
 use sea_orm::DatabaseConnection;
 
 /// How long a test waits for the runtime to finish a write.
@@ -164,6 +165,21 @@ fn add_id(kind: &str) -> ElementId {
     (ElementId::from("settings-add"), kind.to_owned()).into()
 }
 
+/// Scroll the Settings form by `by` pixels: the production window is 960×680
+/// and a section's form is taller than it, so a control at the end of a
+/// section is reached the way a user reaches it — by scrolling.
+fn scroll_form(cx: &mut TestAppContext, handle: AnyWindowHandle, by: gpui_kit::Pixels) {
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            FORM_ID,
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), by)),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("window update");
+}
+
 /// Click a control and render the frame it changes.
 fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<gpui_kit::ElementId>) {
     cx.update_window(handle, |_, window, cx| {
@@ -267,6 +283,83 @@ async fn every_section_shows_its_form(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn the_about_section_only_offers_the_folder_of_a_database_that_is_a_file(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(Settings::default(), Arc::new(FakeConnections::default()));
+    let (handle, view) = open_settings(cx, &fixture.services, SettingsSection::About);
+    loaded(cx, handle, &view);
+
+    // The fixture's database lives in memory: it names itself, sizes itself as
+    // "not a file", and there is no folder to open — so the window does not
+    // draw a control that could only fail (AGENTS.md, "No fake UI").
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(OPEN_DATA_FOLDER_ID).is_none(),
+            "an in-memory database offers to open a folder it does not have"
+        );
+    })
+    .expect("window update");
+    let facts = view.read_with(cx, |view, _| view.about().cloned());
+    let facts = facts.expect("the About facts are loaded");
+    assert_eq!(facts.path, None, "the fixture's database is in memory");
+
+    // A database in a file does have one: the action is the same control, and
+    // the run that opens it is the one the window reports.
+    let directory = tempfile::TempDir::new().expect("a temporary directory");
+    let path = directory.path().join("autosched.db");
+    let (handle, view) = open_file_settings(cx, &path);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(OPEN_DATA_FOLDER_ID).is_some(),
+            "a database in a file offers to open its folder"
+        );
+    })
+    .expect("window update");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.about().cloned())
+            .expect("the About facts are loaded")
+            .path
+            .as_deref(),
+        Some(path.as_path())
+    );
+}
+
+/// Open the Settings window on About, over a database at `path`.
+fn open_file_settings(
+    cx: &mut TestAppContext,
+    path: &std::path::Path,
+) -> (AnyWindowHandle, Entity<SettingsWindow>) {
+    let runtime = runtime::start().expect("a tokio runtime");
+    let database = runtime
+        .block_on(autosched_db::connect(path))
+        .expect("the database opens");
+    let clock = Arc::new(FixedClock::new(fixed_now()));
+    let clients = Arc::new(FakeJobClients::new(
+        // Nothing answers there: no test reaches a real service.
+        "http://127.0.0.1:9/graphql",
+        Arc::new(FakeBackup::new(
+            path.to_path_buf(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )),
+    ));
+    let services = autosched_app::testing::file_services(
+        runtime,
+        database,
+        path.to_path_buf(),
+        clock,
+        Settings::default(),
+        Arc::new(MemorySecrets::new()) as Arc<dyn Secrets>,
+        clients,
+    );
+    let (handle, view) = open_settings(cx, &services, SettingsSection::About);
+    loaded(cx, handle, &view);
+    (handle, view)
+}
+
+#[gpui_kit::test]
 async fn a_section_that_does_not_validate_is_not_written(cx: &mut TestAppContext) {
     let fixture = Fixture::new(Settings::default(), Arc::new(FakeConnections::default()));
     let (handle, view) = open_settings(cx, &fixture.services, SettingsSection::General);
@@ -334,6 +427,18 @@ async fn the_estimation_test_button_calls_the_client(cx: &mut TestAppContext) {
         "no secret is in the settings table"
     );
 
+    // The section's buttons come back when the write landed: a Test started
+    // under a running Save would test the key the form had before the write.
+    wait_until(cx, |cx| {
+        matches!(
+            status(cx, &view, StatusKey::Section(SettingsSection::Estimation)),
+            Some(Status::Done(_))
+        )
+    });
+
+    // The Test connection button sits at the end of the section's form, below
+    // the fold of the production window: a user scrolls to it.
+    scroll_form(cx, handle, px(-200.));
     click(cx, handle, test_id("estimation"));
     wait_until(cx, |cx| {
         matches!(
@@ -341,6 +446,65 @@ async fn the_estimation_test_button_calls_the_client(cx: &mut TestAppContext) {
             Some(Status::Done(message)) if message.contains("Connected")
         )
     });
+}
+
+#[gpui_kit::test]
+async fn a_running_action_disables_its_buttons_until_it_answers(cx: &mut TestAppContext) {
+    // A check that takes its time, so the window is observed while it runs.
+    let connections = Arc::new(FakeConnections::default().with_delay(Duration::from_millis(400)));
+    let fixture = Fixture::new(Settings::default(), connections);
+    let (handle, view) = open_settings(cx, &fixture.services, SettingsSection::Backup);
+    loaded(cx, handle, &view);
+
+    let save = SettingsSection::Backup.save_id();
+    let test = test_id("backup");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find(test.clone()).disabled(), Some(true));
+    })
+    .expect("window update");
+
+    click(cx, handle, test.clone());
+
+    // While it runs, the section's own actions refuse a second press — a Test
+    // that started a second request would answer twice, and the last answer
+    // would be about a state the user has already left (spec 12 §2).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(test.clone()).disabled(),
+            Some(true),
+            "the Test button is still live while its check runs"
+        );
+        assert_eq!(
+            window.find(save.clone()).disabled(),
+            Some(true),
+            "the Save button is still live while the check runs"
+        );
+    })
+    .expect("window update");
+
+    // …and the buttons come back once it answered.
+    wait_until(cx, |cx| {
+        matches!(
+            status(cx, &view, StatusKey::Section(SettingsSection::Backup)),
+            Some(Status::Done(_)) | Some(Status::Failed(_))
+        )
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(
+            window.find(test.clone()).disabled(),
+            Some(true),
+            "the Test button never came back"
+        );
+        assert_ne!(
+            window.find(save.clone()).disabled(),
+            Some(true),
+            "the Save button never came back"
+        );
+    })
+    .expect("window update");
 }
 
 #[gpui_kit::test]
@@ -353,6 +517,7 @@ async fn a_test_button_reports_what_the_client_said(cx: &mut TestAppContext) {
     loaded(cx, handle, &view);
 
     type_into(cx, handle, field_id("estimation.api_key"), "sk-wrong");
+    scroll_form(cx, handle, px(-200.));
     click(cx, handle, test_id("estimation"));
 
     wait_until(cx, |cx| {
@@ -410,6 +575,14 @@ async fn a_linear_account_is_added_saved_tested_and_deleted(cx: &mut TestAppCont
             .secrets
             .names()
             .contains(&format!("linear/{}", account.id))
+    });
+    // The card's buttons come back when the write landed: a Test started under
+    // a running Save would test the key the row had *before* the write.
+    wait_until(cx, |cx| {
+        matches!(
+            status(cx, &view, StatusKey::Account(account_ref)),
+            Some(Status::Done(_))
+        )
     });
 
     // Test connection stores what the service reported about itself, and the
