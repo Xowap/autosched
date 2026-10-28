@@ -452,7 +452,7 @@ work sentences:
   FAH-193. Reassign FAH-193 to me, and make sure it's in progress` is case 19 of
   the cases file, labelled a start by the original analysis, and stays one.
 
-On the real history S4b changes exactly **one** claim of the 4 710 user
+On the real history S4b changes exactly **one** claim of the 4 788 top-level user
 messages (the `sequel of fah-31` creation above); everything else it decides was
 already suppressed by S2 or already work. That is the measurement, not a hope:
 the text side was never where the false work came from.
@@ -497,15 +497,17 @@ write marker used to outrank the real `commit` marker of the same message.
 ### 12.6 What S4 does not do
 
 * **A read after a creation is still a read.** The created ticket's identifier
-  arrives in the tool *result*, which this pipeline cannot use: the live plugin
-  does see results (`session.tool.success` carries their `content`), but the
-  stored history does not — 0 of 106 433 tool parts of `session_message` carry an
-  output (the results are files under
-  `~/.local/share/opencode/tool-output/`), so the backfill cannot learn which id
-  a creation produced. Closing the gap in the live plugin only would make one
-  session mean two different things before and after a re-import, which the
-  replacement rule of spec 05 §4 forbids. Rare anyway: creations are followed by
-  writes and commits, both handled.
+  arrives in the tool *result*, and no rule of this pipeline reads results: both
+  sides work on `{ name, input }` (spec 05 §2; `opencode-db.ts` takes
+  `state.input` of a `session_message` part and nothing else), and OpenCode
+  externalises its large tool outputs into
+  `~/.local/share/opencode/tool-output/<file>` — the stored history shows the
+  agent *reading that file back* (`read` tool input) rather than the result
+  inline. The live plugin does receive results (`session.tool.success` carries
+  their `content`), so the gap could be closed live, but not in the backfill: one
+  session would then mean two different things before and after a re-import,
+  which the replacement rule of spec 05 §4 forbids. Rare anyway: creations are
+  followed by writes and commits, both handled.
 * **A write call at the end of a real work session stops adding evidence**: the
   session's earlier signals (`user_intent`, `git_branch`, `commit`, a `get_issue`
   read) still carry it, which is why only 20.7 h moved between tickets.

@@ -79,8 +79,8 @@ working on it), which is normative here. Summary:
 | S1 a message with > 3 distinct confident tickets yields **no** markers | — | — |
 | S2 status/question shapes (`-> done`, `is done`, `status`, `jfyi`, `mark … blocker`, `child of`, …) suppress `user_intent` | — | — |
 | S3 anything else | `user_mention` | 0.4 |
-| S4 a Linear **write** tool call (`linear_save_issue` — create, description, `stateId`, `parentId`, assignee —, `linear_save_comment`, `create_*`, `update_*`, `delete_*`, `archive_*`, `prepare_*`, or any Linear verb this build does not know) yields **no marker at all**: managing a ticket does not mark work on it | — | — |
-| S4 a user message whose id is the object of a management verb — `create/open/file/add … ticket/issue/sub-issue … X`, `child/sub-issue/sequel of X`, `re-parent X`, `mark/set/update/edit/rename/assign X`, `cancel/delete/archive/duplicate/clone X`, `X as a child of`, `X -> done` — yields `user_mention` only | `user_mention` | 0.4 |
+| S4a a Linear **write** tool call (`linear_save_issue` — create, description, `stateId`, `parentId`, assignee —, `linear_save_comment`, `create_*`, `update_*`, `delete_*`, `archive_*`, `prepare_*`, or any Linear verb this build does not know) yields **no marker at all**: managing a ticket does not mark work on it | — | — |
+| S4b a user message whose id is the object of a management verb — `create/open/file/add … ticket/issue/sub-issue … X`, `child/sub-issue/sequel of X`, `re-parent X`, `mark/set/update/edit/rename/assign X`, `cancel/delete/archive/duplicate/clone X`, `X as a child of`, `X -> done` — yields `user_mention` only | `user_mention` | 0.4 |
 
 Session titles are available live (`session.created` / `session.renamed`
 events) and in backfill (`session_v2.title`); R5/R6 are evaluated when the
