@@ -176,36 +176,6 @@ fn activity(session: &str, ts: DateTime<Utc>) -> WorkEvent {
 }
 
 #[gpui_kit::test]
-fn debug_scroll(cx: &mut TestAppContext) {
-    let (handle, app_view) = open_worklog(cx);
-    let (date, _ticket) = first_ticket(cx, &app_view);
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let before = window.find(day_id(date)).bounds().origin.y.as_f32();
-        window.scroll(
-            day_id(date),
-            gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., 20.)),
-            cx,
-        );
-        window.render_frame(cx);
-        let after = window.find(day_id(date)).bounds().origin.y.as_f32();
-        window.scroll(
-            day_id(date),
-            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(200.))),
-            cx,
-        );
-        window.render_frame(cx);
-        let after2 = window.find(day_id(date)).bounds().origin.y.as_f32();
-        println!("after scroll on card {after2}");
-        println!(
-            "before {before} after {after} list {:?}",
-            window.find(DAYS_ID).bounds()
-        );
-    })
-    .expect("window update");
-}
-
-#[gpui_kit::test]
 fn the_sidebar_navigates_to_the_work_log(cx: &mut TestAppContext) {
     let (handle, _app_view) = open_demo_app(cx);
 
@@ -650,6 +620,63 @@ fn ignored_signals_are_explained_on_the_day(cx: &mut TestAppContext) {
     assert!(
         unknown.contains("implement"),
         "and the excerpt it decided on: {unknown:?}"
+    );
+}
+
+/// The signals of the selected ticket are the same closed list the days show
+/// (spec 14 §Day list): one line each, opened on demand.
+#[gpui_kit::test]
+fn the_signals_of_a_ticket_stay_closed_until_asked_for(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = first_ticket(cx, &app_view);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+
+    // A cheap mention of a ticket the day worked on: the rules ignore it, and
+    // it belongs to that ticket's detail, not to the day (spec 14 §Ticket
+    // detail).
+    stage_events(
+        &services,
+        vec![marker(&ticket, "ses_detail", in_day(date, 5), 0.4)],
+    );
+
+    let toggle = (
+        ElementId::from("worklog-detail-ignored-toggle"),
+        ticket.clone(),
+    );
+    let line = (
+        ElementId::from("worklog-detail-ignored"),
+        format!("{ticket}/0"),
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ticket_id(date, &ticket), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the ticket's ignored signals", |window, _| {
+        window.try_find(toggle.clone()).is_some()
+    });
+
+    // Closed by default, and the header counts what it hides.
+    assert!(
+        !shows(cx, handle, line.clone()),
+        "the signals stay closed until the user asks for them"
+    );
+    let header = label_of(cx, handle, toggle.clone());
+    assert!(
+        header.contains("Ignored signals") && header.contains('1'),
+        "the header counts the signals it hides: {header:?}"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(toggle.clone(), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the opened list", |window, _| {
+        window.try_find(line.clone()).is_some()
+    });
+    let signal = label_of(cx, handle, line);
+    assert!(
+        signal.contains(&ticket) && signal.contains("confidence"),
+        "the signal says which ticket and what stopped it: {signal:?}"
     );
 }
 

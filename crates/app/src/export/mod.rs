@@ -54,7 +54,8 @@ use crate::jobs::{JobId, Outcome};
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::space;
-use crate::text::{clock, day_label, days_text, muted};
+use crate::text::{clock, day_label, days_text, inline_then_count, muted};
+use crate::views::full_text_tooltip;
 use crate::views::range::{RangeControl, RangeEvent, RangePreset};
 use crate::views::timeline::{DayTimeline, TimelineBar, TimelineLane, ticket_color};
 use crate::views::timezone;
@@ -770,7 +771,7 @@ impl ExportWindow {
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
-                                    .tooltip(crate::views::full_text_tooltip(title.clone()))
+                                    .tooltip(full_text_tooltip(title.clone()))
                                     .child(SharedString::from(title)),
                             )
                             // The minutes are the ticket's share of the day's
@@ -816,7 +817,7 @@ impl ExportWindow {
                             .truncate()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .tooltip(crate::views::full_text_tooltip(dropped_full(reason, &rows)))
+                            .tooltip(full_text_tooltip(dropped_full(reason, &rows)))
                             .child(SharedString::from(dropped_summary(reason, &rows))),
                     );
                 // A ticket that several accounts hold is exported where the
@@ -1239,16 +1240,12 @@ const DROPPED_INLINE: usize = 2;
 /// 1h0m, KFF-271 21m, +4 more` — what the card says, with the whole list on
 /// hover (spec 11 §3b).
 fn dropped_summary(reason: DropReason, rows: &[&Dropped]) -> String {
-    let shown: Vec<String> = rows
-        .iter()
-        .take(DROPPED_INLINE)
-        .map(|dropped| format!("{} {}", dropped.ticket, format_minutes(dropped.minutes)))
-        .collect();
-    let mut list = shown.join(", ");
-    let rest = rows.len().saturating_sub(DROPPED_INLINE);
-    if rest > 0 {
-        list.push_str(&format!(", +{rest} more"));
-    }
+    let list = inline_then_count(
+        rows.iter()
+            .map(|dropped| format!("{} {}", dropped.ticket, format_minutes(dropped.minutes)))
+            .collect(),
+        DROPPED_INLINE,
+    );
     format!("{}: {list}", reason_text(reason))
 }
 

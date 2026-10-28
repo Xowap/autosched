@@ -57,7 +57,8 @@ pub struct WorklogData {
     pub tz: Tz,
     /// The days that carry work or an ignored signal, newest first.
     pub days: Vec<WorklogDay>,
-    /// The ISO weeks of the range that carry work, newest first.
+    /// One entry per ISO week of the range, newest first: every week the range
+    /// covers, whether or not one of its days carries work.
     pub weeks: Vec<WeekTotals>,
     /// Every machine that reported in the range, in name order.
     pub machines: Vec<String>,
@@ -150,6 +151,12 @@ pub type Interval = (DateTime<Utc>, DateTime<Utc>);
 /// The hours `duration` stands for, as every figure of the page is expressed.
 pub fn hours_of(duration: chrono::Duration) -> f64 {
     duration.num_seconds().max(0) as f64 / 3600.0
+}
+
+/// `hours` as whole minutes, never negative: the unit the totals are written in
+/// (`autosched_core::worklog::format_minutes`).
+pub fn minutes_of(hours: f64) -> i64 {
+    (hours * 60.0).round().max(0.0) as i64
 }
 
 /// A marker the rules ignored, with the reason (spec 05 §6, spec 14).
@@ -274,9 +281,7 @@ impl DayTotals {
     /// known.
     pub fn wall_hours_text(&self) -> String {
         match self.wall_hours > 0.0 {
-            true => {
-                autosched_core::worklog::format_minutes((self.wall_hours * 60.0).round() as i64)
-            }
+            true => autosched_core::worklog::format_minutes(minutes_of(self.wall_hours)),
             false => "·".to_owned(),
         }
     }
@@ -310,13 +315,11 @@ pub struct SessionPiece {
 }
 
 impl SessionPiece {
-    /// The session as the detail pane lists it: `zbook · ses_…`, with the
-    /// directory when the reports carried one.
+    /// The session as the detail pane names it: `zbook · ses_…`. Its own times
+    /// and, when the reports carried one, its directory come after it — the
+    /// pane cuts the tail of the line, and a deep directory is the tail.
     pub fn label(&self) -> String {
-        match &self.directory {
-            Some(directory) => format!("{} · {} · {directory}", self.machine, self.session_id),
-            None => format!("{} · {}", self.machine, self.session_id),
-        }
+        format!("{} · {}", self.machine, self.session_id)
     }
 }
 
@@ -693,26 +696,26 @@ fn boundary_error(boundary: DayBoundary, request: &WorklogRequest) -> String {
 /// strip shows the week as it was lived, so a weekday nobody worked reads `·`
 /// instead of being missing.
 fn week_totals(range: &DateRange, days: &[WorklogDay]) -> Vec<WeekTotals> {
+    // The days the page lists are days of the range (`build` walks
+    // `range.days()`), so one pass over the range fills every cell and every
+    // total at once.
+    let worked: HashMap<NaiveDate, &WorklogDay> = days.iter().map(|day| (day.date, day)).collect();
     let mut weeks: BTreeMap<(i32, u32), WeekTotals> = BTreeMap::new();
     for date in range.days() {
         let week = day::iso_week(date);
-        let worked = days.iter().find(|day| day.date == date);
+        let day = worked.get(&date).copied();
         let total = weeks.entry(week).or_insert(WeekTotals {
             week,
             hours: 0.0,
             wall_hours: 0.0,
             days: Vec::new(),
         });
+        total.hours += day.map_or(0.0, |day| day.hours);
+        total.wall_hours += day.map_or(0.0, |day| day.wall_hours);
         total.days.push(DayTotals {
             date,
-            wall_hours: worked.map(|day| day.wall_hours).unwrap_or(0.0),
+            wall_hours: day.map_or(0.0, |day| day.wall_hours),
         });
-    }
-    for day in days {
-        if let Some(total) = weeks.get_mut(&day::iso_week(day.date)) {
-            total.hours += day.hours;
-            total.wall_hours += day.wall_hours;
-        }
     }
     let mut totals: Vec<WeekTotals> = weeks.into_values().collect();
     totals.reverse();
@@ -1386,7 +1389,12 @@ mod tests {
         assert_eq!(detail.intervals[0].sessions[0].session_id, "ses_1");
         assert_eq!(
             detail.intervals[0].sessions[0].label(),
-            "zbook · ses_1 · /home/remys/dev/foo",
+            "zbook · ses_1",
+            "the session is named by the machine it ran on and its id"
+        );
+        assert_eq!(
+            detail.intervals[0].sessions[0].directory.as_deref(),
+            Some("/home/remys/dev/foo"),
             "the directory comes from the session's events"
         );
 

@@ -832,9 +832,9 @@ fn restore_titles(services: &Services, titles: Vec<(String, String)>) {
     let db = services.database().clone();
     blocking(services, async move {
         for (identifier, title) in titles {
-            let Some(mut issue) = repo::issues::get_by_identifier(&db, &identifier).await? else {
-                continue;
-            };
+            let mut issue = repo::issues::get_by_identifier(&db, &identifier)
+                .await?
+                .with_context(|| format!("{identifier} is not cached any more"))?;
             issue.title = title;
             repo::issues::upsert(&db, &issue).await?;
         }

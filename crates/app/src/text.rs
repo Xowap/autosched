@@ -39,6 +39,26 @@ pub fn days_text(days: usize) -> String {
     }
 }
 
+/// `a, b, +4 more`: the first `inline` of `items`, with the rest counted.
+///
+/// The two pages that list what a day holds — the Everhour preview's day
+/// (spec 11 §3b) and the Work log's ticket rows (spec 14 §Day list) — keep the
+/// numbers of their columns still by naming what fits and counting the rest,
+/// so they count it the same way.
+pub fn inline_then_count(items: Vec<String>, inline: usize) -> String {
+    let rest = items.len().saturating_sub(inline);
+    let shown = items
+        .into_iter()
+        .take(inline)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match rest {
+        0 => shown,
+        rest if shown.is_empty() => format!("+{rest} more"),
+        rest => format!("{shown}, +{rest} more"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -51,6 +71,22 @@ mod tests {
         assert_eq!(days_text(0), "0 days");
         assert_eq!(days_text(1), "1 day");
         assert_eq!(days_text(5), "5 days");
+    }
+
+    #[test]
+    fn a_counted_list_names_what_fits_and_counts_the_rest() {
+        let items = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(
+            inline_then_count(items(&["a", "b", "c", "d"]), 2),
+            "a, b, +2 more"
+        );
+        assert_eq!(inline_then_count(items(&["a"]), 2), "a");
+        assert_eq!(inline_then_count(items(&["a", "b", "c"]), 1), "a, +2 more");
     }
 
     #[test]

@@ -42,13 +42,13 @@ use gpui_kit::{
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::{Page, PageHeader, space};
-use crate::text::{clock, day_label, days_text, muted};
+use crate::text::{clock, day_label, days_text, inline_then_count, muted};
 use crate::views::full_text_tooltip;
 use crate::views::range::{DateRange, RangeControl, RangeEvent, RangePreset};
 use crate::views::timeline::{DayTimeline, lane_of, ticket_color};
 use crate::views::timezone;
 
-use model::{TicketDetail, WeekTotals, WorklogData, WorklogRequest};
+use model::{TicketDetail, WeekTotals, WorklogData, WorklogRequest, minutes_of};
 
 /// The width of one weekday cell of the week strip, in rem: seven cells, the
 /// week and its total fit beside the sidebar at the window's minimum size.
@@ -207,6 +207,9 @@ pub struct WorklogView {
     /// The days whose ignored signals the user opened. Closed by default: the
     /// list explains the work, it is not the work (spec 14 §Day list).
     ignored_open: HashSet<NaiveDate>,
+    /// Whether the selected ticket's ignored signals are open: the same rule as
+    /// the days', on the ones its own detail lists.
+    detail_ignored_open: bool,
     /// Which load is the current one: a load started before a filter changed
     /// must not put its answer on screen.
     load: u64,
@@ -274,6 +277,7 @@ impl WorklogView {
             search: String::new(),
             selected: None,
             ignored_open: HashSet::new(),
+            detail_ignored_open: false,
             load: 0,
             panes,
             range_control,
@@ -589,7 +593,7 @@ impl WorklogView {
 
         let total = format!(
             "{} of wall clock over {}",
-            wall_text(data.wall_hours),
+            hours_text(data.wall_hours),
             days_text(data.worked_days)
         );
         let headline = h_flex()
@@ -672,7 +676,7 @@ impl WorklogView {
                 "{} · {} · {} of wall clock{}",
                 week.label(),
                 days_text(week.worked_days()),
-                wall_text(week.wall_hours),
+                hours_text(week.wall_hours),
                 match attributed_note(week.hours, week.wall_hours) {
                     Some(note) => format!(" · {note}"),
                     None => String::new(),
@@ -704,7 +708,7 @@ impl WorklogView {
                     .text_right()
                     .text_sm()
                     .font_medium()
-                    .child(SharedString::from(wall_text(week.wall_hours))),
+                    .child(SharedString::from(hours_text(week.wall_hours))),
             )
             .into_any_element()
     }
@@ -894,7 +898,7 @@ impl WorklogView {
                     .flex_none()
                     .text_sm()
                     .font_medium()
-                    .child(SharedString::from(wall_text(day.wall_hours))),
+                    .child(SharedString::from(hours_text(day.wall_hours))),
             )
             .child(
                 div()
@@ -921,7 +925,7 @@ impl WorklogView {
             .aria_label(SharedString::from(format!(
                 "{} · {} of wall clock{}",
                 day_label(day.date),
-                wall_text(day.wall_hours),
+                hours_text(day.wall_hours),
                 match attributed_note(day.hours, day.wall_hours) {
                     Some(note) => format!(" · {note}"),
                     None => String::new(),
@@ -998,26 +1002,6 @@ impl WorklogView {
     fn render_ignored(&self, day: &model::WorklogDay, tz: Tz, cx: &Context<Self>) -> AnyElement {
         let date = day.date;
         let open = self.ignored_open.contains(&date);
-        let signals: Vec<AnyElement> = day
-            .ignored
-            .iter()
-            .enumerate()
-            .map(|(index, signal)| {
-                let text = ignored_text(signal, tz);
-                div()
-                    .id(ignored_line_id(date, index))
-                    .test_support()
-                    .aria_label(SharedString::from(text.clone()))
-                    .w_full()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .tooltip(full_text_tooltip(text.clone()))
-                    .child(SharedString::from(text))
-                    .into_any_element()
-            })
-            .collect();
 
         v_flex()
             .id(ignored_id(date))
@@ -1026,31 +1010,19 @@ impl WorklogView {
             .min_w_0()
             .gap(rems(space::LABEL_GAP))
             .child(
-                Button::new(ignored_toggle_id(date))
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(match open {
-                        true => IconName::ChevronDown,
-                        false => IconName::ChevronRight,
-                    }))
-                    .label(format!("Ignored signals ({})", day.ignored.len()))
-                    .tooltip(match open {
-                        true => "Hide the signals the rules ignored",
-                        false => "Show the signals the rules ignored, and why",
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                ignored_toggle(ignored_toggle_id(date), day.ignored.len(), open).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.toggle_ignored(date, cx);
-                    })),
-            )
-            .child(
-                Collapsible::new().open(open).content(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(rems(space::LABEL_GAP))
-                        .children(signals),
+                    }),
                 ),
             )
+            .child(ignored_list(
+                open,
+                &day.ignored,
+                tz,
+                move |index| ignored_line_id(date, index),
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -1126,7 +1098,7 @@ impl WorklogView {
                     .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .tooltip(full_text_tooltip(intervals_full_text(ticket, tz)))
+                    .tooltip(full_text_tooltip(human_ranges(&ticket.intervals, tz)))
                     .child(SharedString::from(intervals)),
             )
             .child(
@@ -1254,12 +1226,23 @@ impl WorklogView {
                         .iter()
                         .enumerate()
                         .map(|(piece, session)| {
-                            let text = format!(
-                                "{} · {} – {}",
-                                session.label(),
-                                clock(session.start, tz),
-                                clock(session.end, tz),
-                            );
+                            // The times come before the directory: the pane
+                            // cuts the tail, and two pieces of one session are
+                            // told apart by them, not by where it ran.
+                            let text = match &session.directory {
+                                Some(directory) => format!(
+                                    "{} · {} – {} · {directory}",
+                                    session.label(),
+                                    clock(session.start, tz),
+                                    clock(session.end, tz),
+                                ),
+                                None => format!(
+                                    "{} · {} – {}",
+                                    session.label(),
+                                    clock(session.start, tz),
+                                    clock(session.end, tz),
+                                ),
+                            };
                             div()
                                 .id((
                                     ElementId::from("worklog-session"),
@@ -1313,10 +1296,10 @@ impl WorklogView {
                         .enumerate()
                         .map(|(index, marker)| {
                             let text = format!(
-                                "{} · {} · {:.2}{}",
+                                "{} · {}{}{}",
                                 clock(marker.ts, tz),
                                 source_label(marker.source),
-                                marker.confidence.unwrap_or_default(),
+                                confidence_note(marker.confidence),
                                 marker
                                     .evidence
                                     .as_deref()
@@ -1329,39 +1312,120 @@ impl WorklogView {
                                     format!("{}/{index}", detail.ticket),
                                 ),
                                 &text,
-                                None,
                                 cx,
                             )
                         })
                         .collect()
                 }),
             )
-            .child(
-                section("Ignored signals", cx).children(if detail.ignored.is_empty() {
-                    vec![muted("No signal of this ticket was ignored.", cx).into_any_element()]
-                } else {
-                    detail
-                        .ignored
-                        .iter()
-                        .enumerate()
-                        .map(|(index, signal)| {
-                            let text = ignored_text(signal, tz);
-                            detail_line(
-                                (
-                                    ElementId::from("worklog-detail-ignored"),
-                                    format!("{}/{index}", detail.ticket),
-                                ),
-                                &text,
-                                None,
-                                cx,
+            // The signals of this ticket the rules ignored: the same closed
+            // list the days show, on the same rule — they explain the work,
+            // they are not it (spec 14 §Day list).
+            .child(if detail.ignored.is_empty() {
+                section("Ignored signals", cx)
+                    .child(muted("No signal of this ticket was ignored.", cx))
+                    .into_any_element()
+            } else {
+                let open = self.detail_ignored_open;
+                let ticket = detail.ticket.clone();
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(rems(space::LABEL_GAP))
+                    .child(
+                        ignored_toggle(
+                            (
+                                ElementId::from("worklog-detail-ignored-toggle"),
+                                ticket.clone(),
+                            ),
+                            detail.ignored.len(),
+                            open,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.detail_ignored_open = !this.detail_ignored_open;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(ignored_list(
+                        open,
+                        &detail.ignored,
+                        tz,
+                        move |index| {
+                            (
+                                ElementId::from("worklog-detail-ignored"),
+                                format!("{ticket}/{index}"),
                             )
-                        })
-                        .collect()
-                }),
-            );
+                                .into()
+                        },
+                        cx,
+                    ))
+                    .into_any_element()
+            });
 
         detail_pane(&self.detail_scroll, body.into_any_element())
     }
+}
+
+/// The control that opens a list of ignored signals (spec 14: they explain the
+/// work, they are not it). It counts what it hides and its chevron says which
+/// way it goes; the page that owns the list gives it its click.
+fn ignored_toggle(id: impl Into<ElementId>, count: usize, open: bool) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        }))
+        .label(format!("Ignored signals ({count})"))
+        .tooltip(match open {
+            true => "Hide the signals the rules ignored",
+            false => "Show the signals the rules ignored, and why",
+        })
+}
+
+/// A list of ignored signals, closed unless the page says otherwise: one line
+/// each — `14:08 · KIT-0 · user_intent 0.40 — the ticket is not cached · …` —
+/// ellipsized at its pane, with the whole text on hover (spec 14 §Day list).
+fn ignored_list(
+    open: bool,
+    signals: &[model::IgnoredSignal],
+    tz: Tz,
+    id_of: impl Fn(usize) -> ElementId + 'static,
+    cx: &App,
+) -> AnyElement {
+    let lines: Vec<AnyElement> = signals
+        .iter()
+        .enumerate()
+        .map(|(index, signal)| {
+            let text = ignored_text(signal, tz);
+            div()
+                .id(id_of(index))
+                .test_support()
+                .aria_label(SharedString::from(text.clone()))
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .tooltip(full_text_tooltip(text.clone()))
+                .child(SharedString::from(text))
+                .into_any_element()
+        })
+        .collect();
+
+    Collapsible::new()
+        .open(open)
+        .content(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(rems(space::LABEL_GAP))
+                .children(lines),
+        )
+        .into_any_element()
 }
 
 /// The detail pane's scroll area: the pane's full height, clipped, so nothing
@@ -1387,13 +1451,11 @@ fn detail_pane(scroll: &ScrollHandle, content: AnyElement) -> AnyElement {
 /// One line of the detail pane: a session, a marker, an ignored signal. The
 /// whole text is on hover, because the line is as long as the report made it
 /// and the pane is not.
-fn detail_line(id: impl Into<ElementId>, text: &str, aria: Option<String>, cx: &App) -> AnyElement {
+fn detail_line(id: impl Into<ElementId>, text: &str, cx: &App) -> AnyElement {
     div()
         .id(id)
         .test_support()
-        .aria_label(SharedString::from(
-            aria.unwrap_or_else(|| text.to_owned()).replace('\n', " "),
-        ))
+        .aria_label(SharedString::from(text.replace('\n', " ")))
         .w_full()
         .min_w_0()
         .truncate()
@@ -1432,21 +1494,25 @@ fn summary_line(detail: &TicketDetail) -> String {
     )
 }
 
-/// `14:10–14:14, 14:21–14:28`: the intervals of a ticket, as the detail pane
-/// reads them.
+/// One interval as a person reads it: `14:10–14:14`.
 ///
 /// A range that crosses midnight keeps both days: `23:40 – 28 Oct 00:30`, since
 /// an hour that started yesterday cannot be read off a clock alone.
+fn range_text((start, end): model::Interval, tz: Tz) -> String {
+    let (start, end) = (start.with_timezone(&tz), end.with_timezone(&tz));
+    match start.date_naive() == end.date_naive() {
+        true => format!("{}–{}", start.format("%H:%M"), end.format("%H:%M")),
+        false => format!("{} – {}", start.format("%H:%M"), end.format("%d %b %H:%M")),
+    }
+}
+
+/// `14:10–14:14, 14:21–14:28`: the intervals of a ticket, as the detail pane and
+/// the report line read them.
 fn human_ranges(intervals: &[model::Interval], tz: Tz) -> String {
     intervals
         .iter()
-        .map(|(start, end)| {
-            let (start, end) = (start.with_timezone(&tz), end.with_timezone(&tz));
-            match start.date_naive() == end.date_naive() {
-                true => format!("{}–{}", start.format("%H:%M"), end.format("%H:%M")),
-                false => format!("{} – {}", start.format("%H:%M"), end.format("%d %b %H:%M")),
-            }
-        })
+        .copied()
+        .map(|range| range_text(range, tz))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1459,12 +1525,6 @@ fn window_label(day: &model::WorklogDay, tz: Tz) -> String {
 /// `1h45m`, `45m`, `0m`: the time the report lines use (spec 05 §6).
 fn hours_text(hours: f64) -> String {
     autosched_core::worklog::format_minutes(minutes_of(hours))
-}
-
-/// The wall clock — the time that actually passed — as the page's headline
-/// number at every level: the range, the week, the day (spec 14 §Header).
-fn wall_text(wall_hours: f64) -> String {
-    hours_text(wall_hours)
 }
 
 /// The Full-attribution sum, when it is larger than the wall clock: the page's
@@ -1481,52 +1541,30 @@ fn attributed_note(hours: f64, wall_hours: f64) -> Option<String> {
     }
 }
 
-/// `hours` as a whole number of minutes, never negative.
-fn minutes_of(hours: f64) -> i64 {
-    (hours * 60.0).round().max(0.0) as i64
-}
-
 /// `14:10–14:19, +2 more`: the intervals of a ticket of a day, as its row shows
 /// them. Past [`INLINE_INTERVALS`] the row counts the rest — the column is a
 /// column, not a place for the list to grow (spec 08 §Layout & balance). The
 /// whole list is on hover.
 fn intervals_text(ticket: &model::WorklogTicket, tz: Tz) -> String {
-    let shown: Vec<String> = ticket
-        .intervals
-        .iter()
-        .take(INLINE_INTERVALS)
-        .map(|(start, end)| format!("{}–{}", clock(*start, tz), clock(*end, tz)))
-        .collect();
-    let rest = ticket.intervals.len().saturating_sub(INLINE_INTERVALS);
-    let mut text = shown.join(", ");
-    if rest > 0 {
-        if text.is_empty() {
-            text = format!("+{rest} more");
-        } else {
-            text.push_str(&format!(", +{rest} more"));
-        }
-    }
-    text
-}
-
-/// The whole interval list of a ticket of a day: what the row's ellipsis hides.
-fn intervals_full_text(ticket: &model::WorklogTicket, tz: Tz) -> String {
-    ticket
-        .intervals
-        .iter()
-        .map(|(start, end)| format!("{}–{}", clock(*start, tz), clock(*end, tz)))
-        .collect::<Vec<_>>()
-        .join(", ")
+    inline_then_count(
+        ticket
+            .intervals
+            .iter()
+            .copied()
+            .map(|range| range_text(range, tz))
+            .collect(),
+        INLINE_INTERVALS,
+    )
 }
 
 /// One ignored signal, as the day row and the detail pane read it.
 fn ignored_text(signal: &model::IgnoredSignal, tz: Tz) -> String {
     format!(
-        "{} · {} · {} {:.2} — {}{}",
+        "{} · {} · {}{} — {}{}",
         clock(signal.ts, tz),
         signal.ticket,
         source_label(signal.source),
-        signal.confidence.unwrap_or_default(),
+        confidence_note(signal.confidence),
         signal.reason(),
         signal
             .evidence
@@ -1540,6 +1578,14 @@ fn ignored_text(signal: &model::IgnoredSignal, tz: Tz) -> String {
 /// that carries no source at all reads as the unknown one.
 fn source_label(source: Option<MarkerSource>) -> &'static str {
     source.unwrap_or(MarkerSource::Unknown).wire_name()
+}
+
+/// The detector's confidence, as the lines that explain a marker show it: only
+/// when the report carries one — a marker the detector left unscored was not
+/// scored `0.00`, and the reason beside it already says it is below the
+/// threshold (spec 05 §6).
+fn confidence_note(confidence: Option<f64>) -> String {
+    confidence.map_or_else(String::new, |confidence| format!(" {confidence:.2}"))
 }
 
 /// A section of the detail pane: its title, then its own content one step
