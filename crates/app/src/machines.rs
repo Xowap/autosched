@@ -131,7 +131,7 @@ impl Shell for DemoShell {
 mod fake {
     use super::*;
 
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Mutex;
 
     use autosched_worklog::{CommandOutput, ShellFuture};
@@ -171,6 +171,9 @@ mod fake {
         commands: Mutex<Vec<String>>,
         /// When set, every command fails with this (an unreachable machine).
         unreachable: Mutex<Option<String>>,
+        /// The process ids this machine runs (spec 05 §3): what the liveness
+        /// probe `read_plugin` asks about answers for them.
+        processes: Mutex<BTreeSet<i64>>,
     }
 
     impl Default for FakeShell {
@@ -186,6 +189,7 @@ mod fake {
                 files: Mutex::new(BTreeMap::new()),
                 commands: Mutex::new(Vec::new()),
                 unreachable: Mutex::new(None),
+                processes: Mutex::new(BTreeSet::new()),
             }
         }
 
@@ -195,6 +199,15 @@ mod fake {
                 .lock()
                 .expect("fake machine files")
                 .insert(path.to_owned(), contents.to_vec());
+        }
+
+        /// Record that this machine runs the process `pid`, so the liveness
+        /// probe of `read_plugin` answers for it (spec 05 §3).
+        pub fn runs(&self, pid: i64) {
+            self.processes
+                .lock()
+                .expect("fake machine processes")
+                .insert(pid);
         }
 
         /// What is at `path` right now.
@@ -268,6 +281,23 @@ mod fake {
             }
             if command.starts_with("mkdir -p ") {
                 return Ok(CommandOutput::ok_text(Vec::new()));
+            }
+            // The liveness probe of `plugin_running` (spec 05 §3): a machine
+            // answers for the pids a test staged as running, and says nothing
+            // at all while one of them is there — `kill -0` prints nothing.
+            if let Some(rest) = command.strip_prefix("kill -0 ") {
+                let (pid, _) = word(rest).ok_or("the kill argument is empty")?;
+                let pid: i64 = pid.parse().map_err(|_| format!("not a pid: {pid}"))?;
+                let runs = self
+                    .processes
+                    .lock()
+                    .expect("fake machine processes")
+                    .contains(&pid);
+                let answer = match runs {
+                    true => Vec::new(),
+                    false => autosched_worklog::PLUGIN_GONE_MARKER.as_bytes().to_vec(),
+                };
+                return Ok(CommandOutput::ok_text(answer));
             }
             if command.starts_with("bun run ") {
                 return Ok(CommandOutput::ok_text(SUMMARY));

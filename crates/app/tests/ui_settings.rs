@@ -1073,8 +1073,9 @@ impl MachinesFixture {
 
     /// Stage the plugin `installed` on `machine` and, when `loaded` is given,
     /// the heartbeat of the OpenCode version that loaded it (`version`,
-    /// `last_seen`), the way the plugin writes it (spec 05 §3).
-    fn stage(&self, machine: &Machine, installed: &str, loaded: Option<(&str, &str)>) {
+    /// `last_seen`) — the way the plugin writes it, and whether that OpenCode
+    /// still runs (spec 05 §3).
+    fn stage(&self, machine: &Machine, installed: &str, loaded: Option<Staged>) {
         let shell = self.shell(machine);
         let (dir, root) = self.paths(machine);
         shell.write(
@@ -1082,19 +1083,52 @@ impl MachinesFixture {
             format!("{{\"name\":\"autosched-work-report\",\"version\":\"{installed}\"}}\n")
                 .as_bytes(),
         );
-        let Some((version, last_seen)) = loaded else {
+        let Some(loaded) = loaded else {
             return;
         };
         let heartbeat = serde_json::json!({
-            "version": version,
+            "version": loaded.version,
             "loaded_at": "2026-10-27T08:00:00.000Z",
-            "last_seen": last_seen,
-            "pid": 4242,
+            "last_seen": loaded.last_seen,
+            "pid": PLUGIN_PID,
         });
         shell.write(
             &format!("{root}/{}", autosched_worklog::HEARTBEAT_FILE),
             format!("{heartbeat}\n").as_bytes(),
         );
+        if loaded.running {
+            shell.runs(PLUGIN_PID);
+        }
+    }
+}
+
+/// The pid the staged heartbeats name (spec 05 §3).
+const PLUGIN_PID: i64 = 4242;
+
+/// The heartbeat a test stages, and the process it names: `running` is what the
+/// liveness probe of `read_plugin` answers (spec 05 §3).
+#[derive(Clone, Copy)]
+struct Staged {
+    version: &'static str,
+    last_seen: &'static str,
+    running: bool,
+}
+
+/// The heartbeat of an OpenCode that loaded the plugin and still runs.
+fn running(version: &'static str, last_seen: &'static str) -> Staged {
+    Staged {
+        version,
+        last_seen,
+        running: true,
+    }
+}
+
+/// The heartbeat of an OpenCode that loaded the plugin and then stopped.
+fn stopped(version: &'static str, last_seen: &'static str) -> Staged {
+    Staged {
+        version,
+        last_seen,
+        running: false,
     }
 }
 
@@ -1221,8 +1255,9 @@ async fn the_work_reports_section_reports_the_plugin_of_every_machine(cx: &mut T
     assert_eq!(runs[0].status, "ok");
 }
 
-/// The three states the plugin row has to tell apart (spec 05 §3): nothing
-/// installed, installed but no OpenCode has loaded it, and loaded.
+/// The four states the plugin row has to tell apart (spec 05 §3): nothing
+/// installed, installed but no OpenCode has loaded it, loaded, and loaded by an
+/// OpenCode that has since stopped.
 #[gpui_kit::test]
 async fn the_plugin_row_says_installed_but_not_loaded(cx: &mut TestAppContext) {
     let fixture = MachinesFixture::new(settings_with_remote());
@@ -1254,7 +1289,7 @@ async fn the_plugin_row_says_loaded_and_how_long_ago(cx: &mut TestAppContext) {
     fixture.stage(
         &fixture.local(),
         "0.1.0",
-        Some(("0.1.0", "2026-10-27T08:57:00.000Z")),
+        Some(running("0.1.0", "2026-10-27T08:57:00.000Z")),
     );
     let (handle, view) = open_settings_at(
         cx,
@@ -1273,6 +1308,35 @@ async fn the_plugin_row_says_loaded_and_how_long_ago(cx: &mut TestAppContext) {
     );
 }
 
+/// An OpenCode that loaded the plugin and stopped: the heartbeat stays, and the
+/// age of its last report alone would leave the user guessing (spec 05 §3).
+#[gpui_kit::test]
+async fn the_plugin_row_says_when_opencode_is_not_running(cx: &mut TestAppContext) {
+    let fixture = MachinesFixture::new(settings_with_remote());
+    // The installed version moved on while OpenCode was stopped: nothing to
+    // restart, so the row says the one thing that matters — it captures nothing.
+    fixture.stage(
+        &fixture.local(),
+        "0.2.0",
+        Some(stopped("0.1.0", "2026-10-24T09:00:00.000Z")),
+    );
+    let (handle, view) = open_settings_at(
+        cx,
+        &fixture.services,
+        SettingsSection::WorkReports,
+        (1100., 1400.),
+    );
+    loaded(cx, handle, &view);
+
+    wait_until(cx, |cx| {
+        label_of(cx, handle, PLUGIN_STATE_ID).contains("OpenCode is not running")
+    });
+    assert_eq!(
+        label_of(cx, handle, PLUGIN_STATE_ID),
+        "This machine (zbook): OpenCode is not running — loaded 3 d ago · v0.1.0"
+    );
+}
+
 #[gpui_kit::test]
 async fn the_plugin_row_says_when_opencode_runs_another_version(cx: &mut TestAppContext) {
     let fixture = MachinesFixture::new(settings_with_remote());
@@ -1280,7 +1344,7 @@ async fn the_plugin_row_says_when_opencode_runs_another_version(cx: &mut TestApp
     fixture.stage(
         &fixture.remote(0),
         "0.2.0",
-        Some(("0.1.0", "2026-10-27T08:59:00.000Z")),
+        Some(running("0.1.0", "2026-10-27T08:59:00.000Z")),
     );
     let (handle, view) = open_settings_at(
         cx,

@@ -22,7 +22,7 @@ use autosched_db::repo;
 use autosched_db::row::{EverhourAccountRow, LinearAccountRow};
 use autosched_db::settings::{Settings, secret};
 use autosched_estimate::{CallPlan, EvalReport};
-use autosched_worklog::Heartbeat;
+use autosched_worklog::PluginStatus;
 use chrono::{DateTime, Utc};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::TitleBar;
@@ -447,23 +447,14 @@ pub struct ModelSummary {
 /// What the Work reports section knows about the plugin of one machine
 /// (`docs/spec/05-work-reports.md` §3, spec 12 §2: "plugin status").
 ///
-/// Two facts, because two different files carry them: the version installed in
-/// the machine's OpenCode plugin directory, and the heartbeat the OpenCode
-/// process that loaded it wrote in its report tree. An OpenCode process
-/// discovers plugins when it *starts*, so an installation that lands under a
-/// running `opencode serve` is installed and never loaded — which is exactly
-/// what the section has to say.
+/// What a machine reports is [`PluginStatus`]: `package.json` says what is
+/// installed there, the heartbeat says which OpenCode loaded it — and the
+/// process that wrote it is asked whether it still runs, so the row can tell
+/// "loaded" from "loaded, but nothing captures now".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginState {
-    /// What that machine reports: the installed version (or nothing installed)
-    /// and the heartbeat of the OpenCode process that loaded it, when one did.
-    Installed {
-        /// `package.json` version of the installed plugin; `None` when the
-        /// machine holds no plugin directory.
-        version: Option<String>,
-        /// The heartbeat of a loaded plugin (spec 05 §3).
-        heartbeat: Option<Heartbeat>,
-    },
+    /// What that machine answered.
+    Reported(PluginStatus),
     /// The machine could not be asked, in the words of the failure.
     Unreachable(String),
 }

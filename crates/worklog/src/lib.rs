@@ -51,10 +51,10 @@ pub use error::{Error, Result};
 pub use intervals::{RecomputeSummary, recompute_intervals};
 pub use local::{IngestSummary, LOCAL_SOURCE, covered_sessions, ingest_local, work_reports_root};
 pub use plugin::{
-    HEARTBEAT_FILE, Heartbeat, InstallReport, NO_HEARTBEAT_MARKER, NO_PLUGIN_MARKER,
-    PLUGIN_DIR_NAME, PluginSource, PluginStatus, REMOTE_PLUGIN_BACKUP_ROOT, REMOTE_PLUGIN_DIR,
-    install_plugin, installed_plugin_version, plugin_backup_root, plugin_dir, read_heartbeat,
-    read_plugin,
+    HEARTBEAT_FILE, Heartbeat, InstallReport, LoadedPlugin, NO_HEARTBEAT_MARKER, NO_PLUGIN_MARKER,
+    PLUGIN_DIR_NAME, PLUGIN_GONE_MARKER, PluginSource, PluginStatus, REMOTE_PLUGIN_BACKUP_ROOT,
+    REMOTE_PLUGIN_DIR, install_plugin, installed_plugin_version, plugin_backup_root, plugin_dir,
+    plugin_running, read_heartbeat, read_plugin,
 };
 pub use reimport::{ReplaceSummary, forget_reports};
 pub use remote::{

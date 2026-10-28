@@ -74,7 +74,9 @@ installed and captures nothing. The plugin therefore writes
 ```
 
 * `version` is this plugin's own `package.json` version, `pid` the OpenCode
-  process that loaded it;
+  process that loaded it (the `opencode serve` the interface talks to) — the app
+  asks that machine whether it still runs, which is how it tells *loaded* from
+  *capturing*;
 * `last_seen` is refreshed while events flow, at most once every 2 minutes
   (a busy session does not rewrite it per event);
 * the write is atomic (a pid-private temporary file, then a rename), so the app
@@ -83,9 +85,11 @@ installed and captures nothing. The plugin therefore writes
 
 The Autosched app reads it to say, per machine: *not installed* / *installed,
 not loaded by OpenCode yet — restart OpenCode on `<machine>`* / *loaded
-`<ago>` · v`<version>`* / a version mismatch, which means the installed files
-are newer than the ones OpenCode is running. Ingestion ignores it: report files
-are `*.jsonl` only. `test/heartbeat.test.ts` covers the write, the refresh
+`<ago>` · v`<version>`* / *OpenCode is not running — loaded `<ago>` ·
+v`<version>`* (the process the heartbeat names is gone: nothing captures until
+an OpenCode runs there again) / a version mismatch, which means the installed
+files are newer than the ones OpenCode is running. Ingestion ignores it: report
+files are `*.jsonl` only. `test/heartbeat.test.ts` covers the write, the refresh
 throttle and the failure path.
 
 ## Backfill

@@ -1220,38 +1220,46 @@ impl SettingsWindow {
 }
 
 /// What one machine's plugin state reads as (`docs/spec/05-work-reports.md`
-/// §3): the truth about the two files, in the words of what to do about it.
+/// §3): the truth about the two files and the process they name, in the words
+/// of what to do about it.
 ///
 /// `None` is a machine nothing is known about yet — one whose read has not come
 /// back, or a remote the form grew after the last read. `machine` is the name a
-/// restart has to happen on, `now` ages the heartbeat.
+/// restart has to happen on, `now` ages the last report.
 fn plugin_state_text(state: Option<&PluginState>, machine: &str, now: DateTime<Utc>) -> String {
-    match state {
-        None => "not checked yet".to_owned(),
-        Some(PluginState::Unreachable(error)) => format!("cannot be read: {error}"),
-        Some(PluginState::Installed { version: None, .. }) => "not installed".to_owned(),
-        // Installed, and no OpenCode has loaded it: the plugin landed while the
-        // running `opencode serve` had already discovered its plugins, which is
-        // the only time the two files disagree (spec 05 §3).
-        Some(PluginState::Installed {
-            version: Some(_),
-            heartbeat: None,
-        }) => format!(
+    let status = match state {
+        None => return "not checked yet".to_owned(),
+        Some(PluginState::Unreachable(error)) => return format!("cannot be read: {error}"),
+        Some(PluginState::Reported(status)) => status,
+    };
+    let Some(installed) = &status.version else {
+        return "not installed".to_owned();
+    };
+    // Installed, and no OpenCode has loaded it: the plugin landed while the
+    // running `opencode serve` had already discovered its plugins, which is the
+    // only time the two files disagree (spec 05 §3).
+    let Some(loaded) = &status.loaded else {
+        return format!(
             "installed, not loaded by OpenCode yet — restart OpenCode on {machine} \
              (a running `opencode serve` only discovers plugins when it starts)"
-        ),
-        Some(PluginState::Installed {
-            version: Some(installed),
-            heartbeat: Some(heartbeat),
-        }) if heartbeat.version == *installed => {
-            format!("loaded {} · v{installed}", ago(heartbeat.last_seen, now))
-        }
+        );
+    };
+    let heartbeat = &loaded.heartbeat;
+    let seen = ago(heartbeat.last_seen, now);
+    // The OpenCode that loaded it is gone: nothing captures until it runs
+    // again, and the next one loads whatever version is on disk — so the row
+    // says that and not "restart".
+    if !loaded.running {
+        return format!(
+            "OpenCode is not running — loaded {seen} · v{}",
+            heartbeat.version
+        );
+    }
+    match heartbeat.version == *installed {
+        true => format!("loaded {seen} · v{installed}"),
         // The version on disk is not the one OpenCode loaded: it was installed
         // under a running OpenCode, which keeps running the old files.
-        Some(PluginState::Installed {
-            version: Some(installed),
-            heartbeat: Some(heartbeat),
-        }) => format!(
+        false => format!(
             "installed v{installed}, OpenCode runs v{} — restart OpenCode",
             heartbeat.version
         ),

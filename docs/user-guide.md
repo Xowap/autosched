@@ -180,7 +180,9 @@ prompt and per assistant message, plus a **marker** whenever a message starts
 work on a ticket. The plugin also writes a small heartbeat (`plugin.json` in
 that machine's reports directory) when OpenCode loads it, and refreshes it while
 events flow: the *Plugin* row of Settings › Work reports reads it, so the row
-says *loaded 2 min ago · v0.1.0* only when the machine really captures, and
+says *loaded 2 min ago · v0.1.0* only when the machine really captures,
+*OpenCode is not running — loaded 3 d ago · v0.1.0* when nothing is capturing
+right now, and
 *installed, not loaded by OpenCode yet — restart OpenCode on that machine* when
 it does not. **OpenCode discovers plugins when it starts**: installing the
 plugin under a long-running `opencode serve` changes nothing until that
@@ -322,7 +324,9 @@ Common cases:
   there): a running `opencode serve` keeps running without the plugin until it
   is restarted, and the row says *installed, not loaded by OpenCode yet* while
   that is the case — the plugin also writes a heartbeat the moment it is loaded,
-  so *loaded 2 min ago · v0.1.0* is the row's proof that capture is working, and
+  so *loaded 2 min ago · v0.1.0* is the row's proof that capture is working,
+  *OpenCode is not running — loaded 3 d ago · v0.1.0* says the process that
+  loaded it is gone (nothing captures until an OpenCode runs there again), and
   *installed v0.2.0, OpenCode runs v0.1.0* means a restart is needed to pick up a
   newer plugin. The status panel's *Work reports* row and Activity name what
   failed (`ssh: exit status 255` → check the ssh destination).

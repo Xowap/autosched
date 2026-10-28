@@ -59,7 +59,7 @@ Sections (left list, form on the right — GPUI Kit `Form`/`Field`/`Input`/
 | Linear | list of **Linear accounts** (add/remove): name, API key (secret), detected workspace + user (read-only, from `viewer`), enabled | **Test connection** per account (runs `viewer`, shows workspace/user or the error) |
 | General | timezone | — |
 | Work hours | days, start, end, meeting fraction | live preview: "focus hours this week: 22.5h" |
-| Work reports | this machine's name, reports directory (read-only path), remote machines table (name, ssh destination, path, ssh args) with add/remove, excluded directories, idle gap, trailing pad, plugin status per machine (installed? loaded by OpenCode? which version?) | **Test** per remote (ssh listing), **Install plugin** (local and per remote; its success line says OpenCode has to be restarted there) |
+| Work reports | this machine's name, reports directory (read-only path), remote machines table (name, ssh destination, path, ssh args) with add/remove, excluded directories, idle gap, trailing pad, plugin status per machine (installed? loaded by OpenCode? which version? still running?) | **Test** per remote (ssh listing), **Install plugin** (local and per remote; its success line says OpenCode has to be restarted there) |
 | Estimation | OpenRouter API key (secret), chat model, embedding model, max calls per run | **Test connection**; shows cache stats (aspects, embeddings, last model metrics) |
 | Scheduling | Hard deadline label, review state names, default strategy | — |
 | Backup | enabled, endpoint, region, bucket, prefix, access key + secret (secrets) | **Test** (list prefix), **Back up now**, **Restore…** (choose generation, confirm dialog, restores to a new file and reopens) |

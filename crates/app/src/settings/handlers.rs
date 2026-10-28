@@ -484,10 +484,7 @@ impl SettingsWindow {
                 let root = machine.reports_root(&data_dir, &machine_name);
                 states.push(
                     match autosched_worklog::read_plugin(shell.as_ref(), &dir, &root).await {
-                        Ok(plugin) => PluginState::Installed {
-                            version: plugin.version,
-                            heartbeat: plugin.heartbeat,
-                        },
+                        Ok(plugin) => PluginState::Reported(plugin),
                         Err(error) => {
                             PluginState::Unreachable(one_line(&format!("{error:#}"), 200))
                         }

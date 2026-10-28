@@ -25,7 +25,10 @@
 //! in its work-report root ([`read_plugin`], [`read_heartbeat`]) says *loaded*.
 //! An OpenCode process discovers plugins when it starts, so an installation that
 //! lands under a running `opencode serve` is never discovered by it: the two
-//! answers differ exactly then, which is what makes them worth reading.
+//! answers differ exactly then, which is what makes them worth reading. The
+//! heartbeat names the process that wrote it, and [`plugin_running`] asks the
+//! same machine whether it still runs — *loaded* and *capturing now* are two
+//! different questions, and only the second one is what a user wants to know.
 
 use std::path::{Path, PathBuf};
 
@@ -228,16 +231,11 @@ pub async fn install_plugin(
 /// Fails when the machine cannot be asked (an ssh that does not connect is a
 /// failure, never "no plugin"), or when what is there is not a plugin.
 pub async fn installed_plugin_version(shell: &dyn Shell, dir: &str) -> Result<Option<String>> {
-    let command = format!(
-        "cat {file} 2>/dev/null || printf %s {marker}",
-        file = shell_path(&format!("{dir}/package.json")),
-        marker = quote(NO_PLUGIN_MARKER),
-    );
-    let output = run(shell, &command).await?;
-    if output == NO_PLUGIN_MARKER {
-        return Ok(None);
+    let path = format!("{dir}/package.json");
+    match read_or_marker(shell, &path, NO_PLUGIN_MARKER).await? {
+        Some(package) => Ok(Some(package_version(package.as_bytes())?)),
+        None => Ok(None),
     }
-    Ok(Some(package_version(output.as_bytes())?))
 }
 
 /// Run `command` and return its stdout as text, failing with what the command
@@ -248,20 +246,36 @@ async fn run(shell: &dyn Shell, command: &str) -> Result<String> {
 }
 
 /// What one machine holds as the work-report plugin (spec 05 §3): the version
-/// installed in its OpenCode plugin directory, and the heartbeat the OpenCode
-/// process that loaded it wrote in its work-report root.
+/// installed in its OpenCode plugin directory, and the OpenCode process that
+/// loaded it — with whether that process still runs.
 ///
 /// The two files answer two different questions — "is the plugin installed?"
-/// (`package.json`) and "did an OpenCode really load it, and which version?"
-/// (`plugin.json`) — because a plugin that lands while `opencode serve` is
-/// already running is never discovered by it: the machine looks installed and
-/// captures nothing.
+/// (`package.json`) and "did an OpenCode really load it, which version, and is
+/// it capturing now?" (`plugin.json`) — because a plugin that lands while
+/// `opencode serve` is already running is never discovered by it: the machine
+/// looks installed and captures nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginStatus {
     /// The version installed there, or `None` when no plugin is installed.
     pub version: Option<String>,
-    /// The heartbeat of the OpenCode process that loaded it, when one did.
-    pub heartbeat: Option<Heartbeat>,
+    /// The OpenCode process that loaded it, when one did.
+    pub loaded: Option<LoadedPlugin>,
+}
+
+/// The OpenCode process that loaded a machine's plugin, and whether it is still
+/// there (spec 05 §3).
+///
+/// This is what tells *loaded* from *capturing*: an OpenCode that loaded the
+/// plugin and then stopped keeps its heartbeat, and the age of `last_seen`
+/// alone cannot say whether nothing was captured because nothing happened or
+/// because nothing is running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedPlugin {
+    /// What the plugin wrote when OpenCode loaded it.
+    pub heartbeat: Heartbeat,
+    /// Whether the process the heartbeat names still runs, as that machine
+    /// answered [`plugin_running`].
+    pub running: bool,
 }
 
 /// What a loaded plugin writes at `<machine dir>/plugin.json` (spec 05 §3).
@@ -271,7 +285,7 @@ pub struct Heartbeat {
     pub version: String,
     /// When OpenCode loaded it.
     pub loaded_at: DateTime<Utc>,
-    /// When the plugin last saw an event.
+    /// When the plugin last saw an event (refreshed while events flow).
     pub last_seen: DateTime<Utc>,
     /// The process id of that OpenCode.
     pub pid: i64,
@@ -284,21 +298,30 @@ pub const HEARTBEAT_FILE: &str = "plugin.json";
 /// has loaded the plugin there.
 pub const NO_HEARTBEAT_MARKER: &str = "autosched-no-heartbeat";
 
+/// Printed by [`plugin_running`] once the OpenCode process of a heartbeat is
+/// gone; an empty answer means that process is still there (spec 05 §3).
+pub const PLUGIN_GONE_MARKER: &str = "autosched-plugin-gone";
+
 /// What `dir` (the plugin directory) and `root` (the machine's work-report
 /// root, [`crate::work_reports_root`] or a remote entry's path) say about the
 /// plugin of one machine (spec 05 §3).
 ///
 /// The heartbeat is only read when a plugin is installed: the plugin is what
-/// writes it, so a machine without one cannot hold it. Fails when the machine
-/// cannot be asked (an ssh that does not connect is a failure, never "no
-/// plugin"), or when what is there is not a plugin or not a heartbeat.
+/// writes it, so a machine without one cannot hold it. The process it names is
+/// probed right after, so the answer says both *loaded* and *capturing now*.
+/// Fails when the machine cannot be asked (an ssh that does not connect is a
+/// failure, never "no plugin"), or when what is there is not a plugin or not a
+/// heartbeat.
 pub async fn read_plugin(shell: &dyn Shell, dir: &str, root: &str) -> Result<PluginStatus> {
     let version = installed_plugin_version(shell, dir).await?;
-    let heartbeat = match version {
-        Some(_) => read_heartbeat(shell, root).await?,
-        None => None,
-    };
-    Ok(PluginStatus { version, heartbeat })
+    let mut loaded = None;
+    if version.is_some()
+        && let Some(heartbeat) = read_heartbeat(shell, root).await?
+    {
+        let running = plugin_running(shell, heartbeat.pid).await?;
+        loaded = Some(LoadedPlugin { heartbeat, running });
+    }
+    Ok(PluginStatus { version, loaded })
 }
 
 /// The heartbeat the OpenCode running on the machine behind `shell` wrote in
@@ -309,28 +332,57 @@ pub async fn read_plugin(shell: &dyn Shell, dir: &str, root: &str) -> Result<Plu
 /// machine (an older, hand-edited or truncated file), not something to guess
 /// around.
 pub async fn read_heartbeat(shell: &dyn Shell, root: &str) -> Result<Option<Heartbeat>> {
-    let command = heartbeat_command(root);
-    let output = run(shell, &command).await?;
-    if output == NO_HEARTBEAT_MARKER {
+    let path = format!("{root}/{HEARTBEAT_FILE}");
+    let Some(text) = read_or_marker(shell, &path, NO_HEARTBEAT_MARKER).await? else {
         return Ok(None);
-    }
-    let heartbeat: Heartbeat = serde_json::from_str(&output).map_err(|error| {
-        Error::Plugin(format!(
-            "the plugin heartbeat {root}/{HEARTBEAT_FILE} is invalid: {error}"
-        ))
+    };
+    let heartbeat: Heartbeat = serde_json::from_str(&text).map_err(|error| {
+        Error::Plugin(format!("the plugin heartbeat {path} is invalid: {error}"))
     })?;
     Ok(Some(heartbeat))
 }
 
-/// The command that reads a machine's heartbeat, or prints
-/// [`NO_HEARTBEAT_MARKER`] when it holds none (the protocol of
-/// [`installed_plugin_version`], applied to the other file).
-fn heartbeat_command(root: &str) -> String {
-    format!(
+/// Whether the OpenCode process `pid` still runs on the machine behind `shell`
+/// (spec 05 §3).
+///
+/// `kill -0` sends no signal: it fails exactly when no process of that id is
+/// left *for this user*, which is when this answers `false`. The heartbeat is
+/// written by the OpenCode process that loaded the plugin into this user's
+/// report root, so the probe runs with the identity that wrote it. A pid a
+/// newer process has recycled reads as running — the probe can only ever add
+/// "it stopped", never claim a capture.
+///
+/// An answer that is neither empty nor [`PLUGIN_GONE_MARKER`] is an error: a
+/// probe nobody can read is not evidence that the process is there.
+pub async fn plugin_running(shell: &dyn Shell, pid: i64) -> Result<bool> {
+    let command = format!(
+        "kill -0 {pid} 2>/dev/null || printf %s {}",
+        quote(PLUGIN_GONE_MARKER)
+    );
+    let output = run(shell, &command).await?;
+    match output.trim() {
+        "" => Ok(true),
+        PLUGIN_GONE_MARKER => Ok(false),
+        other => Err(Error::Plugin(format!(
+            "the liveness probe of the OpenCode process {pid} answered {other:?}"
+        ))),
+    }
+}
+
+/// What `path` holds on the machine behind `shell`, or `None` when the machine
+/// holds no such file: the `cat … || printf %s <marker>` probe the plugin reads
+/// of spec 05 §3 share.
+async fn read_or_marker(shell: &dyn Shell, path: &str, marker: &str) -> Result<Option<String>> {
+    let command = format!(
         "cat {file} 2>/dev/null || printf %s {marker}",
-        file = shell_path(&format!("{root}/{HEARTBEAT_FILE}")),
-        marker = quote(NO_HEARTBEAT_MARKER),
-    )
+        file = shell_path(path),
+        marker = quote(marker),
+    );
+    let output = run(shell, &command).await?;
+    match output == marker {
+        true => Ok(None),
+        false => Ok(Some(output)),
+    }
 }
 
 /// The `version` of a `package.json`.
@@ -587,13 +639,32 @@ mod tests {
     }
 
     /// The heartbeat a machine's OpenCode writes, as it writes it
-    /// (`plugins/work-report/src/heartbeat.ts`).
-    const HEARTBEAT: &str = "{\"version\":\"0.1.0\",\"loaded_at\":\"2026-10-28T08:51:00.000Z\",\
-                              \"last_seen\":\"2026-10-28T09:12:03.120Z\",\"pid\":4242}\n";
+    /// (`plugins/work-report/src/heartbeat.ts`): `pid` is the process the
+    /// liveness probe is asked about.
+    fn heartbeat(pid: i64) -> String {
+        format!(
+            "{{\"version\":\"0.1.0\",\"loaded_at\":\"2026-10-28T08:51:00.000Z\",\
+             \"last_seen\":\"2026-10-28T09:12:03.120Z\",\"pid\":{pid}}}\n"
+        )
+    }
 
-    #[tokio::test]
-    async fn a_loaded_plugin_reports_the_version_installed_and_the_one_it_runs() {
-        let (shell, root) = fixture();
+    /// A process id nothing runs under any more: a child that has been reaped.
+    fn reaped_pid() -> i64 {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("`true` starts");
+        let pid = i64::from(child.id());
+        child.wait().expect("`true` ends");
+        pid
+    }
+
+    /// The machine holds the plugin and, when `heartbeat` is given, the
+    /// heartbeat of the OpenCode process it names (spec 05 §3).
+    async fn machine_with_plugin(
+        shell: &Arc<RecordingShell>,
+        root: &tempfile::TempDir,
+        heartbeat: Option<&str>,
+    ) -> (String, String) {
         let dir = root.path().join(PLUGIN_DIR_NAME);
         let reports = root.path().join("work-reports/zbook");
         install_plugin(
@@ -604,52 +675,87 @@ mod tests {
         )
         .await
         .unwrap();
-        std::fs::create_dir_all(&reports).unwrap();
-        std::fs::write(reports.join(HEARTBEAT_FILE), HEARTBEAT).unwrap();
+        if let Some(heartbeat) = heartbeat {
+            std::fs::create_dir_all(&reports).unwrap();
+            std::fs::write(reports.join(HEARTBEAT_FILE), heartbeat).unwrap();
+        }
+        (dir.display().to_string(), reports.display().to_string())
+    }
 
-        let status = read_plugin(
-            shell.as_ref(),
-            &dir.display().to_string(),
-            &reports.display().to_string(),
-        )
-        .await
-        .unwrap();
+    #[tokio::test]
+    async fn a_loaded_plugin_reports_the_version_installed_and_the_one_it_runs() {
+        let (shell, root) = fixture();
+        let heartbeat = heartbeat(i64::from(std::process::id()));
+        let (dir, reports) = machine_with_plugin(&shell, &root, Some(&heartbeat)).await;
+
+        let status = read_plugin(shell.as_ref(), &dir, &reports).await.unwrap();
 
         assert_eq!(status.version.as_deref(), Some("0.1.0"));
-        let heartbeat = status.heartbeat.expect("OpenCode loaded the plugin");
-        assert_eq!(heartbeat.version, "0.1.0");
-        assert_eq!(heartbeat.pid, 4242);
+        let loaded = status.loaded.expect("OpenCode loaded the plugin");
+        assert_eq!(loaded.heartbeat.version, "0.1.0");
+        assert_eq!(loaded.heartbeat.pid, i64::from(std::process::id()));
         assert_eq!(
-            heartbeat.loaded_at,
+            loaded.heartbeat.loaded_at,
             "2026-10-28T08:51:00Z".parse::<DateTime<Utc>>().unwrap()
         );
-        assert!(heartbeat.last_seen > heartbeat.loaded_at);
+        assert!(loaded.heartbeat.last_seen > loaded.heartbeat.loaded_at);
+        assert!(
+            loaded.running,
+            "the probe runs on a real machine: this test's own process is there"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_process_of_a_heartbeat_that_stopped_is_not_running() {
+        let (shell, root) = fixture();
+        let heartbeat = heartbeat(reaped_pid());
+        let (dir, reports) = machine_with_plugin(&shell, &root, Some(&heartbeat)).await;
+
+        let status = read_plugin(shell.as_ref(), &dir, &reports).await.unwrap();
+
+        let loaded = status.loaded.expect("the heartbeat is still there");
+        assert_eq!(loaded.heartbeat.version, "0.1.0");
+        assert!(
+            !loaded.running,
+            "a process that is gone is the one thing the probe can prove"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_answers_something_else_is_an_error() {
+        // `kill -0` says nothing while the process is there: an answer this
+        // side does not know is not evidence that it is.
+        let odd = FixedShell(CommandOutput::ok_text("maybe-gone\n"));
+        let error = plugin_running(&odd, 42)
+            .await
+            .expect_err("a probe with an unreadable answer is a failure");
+        assert!(error.to_string().contains("liveness probe"), "{error}");
+
+        let quiet = FixedShell(CommandOutput::ok_text(Vec::new()));
+        assert!(plugin_running(&quiet, 42).await.unwrap());
+
+        // A probe that never ran (an ssh that does not connect) says nothing at
+        // all about the process: it is a failure, never "it stopped".
+        let unreachable = FixedShell(CommandOutput::new(
+            Some(255),
+            Vec::new(),
+            b"ssh: connect to host laptop: Connection refused".to_vec(),
+        ));
+        let error = plugin_running(&unreachable, 42)
+            .await
+            .expect_err("an unreachable machine cannot answer for the process");
+        assert!(error.to_string().contains("Connection refused"), "{error}");
     }
 
     #[tokio::test]
     async fn an_installed_plugin_nobody_loaded_has_no_heartbeat() {
         let (shell, root) = fixture();
-        let dir = root.path().join(PLUGIN_DIR_NAME);
-        let reports = root.path().join("work-reports/zbook");
-        install_plugin(
-            shell.as_ref(),
-            &dir.display().to_string(),
-            &source("0.1.0"),
-            &root.path().join("backups").display().to_string(),
-        )
-        .await
-        .unwrap();
+        let (dir, reports) = machine_with_plugin(&shell, &root, None).await;
 
-        let status = read_plugin(
-            shell.as_ref(),
-            &dir.display().to_string(),
-            &reports.display().to_string(),
-        )
-        .await
-        .unwrap();
+        let status = read_plugin(shell.as_ref(), &dir, &reports).await.unwrap();
 
         assert_eq!(status.version.as_deref(), Some("0.1.0"));
-        assert_eq!(status.heartbeat, None, "no OpenCode has loaded it yet");
+        assert_eq!(status.loaded, None, "no OpenCode has loaded it yet");
     }
 
     #[tokio::test]
@@ -666,13 +772,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status.version, None);
-        assert_eq!(status.heartbeat, None);
+        assert_eq!(status.loaded, None);
 
         let commands = commands(&shell);
         assert!(
             commands
                 .iter()
-                .all(|command| !command.contains(HEARTBEAT_FILE)),
+                .all(|command| !command.contains(HEARTBEAT_FILE) && !command.starts_with("kill ")),
             "a machine that holds no plugin is not asked about its heartbeat: {commands:?}"
         );
     }
@@ -690,17 +796,36 @@ mod tests {
         assert!(error.to_string().contains("is invalid"), "{error}");
     }
 
-    #[test]
-    fn the_heartbeat_command_reads_the_file_or_says_so() {
+    #[tokio::test]
+    async fn the_plugin_probes_are_the_commands_a_machine_understands() {
+        let (shell, _root) = fixture();
+
+        // A file the machine does not hold: the marker, never an empty answer
+        // (which is what `plugin_running` reads as "the process is there"). The
+        // path is a `~` one: only the machine's own shell expands a home.
         assert_eq!(
-            heartbeat_command("/home/remys/.local/share/autosched/work-reports/zbook"),
-            "cat '/home/remys/.local/share/autosched/work-reports/zbook/plugin.json' \
-             2>/dev/null || printf %s 'autosched-no-heartbeat'"
+            read_or_marker(shell.as_ref(), "~/.autosched-not-there", NO_PLUGIN_MARKER)
+                .await
+                .unwrap(),
+            None
         );
+
+        // The liveness probe, on a real machine: `kill -0` sends no signal and
+        // says nothing while the process is there.
+        let alive = i64::from(std::process::id());
+        let gone = reaped_pid();
+        assert!(plugin_running(shell.as_ref(), alive).await.unwrap());
+        assert!(!plugin_running(shell.as_ref(), gone).await.unwrap());
+
         assert_eq!(
-            heartbeat_command("~/.local/share/autosched/work-reports/zbook"),
-            "cat \"$HOME\"/'.local/share/autosched/work-reports/zbook/plugin.json' \
-             2>/dev/null || printf %s 'autosched-no-heartbeat'"
+            commands(&shell),
+            vec![
+                "cat \"$HOME\"/'.autosched-not-there' 2>/dev/null \
+                 || printf %s 'autosched-no-plugin'"
+                    .to_owned(),
+                format!("kill -0 {alive} 2>/dev/null || printf %s 'autosched-plugin-gone'"),
+                format!("kill -0 {gone} 2>/dev/null || printf %s 'autosched-plugin-gone'"),
+            ]
         );
     }
 

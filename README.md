@@ -92,7 +92,8 @@ itself on **Linear**.
    **OpenCode has to be restarted on that machine**: a running `opencode serve`
    only discovers plugins when it starts, and the plugin row says
    *installed, not loaded by OpenCode yet* until it has been restarted (then
-   *loaded 2 min ago · v0.1.0*).
+   *loaded 2 min ago · v0.1.0*, or *OpenCode is not running — loaded 3 d ago ·
+   v0.1.0* once that OpenCode has stopped).
    With an OpenRouter key configured, **Estimation › Train on history** then
    fetches the tickets the reports name, estimates them and trains the model.
 

@@ -128,23 +128,32 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
 - **Heartbeat** (`plugin.json` in the machine directory, §1): written the moment
   OpenCode loads the plugin and refreshed while events flow, at most once every
   2 minutes. `{version, loaded_at, last_seen, pid}` — `version` from the
-  installed `package.json`, `pid` the OpenCode process that loaded it. The write
-  is atomic (a pid-private temporary file, then a rename) and can never throw:
-  like every other write of the capture path, a failure is an `[autosched]`
-  log line. It exists because an OpenCode process discovers plugins when it
-  **starts**: a plugin installed while a long-lived `opencode serve` is already
-  running is never loaded by it, and without the heartbeat the app can only see
-  the `package.json` on disk and would report "installed" for a machine that
-  captures nothing.
+  installed `package.json`, `pid` the OpenCode process that loaded it (the
+  `opencode serve` the CLI and the interface talk to, not the client in front of
+  it). The write is atomic (a pid-private temporary file, then a rename) and can
+  never throw: like every other write of the capture path, a failure is an
+  `[autosched]` log line. It exists because an OpenCode process discovers
+  plugins when it **starts**: a plugin installed while a long-lived
+  `opencode serve` is already running is never loaded by it, and without the
+  heartbeat the app can only see the `package.json` on disk and would report
+  "installed" for a machine that captures nothing.
 - **What the app says** (Settings › Work reports, spec 12 §2): the plugin row
   reads both files of the machine and states which of these is true —
   `not installed`; `installed, not loaded by OpenCode yet — restart OpenCode on
   <machine> (a running `opencode serve` only discovers plugins when it starts)`;
-  `loaded <ago> · v<version>`; or, when the two versions differ,
-  `installed v<installed>, OpenCode runs v<loaded> — restart OpenCode` (a new
-  version was installed under a still-running OpenCode). Values are read on the
-  local machine and over the same `Shell` port (POSIX `sh`) as the remotes. The
-  success line of **Install plugin** repeats the restart, because installing
+  `loaded <ago> · v<version>`; `OpenCode is not running — loaded <ago> ·
+  v<version>`; or, when the two versions differ, `installed v<installed>,
+  OpenCode runs v<loaded> — restart OpenCode` (a new version was installed under
+  a still-running OpenCode). `<ago>` is how long ago the plugin last reported
+  (`last_seen`, the only field that moves while OpenCode works): the row answers
+  *is it capturing?*, not *when was it installed*. The row says *not running*
+  when the process the heartbeat names is gone — and then it does not compare
+  the versions, because the next OpenCode to start loads whatever is installed.
+  Values are read on the local machine and over the same `Shell` port (POSIX
+  `sh`) as the remotes: the two files with the `cat … || printf %s <marker>`
+  probe of §5, the process with `kill -0 <pid>` (which sends nothing, and fails
+  exactly when no such process is left for the user who wrote the heartbeat).
+  The success line of **Install plugin** repeats the restart, because installing
   alone never loads anything into a running OpenCode.
 - Options: `machine`, `dir`, `threshold`, `teamKeys`, `featureSkills`.
 - Install: Settings › Work reports › **Install plugin** (local, and per remote) copies the plugin to
@@ -218,8 +227,8 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   2. for each file grown past its cursor: `ssh <host> "tail -c +<offset+1> <path>/<file>"`.
 
   The plugin row of §3 reads the same machine over the same port, in its own
-  `cat <plugin.json> 2>/dev/null || printf %s <marker>` probe, so nothing of
-  the remote side needs a second transport.
+  `cat <plugin.json> 2>/dev/null || printf %s <marker>` and `kill -0 <pid>`
+  probes, so nothing of the remote side needs a second transport.
   Remote failures are logged and surfaced in the UI status bar, never fatal.
 - Invalid lines are counted and skipped (`warn!` with file:line).
 - Insert into `work_event` with `INSERT … ON CONFLICT(id) DO UPDATE … WHERE
