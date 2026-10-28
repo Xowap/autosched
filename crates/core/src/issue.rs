@@ -47,24 +47,6 @@ impl StateType {
     pub fn is_canceled(self) -> bool {
         matches!(self, StateType::Canceled | StateType::Duplicate)
     }
-
-    /// The name this kind has in Linear (`state.type`), the serde
-    /// representation of `docs/spec/01-data-model.md`.
-    ///
-    /// It is what a workflow state of a team is compared with: "Mark done"
-    /// offers the `completed` states of the team and "Mark canceled" its
-    /// `canceled` ones (spec 02 §Mutations).
-    pub fn type_name(self) -> &'static str {
-        match self {
-            StateType::Triage => "triage",
-            StateType::Backlog => "backlog",
-            StateType::Unstarted => "unstarted",
-            StateType::Started => "started",
-            StateType::Completed => "completed",
-            StateType::Canceled => "canceled",
-            StateType::Duplicate => "duplicate",
-        }
-    }
 }
 
 /// The name of a Linear priority (`0` none, `1` urgent … `4` low), or `None`
@@ -700,26 +682,6 @@ mod tests {
         assert!(duplicate.is_closed() && duplicate.is_canceled());
         assert!(!StateType::Started.is_closed());
         assert!(!StateType::Triage.is_closed());
-    }
-
-    #[test]
-    fn state_type_names_are_linear_names() {
-        // The wire values of `docs/spec/01-data-model.md`, which is what a
-        // team's workflow states are matched against (spec 02 §Mutations).
-        for state in [
-            StateType::Triage,
-            StateType::Backlog,
-            StateType::Unstarted,
-            StateType::Started,
-            StateType::Completed,
-            StateType::Canceled,
-            StateType::Duplicate,
-        ] {
-            assert_eq!(
-                serde_json::to_string(&state).expect("a state serialises"),
-                format!("\"{}\"", state.type_name())
-            );
-        }
     }
 
     #[test]

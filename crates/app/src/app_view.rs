@@ -30,6 +30,7 @@ use gpui_kit::{
 };
 
 use crate::views::activity::ActivityView;
+use crate::views::buckets::Reveal;
 use crate::views::schedule::ScheduleEvent;
 use crate::views::triage::TriageEvent;
 use crate::views::worklog::{WorklogEvent, WorklogView};
@@ -404,13 +405,22 @@ impl AppView {
     /// "Locate in buckets", from Triage, Scheduling and the Work log).
     ///
     /// The pages are separate views that never talk to each other; the shell
-    /// owns both, so it is the one that can answer the request.
+    /// owns both, so it is the one that can answer the request — and the only
+    /// one that can say so when the answer is that the ticket is in no bucket.
     fn show_in_buckets(&mut self, identifier: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // The page is what the command promises, so it is shown whatever the
-        // tree can find; the row is revealed when the tree holds it
-        // (spec 08: "Locate in buckets").
-        self.buckets_view
+        let revealed = self
+            .buckets_view
             .update(cx, |view, cx| view.reveal(identifier, window, cx));
+        if revealed == Reveal::Nowhere {
+            // The command promises a row in the tree: a ticket that is in no
+            // bucket has none, and saying so beats switching to a tree that
+            // selected nothing (spec 08: "Locate in buckets").
+            window.push_notification(
+                Notification::info(format!("{identifier} is in no bucket.")),
+                cx,
+            );
+            return;
+        }
         self.select_page(Page::Buckets, cx);
     }
 

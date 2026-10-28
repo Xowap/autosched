@@ -77,6 +77,123 @@ async fn locating_a_ticket_in_the_tree(cx: &mut TestAppContext) {
     .expect("window update");
 }
 
+/// **Locate in buckets** on a ticket that is in no bucket says so instead of
+/// switching to a tree that selected nothing (spec 08, item 7 of the user
+/// feedback).
+#[gpui_kit::test]
+async fn locating_a_ticket_that_is_in_no_bucket_says_so(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = a_ticket_in_no_bucket(cx, handle, &app_view);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ticket_id(date, &ticket), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the ticket detail", |window, _| {
+        window.try_find(LOCATE_IN_BUCKETS_ID).is_some()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(LOCATE_IN_BUCKETS_ID, cx);
+    })
+    .expect("window update");
+    settle(cx, handle);
+
+    // The page stayed: the command promises a row in the tree, this ticket has
+    // none, and the notification is what says so.
+    cx.update_window(handle, |_, window, _| {
+        assert!(
+            window
+                .try_find(WORKLOG_VIEW_ID)
+                .is_some_and(|page| page.visible()),
+            "the Work log stays on screen"
+        );
+        assert!(
+            window.try_find(BUCKETS_VIEW_ID).is_none(),
+            "the tree is not shown for a ticket it cannot show"
+        );
+        assert!(
+            !window.find_all("notification").is_empty(),
+            "and the page says why it did not switch"
+        );
+    })
+    .expect("window update");
+}
+
+/// Give the shell the frames its answer needs: a page switch lands on a later
+/// frame than the click that asked for it.
+fn settle(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    for _ in 0..20 {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("window update");
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A ticket of the page the bucket tree holds no row for, narrowed to by the
+/// search so its row is on screen: what "Locate in buckets" cannot show
+/// (spec 08).
+///
+/// The whole demo history is in range ("This month"), because a ticket worked
+/// on before this week is exactly one the tree may not hold.
+fn a_ticket_in_no_bucket(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    app_view: &Entity<AppView>,
+) -> (NaiveDate, String) {
+    cx.update_window(handle, |_, window, cx| {
+        window.click(RANGE_ID, cx);
+        window.click(("preset", 2usize), cx);
+    })
+    .expect("window update");
+
+    // The tree's rows are loaded before the question is asked: a model that is
+    // still loading answers "no row" for every ticket.
+    wait_for_ui(cx, handle, "the tree's rows", |window, cx| {
+        window.render_frame(cx);
+        app_view.read(cx).buckets_view().read(cx).is_loaded()
+    });
+    let mut found = None;
+    wait_for_ui(cx, handle, "a ticket that is in no bucket", |window, cx| {
+        window.render_frame(cx);
+        found = app_view
+            .read(cx)
+            .worklog_view()
+            .read(cx)
+            .tickets()
+            .into_iter()
+            .find(|(_, ticket)| {
+                app_view
+                    .read(cx)
+                    .buckets_view()
+                    .read(cx)
+                    .model()
+                    .and_then(|model| model.row_of(ticket))
+                    .is_none()
+            });
+        found.is_some()
+    });
+    let (_, ticket) = found.expect("the page lists a ticket that is in no bucket");
+
+    // The search keeps the days the ticket worked on, so its row is the one
+    // the page shows first.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(SEARCH_ID, cx);
+        window.input(&ticket, cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the searched ticket", |window, cx| {
+        window.render_frame(cx);
+        app_view
+            .read(cx)
+            .worklog_view()
+            .read(cx)
+            .first_ticket()
+            .is_some_and(|(_, found)| found == ticket)
+    });
+    first_ticket(cx, app_view)
+}
+
 /// Open the shell on the demo dataset and show the Work log.
 fn open_worklog(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (handle, app_view) = open_demo_app(cx);

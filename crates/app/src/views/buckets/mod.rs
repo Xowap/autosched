@@ -118,6 +118,20 @@ const NEW_BUCKET_NAME: &str = "New bucket";
 /// they could not be read.
 type Loaded = Result<(data::BucketData, Option<Vec<i32>>), anyhow::Error>;
 
+/// What [`BucketsView::reveal`] did with a "Locate in buckets" (spec 08): the
+/// caller offers the command from another page, so it is the tree that says
+/// where the ticket actually is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reveal {
+    /// The tree holds the ticket's row: it is selected, its ancestor buckets
+    /// are open and it is scrolled into view.
+    Row,
+    /// The tree is still loading: it shows the row as soon as its rows arrive.
+    Waiting,
+    /// The ticket is in no bucket, so the tree has no row for it.
+    Nowhere,
+}
+
 /// What the tab knows about its rows: loading, loaded, or failed
 /// (Coding Guides, "represent async operations with explicit states").
 enum LoadState {
@@ -163,9 +177,6 @@ pub struct BucketsView {
     weight_written: SharedString,
     /// Weight of the selected bucket.
     weight_input: Entity<InputState>,
-    /// Generation of the newest load, so a slow earlier load cannot overwrite
-    /// a newer one.
-    load_generation: u64,
     /// Whether a load is in flight.
     loading: bool,
     /// Whether a change asked for a load while one was in flight.
@@ -232,7 +243,6 @@ impl BucketsView {
             name_written: SharedString::default(),
             weight_input,
             weight_written: SharedString::default(),
-            load_generation: 0,
             loading: false,
             reload_queued: false,
             panes,
@@ -334,9 +344,6 @@ impl BucketsView {
         let db = services.database().clone();
         let settings = services.settings();
         let now = services.now();
-        self.load_generation += 1;
-        let generation = self.load_generation;
-
         let receiver = services.spawn(async move {
             let rows = data::BucketData::load(&db, &settings, now).await?;
             let expanded: Option<Vec<i32>> = repo::settings::get(&db, EXPANDED_KEY).await?;
@@ -347,7 +354,7 @@ impl BucketsView {
             let loaded = receiver.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |view, cx| {
-                    view.apply_load(generation, loaded, window, cx);
+                    view.apply_load(loaded, window, cx);
                     view.loading = false;
                     // A change that arrived while this load ran asked for
                     // another one, and the rows on screen are older than that
@@ -361,18 +368,14 @@ impl BucketsView {
         .detach();
     }
 
-    /// Apply a finished load, unless a newer one started meanwhile.
+    /// Apply a finished load: [`Self::reload`] runs one at a time, so a load
+    /// that lands is always the newest one.
     pub(super) fn apply_load(
         &mut self,
-        generation: u64,
         loaded: Result<Loaded, oneshot::Canceled>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if generation != self.load_generation {
-            return;
-        }
-
         match loaded {
             Ok(Ok((rows, expanded))) => {
                 let model = BucketModel::new(rows);
@@ -527,25 +530,22 @@ impl BucketsView {
     /// ancestor bucket of its placement, select the row and scroll it into
     /// view (spec 08: "Locate in buckets", from Triage, Scheduling and the
     /// Work log).
-    ///
-    /// `false` when the ticket is in no bucket: the caller only offers the
-    /// command where there is a row to show.
     pub fn reveal(
         &mut self,
         identifier: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Reveal {
         // The tree may still be loading: the command is kept and run as soon
         // as the rows are there, rather than doing nothing.
         let Some(model) = self.model() else {
             self.pending_reveal = Some(identifier.to_owned());
-            return false;
+            return Reveal::Waiting;
         };
         // [`BucketModel::row_of`] only names a row the tree renders, so there
         // is nothing left to check here.
         let Some(row) = model.row_of(identifier) else {
-            return false;
+            return Reveal::Nowhere;
         };
 
         // Every ancestor bucket of the row opens: a row inside a collapsed
@@ -567,7 +567,7 @@ impl BucketsView {
         self.sync_editors(window, cx);
         self.reveal_row(&row);
         cx.notify();
-        true
+        Reveal::Row
     }
 
     /// The bucket the inspector's fields edit.

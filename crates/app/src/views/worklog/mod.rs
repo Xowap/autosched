@@ -294,12 +294,25 @@ impl WorklogView {
         }
     }
 
-    /// The first ticket the page lists. The screenshot driver selects it to
-    /// show a filled detail pane; the page itself does not read it.
+    /// Every ticket the page lists, in the order it lists them: the newest day
+    /// first, most time first inside a day. The screenshot driver picks from it
+    /// and the UI tests pick one to open; the page itself does not read it.
+    pub fn tickets(&self) -> Vec<(NaiveDate, String)> {
+        self.data()
+            .into_iter()
+            .flat_map(|data| {
+                data.days.iter().flat_map(|day| {
+                    day.tickets
+                        .iter()
+                        .map(move |ticket| (day.date, ticket.ticket.clone()))
+                })
+            })
+            .collect()
+    }
+
+    /// The first ticket the page lists.
     pub fn first_ticket(&self) -> Option<(NaiveDate, String)> {
-        let day = self.data()?.days.first()?;
-        let ticket = day.tickets.first()?;
-        Some((day.date, ticket.ticket.clone()))
+        self.tickets().into_iter().next()
     }
 
     /// The time zone the page shows its times in (spec 12 §2: the settings').

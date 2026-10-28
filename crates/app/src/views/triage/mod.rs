@@ -23,7 +23,6 @@ pub use list::{
 };
 
 use std::future::Future;
-use std::time::Duration;
 
 use autosched_db::repo;
 use gpui_kit::component::{
@@ -45,7 +44,7 @@ use gpui_kit::{
 use crate::data::{self, RowId};
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
-use crate::shell::{Page, PageHeader};
+use crate::shell::{Page, PageHeader, undo};
 
 pub use details::{DETAILS_ID, LOCATE_IN_BUCKETS_ID};
 
@@ -59,9 +58,6 @@ pub const KEY_CONTEXT: &str = "Triage";
 
 /// Element id of the pane group holding the list and the details.
 const PANES_ID: &str = "triage-panes";
-
-/// How long a discarded sequence can be put back (spec 08: "Undo for 8 s").
-const UNDO_WINDOW: Duration = Duration::from_secs(8);
 
 /// The two panes of the tab (spec 08 §Layout & balance).
 ///
@@ -458,15 +454,15 @@ impl TriageView {
         self.focus_handle.focus(window, cx);
         let unplace_root = root_id.clone();
         let unplace_identifier = identifier.clone();
-        self.offer_undo::<PlaceUndo>(
+        undo::offer_undo::<Self, PlaceUndo>(
+            window,
+            cx,
             place_undo_key(&root_id),
             format!("{identifier} placed in {label}"),
             undo_place_button_id(&root_id),
             move |view, window, cx| {
                 view.undo_placement(&unplace_root, &unplace_identifier, window, cx)
             },
-            window,
-            cx,
         );
 
         let database = self.services.database().clone();
@@ -536,13 +532,13 @@ impl TriageView {
         let now = self.services.now();
         self.change(|snapshot| snapshot.discard(&root_id, now), cx);
         let restore_root = root_id.clone();
-        self.offer_undo::<DiscardUndo>(
+        undo::offer_undo::<Self, DiscardUndo>(
+            window,
+            cx,
             undo_key(&root_id),
             format!("{identifier} discarded"),
             undo_button_id(&root_id),
             move |view, window, cx| view.restore_discard(&restore_root, window, cx),
-            window,
-            cx,
         );
         self.focus_handle.focus(window, cx);
 
@@ -562,59 +558,6 @@ impl TriageView {
             window,
             cx,
         );
-    }
-
-    /// Offer to put a sequence back for [`UNDO_WINDOW`] (spec 08).
-    ///
-    /// Every command that takes a ticket away from where it was offers the same
-    /// thing: a notification naming what happened, an **Undo** button, and eight
-    /// seconds to use it. `M` is the command's marker type, which is what keeps
-    /// two offers apart — the id of the notification, and the key its own
-    /// failure withdraws.
-    fn offer_undo<M: 'static>(
-        &self,
-        key: ElementId,
-        message: String,
-        button: ElementId,
-        undo: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let weak = cx.weak_entity();
-
-        window.push_notification(
-            Notification::new()
-                .id1::<M>(key.clone())
-                .message(message)
-                .action({
-                    let weak = weak.clone();
-                    let key = key.clone();
-                    move |_: &mut Notification, _: &mut Window, _| {
-                        let weak = weak.clone();
-                        let key = key.clone();
-                        let undo = undo.clone();
-                        let button = button.clone();
-                        Button::new(button)
-                            .label("Undo")
-                            .on_click(move |_, window, cx| {
-                                window.remove_notification1::<M>(key.clone(), cx);
-                                let undo = undo.clone();
-                                let _ = weak.update(cx, |view, cx| undo(view, window, cx));
-                            })
-                    }
-                }),
-            cx,
-        );
-
-        // The offer is a window of opportunity, not a standing action: after
-        // eight seconds the change simply stands.
-        cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor().timer(UNDO_WINDOW).await;
-            let _ = cx.update(|window, cx| {
-                window.remove_notification1::<M>(key, cx);
-            });
-        })
-        .detach();
     }
 
     /// Put a discarded sequence back into triage (spec 08 "Undo" / "Restore").

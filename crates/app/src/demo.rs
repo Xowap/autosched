@@ -121,7 +121,7 @@ const EVERHOUR_USER_NAME: &str = "Rémy";
 ///
 /// Three `completed` states so the "Mark done" command is the **menu** the user
 /// with several done-states needs, and two `canceled` ones.
-pub const WORKFLOW_STATES: [(&str, &str, &str, f64); 10] = [
+const WORKFLOW_STATES: [(&str, &str, &str, f64); 10] = [
     ("triage", "Triage", "triage", 0.0),
     ("backlog", "Backlog", "backlog", 1.0),
     ("todo", "Todo", "unstarted", 2.0),
@@ -154,7 +154,7 @@ fn state_slug(state: Lifecycle) -> &'static str {
 }
 
 /// The teams of the demo workspace: the team keys its issues use.
-pub fn team_keys() -> Vec<&'static str> {
+fn team_keys() -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = workspace()
         .iter()
         .map(|fixture| fixture.team_key())
@@ -166,7 +166,7 @@ pub fn team_keys() -> Vec<&'static str> {
 
 /// The workflow states of the demo teams, as the sync would have cached them
 /// (`setting["linear.<account id>.workflow_states"]`).
-pub fn team_states() -> Vec<autosched_linear::TeamStates> {
+fn team_states() -> Vec<autosched_linear::TeamStates> {
     team_keys()
         .into_iter()
         .map(|key| autosched_linear::TeamStates {

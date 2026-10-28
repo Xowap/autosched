@@ -15,10 +15,8 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
 
 use anyhow::Context as _;
-use autosched_core::issue::StateType;
 use autosched_db::row::{IssueRow, LinearAccountRow};
 use autosched_db::{repo, settings};
 use autosched_linear::WorkflowState;
@@ -32,10 +30,7 @@ use gpui_kit::{
 use sea_orm::DatabaseConnection;
 
 use crate::services::{DataChanged, Services};
-
-/// How long the previous state can be put back (spec 08: the undo window of the
-/// Triage tab's commands).
-pub const UNDO_WINDOW: Duration = Duration::from_secs(8);
+use crate::shell::undo::offer_undo;
 
 /// Element id of the **Mark done** control (spec 08 §Triage).
 pub const MARK_DONE_ID: &str = "mark-done";
@@ -56,11 +51,13 @@ impl CloseKind {
     /// Both commands, in the order the pages offer them.
     pub const ALL: [CloseKind; 2] = [CloseKind::Done, CloseKind::Canceled];
 
-    /// The workflow state kind this command moves an issue to.
-    pub fn state_type(self) -> StateType {
+    /// The `state.type` of the Linear states this command moves an issue to
+    /// (`docs/spec/01-data-model.md`): a team's `completed` states answer
+    /// "Mark done", its `canceled` ones "Mark canceled".
+    fn state_type(self) -> &'static str {
         match self {
-            CloseKind::Done => StateType::Completed,
-            CloseKind::Canceled => StateType::Canceled,
+            CloseKind::Done => "completed",
+            CloseKind::Canceled => "canceled",
         }
     }
 
@@ -103,7 +100,7 @@ impl StateCatalog {
     }
 
     /// The state `state_id` is, when the cache holds it.
-    pub fn state(
+    fn state(
         &self,
         account_id: i32,
         team_key: &str,
@@ -141,8 +138,7 @@ impl StateCatalog {
             states
                 .iter()
                 .filter(|state| {
-                    state.state_type == kind.state_type().type_name()
-                        && Some(state.id.as_str()) != state_id
+                    state.state_type == kind.state_type() && Some(state.id.as_str()) != state_id
                 })
                 .cloned()
                 .collect()
@@ -180,7 +176,7 @@ pub struct CloseCommands {
 
 impl CloseCommands {
     /// The states of `kind`.
-    pub fn targets(&self, kind: CloseKind) -> &[WorkflowState] {
+    fn targets(&self, kind: CloseKind) -> &[WorkflowState] {
         match kind {
             CloseKind::Done => &self.done,
             CloseKind::Canceled => &self.canceled,
@@ -189,17 +185,8 @@ impl CloseCommands {
 
     /// Whether there is anything to offer: a team whose states the sync never
     /// cached has no command (nothing fake is drawn for it).
-    pub fn any(&self) -> bool {
+    fn any(&self) -> bool {
         !self.done.is_empty() || !self.canceled.is_empty()
-    }
-
-    /// The states both commands offer, for a page that needs to know whether
-    /// the ticket is already in one of them.
-    pub fn state(&self, state_id: &str) -> Option<&WorkflowState> {
-        self.done
-            .iter()
-            .chain(&self.canceled)
-            .find(|state| state.id == state_id)
     }
 }
 
@@ -356,58 +343,25 @@ pub fn close_issue<T: 'static>(
         let Some(previous) = previous else {
             return;
         };
-        let key = undo_key(&issue_id);
         // The undo puts the previous state back; a second undo would only offer
         // the state we just left.
         let mut commands = commands.clone();
         commands.current = None;
 
         let _ = cx.update(|window, cx| {
-            window.push_notification(
-                Notification::new()
-                    .id1::<StateUndo>(key.clone())
-                    .message(format!("{identifier} marked as {label}"))
-                    .action({
-                        let this = this.clone();
-                        let services = services.clone();
-                        let commands = commands.clone();
-                        let previous = previous.clone();
-                        let key = key.clone();
-                        move |_: &mut Notification, _: &mut Window, _| {
-                            let this = this.clone();
-                            let services = services.clone();
-                            let commands = commands.clone();
-                            let previous = previous.clone();
-                            let key = key.clone();
-                            Button::new(undo_button_id(&issue_id))
-                                .label("Undo")
-                                .on_click(move |_, window, cx| {
-                                    window.remove_notification1::<StateUndo>(key.clone(), cx);
-                                    let _ = this.update(cx, |_, cx| {
-                                        close_issue(
-                                            &services,
-                                            window,
-                                            cx,
-                                            commands.clone(),
-                                            previous.clone(),
-                                        );
-                                    });
-                                })
-                        }
-                    }),
-                cx,
-            );
-        });
-
-        // The offer is a window of opportunity, not a standing action: after
-        // eight seconds the change simply stands (spec 08).
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(UNDO_WINDOW).await;
-            let _ = cx.update(|window, cx| {
-                window.remove_notification1::<StateUndo>(key, cx);
+            let _ = this.update(cx, |_, cx| {
+                offer_undo::<T, StateUndo>(
+                    window,
+                    cx,
+                    undo_key(&issue_id),
+                    format!("{identifier} marked as {label}"),
+                    undo_button_id(&issue_id),
+                    move |_, window, cx| {
+                        close_issue(&services, window, cx, commands.clone(), previous.clone())
+                    },
+                );
             });
-        })
-        .detach();
+        });
     })
     .detach();
 }

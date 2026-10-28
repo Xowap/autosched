@@ -65,11 +65,6 @@ fn team_id_of(team_key: &str) -> String {
     format!("team-{team_key}")
 }
 
-/// The same, formatted for an issue node.
-fn team_id(team_key: &str) -> String {
-    team_id_of(team_key)
-}
-
 /// The Linear UUID this fake gives one state of one team: `<TEAM>-<name>` with
 /// the spaces taken out, e.g. `KFF-InProgress`.
 fn state_id(team_key: &str, state_name: &str) -> String {
@@ -592,7 +587,7 @@ impl Workspace {
             "completedAt": issue.completed_at,
             "canceledAt": issue.canceled_at,
             "archivedAt": issue.archived_at,
-            "team": { "id": team_id(&issue.team_key), "key": issue.team_key },
+            "team": { "id": team_id_of(&issue.team_key), "key": issue.team_key },
             "project": Value::Null,
             "state": {
                 "id": state_id(&issue.team_key, &issue.state_name),
