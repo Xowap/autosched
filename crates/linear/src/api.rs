@@ -18,13 +18,15 @@
 
 use std::collections::HashMap;
 
+use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::client::{Envelope, LinearClient};
 use crate::error::{Error, GraphQlError, Result};
 use crate::model::{
-    Connection, IdOnly, InverseRelationRaw, IssueRaw, RelationRaw, TeamStates, WorkflowState,
+    Connection, IdOnly, InverseRelationRaw, IssueLabelRaw, IssueRaw, RelationRaw, TeamStates,
+    WorkflowState, WorkspaceLabel,
 };
 
 /// The authenticated user (`viewer { id name organization }`).
@@ -134,6 +136,38 @@ mutation SetState($id: String!, $stateId: String!) {
 }
 "#;
 
+/// Every issue label of the workspace (`docs/spec/02-linear-sync.md`
+/// §Mutations).
+///
+/// A quick action looks a label up **by name** to send its id, so the sync
+/// caches this table: its nodes carry the id the write needs and the team the
+/// label belongs to (`null` = workspace-wide, `team.id` otherwise).
+const ISSUE_LABELS_QUERY: &str = r#"
+query IssueLabels($after: String) {
+  issueLabels(first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id name team { id } }
+  }
+}
+"#;
+
+/// The second write of the app (`docs/spec/02-linear-sync.md` §Mutations): the
+/// Hard deadline toggle, which adds or removes one label and — when the user
+/// picked a due date for it — sets `dueDate` in the same request.
+///
+/// `addedLabelIds` / `removedLabelIds` name the label to change without the
+/// caller having to know the issue's other labels, and Linear answers with the
+/// whole issue, so the cache follows Linear's own answer like it does for a
+/// state change.
+const UPDATE_ISSUE_MUTATION: &str = r#"
+mutation UpdateIssue($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) {
+    success
+    issue { ...IssueFields }
+  }
+}
+"#;
+
 const VIEWER_QUERY: &str = r#"
 query Viewer {
   viewer { id name organization { id urlKey } }
@@ -192,6 +226,13 @@ struct NestedPages {
 #[derive(Debug, Deserialize)]
 struct NestedData {
     issue: NestedPages,
+}
+
+/// `{ issueLabels: IssueLabelConnection! }`.
+#[derive(Debug, Deserialize)]
+struct IssueLabelsData {
+    #[serde(rename = "issueLabels")]
+    labels: Connection<IssueLabelRaw>,
 }
 
 /// `{ viewer: User! }`.
@@ -292,6 +333,71 @@ impl LinearClient {
             after = Some(page.next_cursor(after.as_deref(), "TeamStates")?);
         }
         Ok(team.expect("the loop runs at least once"))
+    }
+
+    /// Every issue label of the workspace, page by page
+    /// (`docs/spec/02-linear-sync.md` §Mutations).
+    ///
+    /// One request per 100 labels; the app caches the result per account and
+    /// looks a label up by name, never creating it.
+    pub async fn issue_labels(&self) -> Result<Vec<WorkspaceLabel>> {
+        let mut after: Option<String> = None;
+        let mut labels: Vec<WorkspaceLabel> = Vec::new();
+        loop {
+            let mut variables = serde_json::Map::new();
+            if let Some(cursor) = &after {
+                variables.insert("after".to_owned(), serde_json::json!(cursor));
+            }
+            let envelope: Envelope<IssueLabelsData> = self
+                .query("IssueLabels", ISSUE_LABELS_QUERY, Value::Object(variables))
+                .await?;
+            let page = envelope.into_data("IssueLabels")?.labels;
+            let next = page.page_info.clone();
+            labels.extend(page.nodes.into_iter().map(IssueLabelRaw::into_label));
+            if !next.has_next_page {
+                break;
+            }
+            after = Some(next.next_cursor(after.as_deref(), "IssueLabels")?);
+        }
+        Ok(labels)
+    }
+
+    /// Change the labels of `issue_id` (adding and removing one label each at
+    /// most) and optionally its due date, handing back the issue as Linear now
+    /// knows it (`docs/spec/02-linear-sync.md` §Mutations).
+    ///
+    /// A `success: false` is an error here like it is for a state change: the
+    /// caller must not tell the user the ticket changed.
+    pub(crate) async fn update_issue(
+        &self,
+        issue_id: &str,
+        added_label: Option<&str>,
+        removed_label: Option<&str>,
+        due_date: Option<NaiveDate>,
+    ) -> Result<IssueRaw> {
+        let mut input = serde_json::Map::new();
+        if let Some(label) = added_label {
+            input.insert("addedLabelIds".to_owned(), serde_json::json!([label]));
+        }
+        if let Some(label) = removed_label {
+            input.insert("removedLabelIds".to_owned(), serde_json::json!([label]));
+        }
+        if let Some(date) = due_date {
+            input.insert("dueDate".to_owned(), serde_json::json!(date.to_string()));
+        }
+        let variables = serde_json::json!({ "id": issue_id, "input": input });
+        let document = format!("{UPDATE_ISSUE_MUTATION}{ISSUE_FIELDS}");
+        let envelope: Envelope<IssueUpdateData> =
+            self.query("UpdateIssue", &document, variables).await?;
+        let update = envelope.into_data("UpdateIssue")?.update;
+        if !update.success {
+            return Err(Error::UpdateRefused {
+                id: issue_id.to_owned(),
+            });
+        }
+        update.issue.ok_or(Error::Empty {
+            operation: "UpdateIssue",
+        })
     }
 
     /// Move `issue_id` to `state_id` and hand back the issue as Linear knows

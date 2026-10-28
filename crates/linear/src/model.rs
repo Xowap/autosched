@@ -115,10 +115,111 @@ pub(crate) struct LabelsRaw {
     pub(crate) nodes: Vec<LabelRaw>,
 }
 
-/// One label.
+/// One label of an issue: the fragment of spec 02 §4 only asks for its name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LabelRaw {
     pub(crate) name: String,
+}
+
+/// One `IssueLabel` of the workspace, as the label catalog caches it
+/// (`docs/spec/02-linear-sync.md` §Mutations).
+///
+/// Linear has labels at the workspace level and per team; a quick action looks
+/// one up **by name**, never creating it, so the cache has to keep the id the
+/// write will send and the team the label belongs to (`None` = workspace-wide).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLabel {
+    /// Linear UUID, what `issueUpdate(addedLabelIds:)` sends.
+    pub id: String,
+    /// Name as configured in Linear, e.g. `Hard Deadline`.
+    pub name: String,
+    /// Linear UUID of the owning team; `None` for a workspace-level label.
+    pub team_id: Option<String>,
+}
+
+/// One node of `issueLabels`, in Linear's wire shape.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IssueLabelRaw {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) team: Option<IdOnly>,
+}
+
+impl IssueLabelRaw {
+    pub(crate) fn into_label(self) -> WorkspaceLabel {
+        WorkspaceLabel {
+            id: self.id,
+            name: self.name,
+            team_id: self.team.map(|team| team.id),
+        }
+    }
+}
+
+/// The label named `name` that applies to an issue of `team_id`
+/// (`docs/spec/02-linear-sync.md` §Mutations).
+///
+/// Linear scopes labels to a team or to the whole workspace, and a name can
+/// exist in both; the team's own label wins, because that is the one the issue's
+/// team sees. Nothing is ever created here: a name Linear does not have is an
+/// error the page shows.
+pub(crate) fn find_label<'a>(
+    labels: &'a [WorkspaceLabel],
+    name: &str,
+    team_id: Option<&str>,
+) -> Option<&'a WorkspaceLabel> {
+    let same_name = |label: &WorkspaceLabel| label.name.eq_ignore_ascii_case(name);
+    labels
+        .iter()
+        .find(|label| same_name(label) && label.team_id.as_deref() == team_id)
+        .or_else(|| {
+            labels
+                .iter()
+                .find(|label| same_name(label) && label.team_id.is_none())
+        })
+        .or_else(|| labels.iter().find(|label| same_name(label)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn label(id: &str, name: &str, team: Option<&str>) -> WorkspaceLabel {
+        WorkspaceLabel {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            team_id: team.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_labels_team_wins_over_the_workspace_one_with_the_same_name() {
+        let labels = vec![
+            label("global", "Hard Deadline", None),
+            label("team", "hard deadline", Some("T1")),
+            label("other", "Hard Deadline", Some("T2")),
+        ];
+
+        assert_eq!(
+            find_label(&labels, "Hard Deadline", Some("T1")).unwrap().id,
+            "team",
+            "the team's own label is the one its issues see"
+        );
+        assert_eq!(
+            find_label(&labels, "hard deadline", Some("T2")).unwrap().id,
+            "other"
+        );
+        assert_eq!(
+            find_label(&labels, "HARD DEADLINE", Some("T3")).unwrap().id,
+            "global",
+            "a team without its own label uses the workspace one"
+        );
+        assert_eq!(find_label(&labels, "Urgent", Some("T1")), None);
+    }
 }
 
 /// One entry of `relations`: this issue is the source of the relation.

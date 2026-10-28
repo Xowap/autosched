@@ -23,13 +23,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use autosched_db::repo::{accounts, issues, relations, settings};
 use autosched_db::row::IssueRelationRow;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use sea_orm::DatabaseConnection;
 
 use crate::api::{Unavailable, Viewer};
 use crate::client::LinearClient;
-use crate::error::Result;
-use crate::model::{IssueRaw, TeamStates};
+use crate::error::{Error, Result};
+use crate::model::{IssueRaw, TeamStates, WorkspaceLabel, find_label};
 
 /// `setting` key holding the `viewer { id name }` of one account's last sync
 /// (`docs/spec/13-multi-account.md`: every account has its own viewer).
@@ -55,6 +55,36 @@ pub fn unknown_identifiers_key(account_id: i32) -> String {
 /// has seen (`docs/spec/02-linear-sync.md` §Mutations).
 pub fn workflow_states_key(account_id: i32) -> String {
     format!("linear.{account_id}.workflow_states")
+}
+
+/// `setting` key holding the labels of one account's workspace
+/// (`docs/spec/02-linear-sync.md` §Mutations).
+pub fn labels_key(account_id: i32) -> String {
+    format!("linear.{account_id}.labels")
+}
+
+/// The labels of `account_id`'s workspace, as the last read cached them.
+///
+/// A quick action looks a label up by name here **before** asking Linear again
+/// (spec 02 §Mutations: the label id is "looked up by name … and cached"); the
+/// write refreshes the table when the cache does not know the name, and never
+/// creates a label.
+pub async fn label_catalog(db: &DatabaseConnection, account_id: i32) -> Result<Vec<WorkspaceLabel>> {
+    Ok(settings::get(db, &labels_key(account_id))
+        .await?
+        .unwrap_or_default())
+}
+
+/// Read the workspace's labels from Linear and cache them.
+pub async fn refresh_labels(
+    db: &DatabaseConnection,
+    client: &LinearClient,
+    account_id: i32,
+) -> Result<Vec<WorkspaceLabel>> {
+    let labels = client.issue_labels().await?;
+    tracing::debug!(labels = labels.len(), "cached the workspace labels");
+    settings::set(db, &labels_key(account_id), &labels).await?;
+    Ok(labels)
 }
 
 /// The workflow states of `account_id`'s teams, as the last sync cached them.
@@ -199,6 +229,11 @@ pub async fn sync(
         SyncMode::Incremental => TeamsRefresh::Missing,
     };
     cache_team_states(db, client, account_id, &teams, refresh).await?;
+
+    // The workspace labels (`linear.<account>.labels`) are read on demand
+    // instead: nothing in the sync needs them, and the one command that does
+    // (the Hard deadline toggle, spec 02 §Mutations) asks Linear once when the
+    // cached table does not name the label it needs.
 
     // 5. The cursor is the greatest `updatedAt` seen (spec 02 §Incremental).
     if let Some(last_sync) = last_seen {
@@ -413,6 +448,66 @@ pub async fn set_issue_state(
     relations::upsert_many(db, &issue.relation_rows()).await?;
     Ok(row)
 }
+
+/// Add or remove the hard-deadline label of an issue, and set its due date
+/// (`docs/spec/02-linear-sync.md` §Mutations, `docs/spec/08-ui.md` §Quick
+/// actions).
+///
+/// The label is looked up **by name** for the issue's own team, from the
+/// cached catalog; when the cache does not know the name, Linear is asked once
+/// and the answer cached. Nothing is ever created: a name the workspace does
+/// not have is [`Error::MissingLabel`], which the page shows.
+pub async fn set_hard_deadline(
+    db: &DatabaseConnection,
+    client: &LinearClient,
+    account_id: i32,
+    issue_id: &str,
+    team_key: &str,
+    label_name: &str,
+    hard: bool,
+    due: Option<NaiveDate>,
+    now: DateTime<Utc>,
+) -> Result<autosched_db::row::IssueRow> {
+    let viewer = viewer(db, client, account_id).await?;
+    let team_id = team_states(db, account_id)
+        .await?
+        .into_iter()
+        .find(|team| team.key == team_key)
+        .map(|team| team.id);
+
+    let cached = label_catalog(db, account_id).await?;
+    let found = match find_label(&cached, label_name, team_id.as_deref()) {
+        Some(label) => label.clone(),
+        None => {
+            // The cache may predate the label (or never have been filled): ask
+            // Linear once rather than reporting a label that exists as missing.
+            let labels = refresh_labels(db, client, account_id).await?;
+            find_label(&labels, label_name, team_id.as_deref())
+                .cloned()
+                .ok_or_else(|| Error::MissingLabel {
+                    name: label_name.to_owned(),
+                })?
+        }
+    };
+
+    let (added, removed) = if hard {
+        (Some(found.id.as_str()), None)
+    } else {
+        (None, Some(found.id.as_str()))
+    };
+    // The due date travels with the label: the toggle's picker hands both to
+    // Linear in the same write (spec 08 §Quick actions). Removing the label
+    // leaves the date alone — a soft deadline is still one.
+    let due = hard.then_some(due).flatten();
+
+    let issue = client.update_issue(issue_id, added, removed, due).await?;
+    let row = issue.to_row(&viewer.id, account_id, now)?;
+    issues::upsert(db, &row).await?;
+    relations::upsert_many(db, &issue.relation_rows()).await?;
+    Ok(row)
+}
+
+
 
 /// Which teams a sync asks Linear about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

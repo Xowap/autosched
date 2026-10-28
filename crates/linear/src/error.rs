@@ -89,6 +89,21 @@ pub enum Error {
         state_id: String,
     },
 
+    /// The workspace has no label with the name a quick action asked for
+    /// (spec 02 §Mutations: the label is looked up, never created).
+    #[error("the Linear workspace has no label named {name:?}")]
+    MissingLabel {
+        /// The label name that was looked up.
+        name: String,
+    },
+
+    /// Linear accepted an `issueUpdate` and refused it (`success: false`).
+    #[error("linear refused to update issue {id}")]
+    UpdateRefused {
+        /// Linear UUID of the issue.
+        id: String,
+    },
+
     /// A node that Linear sent cannot be cached as-is (unknown workflow state
     /// type, priority outside `0..=4`, `dueDate` that is not `YYYY-MM-DD`).
     #[error("linear issue {identifier}: {message}")]
