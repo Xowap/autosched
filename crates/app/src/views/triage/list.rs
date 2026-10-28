@@ -12,7 +12,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    resizable::h_resizable,
     scroll::Scrollbar,
     tag::Tag,
     v_flex,
@@ -74,19 +73,17 @@ impl TriageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        h_resizable(PANES_ID)
-            .with_state(self.panes.state())
-            .on_resize(self.panes.on_resize())
-            .child(
+        self.panes.group(
+            PANES_ID,
+            vec![
                 self.panes
                     .panel(0, window)
                     .child(self.render_list(data, cx)),
-            )
-            .child(
                 self.panes
                     .panel(1, window)
                     .child(self.render_details(data, cx)),
-            )
+            ],
+        )
     }
 
     /// The list pane: its commands, the rows of the triage set, and the

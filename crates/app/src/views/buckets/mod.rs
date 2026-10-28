@@ -31,7 +31,6 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::h_resizable;
 use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
@@ -1200,12 +1199,13 @@ impl BucketsView {
     ) -> AnyElement {
         let tree = tree::render_tree(self, model, window, cx);
         let inspector = inspector::render_inspector(self, model, cx);
-        h_resizable(SPLIT_ID)
-            .with_state(self.panes.state())
-            .on_resize(self.panes.on_resize())
-            .child(self.panes.panel(0, window).child(tree))
-            .child(self.panes.panel(1, window).child(inspector))
-            .into_any_element()
+        self.panes.group(
+            SPLIT_ID,
+            vec![
+                self.panes.panel(0, window).child(tree),
+                self.panes.panel(1, window).child(inspector),
+            ],
+        )
     }
 }
 
@@ -1325,7 +1325,8 @@ impl Render for BucketsView {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_header(cx))
-            .child(div().flex_1().min_h_0().child(content))
+            // The panes take what the header leaves ([`Panes::group`]).
+            .child(content)
     }
 }
 

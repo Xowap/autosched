@@ -266,9 +266,18 @@ async fn a_long_list_keeps_its_rows_and_scrolls_to_the_last_one(cx: &mut TestApp
             Some(true),
             "the keyboard reaches the last row"
         );
+        let last_row = window.find(row(&last)).bounds();
+        assert!(last_row.origin.y < list_bottom, "and brings it into view");
+        // The whole row, not just its top, and on screen: a list whose last row
+        // is cut by the pane or by the window is exactly what the user reported
+        // (spec 08 §Layout & balance).
         assert!(
-            window.find(row(&last)).bounds().origin.y < list_bottom,
-            "and brings it into view"
+            last_row.bottom() <= window.find(LIST_ID).bounds().bottom() + gpui_kit::px(1.),
+            "the last row is fully inside the list ({last_row:?})"
+        );
+        assert!(
+            last_row.bottom() <= window.bounds().bottom(),
+            "and the list itself is inside the window ({last_row:?})"
         );
     })
     .expect("window update");
@@ -685,10 +694,6 @@ fn locating_a_ticket_of_a_placed_sub_sequence(cx: &mut TestAppContext) {
     });
 }
 
-/// A ticket assigned from triage takes its priority slot in the bucket's
-/// queue: an Urgent one lands above a Medium one (spec 04 §Placement order,
-/// spec 08 §Triage).
-
 /// The "Assign to bucket…" picker keeps the filter it was used with: assigning
 /// several tickets to one bucket is one search, not one per ticket
 /// (spec 08 §Triage, item 1 of the user feedback).
@@ -830,6 +835,9 @@ fn assigning_offers_an_undo_that_puts_the_row_back(cx: &mut TestAppContext) {
     });
 }
 
+/// A ticket assigned from triage takes its priority slot in the bucket's
+/// queue: an Urgent one lands above a Medium one (spec 04 §Placement order,
+/// spec 08 §Triage).
 #[gpui_kit::test]
 fn assigning_an_urgent_row_places_it_above_a_medium_one(cx: &mut TestAppContext) {
     let (handle, _app_view, services) = open_loaded(cx);

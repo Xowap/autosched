@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, rems,
 };
 
-use super::SHOW_IN_BUCKETS_ID;
+use super::LOCATE_IN_BUCKETS_ID;
 use super::ScheduleEvent;
 use super::ScheduleView;
 use crate::shell::space;
@@ -277,9 +277,9 @@ impl ScheduleView {
                             .into_any_element()
                     }))
                     .child(
-                        Button::new(SHOW_IN_BUCKETS_ID)
+                        Button::new(LOCATE_IN_BUCKETS_ID)
                             .outline()
-                            .label("Show in buckets")
+                            .label("Locate in buckets")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let Some(row) = this.selected_row() else {
                                     return;

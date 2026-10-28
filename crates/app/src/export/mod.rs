@@ -37,7 +37,6 @@ use gpui_kit::component::{
     button::Button,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
-    resizable::h_resizable,
     spinner::Spinner,
     tag::Tag,
     v_flex,
@@ -590,17 +589,17 @@ impl ExportWindow {
             .gap(rems(space::BLOCK_GAP))
             .p(rems(space::PAGE_PAD))
             .child(self.render_summary(&data.plan, cx))
-            .child(
-                h_resizable("export-panes")
-                    .with_state(self.panes.state())
-                    .on_resize(self.panes.on_resize())
-                    .child(self.panes.panel(0, window).child(list))
-                    .child(
-                        self.panes
-                            .panel(1, window)
-                            .child(self.render_day_detail(data, cx)),
-                    ),
-            )
+            .child(self.panes.group(
+                "export-panes",
+                vec![
+                    self.panes
+                        .panel(0, window)
+                        .child(list),
+                    self.panes
+                        .panel(1, window)
+                        .child(self.render_day_detail(data, cx)),
+                ],
+            ))
             .into_any_element()
     }
 

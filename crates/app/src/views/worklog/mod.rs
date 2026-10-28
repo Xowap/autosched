@@ -24,7 +24,6 @@ use gpui_kit::component::{
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
-    resizable::h_resizable,
     spinner::Spinner,
     v_flex,
 };
@@ -652,15 +651,15 @@ impl WorklogView {
                 .into_any_element()
         };
 
-        h_resizable(PANES_ID)
-            .with_state(self.panes.state())
-            .on_resize(self.panes.on_resize())
-            .child(self.panes.panel(0, window).child(list))
-            .child(
+        self.panes.group(
+            PANES_ID,
+            vec![
+                self.panes.panel(0, window).child(list),
                 self.panes
                     .panel(1, window)
                     .child(self.render_detail(data, cx)),
-            )
+            ],
+        )
     }
 
     /// The empty state: no day of the range carries work, either because no

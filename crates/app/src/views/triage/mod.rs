@@ -731,6 +731,7 @@ impl Render for TriageView {
             // selected row, so they stay with the list they act on; the header
             // carries the page's own actions, and this page has none of its own.
             .child(PageHeader::new(Page::Triage))
-            .child(div().flex_1().min_h_0().child(content))
+            // The panes take what the header leaves ([`Panes::group`]).
+            .child(content)
     }
 }
