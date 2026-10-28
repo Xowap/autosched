@@ -30,6 +30,16 @@ pub enum JobId {
     /// A restore from the bucket (spec 12 §2, spec 07 §Restore). Manual only:
     /// it has no status row, but its runs are in Activity.
     Restore,
+    /// Installing the OpenCode work-report plugin on one machine (spec 05 §3,
+    /// spec 12 §2). Manual only: the Settings window asks for it.
+    PluginInstall,
+    /// The history backfill of every machine, then ingestion (spec 05 §4).
+    /// Manual only, from Settings › Work reports.
+    HistoryImport,
+    /// The full historical backfill of spec 06 §7: the tickets of confident
+    /// markers are fetched from Linear by identifier, then the estimation runs
+    /// over everything. Manual only, from Settings › Estimation.
+    TrainOnHistory,
 }
 
 impl JobId {
@@ -42,13 +52,21 @@ impl JobId {
             JobId::Backup => "backup".to_owned(),
             JobId::EverhourExport => "everhour-export".to_owned(),
             JobId::Restore => "restore".to_owned(),
+            JobId::PluginInstall => "plugin-install".to_owned(),
+            JobId::HistoryImport => "history-import".to_owned(),
+            JobId::TrainOnHistory => "train-on-history".to_owned(),
         }
     }
 
     /// Whether the status panel carries a row for this job (spec 12 §1: one
     /// row per background job).
     pub fn has_status_row(self) -> bool {
-        !matches!(self, JobId::Restore)
+        // The manual actions are not background jobs: their runs are in
+        // Activity, and the panel keeps the rows spec 12 §1 lists.
+        !matches!(
+            self,
+            JobId::Restore | JobId::PluginInstall | JobId::HistoryImport | JobId::TrainOnHistory
+        )
     }
 
     /// The name the status panel and the Activity filter show.
@@ -67,6 +85,9 @@ impl JobId {
             JobId::Backup => "Backup".to_owned(),
             JobId::EverhourExport => "Everhour".to_owned(),
             JobId::Restore => "Restore".to_owned(),
+            JobId::PluginInstall => "Install plugin".to_owned(),
+            JobId::HistoryImport => "Import history".to_owned(),
+            JobId::TrainOnHistory => "Train on history".to_owned(),
         }
     }
 
@@ -85,6 +106,8 @@ impl JobId {
             JobId::Estimates => SettingsSection::Estimation,
             JobId::Backup | JobId::Restore => SettingsSection::Backup,
             JobId::EverhourExport => SettingsSection::Everhour,
+            JobId::PluginInstall | JobId::HistoryImport => SettingsSection::WorkReports,
+            JobId::TrainOnHistory => SettingsSection::Estimation,
         }
     }
 }
@@ -126,6 +149,9 @@ mod tests {
         assert_eq!(JobId::Backup.key(), "backup");
         assert_eq!(JobId::EverhourExport.key(), "everhour-export");
         assert_eq!(JobId::Restore.key(), "restore");
+        assert_eq!(JobId::PluginInstall.key(), "plugin-install");
+        assert_eq!(JobId::HistoryImport.key(), "history-import");
+        assert_eq!(JobId::TrainOnHistory.key(), "train-on-history");
     }
 
     #[test]
@@ -138,6 +164,9 @@ mod tests {
             JobId::Backup,
             JobId::EverhourExport,
             JobId::Restore,
+            JobId::PluginInstall,
+            JobId::HistoryImport,
+            JobId::TrainOnHistory,
         ] {
             assert!(!id.label(None).is_empty());
             assert!(!id.label(Some("work")).is_empty());
@@ -156,9 +185,16 @@ mod tests {
     fn only_the_background_jobs_carry_a_status_row() {
         assert!(JobId::WorkReports.has_status_row());
         assert!(JobId::Backup.has_status_row());
-        assert!(
-            !JobId::Restore.has_status_row(),
-            "a restore is an action, not a background job"
-        );
+        for action in [
+            JobId::Restore,
+            JobId::PluginInstall,
+            JobId::HistoryImport,
+            JobId::TrainOnHistory,
+        ] {
+            assert!(
+                !action.has_status_row(),
+                "{action:?} is an action, not a background job"
+            );
+        }
     }
 }

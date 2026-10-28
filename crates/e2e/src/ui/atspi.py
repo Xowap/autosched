@@ -9,7 +9,7 @@ user's.
 Commands (each prints JSON on stdout, and a message on stderr with a non-zero
 exit code when it cannot answer):
 
-    dump <app> [max_nodes]
+    dump <app> [max_nodes] [max_depth]
     click <app> <role|*> <name>
     wait <app> <role|*> <name> <timeout_ms>
 
@@ -137,7 +137,8 @@ def unique(app, role, name):
 def command_dump(args):
     app = application(args[0])
     max_nodes = int(args[1]) if len(args) > 1 else 500
-    print(json.dumps({"nodes": nodes(app, 12, max_nodes)}))
+    max_depth = int(args[2]) if len(args) > 2 else 12
+    print(json.dumps({"nodes": nodes(app, max_depth, max_nodes)}))
 
 
 def command_click(args):

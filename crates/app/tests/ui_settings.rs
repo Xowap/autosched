@@ -14,14 +14,20 @@ use std::time::{Duration, Instant};
 
 use autosched_app::app_view::OPEN_SETTINGS_ID;
 use autosched_app::connections::{Connections, FakeConnections};
+use autosched_app::jobs::{FakeBackup, FakeJobClients};
+use autosched_app::machines::{FAKE_HOME, FakeMachines, FakeShell, Machine};
 use autosched_app::runtime;
 use autosched_app::services::Services;
-use autosched_app::settings::window::{AccountKind, AccountRef, Status, StatusKey};
+use autosched_app::settings::window::{
+    AccountKind, AccountRef, CALL_PLAN_ID, IMPORT_HISTORY_ID, LAST_IMPORT_ID, PLUGIN_STATE_ID,
+    Status, StatusKey, TRAIN_ON_HISTORY_ID, install_plugin_id, plugin_state_id,
+};
 use autosched_app::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
 use autosched_app::testing::{open_app, wait_for_ui};
 use autosched_app::views::triage::{CONNECT_LINEAR_ID, EMPTY_ID};
 use autosched_core::clock::FixedClock;
 use autosched_db::secrets::{MemorySecrets, SecretError, SecretResult, Secrets};
+use autosched_db::settings::RemoteMachine;
 use autosched_db::{Settings, repo};
 use chrono::{DateTime, TimeZone as _, Utc};
 use gpui_kit::test::TestWindowExt as _;
@@ -100,12 +106,28 @@ fn open_settings(
     services: &Services,
     section: SettingsSection,
 ) -> (AnyWindowHandle, Entity<SettingsWindow>) {
+    open_settings_at(cx, services, section, (960., 680.))
+}
+
+/// Open the Settings window `width` × `height` on `section`.
+///
+/// The sections that carry remote machines, the plugin row and the history
+/// actions are taller than the default window, and the form scrolls: a test
+/// that clicks those actions opens a window that holds them.
+fn open_settings_at(
+    cx: &mut TestAppContext,
+    services: &Services,
+    section: SettingsSection,
+    (width, height): (f32, f32),
+) -> (AnyWindowHandle, Entity<SettingsWindow>) {
     cx.executor().allow_parking();
     cx.update(gpui_kit::init);
     cx.update(|cx| {
-        gpui_kit::open_window(autosched_app::settings::options(), cx, |window, cx| {
-            cx.new(|cx| SettingsWindow::new(services.clone(), section, window, cx))
-        })
+        gpui_kit::open_window(
+            autosched_app::settings::options_at((width, height)),
+            cx,
+            |window, cx| cx.new(|cx| SettingsWindow::new(services.clone(), section, window, cx)),
+        )
     })
     .expect("open the Settings window")
 }
@@ -711,4 +733,306 @@ fn settings_windows(cx: &mut TestAppContext) -> Vec<AnyWindowHandle> {
         }
     }
     settings
+}
+
+// ----- the work-report actions and the training (spec 05 §3, §4; 06 §7) ----
+
+/// A fixture whose work-report actions run on fake machines the test can read.
+///
+/// The plugin install and the history import run through the `JobRunner`, on
+/// the machines the `JobClients` port hands out: this fixture keeps the fakes,
+/// so a test can assert both what the window shows and what reached the
+/// machine.
+struct MachinesFixture {
+    services: Services,
+    machines: Arc<FakeMachines>,
+    database: DatabaseConnection,
+}
+
+impl MachinesFixture {
+    fn new(settings: Settings) -> Self {
+        let runtime = runtime::start().expect("a tokio runtime");
+        let database = runtime.block_on(autosched_db::testing::memory_db());
+        let clock = Arc::new(FixedClock::new(fixed_now()));
+        let clients = Arc::new(FakeJobClients::new(
+            // A Linear endpoint that answers nothing: no test reaches a real
+            // service, and no job runs unless a test asks for it.
+            "http://127.0.0.1:9/graphql",
+            Arc::new(FakeBackup::new(
+                std::path::PathBuf::from("/nonexistent/autosched.db"),
+                Arc::clone(&clock) as Arc<dyn autosched_core::clock::Clock>,
+            )),
+        ));
+        let machines = clients.machines();
+        let secrets = Arc::new(MemorySecrets::new());
+        futures::executor::block_on(
+            secrets.set(autosched_db::settings::secret::OPENROUTER, "test-key"),
+        )
+        .expect("the in-memory store accepts a secret");
+        let services = autosched_app::testing::services_with_clients(
+            runtime,
+            database.clone(),
+            clock,
+            settings,
+            secrets as Arc<dyn Secrets>,
+            Arc::new(FakeConnections::default()),
+            clients,
+        );
+        Self {
+            services,
+            machines,
+            database,
+        }
+    }
+
+    /// This machine, and the remote at `index`.
+    fn local(&self) -> Machine {
+        Machine::Local
+    }
+
+    fn remote(&self, index: usize) -> Machine {
+        Machine::Remote(self.services.settings().work_reports.remote[index].clone())
+    }
+
+    fn shell(&self, machine: &Machine) -> Arc<FakeShell> {
+        self.machines.shell(machine)
+    }
+}
+
+/// The accessible name of an element, after a frame.
+fn label_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) -> String {
+    let id = id.into();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).label().unwrap_or_default().to_owned()
+    })
+    .expect("window update")
+}
+
+/// Settings with a named machine and one remote.
+fn settings_with_remote() -> Settings {
+    let mut settings = Settings::default();
+    settings.work_reports.machine_name = "zbook".to_owned();
+    settings.work_reports.remote.push(RemoteMachine {
+        name: "laptop".to_owned(),
+        ssh: "remys@laptop".to_owned(),
+        path: "~/.local/share/autosched/work-reports/laptop".to_owned(),
+        ssh_args: Vec::new(),
+    });
+    settings
+}
+
+#[gpui_kit::test]
+async fn the_work_reports_section_reports_the_plugin_of_every_machine(cx: &mut TestAppContext) {
+    let fixture = MachinesFixture::new(settings_with_remote());
+    // A window that holds the whole section: its fields, the plugin row, the
+    // history actions and a remote card, so every control is clickable.
+    let (handle, view) = open_settings_at(
+        cx,
+        &fixture.services,
+        SettingsSection::WorkReports,
+        (1100., 1400.),
+    );
+    loaded(cx, handle, &view);
+
+    // Both machines are asked, and both say they hold nothing (spec 05 §3).
+    wait_until(cx, |cx| {
+        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not installed")
+            && label_of(cx, handle, plugin_state_id(0)).contains("not installed")
+    });
+    assert!(
+        label_of(cx, handle, PLUGIN_STATE_ID).starts_with("This machine (zbook)"),
+        "the row names the machine: {:?}",
+        label_of(cx, handle, PLUGIN_STATE_ID)
+    );
+    // No history has been imported yet, and the section says so instead of
+    // claiming a state it does not know (AGENTS.md, "No fake UI").
+    assert_eq!(
+        label_of(cx, handle, LAST_IMPORT_ID),
+        "No history has been imported yet."
+    );
+
+    // Installing on the remote leaves this machine alone.
+    click(cx, handle, install_plugin_id(0));
+    let laptop = fixture.remote(0);
+    let shell = fixture.shell(&laptop);
+    wait_until(cx, |_| {
+        shell
+            .commands()
+            .iter()
+            .any(|command| command.ends_with("&& bun install"))
+    });
+    let commands = shell.commands();
+    // A remote machine expands its own `~`: the command carries the plugin
+    // directory beside `$HOME` (spec 05 §3).
+    assert!(
+        commands.iter().any(|command| {
+            command.contains("opencode/plugins/autosched-work-report")
+                && command.ends_with("&& bun install")
+        }),
+        "the dependencies are installed where the plugin went: {commands:?}"
+    );
+    let dir = format!(
+        "{}/.config/opencode/plugins/autosched-work-report",
+        FAKE_HOME
+    );
+    assert!(
+        shell.read(&format!("{dir}/package.json")).is_some(),
+        "the plugin is on the machine"
+    );
+    assert!(
+        fixture
+            .shell(&fixture.local())
+            .commands()
+            .iter()
+            .all(|command| {
+                // Reading the machine is not touching it; writing it is.
+                !command.ends_with("&& bun install") && !command.starts_with("printf %s ")
+            }),
+        "only the machine the user asked for is written to"
+    );
+
+    // The section reports the run, and the machine's row follows what the
+    // machine now holds.
+    let key = StatusKey::Section(SettingsSection::WorkReports);
+    wait_until(cx, |cx| {
+        matches!(
+            view.read_with(cx, |view, _| view.status(key).cloned()),
+            Some(Status::Done(message)) if message.contains("laptop")
+        ) && label_of(cx, handle, plugin_state_id(0)).contains("installed")
+    });
+
+    // The run is in the database under its own job key (spec 12 §3).
+    let runs = run(&fixture.services, {
+        let database = fixture.database.clone();
+        async move {
+            repo::jobs::list(
+                &database,
+                &repo::jobs::RunFilter::new().job("plugin-install"),
+            )
+            .await
+            .expect("the runs load")
+        }
+    });
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "ok");
+}
+
+#[gpui_kit::test]
+async fn importing_the_history_runs_the_backfill_of_every_machine(cx: &mut TestAppContext) {
+    let fixture = MachinesFixture::new(settings_with_remote());
+    // A window that holds the whole section: its fields, the plugin row, the
+    // history actions and a remote card, so every control is clickable.
+    let (handle, view) = open_settings_at(
+        cx,
+        &fixture.services,
+        SettingsSection::WorkReports,
+        (1100., 1400.),
+    );
+    loaded(cx, handle, &view);
+    wait_until(cx, |cx| {
+        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not installed")
+    });
+
+    // The remote cannot be reached: the import still runs on this machine and
+    // says which machine failed (spec 05 §5).
+    fixture
+        .shell(&fixture.remote(0))
+        .unreachable("connect refused");
+
+    click(cx, handle, IMPORT_HISTORY_ID);
+    let local = fixture.shell(&fixture.local());
+    wait_until(cx, |_| {
+        local
+            .commands()
+            .iter()
+            .any(|command| command.starts_with("bun run "))
+    });
+    let command = local
+        .commands()
+        .into_iter()
+        .find(|command| command.starts_with("bun run "))
+        .expect("the backfill ran");
+    let dir = format!(
+        "{}/opencode/plugins/autosched-work-report",
+        fixture.services.config_dir().display()
+    );
+    assert!(
+        command.starts_with(&format!("bun run '{dir}/src/backfill.ts'")),
+        "the backfill runs from this machine's install: {command}"
+    );
+    assert!(
+        command.contains("--machine 'zbook'"),
+        "the events are stamped with this machine: {command}"
+    );
+
+    // The run is reported, the section says when the history was imported and
+    // what it did, and it has re-read the machines (spec 05 §3, §4): the remote
+    // that cannot be reached says so in its own words, while the machine that
+    // answered keeps its answer.
+    let key = StatusKey::Section(SettingsSection::WorkReports);
+    let last = |cx: &mut TestAppContext| label_of(cx, handle, LAST_IMPORT_ID);
+    let remote = |cx: &mut TestAppContext| label_of(cx, handle, plugin_state_id(0));
+    wait_until(cx, |cx| {
+        matches!(
+            view.read_with(cx, |view, _| view.status(key).cloned()),
+            Some(Status::Done(message)) if message.contains("laptop")
+        ) && last(cx).contains("1200 messages")
+            && remote(cx).contains("cannot be read")
+    });
+    assert!(last(cx).starts_with("Last import "), "{}", last(cx));
+    assert!(remote(cx).contains("connect refused"), "{}", remote(cx));
+    assert!(
+        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not installed"),
+        "the machine that answered keeps its answer"
+    );
+}
+
+#[gpui_kit::test]
+async fn the_estimation_section_plans_the_calls_before_training(cx: &mut TestAppContext) {
+    let fixture = MachinesFixture::new(settings_with_remote());
+    let (handle, view) = open_settings_at(
+        cx,
+        &fixture.services,
+        SettingsSection::Estimation,
+        (1100., 1000.),
+    );
+    loaded(cx, handle, &view);
+
+    // The plan is read from the caches, and the section shows it before the
+    // run: an empty database plans no call at all (spec 06 §0).
+    wait_until(cx, |cx| {
+        let plan = label_of(cx, handle, CALL_PLAN_ID);
+        plan.starts_with("Plan:") && plan.contains("paid calls")
+    });
+    let plan = label_of(cx, handle, CALL_PLAN_ID);
+    assert!(
+        plan.contains("out of the 500 calls one run may make"),
+        "{plan}"
+    );
+
+    // Training runs the pipeline through the runner (spec 06 §7).
+    click(cx, handle, TRAIN_ON_HISTORY_ID);
+    let key = StatusKey::Section(SettingsSection::Estimation);
+    wait_until(cx, |cx| {
+        matches!(
+            view.read_with(cx, |view, _| view.status(key).cloned()),
+            Some(Status::Done(message)) if message.contains("trained on history")
+        )
+    });
+
+    let runs = run(&fixture.services, {
+        let database = fixture.database.clone();
+        async move {
+            repo::jobs::list(
+                &database,
+                &repo::jobs::RunFilter::new().job("train-on-history"),
+            )
+            .await
+            .expect("the runs load")
+        }
+    });
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "ok");
+    assert_eq!(runs[0].trigger, "manual");
 }

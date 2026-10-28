@@ -134,13 +134,20 @@ async fn jobs(db: &DatabaseConnection) -> Result<Vec<(String, String)>> {
     }
     // Only offer a manual-only job when it has runs: a filter that can never
     // match anything is a dead control.
-    let restore = JobId::Restore.key();
-    let has_restore = !repo::jobs::list(db, &RunFilter::new().job(restore.clone()).limit(1))
-        .await
-        .context("reading the restores")?
-        .is_empty();
-    if has_restore {
-        jobs.push((restore, JobId::Restore.label(None)));
+    for manual in [
+        JobId::Restore,
+        JobId::PluginInstall,
+        JobId::HistoryImport,
+        JobId::TrainOnHistory,
+    ] {
+        let key = manual.key();
+        let has_runs = !repo::jobs::list(db, &RunFilter::new().job(key.clone()).limit(1))
+            .await
+            .context("reading the manual runs")?
+            .is_empty();
+        if has_runs {
+            jobs.push((key, manual.label(None)));
+        }
     }
     Ok(jobs)
 }

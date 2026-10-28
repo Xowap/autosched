@@ -5,18 +5,36 @@ use std::path::PathBuf;
 /// Result alias for the crate.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Everything that can go wrong while ingesting or reporting work events.
+/// Everything that can go wrong while ingesting, installing or reporting work
+/// events.
 ///
-/// Remote failures are **not** an [`Error`]: spec 05 §5 requires them to be
-/// logged and surfaced without killing the run, so they travel back inside the
-/// ingestion summary as [`crate::RemoteFailure`]. This type is reserved for
-/// problems that must stop the caller (IO on the local tree, a corrupt cursor,
-/// the database).
+/// A remote *command* that failed is not an [`Error`] of its own: spec 05 §5
+/// requires ingestion failures to be logged and surfaced without killing the
+/// run, so they travel back inside the ingestion summary as
+/// [`crate::RemoteFailure`]. Where a command's failure must stop the caller
+/// (a machine that cannot be reached or written to, a plugin install that did
+/// not take), it is wrapped in [`Error::Remote`]. The rest — IO on the local
+/// tree, a corrupt cursor, the database, a plugin that does not describe
+/// itself — lives here too.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Database or repository failure.
     #[error(transparent)]
     Db(#[from] autosched_db::Error),
+
+    /// A command on a machine failed.
+    #[error(transparent)]
+    Remote(#[from] crate::RemoteFailure),
+
+    /// The OpenCode plugin cannot be installed, or what is installed is not
+    /// the plugin we know (spec 05 §3).
+    #[error("the work-report plugin: {0}")]
+    Plugin(String),
+
+    /// The history backfill script did not run, or did not report what it did
+    /// (spec 05 §4).
+    #[error("the work-report backfill: {0}")]
+    Backfill(String),
 
     /// Reading or walking the work-report tree.
     #[error("{path}: {source}")]

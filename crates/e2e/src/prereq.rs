@@ -143,6 +143,36 @@ pub fn display_and_accessibility() -> Vec<Need> {
     ]
 }
 
+/// The tools the conversation scenarios need (`docs/spec/10-e2e.md` §E2E-1):
+/// the real `opencode` with the real plugin, its package manager, `git` (a
+/// scenario runs in a repository) and a user-level `sshd` on a private port.
+pub fn conversations() -> Vec<Need> {
+    vec![
+        Need::program(
+            "opencode",
+            "E2E-1 runs the real OpenCode with the real work-report plugin",
+        ),
+        Need::program(
+            "bun",
+            "the work-report plugin is TypeScript; `bun install` fetches its dependency",
+        ),
+        Need::program("git", "an OpenCode run works in a temporary git repository"),
+        Need::program(
+            "ssh",
+            "remote work reports are read with the system ssh (spec 05 §5)",
+        ),
+        Need::program(
+            "ssh-keygen",
+            "the sshd fixture makes throwaway host and client keys",
+        ),
+        Need::checked(
+            "/usr/sbin/sshd",
+            "E2E-1 serves a remote machine with a user-level sshd on a private port",
+            Path::new("/usr/sbin/sshd").exists(),
+        ),
+    ]
+}
+
 /// Docker and the SeaweedFS image: only the S3 scenario needs them.
 pub fn docker() -> Vec<Need> {
     vec![

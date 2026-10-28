@@ -21,12 +21,13 @@
 //! the timer, the job clients — is injected by the composition root; there is
 //! no global state and no environment read here.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use autosched_core::clock::Clock;
 use autosched_db::repo::{accounts, jobs as runs};
 use autosched_db::secrets::Secrets;
@@ -45,6 +46,7 @@ use crate::jobs::diagnose::diagnose;
 use crate::jobs::id::{JobId, Trigger};
 use crate::jobs::status::{JobEvent, JobState, JobStatus, Outcome, StatusSnapshot};
 use crate::jobs::timer::Timer;
+use crate::machines::Machine;
 use crate::services::{DataChanged, SettingsStore};
 use crate::settings::SettingsSection;
 use crate::text::days_text;
@@ -95,6 +97,9 @@ pub struct JobDeps {
     pub(crate) home: PathBuf,
     /// The XDG data directory the work reports live under (spec 05 §1).
     pub(crate) data_dir: PathBuf,
+    /// The XDG config directory: OpenCode's plugin directory is under it
+    /// (spec 05 §3).
+    pub(crate) config_dir: PathBuf,
     pub(crate) settings: Arc<SettingsStore>,
     pub(crate) secrets: Arc<dyn Secrets>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -174,6 +179,24 @@ impl JobRunner {
         self.send(Command::Export { plan });
     }
 
+    /// **Install plugin** (spec 05 §3, spec 12 §2): copy the plugin this build
+    /// carries onto `machine` and run `bun install` there.
+    pub fn install_plugin(&self, machine: Machine) {
+        self.send(Command::InstallPlugin { machine });
+    }
+
+    /// **Import history** (spec 05 §4): run the OpenCode backfill on every
+    /// machine and ingest what it wrote.
+    pub fn import_history(&self) {
+        self.send(Command::ImportHistory);
+    }
+
+    /// **Train on history** (spec 06 §7): fetch the tickets the confident
+    /// markers name, then run the estimation over everything.
+    pub fn train_on_history(&self) {
+        self.send(Command::TrainOnHistory);
+    }
+
     /// Run one job now — **Back up now** (spec 12 §2).
     pub fn run_now(&self, job: JobId) {
         self.send(Command::RunNow {
@@ -228,6 +251,12 @@ enum Command {
     },
     /// Rebuild the job set.
     Reconcile,
+    /// Install the work-report plugin on one machine (spec 05 §3).
+    InstallPlugin { machine: Machine },
+    /// Backfill and ingest the history of every machine (spec 05 §4).
+    ImportHistory,
+    /// Fetch what the history names, then estimate (spec 06 §7).
+    TrainOnHistory,
 }
 
 /// One job the runner knows.
@@ -267,6 +296,14 @@ enum Kind {
     Restore { generation: Option<String> },
     /// Post the days of `plan` to Everhour (manual only, spec 11 §3).
     EverhourExport { plan: ExportPlan },
+    /// Install the plugin this build carries on one machine (manual only,
+    /// spec 05 §3).
+    InstallPlugin { machine: Machine },
+    /// Backfill the history of every machine and ingest it (manual only,
+    /// spec 05 §4).
+    ImportHistory,
+    /// The historical backfill of spec 06 §7 (manual only).
+    TrainOnHistory,
 }
 
 /// What one job body reports: the line Activity shows, plus the facts the
@@ -307,6 +344,49 @@ impl Report {
     }
 }
 
+/// What fetching the tickets the work reports name did.
+#[derive(Default)]
+struct MarkedTickets {
+    /// Distinct tickets named by confident markers.
+    named: usize,
+    /// Of those, the ones not cached before the fetch.
+    missing: usize,
+    /// Enabled Linear accounts asked.
+    accounts: usize,
+    /// Issues Linear returned.
+    fetched: usize,
+    /// Identifiers no account has.
+    unknown: usize,
+    /// Identifiers not asked again (remembered unknown).
+    skipped: usize,
+}
+
+impl MarkedTickets {
+    /// e.g. "12 named tickets not cached (9 fetched from Linear, 2 unknown, 1 skipped)".
+    fn text(&self) -> String {
+        if self.missing > 0 && self.accounts == 0 {
+            return format!(
+                "{} named tickets not cached (no Linear account enabled)",
+                self.missing
+            );
+        }
+        format!(
+            "{} not cached ({} fetched from Linear, {} unknown, {} skipped)",
+            self.missing, self.fetched, self.unknown, self.skipped
+        )
+    }
+
+    /// The counts as facts of `report`.
+    fn facts(&self, report: Report) -> Report {
+        report
+            .fact("history_tickets", serde_json::json!(self.named))
+            .fact("missing", serde_json::json!(self.missing))
+            .fact("fetched", serde_json::json!(self.fetched))
+            .fact("unknown", serde_json::json!(self.unknown))
+            .fact("skipped", serde_json::json!(self.skipped))
+    }
+}
+
 /// The work of one job: the library call, plus the summary of what it did.
 ///
 /// These run on [`JobDeps`] alone, so the future they produce does not borrow
@@ -325,6 +405,9 @@ impl JobDeps {
             Kind::Estimates => self.estimate(now).await,
             Kind::Backup => self.back_up_now(backup).await,
             Kind::EverhourExport { plan } => self.export_to_everhour(&plan).await,
+            Kind::InstallPlugin { machine } => self.install_plugin(&machine).await,
+            Kind::ImportHistory => self.import_history(now).await,
+            Kind::TrainOnHistory => self.train_on_history(now).await,
             Kind::Restore { generation } => self.restore(generation, backup).await,
         }
     }
@@ -393,6 +476,9 @@ impl JobDeps {
             failed += summary.failures.len();
         }
 
+        let named = self
+            .fetch_marked_tickets(tuning.min_confidence, now)
+            .await?;
         let intervals = autosched_worklog::recompute_intervals(database, tuning, now)
             .await
             .context("recomputing the work intervals")?;
@@ -407,12 +493,232 @@ impl JobDeps {
         if invalid > 0 {
             text.push_str(&format!(", {invalid} invalid lines"));
         }
-        Ok(Report::new(text)
+        if named.missing > 0 {
+            text.push_str(&format!("; {}", named.text()));
+        }
+        Ok(named
+            .facts(Report::new(text))
             .fact("events", serde_json::json!(events))
             .fact("machines", serde_json::json!(machines))
             .fact("invalid", serde_json::json!(invalid))
             .fact("remote_failures", serde_json::json!(failed))
             .fact("intervals", serde_json::json!(intervals.intervals)))
+    }
+
+    /// Install the OpenCode plugin this build carries on one machine
+    /// (spec 05 §3).
+    ///
+    /// The plugin's files are embedded in the binary (`PluginSource::bundled`),
+    /// so this works from any working directory; the machine's own shell puts
+    /// them in place, so this machine and a remote one take the same path.
+    async fn install_plugin(&self, machine: &Machine) -> Result<Report> {
+        let source = autosched_worklog::PluginSource::bundled();
+        let shell = self.clients.machine(machine);
+        let report = autosched_worklog::install_plugin(
+            shell.as_ref(),
+            &machine.plugin_dir(&self.config_dir),
+            &source,
+            &machine.plugin_backup_root(&self.data_dir),
+        )
+        .await
+        .with_context(|| format!("installing the work-report plugin on {}", machine.label()))?;
+
+        let mut text = format!(
+            "installed work-report plugin {} on {}",
+            report.version,
+            machine.label()
+        );
+        if let Some(backup) = &report.backup {
+            text.push_str(&format!("; kept the previous install at {backup}"));
+        }
+        Ok(Report::new(text)
+            .fact("version", serde_json::json!(report.version))
+            .fact("machine", serde_json::json!(machine.label()))
+            .fact("files", serde_json::json!(report.files))
+            .fact("backup", serde_json::json!(report.backup)))
+    }
+
+    /// **Import history** (spec 05 §4): rebuild the work reports from
+    /// OpenCode's own database on every machine, then ingest them.
+    ///
+    /// A remote machine that cannot be reached is logged and reported, never
+    /// fatal (spec 05 §5); this machine failing is fatal, because the user
+    /// asked for exactly that.
+    async fn import_history(&self, now: DateTime<Utc>) -> Result<Report> {
+        let settings = self.settings.current();
+        let machine_name = settings.work_reports.machine_name.trim().to_owned();
+        if machine_name.is_empty() {
+            bail!("name this machine in Settings › Work reports, then import again");
+        }
+
+        let mut machines = vec![Machine::Local];
+        machines.extend(
+            settings
+                .work_reports
+                .remote
+                .iter()
+                .cloned()
+                .map(Machine::Remote),
+        );
+
+        let mut messages = 0;
+        let mut markers = 0;
+        let mut files = 0;
+        let mut tops: Vec<(String, usize)> = Vec::new();
+        let mut unreachable: Vec<String> = Vec::new();
+        let mut backfilled = Vec::new();
+        for machine in &machines {
+            let shell = self.clients.machine(machine);
+            let command = machine.backfill(&self.config_dir, &self.data_dir, &machine_name);
+            match autosched_worklog::run_backfill(shell.as_ref(), &command).await {
+                Ok(run) => {
+                    messages += run.messages;
+                    markers += run.markers;
+                    files += run.files;
+                    tops.extend(run.top_tickets.iter().cloned());
+                    backfilled.push(machine.label());
+                    tracing::info!(
+                        machine = %machine.label(),
+                        messages = run.messages,
+                        markers = run.markers,
+                        "the history backfill wrote its reports"
+                    );
+                }
+                Err(error) if matches!(machine, Machine::Local) => {
+                    return Err(error).with_context(|| {
+                        format!("backfilling the history of {}", machine.label())
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        machine = %machine.label(),
+                        error = %error,
+                        "the history backfill of a remote machine failed"
+                    );
+                    unreachable.push(format!("{}: {error}", machine.label()));
+                }
+            }
+        }
+
+        // The backfill wrote the same JSONL files the live plugin writes, so
+        // ingestion is the ordinary one (local + every remote) — and so is the
+        // interval recomputation.
+        let ingested = self.ingest_work_reports(now).await?;
+        let mut report = Report::new(format!(
+            "backfilled {} messages → {markers} markers into {files} files on {} of {} machines, then {}",
+            messages,
+            backfilled.len(),
+            machines.len(),
+            ingested.text
+        ));
+        report.facts = ingested.facts;
+        if !unreachable.is_empty() {
+            report.text.push_str(&format!(
+                ", {} machine(s) could not be backfilled: {}",
+                unreachable.len(),
+                unreachable.join("; ")
+            ));
+        }
+        Ok(report
+            .fact("messages", serde_json::json!(messages))
+            .fact("markers", serde_json::json!(markers))
+            .fact("top_tickets", serde_json::json!(tops))
+            .fact("unreachable", serde_json::json!(unreachable)))
+    }
+
+    /// Fetch from Linear the tickets the confident markers name that are not
+    /// cached yet (spec 05 §5, 06 §7): a marker of an uncached ticket would
+    /// otherwise be ignored, and the history names tickets of every age and
+    /// owner, not only the open ones the sync keeps.
+    ///
+    /// The identifiers go to every enabled Linear account (each workspace
+    /// answers for what it has), batched by the client at 20 aliases per query
+    /// — Linear's 10 000 complexity limit (spec 02 §5). An identifier Linear
+    /// does not have is remembered per account and not retried for seven days,
+    /// so the periodic ingestion only pays for new names.
+    async fn fetch_marked_tickets(
+        &self,
+        min_confidence: f64,
+        now: DateTime<Utc>,
+    ) -> Result<MarkedTickets> {
+        let database = &self.database;
+        let named = autosched_db::repo::worklog::marked_tickets(database, min_confidence)
+            .await
+            .context("reading the tickets the work reports name")?;
+        let cached: HashSet<String> = autosched_db::repo::issues::list(database)
+            .await
+            .context("reading the cached issues")?
+            .into_iter()
+            .map(|row| row.identifier)
+            .collect();
+        let missing: Vec<String> = named
+            .iter()
+            .filter(|identifier| !cached.contains(*identifier))
+            .cloned()
+            .collect();
+        let mut result = MarkedTickets {
+            named: named.len(),
+            missing: missing.len(),
+            ..MarkedTickets::default()
+        };
+        if missing.is_empty() {
+            return Ok(result);
+        }
+        let accounts = accounts::linear(database)
+            .await
+            .context("the Linear accounts")?
+            .into_iter()
+            .filter(|account| account.enabled)
+            .collect::<Vec<_>>();
+        for account in accounts {
+            result.accounts += 1;
+            let api_key = self.secret(&secret::linear(account.id)).await?;
+            let client = self.clients.linear(&account.base_url, &api_key)?;
+            let report = autosched_linear::fetch_by_identifiers(
+                database, &client, account.id, &missing, now,
+            )
+            .await
+            .with_context(|| format!("fetching the named tickets from {}", account.name))?;
+            result.fetched += report.issues;
+            result.unknown += report.unknown.len();
+            result.skipped += report.skipped.len();
+        }
+        Ok(result)
+    }
+
+    /// **Train on history** (spec 06 §7): fetch the tickets the confident
+    /// markers name that are not cached yet, then run the estimation over
+    /// everything.
+    async fn train_on_history(&self, now: DateTime<Utc>) -> Result<Report> {
+        let settings = self.settings.current();
+        let tuning = settings
+            .interval_tuning(&self.home)
+            .context("the work-report tuning")?;
+        let fetched = self
+            .fetch_marked_tickets(tuning.min_confidence, now)
+            .await?;
+        if fetched.missing > 0 && fetched.accounts == 0 {
+            bail!(
+                "the history names {} tickets that are not cached, and no Linear account is \
+                 enabled to fetch them (Settings › Linear)",
+                fetched.missing
+            );
+        }
+
+        // The fetched tickets are now known: their markers count.
+        autosched_worklog::recompute_intervals(&self.database, tuning, now)
+            .await
+            .context("recomputing the work intervals")?;
+
+        let estimated = self.estimate(now).await?;
+        let mut report = Report::new(format!(
+            "trained on history: {} tickets named by markers, {}, {}",
+            fetched.named,
+            fetched.text(),
+            estimated.text
+        ));
+        report.facts = estimated.facts;
+        Ok(fetched.facts(report))
     }
 
     /// Run the estimation pipeline (spec 06 §6).
@@ -701,6 +1007,15 @@ impl Runner {
                 Woken::Command(Some(Command::Restore { generation })) => {
                     self.request_restore(generation);
                 }
+                Woken::Command(Some(Command::InstallPlugin { machine })) => {
+                    self.request_install_plugin(machine);
+                }
+                Woken::Command(Some(Command::ImportHistory)) => {
+                    self.request_job(JobId::HistoryImport);
+                }
+                Woken::Command(Some(Command::TrainOnHistory)) => {
+                    self.request_job(JobId::TrainOnHistory);
+                }
                 Woken::Command(Some(Command::Generations { reply })) => {
                     let _ = reply.send(generations_of(self.shipper()).await);
                 }
@@ -880,6 +1195,10 @@ impl Runner {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
             > 0;
+        let fetched_issues = report
+            .get("fetched")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|fetched| fetched > 0);
         match id {
             JobId::LinearSync { .. } => {
                 self.deps.changes.send(DataChanged::Sync).ok();
@@ -895,8 +1214,12 @@ impl Runner {
                     }
                 }
             }
-            JobId::WorkReports => {
+            JobId::WorkReports | JobId::HistoryImport => {
                 self.deps.changes.send(DataChanged::Work).ok();
+                // Both fetch the tickets the reports name (spec 05 §5).
+                if fetched_issues {
+                    self.deps.changes.send(DataChanged::Issues).ok();
+                }
             }
             JobId::Estimates => {
                 self.deps.changes.send(DataChanged::Estimates).ok();
@@ -904,6 +1227,15 @@ impl Runner {
             JobId::Backup | JobId::Restore => {
                 self.deps.changes.send(DataChanged::Replication).ok();
             }
+            // Training fetches the tickets the history names (spec 06 §7), so
+            // it changes the issue graph *and* the estimates.
+            JobId::TrainOnHistory => {
+                self.deps.changes.send(DataChanged::Issues).ok();
+                self.deps.changes.send(DataChanged::Estimates).ok();
+            }
+            // An install changes a machine, not this database: the Settings
+            // window follows the run's own event (spec 05 §3).
+            JobId::PluginInstall => {}
             // What an export changed lives in Everhour, not in this database:
             // the preview reloads on the run's own event (spec 11 §3b), and
             // Activity records the run like any other.
@@ -956,6 +1288,33 @@ impl Runner {
             return;
         }
         self.jobs[index].kind = Kind::EverhourExport { plan };
+        self.request_index(index);
+    }
+
+    /// Ask for the plugin to be installed on `machine` (spec 05 §3).
+    fn request_install_plugin(&mut self, machine: Machine) {
+        let Some(index) = self
+            .jobs
+            .iter()
+            .position(|job| job.id == JobId::PluginInstall)
+        else {
+            tracing::error!("the job runner knows no plugin install job");
+            return;
+        };
+        self.jobs[index].kind = Kind::InstallPlugin { machine };
+        self.request_index(index);
+    }
+
+    /// Ask for one of the manual jobs that has no payload (spec 05 §4, 06 §7).
+    fn request_job(&mut self, id: JobId) {
+        match self.jobs.iter().position(|job| job.id == id) {
+            Some(index) => self.request_index(index),
+            None => tracing::error!(job = %id.key(), "the job runner knows no such job"),
+        }
+    }
+
+    /// Make one job of the registry due now, as a manual trigger.
+    fn request_index(&mut self, index: usize) {
         self.jobs[index].next_due = Some(self.deps.clock.now());
         self.jobs[index].requested = Some(Trigger::Manual);
     }
@@ -969,8 +1328,7 @@ impl Runner {
             return;
         }
         self.jobs[index].kind = Kind::Restore { generation };
-        self.jobs[index].next_due = Some(self.deps.clock.now());
-        self.jobs[index].requested = Some(Trigger::Manual);
+        self.request_index(index);
     }
 
     /// The status the shipper reports, once it moves.
@@ -1147,6 +1505,32 @@ impl Runner {
             });
         }
 
+        // The three work-report actions of spec 05 §3, §4 and spec 06 §7:
+        // manual only, so nothing schedules them and none of them has a status
+        // row, but their runs are in Activity. What they run with is set when
+        // the user asks for it (`request_index`), never here.
+        for (id, kind) in [
+            (
+                JobId::PluginInstall,
+                Kind::InstallPlugin {
+                    machine: Machine::Local,
+                },
+            ),
+            (JobId::HistoryImport, Kind::ImportHistory),
+            (JobId::TrainOnHistory, Kind::TrainOnHistory),
+        ] {
+            desired.push(Job {
+                id,
+                label: id.label(None),
+                unconfigured: None,
+                interval: None,
+                next_due: None,
+                kind,
+                state: JobState::Idle { last_ok_at: None },
+                requested: None,
+            });
+        }
+
         let (backup_spec, backup_unconfigured) = deps.backup_spec(&settings).await;
         desired.push(Job {
             id: JobId::Backup,
@@ -1190,12 +1574,11 @@ impl Runner {
                             None => old.state.clone(),
                         },
                     };
-                    // A restore asked for keeps the generation it was asked
-                    // for until it runs.
-                    if let Kind::Restore { generation } = &mut job.kind
-                        && let Kind::Restore { generation: asked } = &old.kind
-                    {
-                        *generation = asked.clone();
+                    // A job that was asked for keeps what it was asked for
+                    // until it runs: the generation of a restore, the machine
+                    // of an install.
+                    if matches!(&job.kind, Kind::Restore { .. } | Kind::InstallPlugin { .. }) {
+                        job.kind = old.kind.clone();
                     }
                 }
                 None => {

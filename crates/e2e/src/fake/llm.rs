@@ -44,9 +44,21 @@ pub struct FakeLlm {
 /// What the fake was asked, and what it answers next.
 #[derive(Default)]
 struct State {
-    chat_replies: VecDeque<String>,
+    /// The scripted answers, in order, for the estimator and for OpenCode.
+    turns: VecDeque<Turn>,
     chats: Vec<Value>,
     embedded: Vec<String>,
+}
+
+/// One scripted answer of [`FakeLlm::push_reply`] or
+/// [`FakeLlm::push_shell_call`].
+enum Turn {
+    /// Assistant text, no tool call.
+    Text(String),
+    /// An assistant tool call on the request's shell tool, running `command`
+    /// (`docs/spec/10-e2e.md` §E2E-1: FakeLlm "answers with a
+    /// `git switch -c feature/kff-129-x` tool call and text").
+    Shell(String),
 }
 
 impl FakeLlm {
@@ -100,8 +112,24 @@ impl FakeLlm {
         self.state
             .lock()
             .expect("the fake llm lock")
-            .chat_replies
-            .push_back(content.into());
+            .turns
+            .push_back(Turn::Text(content.into()));
+    }
+
+    /// Answer the next chat request with a **tool call**: the assistant asks
+    /// the request's shell tool to run `command`, then the caller continues
+    /// with whatever [`Self::push_reply`] scripts next (a plain text answer
+    /// when nothing is scripted).
+    ///
+    /// This is how `docs/spec/10-e2e.md` §E2E-1 drives a real OpenCode run:
+    /// the tool call really executes (`git switch -c feature/kff-129-x`), and
+    /// the work-report plugin captures the tool call as a work marker.
+    pub fn push_shell_call(&self, command: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("the fake llm lock")
+            .turns
+            .push_back(Turn::Shell(command.into()));
     }
 
     /// Every chat request received, as the JSON body that was sent.
@@ -162,6 +190,13 @@ const EMBEDDINGS_PATH: &str = "/api/v1/embeddings";
 const BASE_PATH: &str = "/api/v1";
 
 /// Answer one chat completion.
+///
+/// Two callers reach this endpoint: the estimator's extractor (`docs/spec/06`
+/// §2, a plain JSON request) and the real OpenCode of a scenario
+/// (`docs/spec/10-e2e.md` §E2E-1, which streams). A scripted answer is used
+/// whatever the caller; with nothing scripted the estimator gets the aspect
+/// contract it expects and OpenCode gets a plain text answer that ends the
+/// turn.
 fn chat(state: &Mutex<State>, request: &Request) -> ResponseTemplate {
     let body = match body(request) {
         Ok(body) => body,
@@ -172,25 +207,159 @@ fn chat(state: &Mutex<State>, request: &Request) -> ResponseTemplate {
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_MODEL)
         .to_owned();
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let mut state = state.lock().expect("the fake llm lock");
     state.chats.push(body.clone());
-    let content = state.chat_replies.pop_front().unwrap_or_else(aspects_reply);
+    let id = format!("chatcmpl-fake-{}", state.chats.len());
+    // The two callers OpenCode and the estimator make are told apart by what
+    // they can use: a scripted **tool call** only makes sense for a request
+    // that offers tools (OpenCode's agent loop), a scripted **text** answer for
+    // any request that is not OpenCode's session-title request (a streamed
+    // request without tools, which must not eat the run's script).
+    let agent = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    let usable = match state.turns.front() {
+        Some(Turn::Text(_)) => !(streaming && !agent),
+        Some(Turn::Shell(_)) => agent,
+        None => false,
+    };
+    let scripted = if usable {
+        state.turns.pop_front()
+    } else {
+        None
+    };
+    let turn = scripted.unwrap_or_else(|| match streaming {
+        true => Turn::Text("Done.".to_owned()),
+        false => Turn::Text(aspects_reply()),
+    });
+    match (streaming, &turn) {
+        (true, turn) => fake::stream(stream_of(&id, &model, &body, turn)),
+        (false, Turn::Text(content)) => fake::json(200, completion(&id, &model, content, None)),
+        (false, Turn::Shell(command)) => fake::json(
+            200,
+            completion(&id, &model, "", Some((shell_tool(&body), command.clone()))),
+        ),
+    }
+}
 
-    fake::json(
-        200,
-        json!({
-            "id": format!("chatcmpl-fake-{}", state.chats.len()),
-            "object": "chat.completion",
-            "model": model,
-            "choices": [ {
-                "index": 0,
-                "message": { "role": "assistant", "content": content },
-                "finish_reason": "stop",
+/// One non-streaming completion body.
+///
+/// `tool` is `(name, arguments)` for a tool-call answer: the estimator only
+/// ever gets text, but a caller that asks without `stream` still gets the
+/// tool call it scripted.
+fn completion(id: &str, model: &str, content: &str, tool: Option<(String, String)>) -> Value {
+    let finish = match tool {
+        Some(_) => "tool_calls",
+        None => "stop",
+    };
+    let message = match tool {
+        None => json!({ "role": "assistant", "content": content }),
+        Some((name, arguments)) => json!({
+            "role": "assistant",
+            "content": content,
+            "tool_calls": [ {
+                "id": "call_fake_1",
+                "type": "function",
+                "function": { "name": name, "arguments": arguments },
             } ],
-            "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 },
         }),
-    )
+    };
+    json!({
+        "id": id,
+        "object": "chat.completion",
+        "model": model,
+        "choices": [ {
+            "index": 0,
+            "message": message,
+            "finish_reason": finish,
+        } ],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 },
+    })
+}
+
+/// The `text/event-stream` body of a streamed completion.
+///
+/// OpenCode's OpenAI-compatible runtime requires a stream once it asked for
+/// one, and it wants a `finish_reason` on the last chunk: a plain JSON body is
+/// read as a stream that ended without finishing.
+fn stream_of(id: &str, model: &str, body: &Value, turn: &Turn) -> String {
+    let mut chunks = vec![chunk(
+        id,
+        model,
+        json!({ "role": "assistant", "content": "" }),
+        None,
+    )];
+    match turn {
+        Turn::Text(content) => {
+            chunks.push(chunk(id, model, json!({ "content": content }), None));
+            chunks.push(chunk(id, model, json!({}), Some("stop")));
+        }
+        Turn::Shell(command) => {
+            chunks.push(chunk(
+                id,
+                model,
+                json!({ "content": "Starting the work." }),
+                None,
+            ));
+            chunks.push(chunk(
+                id,
+                model,
+                json!({ "tool_calls": [ {
+                    "index": 0,
+                    "id": "call_fake_1",
+                    "type": "function",
+                    "function": {
+                        "name": shell_tool(body),
+                        "arguments": json!({ "command": command }).to_string(),
+                    },
+                } ] }),
+                None,
+            ));
+            chunks.push(chunk(id, model, json!({}), Some("tool_calls")));
+        }
+    }
+
+    let mut out = String::new();
+    for chunk in chunks {
+        out.push_str("data: ");
+        out.push_str(&chunk.to_string());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// One chunk of a streamed completion.
+fn chunk(id: &str, model: &str, delta: Value, finish: Option<&str>) -> Value {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [ { "index": 0, "delta": delta, "finish_reason": finish } ],
+    })
+}
+
+/// The name of the shell tool of a request: what a scripted
+/// [`FakeLlm::push_shell_call`] calls.
+fn shell_tool(body: &Value) -> String {
+    let names: Vec<&str> = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("function")?.get("name")?.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    for candidate in ["shell", "bash", "sh"] {
+        if names.contains(&candidate) {
+            return candidate.to_owned();
+        }
+    }
+    "shell".to_owned()
 }
 
 /// Answer one embeddings request: `input` strings in, `EMBEDDING_DIM`-wide

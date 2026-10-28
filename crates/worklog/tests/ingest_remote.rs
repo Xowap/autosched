@@ -1,4 +1,4 @@
-//! Remote ingestion over the `RemoteShell` port (spec 05 §5): listing, tail
+//! Remote ingestion over the `Shell` port (spec 05 §5): listing, tail
 //! offsets, cursors and non-fatal failures.
 
 mod common;

@@ -146,6 +146,13 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
 
 ## 5. Ingestion (`autosched-worklog`)
 
+- **Named tickets are fetched.** The Linear sync only keeps *my* tickets, but
+  the reports (and above all the history backfill) name tickets of every age
+  and owner. Before the intervals are recomputed, every ingestion (periodic,
+  history import, Train on history) fetches from Linear, by identifier, the
+  tickets the confident markers name that are not cached (spec 02 §5, ≤ 20
+  aliases per query; unknown identifiers remembered 7 days per account). A
+  marker is "not cached" only when no enabled account has the ticket.
 - Local: walk `work-reports/**.jsonl`; for each file keep a byte-offset cursor in
   `ingest_cursor` (`position` JSON `{ "<relpath>": offset }`); read only
   complete lines past the offset. Backfill files that are rewritten (size

@@ -34,12 +34,15 @@ use autosched_core::workhours::available_focus_hours;
 use autosched_db::Settings;
 use autosched_db::settings::Section;
 
+use crate::machines::Machine;
 use crate::settings::field::{Field, FieldKind};
 use crate::settings::section::{SettingsSection, label_of};
 use crate::settings::window::{
-    ADD_REMOTE_ID, About, AccountKind, AccountRef, BACKUP_NOW_ID, FORM_ID, KEYRING_NOTICE_ID,
-    NAV_ID, OPEN_DATA_FOLDER_ID, RESTORE_ID, SETTINGS_WINDOW_ID, SettingsWindow, Status, StatusKey,
-    account_button_id, account_card_id, account_input_id, account_key, add_id, one_line,
+    ADD_REMOTE_ID, About, AccountKind, AccountRef, BACKUP_NOW_ID, CALL_PLAN_ID, FORM_ID,
+    IMPORT_HISTORY_ID, INSTALL_PLUGIN_ID, KEYRING_NOTICE_ID, LAST_IMPORT_ID, NAV_ID,
+    OPEN_DATA_FOLDER_ID, PLUGIN_STATE_ID, PluginState, Plugins, RESTORE_ID, SETTINGS_WINDOW_ID,
+    SettingsWindow, Status, StatusKey, TRAIN_ON_HISTORY_ID, account_button_id, account_card_id,
+    account_input_id, account_key, add_id, install_plugin_id, one_line, plugin_state_id,
     remote_key, remove_remote_id, test_id, test_remote_id,
 };
 use crate::shell::space;
@@ -95,12 +98,18 @@ impl Render for SettingsWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(title_bar)
+            // The split takes what is left of the window and clips it, so a
+            // section longer than the window scrolls instead of running off
+            // the bottom edge (spec 08 §Layout & balance; every page mounts
+            // its panes the same way).
             .child(
-                h_resizable(SPLIT_ID)
-                    .with_state(self.panes.state())
-                    .on_resize(on_resize)
-                    .child(sections)
-                    .child(form),
+                div().flex_1().min_h_0().child(
+                    h_resizable(SPLIT_ID)
+                        .with_state(self.panes.state())
+                        .on_resize(on_resize)
+                        .child(sections)
+                        .child(form),
+                ),
             )
     }
 }
@@ -319,7 +328,9 @@ impl SettingsWindow {
                 this.child(self.render_cache(cx))
             })
             .when(section == Section::WorkReports, |this| {
-                this.child(self.render_remote_machines(cx))
+                this.child(self.render_plugin(cx))
+                    .child(self.render_history(cx))
+                    .child(self.render_remote_machines(cx))
             })
             .when(backup_off, |this| {
                 this.child(
@@ -388,7 +399,6 @@ impl SettingsWindow {
             }
             None => vec![("Cache".to_owned(), "loading…".to_owned())],
         };
-
         v_flex()
             .gap(rems(space::BLOCK_GAP))
             .w_full()
@@ -409,6 +419,100 @@ impl SettingsWindow {
             }))
     }
 
+    /// The plugin group of the Work reports section (spec 05 §3): what this
+    /// machine holds, and the button that puts it there.
+    fn render_plugin(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let state = plugin_state_text(self.plugins.get(Plugins::LOCAL));
+        let machine = self.draft.work_reports.machine_name.trim();
+        let machine = match machine.is_empty() {
+            true => "This machine".to_owned(),
+            false => format!("This machine ({machine})"),
+        };
+
+        v_flex()
+            .gap(rems(space::BLOCK_GAP))
+            .w_full()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_medium().child("Plugin"))
+                    .child(
+                        Button::new(INSTALL_PLUGIN_ID)
+                            .outline()
+                            .label("Install plugin")
+                            .on_click(cx.listener(|view: &mut SettingsWindow, _, _, cx| {
+                                view.install_plugin(&Machine::Local, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(PLUGIN_STATE_ID)
+                    .test_support()
+                    .aria_label(SharedString::from(format!("{machine}: {state}")))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{machine}: {state}")),
+            )
+    }
+
+    /// The history group of the Work reports section (spec 05 §4): the
+    /// backfill of every machine, then ingestion.
+    fn render_history(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let last = match &self.last_import {
+            Some((at, summary)) if !summary.is_empty() => format!(
+                "Last import {}: {summary}",
+                crate::shell::ago(*at, self.services.now())
+            ),
+            Some((at, _)) => format!(
+                "Last import {}",
+                crate::shell::ago(*at, self.services.now())
+            ),
+            None => "No history has been imported yet.".to_owned(),
+        };
+        let remotes = self.draft.work_reports.remote.len();
+
+        v_flex()
+            .gap(rems(space::BLOCK_GAP))
+            .w_full()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_medium().child("History"))
+                    .child(
+                        Button::new(IMPORT_HISTORY_ID)
+                            .outline()
+                            .label("Import history")
+                            .on_click(cx.listener(|view: &mut SettingsWindow, _, _, cx| {
+                                view.import_history(cx);
+                            })),
+                    ),
+            )
+            .child(
+                Label::new(format!(
+                    "Rebuilds the work reports from OpenCode's database on {}.",
+                    match remotes {
+                        0 => "this machine".to_owned(),
+                        1 => "this machine and the remote machine".to_owned(),
+                        remotes => format!("this machine and {remotes} remote machines"),
+                    }
+                ))
+                .text_sm()
+                .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .id(LAST_IMPORT_ID)
+                    .test_support()
+                    .aria_label(SharedString::from(last.clone()))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(last),
+            )
+    }
+
     /// The actions of a section: its **Test** button, and the two backup
     /// actions of spec 12 §2 when the backup is on.
     fn render_section_actions(
@@ -417,6 +521,13 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let backup_off = section == Section::Backup && !self.draft.backup.enabled;
+        // A plan bigger than the budget is the one thing the user has to fix
+        // before pressing **Train on history** (spec 06 §0): it is flagged, not
+        // only worded.
+        let over_budget = matches!(
+            &self.call_plan,
+            Some(Ok(plan)) if plan.budget_exceeded
+        );
         h_flex()
             .gap_2()
             .when(section == Section::Estimation, |this| {
@@ -427,6 +538,25 @@ impl SettingsWindow {
                         .on_click(cx.listener(|view: &mut SettingsWindow, _, window, cx| {
                             view.test_estimation(window, cx);
                         })),
+                )
+                // **Train on history** (spec 06 §7), with what the run would
+                // cost before it is pressed (spec 06 §0).
+                .child(
+                    Button::new(TRAIN_ON_HISTORY_ID)
+                        .outline()
+                        .label("Train on history")
+                        .on_click(cx.listener(|view: &mut SettingsWindow, _, _, cx| {
+                            view.train_on_history(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id(CALL_PLAN_ID)
+                        .test_support()
+                        .aria_label(SharedString::from(call_plan_text(self.call_plan.as_ref())))
+                        .text_sm()
+                        .when(over_budget, |this| this.text_color(cx.theme().warning))
+                        .child(call_plan_short(self.call_plan.as_ref())),
                 )
             })
             .when(section == Section::Backup, |this| {
@@ -874,7 +1004,37 @@ impl SettingsWindow {
                             )),
                     ),
             )
+            .child(self.render_remote_plugin(index, cx))
             .child(self.render_status(StatusKey::Remote(index), cx))
+            .into_any_element()
+    }
+
+    /// What remote machine `index` holds as a plugin, and the button that
+    /// installs it there (spec 05 §3).
+    fn render_remote_plugin(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+        let state = plugin_state_text(self.plugins.get(Plugins::remote(index)));
+        let line = format!("Plugin: {state}");
+        h_flex()
+            .id(plugin_state_id(index))
+            .test_support()
+            .aria_label(SharedString::from(line.clone()))
+            .justify_between()
+            .items_center()
+            .gap(rems(space::BLOCK_GAP))
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(Label::new(line))
+            .child(
+                Button::new(install_plugin_id(index))
+                    .outline()
+                    .small()
+                    .label("Install plugin")
+                    .on_click(cx.listener(move |view: &mut SettingsWindow, _, _, cx| {
+                        if let Some(machine) = view.draft.work_reports.remote.get(index).cloned() {
+                            view.install_plugin(&Machine::Remote(machine), cx);
+                        }
+                    })),
+            )
             .into_any_element()
     }
 
@@ -962,6 +1122,67 @@ impl SettingsWindow {
                     account.id
                 )
             })
+    }
+}
+
+/// What one machine's plugin state reads as (`docs/spec/05-work-reports.md`
+/// §3): the version it holds, nothing, or why it could not be asked. `None` is
+/// a machine nothing is known about yet — one whose read has not come back, or
+/// a remote the form grew after the last read.
+fn plugin_state_text(state: Option<&PluginState>) -> String {
+    match state {
+        None => "not checked yet".to_owned(),
+        Some(PluginState::Installed(Some(version))) => format!("{version} installed"),
+        Some(PluginState::Installed(None)) => "not installed".to_owned(),
+        Some(PluginState::Unreachable(error)) => format!("cannot be read: {error}"),
+    }
+}
+
+/// The full sentence of the plan of the next estimation run
+/// (`docs/spec/06-estimation.md` §0, §7): what the **Train on history** row
+/// says to a screen reader, whatever the window is wide.
+fn call_plan_text(
+    plan: Option<&std::result::Result<autosched_estimate::CallPlan, String>>,
+) -> String {
+    let Some(plan) = plan else {
+        return "Counting the paid calls a run would make…".to_owned();
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => return format!("The run cannot be planned: {error}"),
+    };
+    format!(
+        "Plan: {} paid calls ({} extractions and {} embeddings), {} of {} issues and {} aspect \
+         vectors already cached, out of the {} calls one run may make.",
+        plan.planned_calls,
+        plan.chat_calls,
+        plan.embedding_calls,
+        plan.chat_calls_cached,
+        plan.chat_calls + plan.chat_calls_cached,
+        plan.embeddings_cached,
+        plan.max_calls
+    )
+}
+
+/// The same plan, short enough to sit next to the buttons that read it.
+fn call_plan_short(
+    plan: Option<&std::result::Result<autosched_estimate::CallPlan, String>>,
+) -> String {
+    let Some(Ok(plan)) = plan else {
+        return match plan {
+            Some(Err(error)) => format!("cannot be planned: {error}"),
+            _ => "counting…".to_owned(),
+        };
+    };
+    match plan.budget_exceeded {
+        true => format!(
+            "Plan: {} paid calls — above the {}-call budget",
+            plan.planned_calls, plan.max_calls
+        ),
+        false => format!(
+            "Plan: {} paid calls (max {})",
+            plan.planned_calls, plan.max_calls
+        ),
     }
 }
 

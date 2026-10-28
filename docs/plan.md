@@ -81,7 +81,7 @@ Spec 08 §Scheduling "Top pick per strategy" (`top-picks`): rank-1 per preset, a
 Spec 08 §Layout & balance. User feedback: "the panels/columns don't feel very balanced visually (the different options are super tight); it would be nice to have them resizable". Audit every page + Settings against the design guides (screenshots at 1280×800 / 1600×1000, light/dark), define one spacing scale in one place (shell module), apply it; resizable panes with persisted sizes everywhere; collapsible top-picks pane; "Working now" banner copy shortened so the title survives. UI tests: drag a handle → size persisted and restored; minimums respected.
 
 ### T27 — UI polish backlog — status: todo — deps T21
-After a restore, the reopened DB records the restore run and does not show the snapshot's in-flight backup row as "stopped while running"; Status panel + Activity on the `shell::space` scale; Activity run status as word + dot (not colour only); status rows keyboard-focusable; Tune option columns flexible; Settings Save/Test disabled while running; "Open data folder" hidden for in-memory DBs; ui_backup test scrolls instead of a tall window; scheduling usable at 960 px (raise MIN_SIZE or collapsible explanation pane).
+After a restore, the reopened DB records the restore run and does not show the snapshot's in-flight backup row as "stopped while running"; Status panel + Activity on the `shell::space` scale; Activity run status as word + dot (not colour only); Work log ticket-detail session rows ellipsized, "No signal was ignored for this ticket"; `scripts/e2e.sh` fails when a filter matches no test; estimate crate: delete the now-unused dry-run path (`RunOptions::dry_run`, `ModelState`, superseded by `plan_calls`); `--demo` gets a machine shell that never runs bun/backfill; status rows keyboard-focusable; Tune option columns flexible; Settings Save/Test disabled while running; "Open data folder" hidden for in-memory DBs; ui_backup test scrolls instead of a tall window; scheduling usable at 960 px (raise MIN_SIZE or collapsible explanation pane).
 
 ### T28 — Triage & buckets feedback (user, 2026-10-28) — status: done — deps T12, T13
 User feedback on the real app:
@@ -94,6 +94,18 @@ User feedback on the real app:
 7. "Locate in buckets": from an issue (Triage details, Scheduling, Work log), an action that switches to Work buckets, expands every ancestor bucket of the ticket's placement (or the whole tree), scrolls to and selects the ticket row.
 8. Show the Linear project's name of an issue when it has one (`issue.project_name`, already synced): on its rows (Triage, buckets, Scheduling — e.g. a muted tag next to the team key) and in the details/inspector. Demo data gets a few issues with projects.
 UI tests for each item, shots light/dark, live check via scripts/isolated-app.sh.
+
+### T29 — Work log layout on real data (user, 2026-10-28) — status: todo — deps T21
+On the user's real history (3239 intervals) the Work log day view and its ticket detail overlap and overflow ("it's overlapping and shit"):
+- the detail pane's content is not clipped to its pane: long lines (session row `machine · ses_… · /path · time`, the raw "worked on from [2026-10-27 14:10, …]" report line, marker lines) run over the day view and past the window; interval/duration columns of the day rows collide with the pane edge;
+- the day's "Ignored signals (39)" list dominates the page with multi-line excerpts — collapse it (closed by default, count in the header), one line per signal, ellipsized, details on demand;
+- rows need a real layout: ticket title ellipsized, interval list + duration in fixed right columns that never overlap the title, wrapping intervals into a "+N more" rather than overflowing;
+- detail pane: grouped sections (summary, intervals, sessions, markers, ignored) with consistent spacing per `shell::space`, values ellipsized with full text on hover/tooltip, the report line formatted as human ranges ("14:10–14:14"), not the raw `[2026-10-27 14:10, …]` text;
+- check at 1280×800 and 1440×900 with realistic long content (seed a shots scenario with long titles, long paths, 40 ignored signals, 10 sessions).
+Live check against a COPY of the user's DB is allowed: `sqlite3 -readonly ~/.local/share/autosched/autosched.db ".backup /tmp/opencode/<dir>/copy.db"` then `scripts/isolated-app.sh start -- --db /tmp/opencode/<dir>/copy.db`.
+
+### T30 — Work detection: creating/managing a ticket is not working on it (user, 2026-10-28) — status: todo — deps T06, T16
+User: "your history reading is not good… you're making no difference between when I just create an issue and when I work on it." Sessions where tickets are created, triaged, re-parented, commented or have their status changed (Linear write tools: create/save/update issue, comments, `parentId`, `stateId`; code-mode `tools.linear.*` doing the same; user text like "create a ticket…", "make it a child of…", "mark … done") must not start work intervals on the tickets they name or create. Data-driven like T06: analyse the user's real history (READ-ONLY copy of `~/.local/share/opencode/opencode.db`), extend `docs/research/work-start-patterns.md` with the creation/management shapes found (counts + examples), add suppression rules (S4…) to spec 05 §2, label new cases in `docs/research/work-start-cases.jsonl`, keep precision ≥ 95 % / recall ≥ 65 %. Distinguish read (`get_issue` at session start = likely work) from write (create/update = management). Re-import must apply new rules to already ingested history: backfilled events of a machine are replaced on re-import (no stale markers left from older detector versions), and intervals recomputed.
 
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
 Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.
@@ -117,7 +129,7 @@ Spec 11 + 13 (per Everhour account). New crate `crates/everhour` (Adapter) + `au
 
 ### E0 — E2E harness (fixtures, UiDriver via AT-SPI spike, scripts/e2e.sh) — status: done — deps T19, T15
 Spec 10 (harness + "E0's smoke scenario"). AC: `tests/smoke.rs` opens every page and quits cleanly on the real binary over `FakeLinear`; `tests/fixtures.rs` drives every fake with the real client; `scripts/check.sh` excludes `autosched-e2e` and `scripts/e2e.sh` runs it; the user's display, session/accessibility buses, `/run/user/<uid>` and keyring are never touched, and no Xvfb, D-Bus daemon or container is left behind.
-### E1 — E2E-1 conversations → Work log → Everhour — status: todo — deps E0, T18, T21
+### E1 — E2E-1 conversations → Work log → Everhour — status: done — deps E0, T18, T21
 ### E2 — E2E-2 plan the work — status: todo — deps E0, T20, T22
 ### E3 — E2E-3 disaster recovery — status: todo — deps E0, T15
 
@@ -125,7 +137,7 @@ Every later task that adds a user-visible feature keeps `scripts/e2e.sh` green.
 
 ## Phase 4 — real data
 
-### T16 — Plugin installer + history import in the UI, run on real data — status: todo — deps T15, T19
+### T16 — Plugin installer + history import in the UI, run on real data — status: done — deps T15, T19
 Specs: 05 §3 install, §4, 06 §7: Settings › Work reports › Install plugin (local + remote), Import history (local + remote), Settings › Estimation › Train on history; documented run on the user's real data (orchestrator coordinates credentials).
 
 ### T17 — README & user docs — status: todo

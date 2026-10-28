@@ -80,7 +80,10 @@ pub fn demo_services() -> Services {
                 Arc::new(FixedClock::new(demo::now())),
             )),
         )
-        .with_everhour(Arc::new(demo::everhour())),
+        .with_everhour(Arc::new(demo::everhour()))
+        // The demo machine holds the plugin this build installs, so the Work
+        // reports section has an installed state to show (spec 05 §3).
+        .with_machines(Arc::new(crate::machines::FakeMachines::demo(&config_dir()))),
     ))
 }
 
@@ -149,6 +152,31 @@ pub fn services(
     )
 }
 
+/// The services of `database` whose background jobs reach `clients`.
+///
+/// A test that has to see what a job did — the fake machines the work-report
+/// actions run on (`crate::machines::FakeMachines`) — builds its clients itself
+/// and passes them here.
+pub fn services_with_clients(
+    runtime: tokio::runtime::Handle,
+    database: sea_orm::DatabaseConnection,
+    clock: Arc<FixedClock>,
+    settings: Settings,
+    secrets: Arc<dyn autosched_db::secrets::Secrets>,
+    connections: Arc<dyn crate::connections::Connections>,
+    clients: Arc<dyn crate::jobs::JobClients>,
+) -> Services {
+    file_less_services(
+        runtime,
+        database,
+        clock,
+        settings,
+        secrets,
+        connections,
+        clients,
+    )
+}
+
 /// The services of an in-memory database whose jobs reach `clients`.
 fn file_less_services(
     runtime: tokio::runtime::Handle,
@@ -163,6 +191,7 @@ fn file_less_services(
         None,
         home(),
         data_dir(),
+        config_dir(),
         clients,
         Arc::new(crate::jobs::ManualTimer::new()),
     );
@@ -197,6 +226,7 @@ pub fn file_services(
         Some(database_path),
         home(),
         data_dir(),
+        config_dir(),
         clients,
         Arc::new(crate::jobs::ManualTimer::new()),
     );
@@ -221,6 +251,12 @@ fn home() -> std::path::PathBuf {
 /// their own, never under the user's.
 fn data_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("autosched-tests")
+}
+
+/// The config directory of a test: the plugin installer must never reach the
+/// user's `~/.config/opencode` (spec 05 §3).
+fn config_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("autosched-tests/config")
 }
 
 /// The services of a database on the demo clock, with the standard test

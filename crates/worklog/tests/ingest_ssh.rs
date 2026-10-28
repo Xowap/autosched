@@ -291,7 +291,7 @@ async fn a_real_connection_failure_is_surfaced_not_fatal() {
     assert_eq!(summary.files, 0);
     assert_eq!(summary.failures.len(), 1);
     assert!(
-        summary.failures[0].message.contains("ssh exited with"),
+        summary.failures[0].message.contains("exited with status"),
         "{:?}",
         summary.failures
     );

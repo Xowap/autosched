@@ -43,6 +43,14 @@ pub(crate) fn json(status: u16, body: Value) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_json(body)
 }
 
+/// A `text/event-stream` response: what OpenCode's OpenAI-compatible runtime
+/// expects when it asks for a streamed completion (`docs/spec/10-e2e.md`).
+pub(crate) fn stream(body: String) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(body)
+}
+
 /// A fresh mock server on the fixture's runtime.
 pub(crate) fn server(runtime: &tokio::runtime::Runtime) -> MockServer {
     runtime.block_on(MockServer::start())

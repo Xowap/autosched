@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use autosched_db::row::IssueRow;
 use autosched_db::testing;
-use autosched_worklog::{RemoteFailure, RemoteShell, ShellFuture};
+use autosched_worklog::{CommandOutput, RemoteFailure, Shell, ShellFuture};
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::DatabaseConnection;
 
@@ -148,12 +148,10 @@ pub struct FakeShell {
     commands: Mutex<Vec<String>>,
 }
 
-/// A [`RemoteFailure`] of `command`.
+/// A [`RemoteFailure`] of `command`: the shape of a command that could not be
+/// run at all (the injected failures of these tests).
 fn failure(command: &str, message: impl Into<String>) -> RemoteFailure {
-    RemoteFailure {
-        command: command.to_owned(),
-        message: message.into(),
-    }
+    RemoteFailure::new(command.to_owned(), message)
 }
 
 impl FakeShell {
@@ -269,9 +267,9 @@ impl FakeShell {
     }
 }
 
-impl RemoteShell for FakeShell {
+impl Shell for FakeShell {
     fn run(&self, command: &str) -> ShellFuture<'_> {
-        let result = self.respond(command);
+        let result = self.respond(command).map(CommandOutput::ok_text);
         Box::pin(async move { result })
     }
 }
