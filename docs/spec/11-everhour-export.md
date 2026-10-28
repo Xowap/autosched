@@ -95,16 +95,23 @@ window (GPUI multi-window, ~1000×700, id root `everhour-preview`):
   this month, last month, custom). Changing it recomputes the plan (spec §1
   allocation + Everhour emptiness check + task resolution) in the background
   with a spinner, never blocking the UI.
-- **Summary strip**: total hours of the range, hours per **ISO week** (one
-  row per week: `W43  32h10m  ·  5 days`), average per worked day, number of
-  days to export vs skipped.
+- **Summary strip**: total **wall clock** hours of the range (say so: the plan
+  posts pro-rata shares of the time that actually passed, spec §1 steps 4–5),
+  hours per **ISO week** (one row per week: `W43  32h10m  ·  5 days`), average
+  per worked day, number of days to export vs skipped.
 - **Day-by-day list** (scrollable, id `("export-day", date)`): per day the
   date + weekday, wall-clock total, a status tag (`Will export`, `Already in
   Everhour`, `Nothing in Everhour`, `Today — not exported`), and the entries
-  `KFF-129  Seminal: on-demand OpenCode…  1h45m` with dropped tickets shown
-  dimmed with "not in Everhour". Selecting a day shows its timeline (the
-  continuous segments as horizontal bars over the 04:00–04:00 window, each
-  ticket a colour) so the user sees what was done and when.
+  `KFF-129  Seminal: on-demand OpenCode…  1h45m` (identifier, ellipsized
+  title, minutes in a fixed trailing column) with the dropped tickets folded
+  into one dimmed line per reason — `not in Everhour: KFF-272 1h0m, KFF-271
+  21m, +4 more` — whose whole list is on hover and in its accessible name, and
+  whose tickable accounts stay beside it. Selecting a day shows its timeline
+  (the continuous segments as horizontal bars over the 04:00–04:00 window,
+  each ticket a colour) so the user sees what was done and when. The list is a
+  clipped scroll area (`flex_1()`, `min_h_0()`, `overflow_hidden()`) that ends
+  above the footer: a day of many lines never paints over it (spec 08 §Layout
+  & balance).
 - **Apply** (id `export-apply`, label "Export N days to Everhour"): posts the
   "Will export" days as one run of the job runner (the button shows the run
   in flight; a run is a few seconds of POSTs, so no per-day progress), then

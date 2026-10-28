@@ -41,6 +41,7 @@ use crate::shell::panes::Screen;
 use crate::shell::{Page, nav_id};
 use crate::views::activity;
 use crate::views::buckets::{TREE_ID, bucket_row_id, quarter_point, sequence_row_id};
+use crate::views::range::RangePreset;
 use crate::views::schedule::{HIDE_PICKS_ID, LOADING_ID, TUNE_ID, WORKING_NOW_ID, pick_id};
 use crate::views::triage::{ASSIGN_BUCKET_ID, EMPTY_ID, row_id};
 use crate::views::worklog;
@@ -348,8 +349,60 @@ pub fn scenarios() -> &'static [Scenario] {
                 window.input(NO_TICKET, cx);
             },
         },
+        // A day of the shape a real history takes: a ticket of ten sessions
+        // from a directory deeper than the pane, a ticket of many short
+        // intervals, and forty ignored signals — closed, so the page stays a
+        // page (T29, spec 14 §Day list).
+        Scenario {
+            name: "worklog-long",
+            page: Page::Worklog,
+            setup: Some(long_worklog),
+            ready: Some(worklog_loaded),
+            drive: nothing,
+        },
+        // The same day with its signals opened: one line each, the excerpt cut
+        // by the pane and whole on hover (spec 14 §Day list).
+        Scenario {
+            name: "worklog-long-ignored",
+            page: Page::Worklog,
+            setup: Some(long_worklog),
+            ready: Some(worklog_loaded),
+            drive: |window, cx, app_view| {
+                let (date, _) = first_ticket_of(window, cx, app_view);
+                window.click(worklog::ignored_toggle_id(date), cx);
+                window.render_frame(cx);
+            },
+        },
+        // And its detail: ten sessions, one deep directory, the range read as
+        // hours and minutes (spec 14 §Ticket detail).
+        Scenario {
+            name: "worklog-long-detail",
+            page: Page::Worklog,
+            setup: Some(long_worklog),
+            ready: Some(worklog_loaded),
+            drive: |window, cx, app_view| {
+                let (date, ticket) = first_ticket_of(window, cx, app_view);
+                window.click(worklog::ticket_id(date, &ticket), cx);
+                window.render_frame(cx);
+            },
+        },
     ];
     SCENARIOS
+}
+
+/// The first day and ticket the Work log lists, as the `worklog` scenarios
+/// select it to show a filled detail pane.
+fn first_ticket_of(
+    _window: &mut Window,
+    cx: &mut App,
+    app_view: &Entity<AppView>,
+) -> (chrono::NaiveDate, String) {
+    app_view
+        .read(cx)
+        .worklog_view()
+        .read(cx)
+        .first_ticket()
+        .expect("the demo work history lists a day with a ticket")
 }
 
 /// One screenshot of the Settings window (`docs/spec/12-application.md` §2):
@@ -449,6 +502,9 @@ pub fn settings_scenarios() -> &'static [SettingsScenario] {
 #[derive(Clone, Copy)]
 pub struct ExportScenario {
     name: &'static str,
+    /// Writes the work history the shot needs, and returns how to undo it —
+    /// the export scenarios share one demo database, as the page ones do.
+    setup: Option<fn(&Services) -> Undo>,
     /// What the scenario does to the plan, once it is loaded.
     drive: fn(&mut Window, &mut App, &Entity<ExportWindow>),
 }
@@ -470,15 +526,31 @@ pub fn export_scenarios() -> &'static [ExportScenario] {
     static SCENARIOS: &[ExportScenario] = &[
         ExportScenario {
             name: "everhour-preview",
+            setup: None,
             drive: export_nothing,
         },
         // The day of the plan that will be exported, with the timeline of its
         // continuous segments (spec 11 §3b).
         ExportScenario {
             name: "everhour-preview-day",
+            setup: None,
             drive: |window, cx, view| {
                 let Some(date) = view.read(cx).first_exported_day() else {
                     panic!("the demo work history has a day to export");
+                };
+                window.click(crate::export::day_id(date), cx);
+                window.render_frame(cx);
+            },
+        },
+        // A day of last week with one posted ticket whose title is longer than
+        // its column and seven nothing posts: the card folds them into one line
+        // (T29, spec 11 §3b).
+        ExportScenario {
+            name: "everhour-preview-long",
+            setup: Some(long_export),
+            drive: |window, cx, view| {
+                let Some(date) = view.read(cx).first_exported_day() else {
+                    panic!("the long export shot stages a day to export");
                 };
                 window.click(crate::export::day_id(date), cx);
                 window.render_frame(cx);
@@ -610,6 +682,271 @@ pub fn ambiguous_ticket(services: &Services) -> Undo {
 /// Whether the Work log page shows its day list (spec 14).
 fn worklog_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
     window.try_find(worklog::DAYS_ID).is_some()
+}
+
+/// The ticket of the long day whose detail the `worklog-long-detail` shot
+/// opens: ten sessions, one deep directory.
+const LONG_TICKET: &str = "KFF-300";
+
+/// The second ticket of the long day: many short intervals, so its row has to
+/// count the rest rather than grow.
+const LONG_SHORT_TICKET: &str = "FAH-51";
+
+/// The titles the long shot gives those two tickets: the demo dataset's are
+/// short, and the layout has to hold the ones a real workspace carries (T29:
+/// "long titles").
+const LONG_TITLES: [(&str, &str); 2] = [
+    (
+        LONG_TICKET,
+        "Kerfufoo : moteur de recherche interne — remplacer l'instance Elasticsearch de 2019, \
+         indexer les documents partagés et la recherche par facettes",
+    ),
+    (
+        LONG_SHORT_TICKET,
+        "Abonnement hebdomadaire : gérer les paiements refusés et notifier le client avant la \
+         coupure du service",
+    ),
+];
+
+/// The directory those ten sessions ran in: deep enough that the pane must cut
+/// it (T29).
+const LONG_DIRECTORY: &str =
+    "/home/remys/dev/prima-gaz-monorepo/apps/frontend/src/features/facturation/components";
+
+/// One ignored signal of the long day, as the detector writes it: the excerpt
+/// is as long as the prompt it was read from (T29).
+const LONG_EXCERPT: &str = "the report says the interval is cut at the day boundary, see \
+     /home/remys/offworld-nexus/autosched/docs/spec/05-work-reports.md §6 for the rule that \
+     decides it and the tuning that feeds it";
+
+/// How many signals the long day ignores, and how many short sessions its
+/// second ticket holds: a real history has pages of both (T29).
+const LONG_IGNORED: usize = 40;
+const LONG_SHORT_SESSIONS: usize = 8;
+
+/// Stage the long history the `worklog-long*` shots show: one day of work with
+/// a ticket of ten short sessions from a deep directory, a second ticket of
+/// many short intervals, two titles long enough to be cut, and forty signals
+/// the rules ignored with their excerpts (T29: "realistic long content").
+fn long_worklog(services: &Services) -> Undo {
+    let previous = stored_intervals(services).expect("the shot cannot read the work history");
+    let db = services.database().clone();
+    let settings = services.settings();
+    let tz = settings.timezone().expect("the settings name a time zone");
+    let boundary = settings
+        .day_boundary()
+        .expect("the settings name a day boundary");
+    let date = autosched_core::day::day_of(services.now(), boundary, tz);
+    let (start, _) = autosched_core::day::window(date, boundary, tz)
+        .expect("the day of the demo instant has a window");
+
+    let mut events: Vec<WorkEvent> = Vec::new();
+    let mut staged: Vec<WorkInterval> = Vec::new();
+
+    // A ticket worked on in ten short sessions, all from the same deep
+    // directory: the detail pane lists every session it came from.
+    for piece in 0..10 {
+        let from = start + chrono::Duration::minutes(25 + piece * 11);
+        let session = format!("ses-long-{piece:02}");
+        staged.push(WorkInterval {
+            ticket: LONG_TICKET.to_owned(),
+            start: from,
+            end: from + chrono::Duration::minutes(7),
+            session_id: session.clone(),
+            machine: "zbook".to_owned(),
+        });
+        events.push(activity_event(&session, from, LONG_DIRECTORY));
+    }
+
+    // A second ticket of many short intervals: its row must count the rest
+    // rather than grow (spec 08 §Layout & balance).
+    for piece in 0..LONG_SHORT_SESSIONS {
+        let from = start + chrono::Duration::minutes(150 + piece as i64 * 9);
+        let session = format!("ses-long-short-{piece:02}");
+        staged.push(WorkInterval {
+            ticket: LONG_SHORT_TICKET.to_owned(),
+            start: from,
+            end: from + chrono::Duration::minutes(5),
+            session_id: session.clone(),
+            machine: "zbook".to_owned(),
+        });
+        events.push(activity_event(&session, from, LONG_DIRECTORY));
+    }
+
+    // The signals the rules ignored: one per session, so the day's list has the
+    // page the user complained about — closed, it is one line that counts them.
+    for index in 0..LONG_IGNORED {
+        let at = start + chrono::Duration::minutes(20 + index as i64 * 8);
+        let session = format!("ses-long-ignored-{index:02}");
+        events.push(marker(&format!("GAZ-9{index:02}"), &session, at, 0.4));
+    }
+
+    let sessions: Vec<String> = events
+        .iter()
+        .map(|event| event.session_id.clone())
+        .collect();
+    let mut intervals = previous.clone();
+    intervals.extend(staged);
+    let written = services.now();
+    let titles = long_titles(services).expect("the shot stages the long titles");
+    blocking(services, async move {
+        repo::worklog::insert_events(&db, &events).await?;
+        repo::worklog::replace_intervals(&db, &intervals, written).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("the shot stages the long history");
+
+    Box::new(move |services: &Services| {
+        store_intervals(services, previous).expect("the shot cannot restore the work history");
+        restore_titles(services, titles);
+        let db = services.database().clone();
+        blocking(services, async move {
+            for session in &sessions {
+                repo::worklog::delete_session_events(&db, session).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("the shot cannot remove the staged events");
+    })
+}
+
+/// Give the long shot's tickets their long titles, returning what they held.
+fn long_titles(services: &Services) -> Result<Vec<(String, String)>> {
+    let db = services.database().clone();
+    blocking(services, async move {
+        let mut previous = Vec::new();
+        for (identifier, title) in LONG_TITLES {
+            let mut issue = repo::issues::get_by_identifier(&db, identifier)
+                .await?
+                .with_context(|| format!("{identifier} is not cached"))?;
+            previous.push((identifier.to_owned(), issue.title.clone()));
+            issue.title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            repo::issues::upsert(&db, &issue).await?;
+        }
+        Ok::<_, anyhow::Error>(previous)
+    })
+}
+
+/// Put the titles back, so the next scenario sees the demo dataset.
+fn restore_titles(services: &Services, titles: Vec<(String, String)>) {
+    let db = services.database().clone();
+    blocking(services, async move {
+        for (identifier, title) in titles {
+            let mut issue = repo::issues::get_by_identifier(&db, &identifier)
+                .await?
+                .with_context(|| format!("{identifier} is not cached any more"))?;
+            issue.title = title;
+            repo::issues::upsert(&db, &issue).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("the shot restores the demo titles");
+}
+
+/// How many tickets the long export shot's day works on that nothing posts: a
+/// real day lists more unposted tickets than posted ones (T29).
+const EXPORT_DROPPED: usize = 6;
+
+/// Stage the long plan the `everhour-preview-long` shot shows: one day of last
+/// week with a ticket whose long title the plan posts, one the workspace holds
+/// and Everhour does not, and six the Linear cache never saw — the "not in
+/// Everhour" list the day's card has to fold into one line (T29, spec 11 §3b).
+fn long_export(services: &Services) -> Undo {
+    let previous = stored_intervals(services).expect("the shot cannot read the work history");
+    let settings = services.settings();
+    let tz = settings.timezone().expect("the settings name a time zone");
+    let boundary = settings
+        .day_boundary()
+        .expect("the settings name a day boundary");
+    // The window opens on last week (spec 11 §3b: the first preset).
+    let range = RangePreset::LastWeek.dates(services.now(), tz);
+    let date = range.from + chrono::Duration::days(3);
+    let (start, _) =
+        autosched_core::day::window(date, boundary, tz).expect("the day of that week has a window");
+
+    let mut staged = previous.clone();
+    staged.push(interval("KFF-300", start, 9, 50, "ses-export-long"));
+    staged.push(interval("GAZ-120", start, 11, 120, "ses-export-dropped"));
+    for index in 0..EXPORT_DROPPED {
+        staged.push(interval(
+            &format!("REMY-45{}", index + 1),
+            start,
+            13 + index as i64,
+            20 + index as i64 * 5,
+            &format!("ses-export-unposted-{index:02}"),
+        ));
+    }
+    store_intervals(services, staged).expect("the shot cannot stage the work history");
+    let titles = long_titles(services).expect("the shot stages the long title");
+
+    Box::new(move |services: &Services| {
+        store_intervals(services, previous).expect("the shot cannot restore the work history");
+        restore_titles(services, titles);
+    })
+}
+
+/// A work interval of one session, `hours` after `start` and `minutes` long.
+fn interval(
+    ticket: &str,
+    start: chrono::DateTime<chrono::Utc>,
+    hours: i64,
+    minutes: i64,
+    session: &str,
+) -> WorkInterval {
+    WorkInterval {
+        ticket: ticket.to_owned(),
+        start: start + chrono::Duration::hours(hours),
+        end: start + chrono::Duration::hours(hours) + chrono::Duration::minutes(minutes),
+        session_id: session.to_owned(),
+        machine: "zbook".to_owned(),
+    }
+}
+
+/// An activity event of a session, as the ingestion records them: it is what
+/// carries the session's working directory (spec 01, §Work reports).
+fn activity_event(session: &str, ts: chrono::DateTime<chrono::Utc>, directory: &str) -> WorkEvent {
+    WorkEvent {
+        v: WORK_EVENT_VERSION,
+        id: format!("{session}-activity"),
+        kind: EventKind::Activity,
+        ts,
+        machine: "zbook".to_owned(),
+        session_id: session.to_owned(),
+        parent_session_id: None,
+        directory: Some(directory.to_owned()),
+        role: Some(autosched_core::worklog::Role::User),
+        message_id: Some(format!("{session}-m1")),
+        ticket: None,
+        source: None,
+        confidence: None,
+        evidence: None,
+    }
+}
+
+/// A marker the tuning's threshold will ignore, with the excerpt it was read
+/// from: what the day's "Ignored signals" list is made of (spec 05 §6).
+fn marker(
+    ticket: &str,
+    session: &str,
+    ts: chrono::DateTime<chrono::Utc>,
+    confidence: f64,
+) -> WorkEvent {
+    WorkEvent {
+        v: WORK_EVENT_VERSION,
+        id: format!("{session}-marker"),
+        kind: EventKind::Marker,
+        ts,
+        machine: "zbook".to_owned(),
+        session_id: session.to_owned(),
+        parent_session_id: None,
+        directory: Some(LONG_DIRECTORY.to_owned()),
+        role: None,
+        message_id: Some(format!("{session}-m1")),
+        ticket: Some(ticket.to_owned()),
+        source: Some(MarkerSource::UserIntent),
+        confidence: Some(confidence),
+        evidence: Some(LONG_EXCERPT.to_owned()),
+    }
 }
 /// The ticket the `worklog-empty` scenario searches for: it matches nothing,
 /// which is how a user reaches the empty state.
@@ -1284,6 +1621,7 @@ fn run_export(
     size: (f32, f32),
     options: &Options,
 ) -> Result<()> {
+    let undo = scenario.setup.map(|setup| setup(services));
     declared_panes(services)?;
     let (handle, view) = cx
         .update(|cx| {
@@ -1326,6 +1664,9 @@ fn run_export(
         )?;
     }
 
+    if let Some(undo) = undo {
+        undo(services);
+    }
     Ok(())
 }
 

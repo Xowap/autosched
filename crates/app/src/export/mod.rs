@@ -54,7 +54,8 @@ use crate::jobs::{JobId, Outcome};
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::space;
-use crate::text::{clock, day_label, days_text, muted};
+use crate::text::{clock, day_label, days_text, inline_then_count, muted};
+use crate::views::full_text_tooltip;
 use crate::views::range::{RangeControl, RangeEvent, RangePreset};
 use crate::views::timeline::{DayTimeline, TimelineBar, TimelineLane, ticket_color};
 use crate::views::timezone;
@@ -72,6 +73,10 @@ const DEFAULT_SIZE: (f32, f32) = (1000., 700.);
 
 /// Smallest size the plan still reads at.
 const MIN_SIZE: (f32, f32) = (760., 520.);
+
+/// The width of the minutes column of a day's entry rows, in rem: the list's
+/// numbers never move and never overlap the titles (spec 08 §Layout & balance).
+const EXPORT_MINUTES_REMS: f32 = 4.;
 
 /// Element id of the range picker (spec 11 §3b).
 pub const RANGE_ID: &str = "export-range";
@@ -125,12 +130,23 @@ pub fn legend_id(date: NaiveDate, ticket: &str) -> ElementId {
     (ElementId::from("export-legend"), format!("{date}/{ticket}")).into()
 }
 
-/// Element id of the toggle that exports a ticket to one account
-/// (`docs/spec/13-multi-account.md`).
-pub fn account_toggle_id(ticket: &str, account_id: i32) -> ElementId {
+/// Element id of the toggle that exports a ticket of one day to one account
+/// (`docs/spec/13-multi-account.md`): a ticket a plan holds on several days has
+/// one toggle per day, so the day is part of the id.
+pub fn account_toggle_id(date: NaiveDate, ticket: &str, account_id: i32) -> ElementId {
     (
         ElementId::from("export-account"),
-        format!("{ticket}/{account_id}"),
+        format!("{date}/{ticket}/{account_id}"),
+    )
+        .into()
+}
+
+/// Element id of the line that folds the tickets of a day nothing posts
+/// (spec 11 §3b): one per reason, with the whole list on hover.
+pub fn dropped_id(date: NaiveDate, reason: DropReason) -> ElementId {
+    (
+        ElementId::from("export-dropped"),
+        format!("{date}/{}", reason_text(reason)),
     )
         .into()
 }
@@ -591,15 +607,25 @@ impl ExportWindow {
             .p(rems(space::PAGE_PAD))
             .child(self.render_summary(&data.plan, cx))
             .child(
-                h_resizable("export-panes")
-                    .with_state(self.panes.state())
-                    .on_resize(self.panes.on_resize())
-                    .child(self.panes.panel(0, window).child(list))
-                    .child(
-                        self.panes
-                            .panel(1, window)
-                            .child(self.render_day_detail(data, cx)),
-                    ),
+                // The plan's list is the window's content: it takes what the
+                // header and the footer leave and is clipped to it, so a day of
+                // many lines never paints over them (spec 08 §Layout &
+                // balance).
+                div().flex_1().min_h_0().min_w_0().overflow_hidden().child(
+                    h_resizable("export-panes")
+                        .with_state(self.panes.state())
+                        .on_resize(self.panes.on_resize())
+                        .child(
+                            self.panes
+                                .panel(0, window)
+                                .child(div().size_full().min_w_0().overflow_hidden().child(list)),
+                        )
+                        .child(
+                            self.panes
+                                .panel(1, window)
+                                .child(self.render_day_detail(data, cx)),
+                        ),
+                ),
             )
             .into_any_element()
     }
@@ -617,8 +643,12 @@ impl ExportWindow {
             days_text(plan.to_export()),
             days_text(plan.skipped())
         );
+        // The plan posts pro-rata shares of the time that actually passed, so
+        // its totals *are* wall clock: the strip says so instead of leaving the
+        // reader to guess why a day of two parallel tickets is not the size of
+        // its entries (spec 11 §1, §3b).
         let label = format!(
-            "{total} over {} · {average} per worked day · {counts}",
+            "{total} of wall clock over {} · {average} per worked day · {counts}",
             days_text(worked)
         );
 
@@ -695,14 +725,19 @@ impl ExportWindow {
                     .iter()
                     .find(|plan_account| plan_account.account_id == account.account_id)?;
                 let group = v_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap(rems(space::LABEL_GAP))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap(rems(space::GROUP_GAP))
                             .when(many_accounts, |row| {
                                 row.child(
                                     div()
+                                        .flex_none()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(SharedString::from(plan_account.account.clone())),
@@ -713,27 +748,40 @@ impl ExportWindow {
                     .children(account.entries.iter().map(|entry| {
                         let title = entry.title.clone().unwrap_or_else(|| entry.ticket.clone());
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap(rems(space::GROUP_GAP))
                             .child(
                                 div()
                                     .flex_none()
                                     .w_20()
+                                    .truncate()
                                     .text_xs()
                                     .font_medium()
                                     .child(SharedString::from(entry.ticket.clone())),
                             )
                             .child(
                                 div()
+                                    .id((
+                                        ElementId::from("export-entry-title"),
+                                        format!("{date}/{}", entry.ticket),
+                                    ))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
+                                    .tooltip(full_text_tooltip(title.clone()))
                                     .child(SharedString::from(title)),
                             )
+                            // The minutes are the ticket's share of the day's
+                            // wall clock, in the column every row keeps
+                            // (spec 11 §1, §3b).
                             .child(
                                 div()
                                     .flex_none()
+                                    .w(rems(EXPORT_MINUTES_REMS))
+                                    .text_right()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(SharedString::from(format_minutes(entry.minutes))),
@@ -745,40 +793,59 @@ impl ExportWindow {
             })
             .collect();
 
-        let dropped: Vec<AnyElement> = day
-            .dropped
-            .iter()
-            .map(|dropped| {
-                let mut row = h_flex().items_center().gap(rems(space::GROUP_GAP)).child(
-                    div()
-                        .flex_none()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(SharedString::from(dropped_line(dropped))),
-                );
+        // What nothing posts, one line per reason: a day of six unposted
+        // tickets is one line that says what it is and counts the rest, not six
+        // lines that take the window (spec 11 §3b). The whole list is on hover
+        // and in the card's accessible name.
+        let dropped: Vec<AnyElement> = dropped_by_reason(&day.dropped)
+            .into_iter()
+            .map(|(reason, rows)| {
+                let mut row = h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(rems(space::GROUP_GAP))
+                    .child(
+                        div()
+                            .id(dropped_id(date, reason))
+                            .test_support()
+                            // The name a screen reader hears is the whole list:
+                            // the line the pane can hold is the shortened one.
+                            .aria_label(SharedString::from(dropped_full(reason, &rows)))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .tooltip(full_text_tooltip(dropped_full(reason, &rows)))
+                            .child(SharedString::from(dropped_summary(reason, &rows))),
+                    );
                 // A ticket that several accounts hold is exported where the
                 // user ticks it, and nowhere by default (spec 13).
-                for (account_id, account) in &dropped.accounts {
-                    let ticked = self
-                        .choices
-                        .get(&dropped.ticket)
-                        .is_some_and(|ticked| ticked.contains(account_id));
-                    let ticket = dropped.ticket.clone();
-                    let account_id = *account_id;
-                    row = row.child(
-                        gpui_kit::component::button::Toggle::new(account_toggle_id(
-                            &dropped.ticket,
-                            account_id,
-                        ))
-                        .xsmall()
-                        .label(account.clone())
-                        .checked(ticked)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_account(&ticket, account_id, cx);
-                        })),
-                    );
+                for dropped in &rows {
+                    for (account_id, account) in &dropped.accounts {
+                        let ticked = self
+                            .choices
+                            .get(&dropped.ticket)
+                            .is_some_and(|ticked| ticked.contains(account_id));
+                        let ticket = dropped.ticket.clone();
+                        let account_id = *account_id;
+                        row = row.child(
+                            gpui_kit::component::button::Toggle::new(account_toggle_id(
+                                date,
+                                &dropped.ticket,
+                                account_id,
+                            ))
+                            .xsmall()
+                            .label(account.clone())
+                            .checked(ticked)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.toggle_account(&ticket, account_id, cx);
+                                },
+                            )),
+                        );
+                    }
                 }
                 row.into_any_element()
             })
@@ -813,27 +880,39 @@ impl ExportWindow {
             }
         }
         let body = v_flex()
+            .w_full()
+            .min_w_0()
             .gap(rems(space::GROUP_GAP))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_baseline()
                     .gap(rems(space::BLOCK_GAP))
                     .child(
                         div()
+                            .flex_none()
                             .text_sm()
                             .font_medium()
                             .child(SharedString::from(day_label(day.date))),
                     )
-                    .child(div().flex_1())
+                    .child(div().flex_1().min_w_0())
                     .child(
                         div()
+                            .flex_none()
                             .text_sm()
                             .child(SharedString::from(format_minutes(day.wall_minutes))),
                     ),
             )
             .children(accounts)
             .when(!dropped.is_empty(), |body| {
-                body.child(v_flex().gap(rems(space::step::PARTS)).children(dropped))
+                body.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(rems(space::step::PARTS))
+                        .children(dropped),
+                )
             });
 
         div()
@@ -842,6 +921,9 @@ impl ExportWindow {
             .aria_label(SharedString::from(accessible))
             .test_support()
             .flex_none()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .p(rems(space::BLOCK_GAP))
             .rounded_lg()
             .border_1()
@@ -949,6 +1031,8 @@ impl ExportWindow {
         let body = v_flex()
             .id(DETAIL_ID)
             .test_support()
+            .w_full()
+            .min_w_0()
             .gap(rems(space::SECTION_GAP))
             .p(rems(space::PANE_PAD))
             .child(
@@ -979,7 +1063,9 @@ impl ExportWindow {
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .relative()
+            .overflow_hidden()
             .child(
                 div()
                     .id("export-day-scroll")
@@ -1118,15 +1204,59 @@ fn status_text(day: &PlanDay) -> String {
 /// accessible name, so a screen reader hears the same line (spec 11 §3 step 3,
 /// spec 13).
 fn dropped_line(dropped: &Dropped) -> String {
-    let what = match dropped.reason {
-        DropReason::NotInEverhour => "not in Everhour",
-        DropReason::SeveralAccounts => "in several Everhour accounts",
-    };
     format!(
-        "{what}: {} ({})",
+        "{}: {} {}",
+        reason_text(dropped.reason),
         dropped.ticket,
         format_minutes(dropped.minutes)
     )
+}
+
+/// Why nothing posts a ticket, as the preview words it.
+fn reason_text(reason: DropReason) -> &'static str {
+    match reason {
+        DropReason::NotInEverhour => "not in Everhour",
+        DropReason::SeveralAccounts => "in several Everhour accounts",
+    }
+}
+
+/// The dropped tickets of a day, grouped by reason, in the order the plan lists
+/// them (spec 11 §3 step 3).
+fn dropped_by_reason(dropped: &[Dropped]) -> Vec<(DropReason, Vec<&Dropped>)> {
+    let mut groups: Vec<(DropReason, Vec<&Dropped>)> = Vec::new();
+    for row in dropped {
+        match groups.iter_mut().find(|(reason, _)| *reason == row.reason) {
+            Some((_, rows)) => rows.push(row),
+            None => groups.push((row.reason, vec![row])),
+        }
+    }
+    groups
+}
+
+/// How many dropped tickets a day's line names before it counts the rest.
+const DROPPED_INLINE: usize = 2;
+
+/// One line for the tickets of a day nothing posts: `not in Everhour: KFF-272
+/// 1h0m, KFF-271 21m, +4 more` — what the card says, with the whole list on
+/// hover (spec 11 §3b).
+fn dropped_summary(reason: DropReason, rows: &[&Dropped]) -> String {
+    let list = inline_then_count(
+        rows.iter()
+            .map(|dropped| format!("{} {}", dropped.ticket, format_minutes(dropped.minutes)))
+            .collect(),
+        DROPPED_INLINE,
+    );
+    format!("{}: {list}", reason_text(reason))
+}
+
+/// The whole list the day's line shortens, one ticket a line: what the tooltip
+/// shows.
+fn dropped_full(reason: DropReason, rows: &[&Dropped]) -> String {
+    let list: Vec<String> = rows
+        .iter()
+        .map(|dropped| format!("{} {}", dropped.ticket, format_minutes(dropped.minutes)))
+        .collect();
+    format!("{}:\n{}", reason_text(reason), list.join("\n"))
 }
 
 /// `1h45m`: the same shape the Work log and the report lines use (spec 05 §6).
@@ -1156,6 +1286,75 @@ mod tests {
             status_text_of(DayStatus::NothingHere),
             "Nothing in Everhour"
         );
+    }
+
+    /// A dropped ticket, with the minutes it carries.
+    fn dropped(ticket: &str, minutes: u32) -> Dropped {
+        Dropped {
+            ticket: ticket.to_owned(),
+            title: None,
+            minutes,
+            reason: DropReason::NotInEverhour,
+            accounts: Vec::new(),
+        }
+    }
+
+    /// A day of many unposted tickets is one line that counts them, and the
+    /// whole list stays readable on hover and to a screen reader (T29,
+    /// spec 11 §3b).
+    #[test]
+    fn the_unposted_tickets_of_a_day_fold_into_one_line() {
+        let rows = [
+            dropped("KFF-272", 60),
+            dropped("KFF-271", 21),
+            dropped("KFF-270", 15),
+            dropped("KFF-269", 9),
+            dropped("KFF-268", 4),
+            dropped("KFF-267", 3),
+        ];
+        let all: Vec<&Dropped> = rows.iter().collect();
+        assert_eq!(
+            dropped_summary(DropReason::NotInEverhour, &all),
+            "not in Everhour: KFF-272 1h0m, KFF-271 21m, +4 more"
+        );
+        assert_eq!(
+            dropped_full(DropReason::NotInEverhour, &all),
+            "not in Everhour:\nKFF-272 1h0m\nKFF-271 21m\nKFF-270 15m\nKFF-269 9m\n\
+             KFF-268 4m\nKFF-267 3m"
+        );
+
+        // A short list reads whole, with no count.
+        assert_eq!(
+            dropped_summary(DropReason::NotInEverhour, &all[..1]),
+            "not in Everhour: KFF-272 1h0m"
+        );
+    }
+
+    /// The tickets of a day are grouped by why nothing posts them, in the
+    /// order the plan lists them (spec 13).
+    #[test]
+    fn unposted_tickets_are_grouped_by_reason() {
+        let rows = [
+            dropped("KFF-272", 60),
+            Dropped {
+                reason: DropReason::SeveralAccounts,
+                ..dropped("KFF-271", 21)
+            },
+            dropped("KFF-270", 15),
+        ];
+        let groups = dropped_by_reason(&rows);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, DropReason::NotInEverhour);
+        assert_eq!(
+            groups[0]
+                .1
+                .iter()
+                .map(|row| row.ticket.as_str())
+                .collect::<Vec<_>>(),
+            ["KFF-272", "KFF-270"]
+        );
+        assert_eq!(groups[1].0, DropReason::SeveralAccounts);
+        assert_eq!(groups[1].1[0].ticket, "KFF-271");
     }
 
     #[test]

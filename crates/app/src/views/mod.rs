@@ -29,8 +29,28 @@ pub use schedule::{SCHEDULE_VIEW_ID, ScheduleView};
 pub use triage::{TRIAGE_VIEW_ID, TriageView};
 pub use worklog::{WORKLOG_VIEW_ID, WorklogView};
 
-use gpui_kit::component::{Sizable as _, tag::Tag};
-use gpui_kit::{ParentElement as _, SharedString};
+use gpui_kit::component::{Sizable as _, tag::Tag, tooltip::Tooltip};
+use gpui_kit::{AnyView, App, ParentElement as _, SharedString, Styled as _, Window, rems};
+
+/// The tooltip of a value the layout had to shorten: the whole text, wrapped.
+///
+/// The pages that list what the work-report pipeline detected (spec 14) show
+/// one line per row — a session, a marker, an ignored signal — and the line is
+/// as long as the report's own excerpt. Cutting it to the pane means the full
+/// text is one hover away instead of lost (Design Guides §Feedback and
+/// overlays: "a tooltip supplies missing meaning").
+pub fn full_text_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    // A measure rather than the pane: a long path must wrap instead of making
+    // one very wide popover.
+    move |window, cx| {
+        Tooltip::new(text.clone())
+            .max_w(rems(44.))
+            .build(window, cx)
+    }
+}
 
 /// The tag that tells which Linear account an issue row's ticket comes from.
 ///

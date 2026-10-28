@@ -16,19 +16,22 @@
 use std::collections::HashSet;
 
 use autosched_app::app_view::AppView;
+use autosched_app::demo;
 use autosched_app::services::{DataChanged, Services};
 use autosched_app::shell::Page;
 use autosched_app::testing::{click_page, open_demo_app, wait_for_ui};
 use autosched_app::views::activity::ACTIVITY_VIEW_ID;
+use autosched_app::views::range::RangePreset;
 use autosched_app::views::worklog::{
     DAYS_ID, DETAIL_ID, EMPTY_ID, RANGE_ID, RANGE_LABEL_ID, SEARCH_ID, TOTAL_ID, WORKLOG_VIEW_ID,
-    day_id, ignored_id, lane_id, ticket_id, timeline_id,
+    day_id, ignored_id, ignored_toggle_id, lane_id, ticket_id, timeline_id, week_day_id, week_id,
 };
 use autosched_core::worklog::{
     EventKind, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent, WorkInterval,
 };
 use autosched_db::repo;
 use chrono::{DateTime, NaiveDate, Utc};
+use chrono_tz::Tz;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
@@ -63,6 +66,17 @@ fn shows(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<Element
         window.try_find(id).is_some()
     })
     .expect("window update")
+}
+
+/// The ISO week of the demo instant: what the week strip keys its row by.
+fn demo_week() -> (i32, u32) {
+    let iso = chrono::Datelike::iso_week(&demo::date());
+    (iso.year(), iso.week())
+}
+
+/// The time zone the demo settings name (`demo::settings`).
+fn tz() -> Tz {
+    chrono_tz::Europe::Madrid
 }
 
 /// The first day and ticket the page lists.
@@ -221,18 +235,50 @@ fn the_week_is_listed_day_by_day_with_its_totals(cx: &mut TestAppContext) {
     assert!(shows(cx, handle, lane_id(date, &ticket)));
     assert!(shows(cx, handle, ticket_id(date, &ticket)));
 
-    // The total of the range and of its ISO week: `W44 2h55m 1 day` on the
-    // demo dataset, and the day's own total in hours and minutes.
+    // The headline is the wall clock — the time that actually passed — over
+    // the range and over its ISO week; the attributed sum is the muted note
+    // beside it, and only while tickets ran in parallel (spec 14 §Header).
     let total = label_of(cx, handle, TOTAL_ID);
+    assert!(
+        total.contains("of wall clock over"),
+        "the total says which clock it is: {total:?}"
+    );
     assert!(total.contains('h'), "the total is a duration: {total:?}");
+
+    // The week strip: one row per ISO week of the range, one cell per day of
+    // that week, and the week's own wall clock at its trailing edge.
+    let week = demo_week();
+    assert!(
+        shows(cx, handle, week_id(week)),
+        "the strip lists the week the range covers"
+    );
+    let monday = RangePreset::ThisWeek.dates(demo::now(), tz()).from;
+    let cell = label_of(cx, handle, week_day_id(monday));
+    assert!(
+        cell.contains(&monday.format("%a").to_string()) && cell.contains('m'),
+        "a cell names its weekday and its wall clock: {cell:?}"
+    );
+    assert!(
+        !shows(cx, handle, week_day_id(monday + chrono::Duration::days(20))),
+        "a day outside the range has no cell"
+    );
+
     let day = label_of(cx, handle, day_id(date));
-    assert!(day.contains('h'), "the day carries its total: {day:?}");
+    assert!(
+        day.contains('h') || day.contains('m'),
+        "the day carries its wall clock: {day:?}"
+    );
+    assert!(
+        day.contains("of wall clock"),
+        "and says which clock it is: {day:?}"
+    );
 }
 
 #[gpui_kit::test]
 fn a_ticket_line_names_its_intervals(cx: &mut TestAppContext) {
     let (handle, app_view) = open_worklog(cx);
     let (date, ticket) = first_ticket(cx, &app_view);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
 
     let line = label_of(cx, handle, ticket_id(date, &ticket));
     assert!(
@@ -240,12 +286,12 @@ fn a_ticket_line_names_its_intervals(cx: &mut TestAppContext) {
         "the line reads ticket first: {line:?}"
     );
     assert!(
-        line.contains('[') && line.contains('–') && line.contains(']'),
+        line.contains('–'),
         "the intervals of the ticket are on the line: {line:?}"
     );
     assert!(
-        line.contains('h') || line.contains('m'),
-        "and so is its time: {line:?}"
+        line.contains("attributed"),
+        "and the time it carries is the ticket's own share: {line:?}"
     );
 
     // Selecting the ticket opens its detail: the report line of spec 05 §6,
@@ -260,11 +306,15 @@ fn a_ticket_line_names_its_intervals(cx: &mut TestAppContext) {
 
     let report = label_of(cx, handle, "worklog-report-line");
     assert!(
-        report.starts_with(&format!("{ticket}: worked on from [")),
-        "the report line of spec 05 §6: {report:?}"
+        report.starts_with(&format!("{ticket}: worked on from ")),
+        "the report line names the ticket: {report:?}"
     );
     assert!(
-        report.contains("(") && report.ends_with(')'),
+        report.contains('–') && !report.contains('['),
+        "the ranges are the hours a person reads, not the raw report text: {report:?}"
+    );
+    assert!(
+        report.contains('(') && report.ends_with(')'),
         "with the total in brackets: {report:?}"
     );
 
@@ -277,6 +327,33 @@ fn a_ticket_line_names_its_intervals(cx: &mut TestAppContext) {
     assert!(
         session.contains("zbook") && session.contains("ses_") && session.contains('/'),
         "the session carries machine, id and directory: {session:?}"
+    );
+
+    // More intervals than the column holds: the row counts the rest instead of
+    // pushing its own title out (spec 08 §Layout & balance).
+    stage_intervals(
+        &services,
+        (0..4)
+            .map(|piece| WorkInterval {
+                ticket: ticket.clone(),
+                start: in_day(date, 1 + piece * 2),
+                end: in_day(date, 1 + piece * 2) + chrono::Duration::minutes(30),
+                session_id: format!("ses_more_{piece}"),
+                machine: "zbook".to_owned(),
+            })
+            .collect(),
+    );
+    wait_for_ui(cx, handle, "the counted intervals", |window, _| {
+        window
+            .find(ticket_id(date, &ticket))
+            .label()
+            .unwrap_or_default()
+            .contains("more")
+    });
+    let line = label_of(cx, handle, ticket_id(date, &ticket));
+    assert!(
+        line.contains("+") && line.contains("more"),
+        "the row counts what its column does not hold: {line:?}"
     );
 }
 
@@ -488,6 +565,30 @@ fn ignored_signals_are_explained_on_the_day(cx: &mut TestAppContext) {
         window.try_find(ignored_id(date)).is_some()
     });
 
+    // Closed by default: the list explains the work, it is not the work
+    // (spec 14 §Day list). Its header counts the signals.
+    let signal = (
+        ElementId::from("worklog-ignored-signal"),
+        format!("{date}/0"),
+    );
+    assert!(
+        !shows(cx, handle, signal.clone()),
+        "the signals stay closed until the user asks for them"
+    );
+    let toggle = label_of(cx, handle, ignored_toggle_id(date));
+    assert!(
+        toggle.contains("Ignored signals") && toggle.contains('2'),
+        "the header counts the signals it hides: {toggle:?}"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ignored_toggle_id(date), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the opened list", |window, _| {
+        window.try_find(signal.clone()).is_some()
+    });
+
     let unknown = label_of(
         cx,
         handle,
@@ -522,6 +623,63 @@ fn ignored_signals_are_explained_on_the_day(cx: &mut TestAppContext) {
     );
 }
 
+/// The signals of the selected ticket are the same closed list the days show
+/// (spec 14 §Day list): one line each, opened on demand.
+#[gpui_kit::test]
+fn the_signals_of_a_ticket_stay_closed_until_asked_for(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = first_ticket(cx, &app_view);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+
+    // A cheap mention of a ticket the day worked on: the rules ignore it, and
+    // it belongs to that ticket's detail, not to the day (spec 14 §Ticket
+    // detail).
+    stage_events(
+        &services,
+        vec![marker(&ticket, "ses_detail", in_day(date, 5), 0.4)],
+    );
+
+    let toggle = (
+        ElementId::from("worklog-detail-ignored-toggle"),
+        ticket.clone(),
+    );
+    let line = (
+        ElementId::from("worklog-detail-ignored"),
+        format!("{ticket}/0"),
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ticket_id(date, &ticket), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the ticket's ignored signals", |window, _| {
+        window.try_find(toggle.clone()).is_some()
+    });
+
+    // Closed by default, and the header counts what it hides.
+    assert!(
+        !shows(cx, handle, line.clone()),
+        "the signals stay closed until the user asks for them"
+    );
+    let header = label_of(cx, handle, toggle.clone());
+    assert!(
+        header.contains("Ignored signals") && header.contains('1'),
+        "the header counts the signals it hides: {header:?}"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(toggle.clone(), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the opened list", |window, _| {
+        window.try_find(line.clone()).is_some()
+    });
+    let signal = label_of(cx, handle, line);
+    assert!(
+        signal.contains(&ticket) && signal.contains("confidence"),
+        "the signal says which ticket and what stopped it: {signal:?}"
+    );
+}
+
 #[gpui_kit::test]
 fn a_marker_two_workspaces_claim_names_them(cx: &mut TestAppContext) {
     let (handle, app_view) = open_worklog(cx);
@@ -545,6 +703,20 @@ fn a_marker_two_workspaces_claim_names_them(cx: &mut TestAppContext) {
 
     wait_for_ui(cx, handle, "the ambiguous signal", |window, _| {
         window.try_find(ignored_id(date)).is_some()
+    });
+
+    // The signals are closed until the user opens them (spec 14 §Day list).
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ignored_toggle_id(date), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the opened signal", |window, _| {
+        window
+            .try_find((
+                ElementId::from("worklog-ignored-signal"),
+                format!("{date}/0"),
+            ))
+            .is_some()
     });
 
     let signal = label_of(

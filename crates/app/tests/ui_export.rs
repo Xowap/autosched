@@ -23,7 +23,7 @@ use autosched_app::app_view::{AppView, EXPORT_ID};
 use autosched_app::demo;
 use autosched_app::export::{
     APPLY_ID, DAYS_ID, DETAIL_ID, EXPORT_WINDOW_ID, ExportWindow, RANGE_ID, account_toggle_id,
-    day_id, lane_id, legend_id, timeline_id,
+    day_id, dropped_id, lane_id, legend_id, timeline_id,
 };
 use autosched_app::jobs::{FakeBackup, FakeJobClients, JobId};
 use autosched_app::services::{DataChanged, Services};
@@ -33,7 +33,7 @@ use autosched_app::views::range::{DateRange, RangePreset};
 use autosched_core::clock::FixedClock;
 use autosched_core::day::{self, DayBoundary};
 use autosched_core::export::allocate;
-use autosched_core::worklog::{format_minutes, merge_by_ticket};
+use autosched_core::worklog::{WorkInterval, format_minutes, merge_by_ticket};
 use autosched_db::repo;
 use autosched_everhour::{DayStatus, DropReason, ExportApi, ExportPlan};
 use chrono::{DateTime, NaiveDate};
@@ -505,6 +505,10 @@ fn a_day_already_in_everhour_still_shows_what_was_done(cx: &mut TestAppContext) 
     );
 }
 
+/// The ticket the several-accounts test puts work on: any ticket both accounts
+/// hold is flagged for it, and this one is on the plan's second day.
+const TICKED_TICKET: &str = "LOG-41";
+
 /// A ticket that several Everhour accounts hold is exported only to the account
 /// the user ticked for it, and to none by default
 /// (`docs/spec/13-multi-account.md`, spec 11 §3b) — the days are grouped by
@@ -552,9 +556,52 @@ fn a_ticket_of_several_accounts_is_exported_where_it_is_ticked(cx: &mut TestAppC
     let plan = plan_of(cx, export, &preview);
     assert_eq!(plan.accounts.len(), 2, "both accounts are planned");
 
+    // Work on the Tuesday of last week, which Everhour has not filled, written
+    // once the app's own jobs have run: the ticket to tick is then on the
+    // plan's second day, on screen in the window the preview opens — the list
+    // is clipped to its pane and the headless harness cannot scroll it
+    // (spec 11 §3b, spec 08 §Layout & balance).
+    let tuesday = RangePreset::LastWeek.dates(demo::now(), tz()).from + chrono::Duration::days(1);
+    let services = cx.read_entity(&_app_view, |view, _| view.services().clone());
+    on_db(&services, {
+        let db = services.database().clone();
+        let now = services.now();
+        async move {
+            let mut intervals = repo::worklog::intervals(&db)
+                .await
+                .expect("the stored intervals");
+            let (start, _) =
+                day::window(tuesday, DayBoundary::default(), tz()).expect("the day has a window");
+            intervals.push(WorkInterval {
+                ticket: TICKED_TICKET.to_owned(),
+                start: start + chrono::Duration::hours(9),
+                end: start + chrono::Duration::hours(10),
+                session_id: "ses_export_ticked".to_owned(),
+                machine: "zbook".to_owned(),
+            });
+            repo::worklog::replace_intervals(&db, &intervals, now)
+                .await
+                .expect("the intervals are written");
+        }
+    });
+    // The preview plans on its own task: a change it follows asks it again
+    // (spec 11 §3b).
+    services.notify(DataChanged::Issues);
+    wait_for_ui(cx, export, "the plan of the staged day", |window, cx| {
+        window.render_frame(cx);
+        preview.read(cx).export_plan().is_some_and(|plan| {
+            plan.days
+                .iter()
+                .any(|day| day.date == tuesday && !day.dropped.is_empty())
+        })
+    });
+
     // A day the two accounts hold and that will not be exported: its ticket is
     // flagged, not posted anywhere, and the accounts it could go to are there to
     // tick.
+    let plan = cx
+        .read_entity(&preview, |view, _| view.export_plan().cloned())
+        .expect("the plan of the staged range is loaded");
     let (date, ticket) = plan
         .days
         .iter()
@@ -570,14 +617,18 @@ fn a_ticket_of_several_accounts_is_exported_where_it_is_ticked(cx: &mut TestAppC
                 .map(|dropped| (day.date, dropped.ticket.clone()))
         })
         .expect("the demo works on tickets both accounts hold");
+    assert_eq!(
+        date, tuesday,
+        "the ticket to tick is on the day the test staged it on"
+    );
     assert!(
-        shows(cx, export, account_toggle_id(&ticket, second)),
+        shows(cx, export, account_toggle_id(date, &ticket, second)),
         "the account a ticket could go to is tickable"
     );
 
     // Ticking one account exports the ticket there, and nowhere else.
     cx.update_window(export, |_, window, cx| {
-        window.click(account_toggle_id(&ticket, second), cx);
+        window.click(account_toggle_id(date, &ticket, second), cx);
     })
     .expect("window update");
     wait_for_ui(
@@ -586,11 +637,16 @@ fn a_ticket_of_several_accounts_is_exported_where_it_is_ticked(cx: &mut TestAppC
         "the plan of the ticked account",
         |window, cx| {
             window.render_frame(cx);
+            // The ticked ticket of that day is posted by the account the user
+            // chose — another day of the plan already exports on its own, so the
+            // wait has to name this day and this ticket (spec 11 §3b).
             preview.read(cx).export_plan().is_some_and(|plan| {
                 plan.days.iter().any(|day| {
-                    day.accounts.iter().any(|account| {
-                        account.account_id == second && account.status == DayStatus::WillExport
-                    })
+                    day.date == date
+                        && day.accounts.iter().any(|account| {
+                            account.account_id == second
+                                && account.entries.iter().any(|entry| entry.ticket == ticket)
+                        })
                 })
             })
         },
@@ -737,4 +793,73 @@ fn the_current_day_follows_the_injected_clock(cx: &mut TestAppContext) {
         Vec::<NaiveDate>::new(),
         "last week ends before the demo instant"
     );
+}
+
+/// A day of many tickets nothing posts is one line that counts them, not one
+/// line each (T29, spec 11 §3b).
+#[gpui_kit::test]
+fn a_day_of_unposted_tickets_folds_into_one_line(cx: &mut TestAppContext) {
+    let everhour = Arc::new(demo::everhour());
+    let (_handle, export, app_view, preview) = open_preview(cx, everhour);
+    plan_of(cx, export, &preview);
+
+    // Six tickets no account holds, on the Tuesday of last week (a day the
+    // demo's own history leaves empty), written once the app's jobs have run.
+    let tuesday = RangePreset::LastWeek.dates(demo::now(), tz()).from + chrono::Duration::days(1);
+    let services = cx.read_entity(&app_view, |view, _| view.services().clone());
+    on_db(&services, {
+        let db = services.database().clone();
+        let now = services.now();
+        async move {
+            let mut intervals = repo::worklog::intervals(&db)
+                .await
+                .expect("the stored intervals");
+            let (start, _) =
+                day::window(tuesday, DayBoundary::default(), tz()).expect("the day has a window");
+            for (index, minutes) in (0..6).map(|index| (index, 20 + index * 5)) {
+                intervals.push(WorkInterval {
+                    ticket: format!("REMY-45{}", index + 1),
+                    start: start + chrono::Duration::hours(9 + index),
+                    end: start
+                        + chrono::Duration::hours(9 + index)
+                        + chrono::Duration::minutes(minutes),
+                    session_id: format!("ses_export_unposted_{index}"),
+                    machine: "zbook".to_owned(),
+                });
+            }
+            repo::worklog::replace_intervals(&db, &intervals, now)
+                .await
+                .expect("the intervals are written");
+        }
+    });
+    services.notify(DataChanged::Issues);
+    wait_for_ui(cx, export, "the plan of the unposted day", |window, cx| {
+        window.render_frame(cx);
+        preview.read(cx).export_plan().is_some_and(|plan| {
+            plan.days.iter().any(|day| {
+                day.date == tuesday
+                    && day
+                        .dropped
+                        .iter()
+                        .filter(|dropped| dropped.reason == DropReason::NotInEverhour)
+                        .count()
+                        == 6
+            })
+        })
+    });
+
+    let line = label_of(cx, export, dropped_id(tuesday, DropReason::NotInEverhour));
+    // The line the pane holds is the shortened one (unit-tested in the page),
+    // and its name carries every ticket: a reader who is not looking at the
+    // ellipsis still hears what nothing posts.
+    assert!(
+        line.starts_with("not in Everhour:"),
+        "the line names the reason: {line:?}"
+    );
+    for index in 1..=6 {
+        assert!(
+            line.contains(&format!("REMY-45{index}")),
+            "every unposted ticket is named: {line:?}"
+        );
+    }
 }
