@@ -40,6 +40,7 @@ use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::space;
 use crate::shell::{Page, PageHeader};
 
+pub use explain::EXPLAIN_EMPTY_ID;
 pub use picks::{RAIL_ID, TOP_PICKS_ID, pick_id};
 pub use tune::Param;
 

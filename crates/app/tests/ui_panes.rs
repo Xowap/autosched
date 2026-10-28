@@ -26,7 +26,7 @@ use autosched_app::testing::{click_page, open_app, open_demo_app, wait_for_ui};
 use autosched_app::views::activity::{ACTIVITY_VIEW_ID, LOG_ID, run_id};
 use autosched_app::views::buckets::{BUCKET_NAME_ID, TREE_ID, bucket_row_id};
 use autosched_app::views::schedule::{
-    EXPLAIN_ID, HIDE_PICKS_ID, RAIL_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID,
+    EXPLAIN_EMPTY_ID, EXPLAIN_ID, HIDE_PICKS_ID, RAIL_ID, SHOW_PICKS_ID, STRATEGY_ID, TOP_PICKS_ID,
 };
 use autosched_app::views::triage::{
     ASSIGN_BUCKET_ID, DETAILS_ID, DISCARD_ID, LIST_ID, row_id, triage_panes,
@@ -673,8 +673,11 @@ async fn every_page_fits_the_minimum_window(cx: &mut TestAppContext) {
             0,
             run_id(1),
             None,
-            vec![run_id(1), id(LOG_ID), id(ACTIVITY_VIEW_ID)],
-            vec![],
+            vec![id(LOG_ID), id(ACTIVITY_VIEW_ID)],
+            // The runs are the content of a scroll container: a list longer
+            // than its pane scrolls, it does not shrink (spec 08 §Layout &
+            // balance: "lists reach their end").
+            vec![run_id(1)],
         ),
     ] {
         click_page(handle, page, cx);
@@ -702,9 +705,67 @@ async fn every_page_fits_the_minimum_window(cx: &mut TestAppContext) {
     );
 }
 
+/// The Scheduling page with nothing selected: the explanation's empty note
+/// keeps to its pane as well (spec 08 §Layout & balance — at the window's
+/// minimum, no pane's content runs past it).
+#[gpui_kit::test]
+async fn the_explanation_note_keeps_to_its_pane_at_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, _) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    click_page(handle, Page::Schedule, cx);
+    wait_for_ui(cx, handle, "the suggestions", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(rank(1)).is_some()
+            && window.try_find(ElementId::from(EXPLAIN_EMPTY_ID)).is_some()
+    });
+
+    cx.simulate_window_resize(handle, size(px(MIN_WINDOW.0), px(MIN_WINDOW.1)));
+    assert_within(
+        cx,
+        handle,
+        "scheduling",
+        &[ElementId::from(EXPLAIN_EMPTY_ID)],
+        &[],
+    );
+}
+
 /// The date of a day cell of the demo week (the demo clock is 27 Oct 2026).
 fn day_of(year: i32, month: u32, day: u32) -> chrono::NaiveDate {
     chrono::NaiveDate::from_ymd_opt(year, month, day).expect("a valid date")
+}
+
+/// A page opens with the proportions it declares: the primary pane (the
+/// content the page is read for) takes the larger share, and a secondary pane
+/// opens at its declared reading width (spec 08 §Layout & balance: "Balance").
+#[gpui_kit::test]
+async fn a_page_opens_with_its_declared_proportions(cx: &mut TestAppContext) {
+    let (handle, _) = open_demo_app(cx);
+    cx.executor().allow_parking();
+    wait_for_ui(cx, handle, "the triage rows", |window, cx| {
+        window.render_frame(cx);
+        window.try_find(row_id("FAH-60")).is_some()
+    });
+
+    for (page, dividers, primary, secondary) in [
+        (Page::Triage, 1, 0, 1),
+        (Page::Buckets, 1, 0, 1),
+        (Page::Worklog, 1, 0, 1),
+    ] {
+        click_page(handle, page, cx);
+        wait_for_ui(cx, handle, page.label(), |window, cx| {
+            window.render_frame(cx);
+            window.try_find(page.view_id()).is_some()
+        });
+        let (edges, _) = edges(cx, handle, dividers);
+        let width = |ix: usize| edges[ix + 1] - edges[ix];
+        assert!(
+            width(primary) > width(secondary),
+            "{}: the primary pane is {:?} wide, the secondary {:?}",
+            page.label(),
+            width(primary),
+            width(secondary)
+        );
+    }
 }
 
 /// The title lane of suggestion row `rank`.

@@ -585,7 +585,11 @@ impl ActivityView {
             )))
             .flex()
             .items_center()
-            .gap(rems(space::BLOCK_GAP))
+            // The columns of a dense table: one gap between them, narrow enough
+            // that the six lanes and the summary fit the pane they are in (spec
+            // 12 §3 lists them all; spec 08 §Layout & balance: the summary keeps
+            // its room in a pane dragged narrow).
+            .gap(rems(space::LABEL_GAP))
             .px(rems(space::ROW_PAD_X))
             .py(rems(space::ROW_PAD_Y))
             .border_b_1()
@@ -607,22 +611,25 @@ impl ActivityView {
                 div()
                     .w(rems(3.))
                     .flex_none()
+                    .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(SharedString::from(run.trigger.clone())),
             )
             .child(
                 div()
-                    .w(rems(5.))
+                    .w(rems(4.))
                     .flex_none()
+                    .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(SharedString::from(clock_time(run.started_at, now, tz))),
             )
             .child(
                 div()
-                    .w(rems(3.))
+                    .w(rems(3.5))
                     .flex_none()
+                    .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(SharedString::from(match run.duration() {
@@ -638,7 +645,7 @@ impl ActivityView {
                     .id(run_status_id(run.id))
                     .test_support()
                     .aria_label(SharedString::from(status_label(&run.status)))
-                    .w(rems(5.))
+                    .w(rems(4.5))
                     .flex_none()
                     .truncate()
                     .text_xs()
@@ -811,7 +818,7 @@ impl ActivityView {
                     .child(
                         div()
                             .flex_none()
-                            .w_16()
+                            .w(rems(4.))
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .child(SharedString::from(clock_time_fine(line.ts, tz))),
@@ -819,13 +826,13 @@ impl ActivityView {
                     .child(
                         div()
                             .flex_none()
-                            .w_10()
+                            .w(rems(2.5))
                             .child(SharedString::from(line.level.clone())),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .w_24()
+                            .w(rems(6.))
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .child(SharedString::from(line.target.clone())),
