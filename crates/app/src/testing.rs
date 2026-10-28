@@ -124,22 +124,15 @@ pub fn demo_services_in(
         futures::executor::block_on(secrets.set(&name, "demo-key"))
             .expect("the in-memory store accepts a secret");
     }
-    let process = crate::services::Process::with_jobs(
-        None,
-        home(),
-        data_dir,
-        config_dir(),
-        clients,
-        Arc::new(crate::jobs::ManualTimer::new()),
-    );
-    Services::new(
+    file_less_services(
         runtime,
         database,
         Arc::new(FixedClock::new(demo::now())),
         demo::settings(),
         secrets as Arc<dyn autosched_db::secrets::Secrets>,
         Arc::new(FakeConnections::demo()),
-        process,
+        data_dir,
+        clients,
     )
 }
 
@@ -171,6 +164,7 @@ pub fn services(
         settings,
         secrets,
         connections,
+        data_dir(),
         clients,
     )
 }
@@ -196,11 +190,13 @@ pub fn services_with_clients(
         settings,
         secrets,
         connections,
+        data_dir(),
         clients,
     )
 }
 
-/// The services of an in-memory database whose jobs reach `clients`.
+/// The services of an in-memory database whose jobs reach `clients`, with
+/// `data_dir` as the work-report tree.
 fn file_less_services(
     runtime: tokio::runtime::Handle,
     database: sea_orm::DatabaseConnection,
@@ -208,12 +204,13 @@ fn file_less_services(
     settings: Settings,
     secrets: Arc<dyn autosched_db::secrets::Secrets>,
     connections: Arc<dyn crate::connections::Connections>,
+    data_dir: std::path::PathBuf,
     clients: Arc<dyn crate::jobs::JobClients>,
 ) -> Services {
     let process = crate::services::Process::with_jobs(
         None,
         home(),
-        data_dir(),
+        data_dir,
         config_dir(),
         clients,
         Arc::new(crate::jobs::ManualTimer::new()),

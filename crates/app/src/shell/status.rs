@@ -24,8 +24,8 @@ use gpui_kit::{
 };
 
 use crate::jobs::{JobId, JobState, StatusSnapshot};
-use crate::quick_actions::Working;
 use crate::shell::space;
+use autosched_core::worklog::ManualWork;
 
 /// Element id of the panel.
 pub const STATUS_PANEL_ID: &str = "status-panel";
@@ -54,7 +54,7 @@ pub enum StatusAction {
 /// injected clock and not of the wall.
 pub fn status_panel(
     snapshot: &StatusSnapshot,
-    working: Option<&Working>,
+    working: Option<&ManualWork>,
     now: DateTime<Utc>,
     cx: &App,
     on_click: impl Fn(StatusAction, &mut Window, &mut App) + Clone + 'static,
@@ -104,8 +104,10 @@ pub fn status_panel(
 ///
 /// It is a status line, not a button: the panel's rows are controls that open
 /// something, and there is nothing to open for a work marker. It says which
-/// ticket and since when, in words next to its dot, like every other row.
-fn working_row(working: &Working, now: DateTime<Utc>, cx: &App) -> AnyElement {
+/// ticket and since when, in words next to its dot, like every other row — a
+/// plain dot, because nothing here is running (spec 12 §1: the spinner is the
+/// "running" state of a job).
+fn working_row(working: &ManualWork, now: DateTime<Utc>, cx: &App) -> AnyElement {
     let since = ago(working.started, now);
     div()
         .id(WORKING_ROW_ID)
@@ -120,7 +122,7 @@ fn working_row(working: &Working, now: DateTime<Utc>, cx: &App) -> AnyElement {
         .px(rems(space::GROUP_GAP))
         .w_full()
         .min_w_0()
-        .child(dot(true, DotColor::Ok, cx))
+        .child(dot(false, DotColor::Ok, cx))
         .child(
             div()
                 .flex_1()

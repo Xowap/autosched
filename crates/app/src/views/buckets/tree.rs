@@ -208,6 +208,13 @@ fn render_row(
     let drag = drag_for(model, &row.id);
     let row_id = row.id.clone();
     let menu_row = row.id.clone();
+    // The quick actions of a sequence row (spec 08 §Quick actions): the same
+    // commands as the inspector's buttons, on the ticket the row is about. A
+    // bucket row holds no ticket and offers none.
+    let menu_issue = match &row.id {
+        RowId::Sequence(root_id) => model.quick_issue(root_id),
+        _ => None,
+    };
 
     let content = match &row.id {
         RowId::Root => bucket_content(model, None, row, cx),
@@ -269,7 +276,13 @@ fn render_row(
 
     let menu_view = cx.entity();
     item.context_menu(move |menu, window, cx| {
-        row_menu(menu, &menu_row, menu_view.clone(), window, cx)
+        let menu = row_menu(menu, &menu_row, menu_view.clone(), window, cx);
+        match &menu_issue {
+            // The row's own commands first, then the ticket's (spec 08 §Quick
+            // actions), separated so the two groups cannot be read as one.
+            Some(issue) => crate::quick_actions::menu(menu.separator(), issue),
+            None => menu,
+        }
     })
     .into_any_element()
 }

@@ -28,6 +28,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use sea_orm::DatabaseConnection;
 
+use crate::issue_state::StateCatalog;
+use crate::quick_actions::QuickIssue;
+
 /// What the Work log asks the database for, and shows (spec 14 §Header).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorklogRequest {
@@ -80,6 +83,12 @@ pub struct WorklogData {
     /// The accounts that make an identifier ambiguous (spec 13), so the
     /// ignored signals of a ticket detail can name them too.
     ambiguous: HashMap<String, Vec<String>>,
+    /// The quick actions of the tickets the page lists, by identifier
+    /// (`docs/spec/08-ui.md` §Quick actions): the ticket detail offers the same
+    /// commands as every other page, on exactly the tickets the cache resolves
+    /// to one issue. A ticket it does not resolve has none — there is nothing
+    /// to write to.
+    quick: HashMap<String, QuickIssue>,
 }
 
 /// An inclusive range of local days, as the page's range control hands it over
@@ -405,9 +414,42 @@ impl WorklogData {
             .collect();
         let ambiguous = ambiguities(&index);
 
-        Self::build(
+        let mut data = Self::build(
             request, tz, boundary, tuning, known, titles, ambiguous, &intervals, &events,
-        )
+        )?;
+
+        // The quick actions of the tickets the page lists (`docs/spec/08-ui.md`
+        // §Quick actions): the ticket detail offers the same commands as the
+        // other pages, on the rows the index resolved to exactly one issue —
+        // the same rule that decides which markers are work at all.
+        let config = crate::data::graph_config(db, settings).await?;
+        let accounts = repo::accounts::linear(db).await?;
+        let states = StateCatalog::load(db, &accounts).await?;
+        let working =
+            crate::quick_actions::working_now(db, &settings.work_reports.machine_name).await?;
+        let tickets: HashSet<String> = data
+            .days
+            .iter()
+            .flat_map(|day| day.tickets.iter().map(|ticket| ticket.ticket.clone()))
+            .collect();
+        for ticket in tickets {
+            let Some(row) = index.unique(&ticket) else {
+                continue;
+            };
+            data.quick.insert(
+                ticket,
+                QuickIssue::of_row(row, &config)
+                    .with_close(states.commands(
+                        &row.id,
+                        &row.identifier,
+                        row.account_id,
+                        &row.team_key,
+                        row.state_id.as_deref(),
+                    ))
+                    .with_working(working.as_ref()),
+            );
+        }
+        Ok(data)
     }
 
     /// Assemble the page from what was loaded.
@@ -597,7 +639,18 @@ impl WorklogData {
             reports,
             pieces,
             ambiguous,
+            // Filled by [`WorklogData::load`], which is the only path that has
+            // the cached rows the commands write to.
+            quick: HashMap::new(),
         })
+    }
+
+    /// The quick actions of `ticket` (`docs/spec/08-ui.md` §Quick actions), or
+    /// `None` when the page did not resolve it to one cached issue — a ticket
+    /// the work reports name but Linear never cached has no commands, because
+    /// there is nothing to write to.
+    pub fn quick_issue(&self, ticket: &str) -> Option<&QuickIssue> {
+        self.quick.get(ticket)
     }
 
     /// The day of `date`, when the page lists one.

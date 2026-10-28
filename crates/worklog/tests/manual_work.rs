@@ -78,6 +78,17 @@ async fn a_manual_start_and_stop_become_the_declared_interval() {
         .await
         .expect("ingest again");
     assert_eq!(again.events, 0, "the cursor moved past the appended lines");
+
+    // And the application's own path is idempotent too: it inserts the event
+    // into `work_event` when the user clicks (spec 08 §Quick actions), which is
+    // the same row the ingestion would later write from the file.
+    let written = repo::worklog::insert_events(&db, &stored)
+        .await
+        .expect("insert the already-stored events");
+    assert_eq!(
+        written, 0,
+        "an event the repository already has writes nothing"
+    );
     assert_eq!(
         repo::worklog::events(&db).await.expect("the events").len(),
         2

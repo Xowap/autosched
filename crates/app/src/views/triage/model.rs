@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context as _, Result, bail};
 use autosched_core::issue::{IssueGraph, StateType};
 use autosched_core::sequence::{self, WorkSequence};
+use autosched_core::worklog::ManualWork;
 use autosched_db::repo;
 use autosched_db::row::{BucketRow, DiscardRow, IssueRow, PlacementRow};
 use chrono::NaiveDate;
@@ -18,7 +19,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::data::{self, Accounts, Dataset};
 use crate::issue_state::{CloseCommands, StateCatalog};
-use crate::quick_actions::{QuickIssue, Working};
+use crate::quick_actions::QuickIssue;
 
 /// The parts of a cached issue the details pane shows that the issue graph
 /// does not carry (`docs/spec/01`): where the ticket lives in Linear, its team
@@ -338,7 +339,7 @@ struct Rows<'a> {
     /// The quick actions of every cached issue (spec 08 §Quick actions).
     quick: &'a HashMap<&'a str, QuickIssue>,
     /// What this machine is working on now, for the row tags.
-    working: Option<&'a Working>,
+    working: Option<&'a ManualWork>,
 }
 
 impl Rows<'_> {

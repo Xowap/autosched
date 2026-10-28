@@ -103,6 +103,16 @@ fragment RelationFields on Issue {
 }
 "#;
 
+/// The document of a mutation that answers with an issue: the operation plus
+/// the two fragments every field [`IssueRaw`] decodes lives in.
+///
+/// Linear answers only what the document selects, so a mutation that reads its
+/// payload as a whole issue must select both — an unselected fragment is a
+/// `missing field relations` on a real account.
+fn issue_document(operation: &str) -> String {
+    format!("{operation}{ISSUE_FIELDS}{RELATION_FIELDS}")
+}
+
 /// The workflow states of one team (`docs/spec/02-linear-sync.md` §Mutations).
 ///
 /// One request per team, and only for the teams the sync has not cached yet:
@@ -163,7 +173,7 @@ const UPDATE_ISSUE_MUTATION: &str = r#"
 mutation UpdateIssue($id: String!, $input: IssueUpdateInput!) {
   issueUpdate(id: $id, input: $input) {
     success
-    issue { ...IssueFields }
+    issue { ...IssueFields ...RelationFields }
   }
 }
 "#;
@@ -386,7 +396,7 @@ impl LinearClient {
             input.insert("dueDate".to_owned(), serde_json::json!(date.to_string()));
         }
         let variables = serde_json::json!({ "id": issue_id, "input": input });
-        let document = format!("{UPDATE_ISSUE_MUTATION}{ISSUE_FIELDS}");
+        let document = issue_document(UPDATE_ISSUE_MUTATION);
         let envelope: Envelope<IssueUpdateData> =
             self.query("UpdateIssue", &document, variables).await?;
         let update = envelope.into_data("UpdateIssue")?.update;
@@ -410,7 +420,7 @@ impl LinearClient {
     /// into the cache, which is the crate's own business.
     pub(crate) async fn set_issue_state(&self, issue_id: &str, state_id: &str) -> Result<IssueRaw> {
         let variables = serde_json::json!({ "id": issue_id, "stateId": state_id });
-        let document = format!("{SET_STATE_MUTATION}{ISSUE_FIELDS}{RELATION_FIELDS}");
+        let document = issue_document(SET_STATE_MUTATION);
         let envelope: Envelope<IssueUpdateData> =
             self.query("SetState", &document, variables).await?;
         let update = envelope.into_data("SetState")?.update;
@@ -700,11 +710,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_state_mutation_selects_everything_an_issue_is_decoded_from() {
-        // Linear answers only what the document selects: the payload is read
-        // as a whole issue, so it needs both fragments (a real `SetState`
-        // failed on `missing field relations`).
-        assert!(SET_STATE_MUTATION.contains("...IssueFields ...RelationFields"));
+    fn the_mutations_select_everything_an_issue_is_decoded_from() {
+        // Linear answers only what the document selects: every mutation whose
+        // payload is read as a whole issue needs both fragments (a real
+        // `SetState` and a real hard-deadline write failed on `missing field
+        // relations`, because their fixtures carried the field the document
+        // never asked for).
+        for operation in [SET_STATE_MUTATION, UPDATE_ISSUE_MUTATION] {
+            let document = issue_document(operation);
+            assert!(
+                document.contains("issue { ...IssueFields ...RelationFields }"),
+                "{document}"
+            );
+            assert!(
+                document.contains("fragment IssueFields on Issue"),
+                "{document}"
+            );
+            assert!(
+                document.contains("fragment RelationFields on Issue"),
+                "{document}"
+            );
+        }
     }
 
     #[test]

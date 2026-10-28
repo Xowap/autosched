@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use autosched_core::schedule::{StrategyParams, StrategyPreset, Suggestion};
+use autosched_core::worklog::ManualWork;
 use autosched_db::Settings;
 use autosched_db::repo;
 use chrono::{DateTime, Utc};
@@ -23,8 +24,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IndexPath, Sizable as _, StyledExt as _, WindowExt as _, alert::Alert,
     button::Button, button::ButtonVariants as _, date_picker::DatePickerState, input::InputEvent,
-    notification::Notification, scroll::Scrollbar, searchable_list::SearchableVec, select::Select,
-    select::SelectEvent, select::SelectState, slider::SliderEvent, v_flex,
+    menu::ContextMenuExt as _, notification::Notification, scroll::Scrollbar,
+    searchable_list::SearchableVec, select::Select, select::SelectEvent, select::SelectState,
+    slider::SliderEvent, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
@@ -205,7 +207,7 @@ pub struct ScheduleView {
     working_now: Option<WorkingNow>,
     /// What this machine declared it is working on now (spec 08 §Quick
     /// actions): it is the banner's first source, an interval is the fallback.
-    declared: Option<quick_actions::Working>,
+    declared: Option<ManualWork>,
     /// The quick actions of every cached ticket, by issue id (spec 08 §Quick
     /// actions).
     quick: HashMap<String, quick_actions::QuickIssue>,
@@ -749,7 +751,7 @@ impl ScheduleView {
     /// The same row as the interval banner: one banner, one fact — what is
     /// being worked on now.
     fn render_declared(
-        working: &quick_actions::Working,
+        working: &ManualWork,
         now: DateTime<Utc>,
         cx: &Context<ScheduleView>,
     ) -> AnyElement {
@@ -909,6 +911,16 @@ impl ScheduleView {
                 this.focus_handle.focus(window, cx);
                 this.select(index, cx);
             }))
+            // The quick actions of the ticket, without leaving the list
+            // (spec 08 §Quick actions): the same commands as the explanation
+            // panel's buttons.
+            .context_menu({
+                let issue = self.quick.get(&suggestion.issue_id).cloned();
+                move |menu, _, _| match &issue {
+                    Some(issue) => quick_actions::menu(menu, issue),
+                    None => menu,
+                }
+            })
             .h_flex()
             .items_start()
             .gap(rems(space::BLOCK_GAP))

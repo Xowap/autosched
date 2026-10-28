@@ -25,6 +25,7 @@ use std::rc::Rc;
 
 use anyhow::Context as _;
 use autosched_core::issue::{GraphConfig, IssueNode};
+use autosched_core::worklog::ManualWork;
 use autosched_db::row::IssueRow;
 use autosched_db::{repo, settings};
 use autosched_linear::WorkflowState;
@@ -180,32 +181,23 @@ pub fn bind_keys(cx: &mut App, context: &str) {
     cx.bind_keys(bindings);
 }
 
-/// What this machine declared it is working on (`docs/spec/08-ui.md` §Quick
-/// actions): what the status panel and the row tags answer with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Working {
-    /// Ticket identifier the **Start working** named.
-    pub ticket: String,
-    /// When it was started.
-    pub started: DateTime<Utc>,
-}
-
 /// What `machine` is working on now, read from its stored manual events.
 ///
 /// The manual session holds a handful of rows — one marker per Start, one `end`
 /// per Stop — so this asks for those and nothing else, however large the
-/// history is.
+/// history is. A machine the Settings never named has no manual session at all:
+/// the **Start working** command says so instead of writing into somebody
+/// else's tree.
 pub async fn working_now(
     db: &DatabaseConnection,
     machine: &str,
-) -> anyhow::Result<Option<Working>> {
+) -> anyhow::Result<Option<ManualWork>> {
+    let machine = machine.trim();
+    if machine.is_empty() {
+        return Ok(None);
+    }
     let events = repo::worklog::manual_events(db, machine).await?;
-    Ok(
-        autosched_core::worklog::current_manual(&events, machine).map(|work| Working {
-            ticket: work.ticket,
-            started: work.started,
-        }),
-    )
+    Ok(autosched_core::worklog::current_manual(&events, machine))
 }
 
 /// The issue the quick actions act on: everything the four commands need.
@@ -232,7 +224,7 @@ pub struct QuickIssue {
     pub hard_deadline: bool,
     /// The work this machine declared on it and has not stopped, when there is
     /// one (spec 08 §Quick actions: the row tag and the status panel).
-    pub working: Option<Working>,
+    pub working: Option<ManualWork>,
     /// **Mark done** / **Mark canceled** (spec 02 §Mutations); `None` when the
     /// sync never cached the ticket's team states, and the commands are not
     /// drawn then.
@@ -284,7 +276,7 @@ impl QuickIssue {
     }
 
     /// The same issue, carrying the work this machine declared on it.
-    pub fn with_working(mut self, working: Option<&Working>) -> Self {
+    pub fn with_working(mut self, working: Option<&ManualWork>) -> Self {
         self.working = working
             .filter(|work| work.ticket == self.identifier)
             .cloned();
@@ -366,6 +358,13 @@ pub trait QuickHost: Sized + 'static {
     fn ask_due_date(&mut self, issue: QuickIssue, window: &mut Window, cx: &mut Context<Self>) {
         let services = self.services().clone();
         let picker = self.due_date_picker().clone();
+        // The picker is the page's own and outlives one dialog, so it is
+        // emptied first: the date of a previous hard deadline must not be
+        // offered back as a plausible answer (spec 08 §Quick actions: the user
+        // picks the day).
+        picker.update(cx, |picker, cx| {
+            picker.set_date(PickerDate::Single(None), window, cx);
+        });
         ask_due_date(cx.weak_entity(), picker, services, issue, window, cx);
     }
 }
@@ -440,30 +439,33 @@ fn ask_due_date<H: QuickHost>(
                     .justify_end()
                     .gap(rems(space::GROUP_GAP))
                     .child(
-                        Button::new("cancel")
+                        Button::new("quick-due-date-cancel")
                             .label("Cancel")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(Button::new("ok").primary().label("Set deadline").on_click(
-                        move |_, window, cx| {
-                            let Some(due) = picked_date(&ok_picker, cx) else {
-                                window.push_notification(
-                                    Notification::warning("Pick a due date, or cancel."),
-                                    cx,
-                                );
-                                return;
-                            };
-                            let _ = ok_view.update(cx, |host, cx| {
-                                run(
-                                    host,
-                                    QuickCommand::HardDeadline { due: Some(due) },
-                                    window,
-                                    cx,
-                                );
-                            });
-                            window.close_dialog(cx);
-                        },
-                    )),
+                    .child(
+                        Button::new("quick-due-date-ok")
+                            .primary()
+                            .label("Set deadline")
+                            .on_click(move |_, window, cx| {
+                                let Some(due) = picked_date(&ok_picker, cx) else {
+                                    window.push_notification(
+                                        Notification::warning("Pick a due date, or cancel."),
+                                        cx,
+                                    );
+                                    return;
+                                };
+                                let _ = ok_view.update(cx, |host, cx| {
+                                    run(
+                                        host,
+                                        QuickCommand::HardDeadline { due: Some(due) },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
             )
     });
 }
@@ -517,9 +519,12 @@ pub fn run<H: QuickHost>(
 
 /// The row of quick-action buttons a page draws in its details / inspector /
 /// explanation panel (spec 08 §Quick actions).
+///
+/// `hard_deadline_label` is the label the Settings configure: the toggle names
+/// it in its tooltip, so the user sees which label a click will write.
 pub fn action_row<H: QuickHost>(
     issue: &QuickIssue,
-    label: &str,
+    hard_deadline_label: &str,
     view: WeakEntity<H>,
 ) -> AnyElement {
     h_flex()
@@ -527,12 +532,16 @@ pub fn action_row<H: QuickHost>(
         .w_full()
         .flex_wrap()
         .gap(rems(space::GROUP_GAP))
-        .children(controls(issue, label, view))
+        .children(controls(issue, hard_deadline_label, view))
         .into_any_element()
 }
 
 /// The controls themselves, in reading order.
-fn controls<H: QuickHost>(issue: &QuickIssue, label: &str, view: WeakEntity<H>) -> Vec<AnyElement> {
+fn controls<H: QuickHost>(
+    issue: &QuickIssue,
+    hard_deadline_label: &str,
+    view: WeakEntity<H>,
+) -> Vec<AnyElement> {
     let mut out: Vec<AnyElement> = Vec::new();
 
     // The Hard deadline toggle shows its state (`toggled`) rather than changing
@@ -542,24 +551,26 @@ fn controls<H: QuickHost>(issue: &QuickIssue, label: &str, view: WeakEntity<H>) 
         action_button(
             HARD_DEADLINE_ID,
             "Hard deadline",
-            QuickAction::HardDeadline,
+            shortcut_hint(hard_deadline_label, QuickAction::HardDeadline),
             issue.hard_deadline,
             QuickCommand::HardDeadline { due: None },
             view.clone(),
         )
-        .tooltip(SharedString::from(format!("{label} (h)")))
         .into_any_element(),
     );
 
+    // **Start working** / **Stop working** says what the click will do
+    // (spec 08 §Quick actions), which is the state the ticket is in.
+    let working = if issue.working.is_some() {
+        "Stop working"
+    } else {
+        "Start working"
+    };
     out.push(
         action_button(
             WORKING_ID,
-            if issue.working.is_some() {
-                "Stop working"
-            } else {
-                "Start working"
-            },
-            QuickAction::Working,
+            working,
+            shortcut_hint(working, QuickAction::Working),
             issue.working.is_some(),
             QuickCommand::Working,
             view.clone(),
@@ -584,20 +595,27 @@ fn controls<H: QuickHost>(issue: &QuickIssue, label: &str, view: WeakEntity<H>) 
         ));
     }
 
-    for (id, text, action) in [
-        (COPY_IDENTIFIER_ID, "Copy id", QuickAction::CopyIdentifier),
-        (COPY_PROMPT_ID, "Copy prompt", QuickAction::CopyStartPrompt),
+    for (id, text, action, command) in [
+        (
+            COPY_IDENTIFIER_ID,
+            "Copy id",
+            QuickAction::CopyIdentifier,
+            QuickCommand::CopyIdentifier,
+        ),
+        (
+            COPY_PROMPT_ID,
+            "Copy prompt",
+            QuickAction::CopyStartPrompt,
+            QuickCommand::CopyStartPrompt,
+        ),
     ] {
         out.push(
             action_button(
                 id,
                 text,
-                action,
+                shortcut_hint(text, action),
                 false,
-                match action {
-                    QuickAction::CopyIdentifier => QuickCommand::CopyIdentifier,
-                    _ => QuickCommand::CopyStartPrompt,
-                },
+                command,
                 view.clone(),
             )
             .ghost()
@@ -608,15 +626,21 @@ fn controls<H: QuickHost>(issue: &QuickIssue, label: &str, view: WeakEntity<H>) 
     out
 }
 
+/// The tooltip of a quick-action control: what it does and the key that runs it
+/// (spec 08 §Quick actions: the shortcuts are listed in the UI, so they are
+/// defined once, next to the commands).
+fn shortcut_hint(text: &str, action: QuickAction) -> SharedString {
+    SharedString::from(format!("{text} ({})", action.shortcut()))
+}
+
 /// One quick-action button: its click runs the shared command on the host.
 ///
-/// A page installs the same commands as [`QuickAction`]s for its shortcuts, and
-/// the button carries its shortcut in its tooltip, so the keyboard and the
-/// mouse are the same command (spec 08: the shortcuts are listed in the UI).
+/// A page installs the same commands as [`QuickAction`]s for its shortcuts, so
+/// the keyboard and the mouse run one command (spec 08).
 fn action_button<H: QuickHost>(
     id: &'static str,
-    label: &str,
-    action: QuickAction,
+    text: &str,
+    tooltip: SharedString,
     toggled: bool,
     command: QuickCommand,
     view: WeakEntity<H>,
@@ -624,11 +648,8 @@ fn action_button<H: QuickHost>(
     Button::new(id)
         .small()
         .toggled(toggled)
-        .label(SharedString::from(label.to_owned()))
-        .tooltip(SharedString::from(format!(
-            "{label} ({})",
-            action.shortcut()
-        )))
+        .label(SharedString::from(text.to_owned()))
+        .tooltip(tooltip)
         .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             let view = view.clone();
             let _ = view.update(cx, |host, cx| run(host, command, window, cx));

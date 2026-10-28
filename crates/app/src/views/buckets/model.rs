@@ -15,13 +15,14 @@ use autosched_core::schedule::{
 };
 use autosched_core::sequence::{self, Deadline, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
+use autosched_core::worklog::ManualWork;
 use autosched_db::position;
 use autosched_db::row::{BucketRow, PlacementRow};
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::data::{self, Accounts, BucketChild, BucketData, Placement, RowId, TicketFacts};
 use crate::issue_state::{CloseCommands, StateCatalog};
-use crate::quick_actions::{QuickIssue, Working};
+use crate::quick_actions::QuickIssue;
 
 /// The aggregates of a bucket's subtree (spec 08 §Work buckets inspector).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -184,7 +185,7 @@ pub struct BucketModel {
     states: StateCatalog,
     /// What this machine declared it is working on now, for the row tags and
     /// the quick actions (spec 08 §Quick actions).
-    working: Option<Working>,
+    working: Option<ManualWork>,
     now: DateTime<Utc>,
     buckets: Vec<BucketRow>,
     placements: Vec<PlacementRow>,
@@ -785,7 +786,7 @@ impl BucketModel {
     }
 
     /// What this machine is working on now, for the row tag.
-    pub fn working(&self) -> Option<&Working> {
+    pub fn working(&self) -> Option<&ManualWork> {
         self.working.as_ref()
     }
 

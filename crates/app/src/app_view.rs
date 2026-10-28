@@ -36,6 +36,7 @@ use crate::views::triage::TriageEvent;
 use crate::views::worklog::{WorklogEvent, WorklogView};
 use crate::views::{BucketsView, ScheduleView, TriageView};
 
+use autosched_core::worklog::ManualWork;
 use autosched_db::repo;
 
 use crate::export::{ExportWindow, TITLE as EXPORT_TITLE};
@@ -79,6 +80,7 @@ pub fn bind_keys(cx: &mut App) {
     crate::views::triage::bind_keys(cx);
     crate::views::buckets::bind_keys(cx);
     crate::views::schedule::bind_keys(cx);
+    crate::views::worklog::bind_keys(cx);
 
     // "Settings…" opens a window, so it takes the desktop shortcut for it
     // (⌘, / Ctrl+,). The alias resolves against the host platform, which is why
@@ -119,7 +121,7 @@ pub struct AppView {
     status: tokio::sync::watch::Receiver<StatusSnapshot>,
     /// What this machine declared it is working on now, drawn as the status
     /// panel's first row (`docs/spec/08-ui.md` §Quick actions).
-    working: Option<crate::quick_actions::Working>,
+    working: Option<ManualWork>,
     /// Failures the user has not looked at yet: the Activity badge
     /// (spec 12 §1: "unacknowledged errors"). Cleared when Activity is shown.
     unacknowledged: usize,
@@ -807,16 +809,8 @@ impl Render for AppView {
 
 /// Read what this machine is working on now (`docs/spec/08-ui.md` §Quick
 /// actions), on the runtime the caller's services own.
-async fn load_working(services: &Services) -> Option<crate::quick_actions::Working> {
-    let machine = services
-        .settings()
-        .work_reports
-        .machine_name
-        .trim()
-        .to_owned();
-    if machine.is_empty() {
-        return None;
-    }
+async fn load_working(services: &Services) -> Option<ManualWork> {
+    let machine = services.settings().work_reports.machine_name.clone();
     let database = services.database().clone();
     let receiver =
         services.spawn(async move { crate::quick_actions::working_now(&database, &machine).await });

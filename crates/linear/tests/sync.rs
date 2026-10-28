@@ -992,6 +992,28 @@ async fn mount_issue_labels(server: &wiremock::MockServer) {
         .await;
 }
 
+/// The `issueUpdate` documents the server received, in order: what Linear was
+/// asked to select for the issue it answers a write with.
+///
+/// Linear answers only what a document selects, so the answer is only decodable
+/// when both fragments are in it — the real failure this guards against came
+/// from a fixture carrying `relations` the document had never asked for.
+async fn update_queries(server: &wiremock::MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("requests are recorded")
+        .iter()
+        .filter_map(|request| {
+            let body: Value = request.body_json().ok()?;
+            let query = body["query"].as_str()?;
+            query
+                .contains("mutation UpdateIssue")
+                .then(|| query.to_owned())
+        })
+        .collect()
+}
+
 /// The `issueUpdate(input: {…})` a command sent, as the server saw it.
 async fn update_inputs(server: &wiremock::MockServer) -> Vec<Value> {
     server
@@ -1080,6 +1102,10 @@ async fn the_hard_deadline_toggle_adds_the_label_and_the_due_date() {
         update_inputs(&server).await,
         vec![json!({ "addedLabelIds": [HARD_LABEL], "dueDate": "2027-01-22" }),],
         "one write, with the team's own label id and the date"
+    );
+    assert!(
+        update_queries(&server).await[0].contains("fragment RelationFields on Issue"),
+        "the write selects every fragment the issue it answers with is decoded from"
     );
     assert_eq!(
         row.labels_json, r#"["Hard Deadline"]"#,

@@ -27,6 +27,7 @@ use autosched_app::shell::Page;
 use autosched_app::shell::WORKING_ROW_ID;
 use autosched_app::testing::{click_page, demo_services_in, open_app};
 use autosched_app::views::triage::row_id;
+use autosched_app::views::worklog::{SEARCH_ID, WORKLOG_VIEW_ID, ticket_id};
 use autosched_db::repo;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
@@ -357,7 +358,7 @@ fn the_hard_deadline_toggle_writes_the_label_and_the_due_date(cx: &mut TestAppCo
         // date the user clicks (the same drive as the Work log's range test).
         window.click(quick_actions::DUE_DATE_ID, cx);
         window.click(("preset", 0usize), cx);
-        window.within("dialog").click("ok", cx);
+        window.within("dialog").click("quick-due-date-ok", cx);
         window.render_frame(cx);
     })
     .expect("window update");
@@ -385,6 +386,15 @@ fn the_hard_deadline_toggle_writes_the_label_and_the_due_date(cx: &mut TestAppCo
         window
             .try_find(undo_hard_deadline(&issue))
             .is_some_and(|button| button.visible())
+    });
+
+    // The pages reload on `DataChanged::Issues`, so the ticket comes back from
+    // the cache as a hard deadline: the toggle reads its new state, which is
+    // what re-plans it (spec 04 §Hard deadlines are guarantees, spec 08 §Quick
+    // actions).
+    drive_until(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        window.find(HARD_DEADLINE_ID).checked() == Some(true)
     });
 }
 
@@ -534,6 +544,150 @@ fn the_bucket_inspector_offers_the_quick_actions(cx: &mut TestAppContext) {
                 "the sequence inspector offers the quick action {id}"
             );
         }
+    })
+    .expect("window update");
+}
+
+/// A right click on a row of the Work buckets tree offers them too
+/// (spec 08 §Quick actions: the context menu of the page's rows).
+#[gpui_kit::test]
+fn the_bucket_row_context_menu_offers_the_quick_actions(cx: &mut TestAppContext) {
+    let linear = MockLinear::start();
+    let reports = work_reports();
+    let (handle, _app_view, _services) = open_with_linear(cx, &linear, &reports.path());
+    click_page(handle, Page::Buckets, cx);
+    drive_until(cx, handle, |window, _| {
+        window
+            .try_find(autosched_app::views::buckets::sequence_row_id("GAZ-100"))
+            .is_some()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click(
+            autosched_app::views::buckets::sequence_row_id("GAZ-100"),
+            cx,
+        );
+    })
+    .expect("window update");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    cx.update_window(handle, |_, window, _| {
+        let menu = window.within("popup-menu");
+        assert!(
+            menu.try_find_by_label("Move to triage").is_some(),
+            "the row keeps its own command"
+        );
+        for label in ["Hard deadline", "Start working", "Copy identifier"] {
+            assert!(
+                menu.try_find_by_label(label).is_some(),
+                "the tree row's menu offers {label}"
+            );
+        }
+    })
+    .expect("window update");
+}
+
+/// The Work log's ticket detail carries the same commands (spec 08 §Quick
+/// actions): its buttons run them for real.
+#[gpui_kit::test]
+fn the_work_log_ticket_detail_offers_the_quick_actions(cx: &mut TestAppContext) {
+    let linear = MockLinear::start();
+    let reports = work_reports();
+    let (handle, app_view, _services) = open_with_linear(cx, &linear, &reports.path());
+    click_page(handle, Page::Worklog, cx);
+    drive_until(cx, handle, |window, _| {
+        window.try_find(WORKLOG_VIEW_ID).is_some()
+    });
+
+    let (date, ticket) = cx
+        .read_entity(&app_view, |view, cx| {
+            view.worklog_view().read(cx).first_ticket()
+        })
+        .expect("the demo work history lists a ticket");
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ticket_id(date, &ticket), cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    cx.update_window(handle, |_, window, _| {
+        for id in [HARD_DEADLINE_ID, WORKING_ID, COPY_IDENTIFIER_ID] {
+            assert!(
+                window.try_find(id).is_some(),
+                "the ticket detail offers the quick action {id}"
+            );
+        }
+    })
+    .expect("window update");
+
+    // And the buttons do what they say: the identifier of the ticket the
+    // detail describes lands on the clipboard.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(COPY_IDENTIFIER_ID, cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard())
+            .and_then(|item| item.text()),
+        Some(ticket),
+        "the Work log's Copy id copies the ticket it describes"
+    );
+}
+
+/// A single letter of the quick actions never fires while a text field of the
+/// page holds the keyboard (spec 08 §Quick actions): typing a search must not
+/// start work or close a ticket.
+#[gpui_kit::test]
+fn the_shortcuts_stay_out_of_the_text_fields(cx: &mut TestAppContext) {
+    let linear = MockLinear::start();
+    let reports = work_reports();
+    let (handle, app_view, services) = open_with_linear(cx, &linear, &reports.path());
+    click_page(handle, Page::Worklog, cx);
+    drive_until(cx, handle, |window, _| {
+        window.try_find(WORKLOG_VIEW_ID).is_some()
+    });
+    let (date, ticket) = cx
+        .read_entity(&app_view, |view, cx| {
+            view.worklog_view().read(cx).first_ticket()
+        })
+        .expect("the demo work history lists a ticket");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ticket_id(date, &ticket), cx);
+        window.click(SEARCH_ID, cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    // Every letter of the quick actions, with the search field focused.
+    cx.update_window(handle, |_, window, cx| {
+        for key in ["h", "s", "e", "x"] {
+            window.press(key, cx);
+        }
+        window.render_frame(cx);
+    })
+    .expect("window update");
+
+    assert!(
+        manual_events(&services).is_empty(),
+        "`s` must not have started work from inside the search field"
+    );
+    assert_eq!(
+        update_inputs(&linear.server).len(),
+        0,
+        "`e` and `x` must not have written to Linear from inside the search field"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("dialog").is_none(),
+            "`h` must not have opened the due-date dialog"
+        );
     })
     .expect("window update");
 }

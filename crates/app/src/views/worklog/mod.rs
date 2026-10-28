@@ -24,9 +24,11 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, ThemeStyled as _,
     button::{Button, ButtonVariants as _, Toggle},
     collapsible::Collapsible,
+    date_picker::DatePickerState,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::ContextMenuExt as _,
     spinner::Spinner,
     v_flex,
 };
@@ -38,6 +40,8 @@ use gpui_kit::{
     div, px, rems,
 };
 
+use crate::issue_state::CloseKind;
+use crate::quick_actions::{self, QuickCommand, QuickHost, QuickIssue};
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::{Page, PageHeader, space};
@@ -68,6 +72,16 @@ const INLINE_INTERVALS: usize = 1;
 
 /// Element id of the page root (spec 14).
 pub const WORKLOG_VIEW_ID: &str = "worklog-view";
+
+/// Key context of the page: the quick actions it shares with the other pages
+/// (`docs/spec/08-ui.md` §Quick actions) are bound to it.
+pub const KEY_CONTEXT: &str = "Worklog";
+
+/// Bind the page's shortcuts: the quick actions every page shares
+/// (`docs/spec/08-ui.md` §Quick actions).
+pub fn bind_keys(cx: &mut App) {
+    quick_actions::bind_keys(cx, KEY_CONTEXT);
+}
 
 /// Element id of the range picker (spec 14 §Header).
 pub const RANGE_ID: &str = "worklog-range";
@@ -230,6 +244,8 @@ pub struct WorklogView {
     /// The day list and the detail pane, with the widths the user gave them
     /// (spec 08 §Layout & balance).
     panes: Panes,
+    /// The date picker the hard-deadline dialog edits (spec 08 §Quick actions).
+    due_date: Entity<DatePickerState>,
     /// The range control of the header (spec 14 §Header): the one the Work log
     /// and the Everhour preview share.
     range_control: Entity<RangeControl>,
@@ -294,6 +310,7 @@ impl WorklogView {
             detail_ignored_open: false,
             load: 0,
             panes,
+            due_date: quick_actions::due_date_picker(window, cx),
             range_control,
             search_input,
             _subscriptions: subscriptions,
@@ -512,16 +529,68 @@ impl Render for WorklogView {
             .id(WORKLOG_VIEW_ID)
             .role(Role::Main)
             .test_support()
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
             .size_full()
             .min_h_0()
+            // The quick actions of spec 08 on the ticket the detail pane shows:
+            // the same commands as the other pages' panels and context menus.
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleHardDeadline, window, cx| {
+                    quick_actions::run(this, QuickCommand::HardDeadline { due: None }, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
+                    quick_actions::run(this, QuickCommand::Working, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::MarkDone, window, cx| {
+                    quick_actions::run(this, QuickCommand::Close(CloseKind::Done), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::MarkCanceled, window, cx| {
+                    quick_actions::run(this, QuickCommand::Close(CloseKind::Canceled), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::CopyIdentifier, window, cx| {
+                    quick_actions::run(this, QuickCommand::CopyIdentifier, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::CopyStartPrompt, window, cx| {
+                    quick_actions::run(this, QuickCommand::CopyStartPrompt, window, cx);
+                }),
+            )
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_header(cx))
             .child(self.render_filters(cx))
             .child(body)
+    }
+}
+
+impl QuickHost for WorklogView {
+    fn services(&self) -> &Services {
+        &self.services
+    }
+
+    fn quick_issue(&self) -> Option<QuickIssue> {
+        let (_, ticket) = self.selected.as_ref()?;
+        let data = match &self.state {
+            Load::Ready(data) => data,
+            _ => return None,
+        };
+        data.quick_issue(ticket).cloned()
+    }
+
+    fn due_date_picker(&self) -> &Entity<DatePickerState> {
+        &self.due_date
     }
 }
 
@@ -1197,6 +1266,8 @@ impl WorklogView {
         };
 
         let tz = data.tz;
+        let quick = data.quick_issue(&detail.ticket).cloned();
+        let menu_issue = quick.clone();
 
         // The header names the object; every section below it carries one
         // answer, with its title closer to its own content than to the block
@@ -1206,6 +1277,13 @@ impl WorklogView {
             .test_support()
             .w_full()
             .min_w_0()
+            // The whole pane carries the quick actions of the ticket
+            // (spec 08 §Quick actions): a right click anywhere in the detail
+            // offers the same commands as its buttons.
+            .context_menu(move |menu, _, _| match &menu_issue {
+                Some(issue) => quick_actions::menu(menu, issue),
+                None => menu,
+            })
             .gap(rems(space::SECTION_GAP))
             .p(rems(space::PANE_PAD))
             .child(
@@ -1259,6 +1337,16 @@ impl WorklogView {
                         ),
                     ),
             )
+            // The quick actions of spec 08 on the ticket the detail describes,
+            // with the same buttons as the other pages; a ticket the cache does
+            // not resolve to one issue draws none (nothing fake).
+            .when_some(quick, |this, quick| {
+                this.child(quick_actions::action_row(
+                    &quick,
+                    &quick_actions::hard_deadline_label(&self.services),
+                    cx.weak_entity(),
+                ))
+            })
             // The one line the work reports are read for (spec 05 §6), as the
             // ranges a person reads rather than the raw `[YYYY-mm-dd HH:MM, …]`
             // the report file carries.
