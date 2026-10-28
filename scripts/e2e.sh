@@ -20,8 +20,10 @@ E2E_TIMEOUT="${E2E_TIMEOUT:-900}"
 # typo). Ask the binary what it holds first — before the build, so a typo costs
 # a second instead of a Docker session.
 if [[ "$#" -gt 0 ]]; then
+  # The `--list` of a test binary reads `name: test`; a doctest reads
+  # `path - name (line n): test` and is not a scenario, so it is not counted.
   selected="$(timeout "$E2E_TIMEOUT" scripts/limited.sh cargo test -p autosched-e2e -- \
-    --list "$@" | grep -c ': test$' || true)"
+    --list "$@" | grep ': test$' | grep -vc ' - ' || true)"
   if [[ "$selected" -eq 0 ]]; then
     echo "e2e.sh: no test matches $*" >&2
     exit 1
