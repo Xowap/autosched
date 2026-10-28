@@ -266,9 +266,13 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     ui.click("tree item", "Work log")?;
     ui.wait_for("heading", "Work log", STEP)?;
 
-    // The day is there, with a row per ticket and one per machine.
+    // The day is there, with a row per ticket and one per machine. The work
+    // day is named exactly: a run that starts minutes before the 04:00
+    // boundary pads its last interval into the next work day, which then has
+    // a card of its own.
+    let work_day_label = autosched_app::text::day_label(work_day);
     ui.wait_for_name("list item", "the day of the conversations", STEP, |name| {
-        name.contains("Oct")
+        name.starts_with(&work_day_label)
     })?;
     ui.wait_for_name("push button", "the KFF-310 ticket row", STEP, |name| {
         name.starts_with("KFF-310 ")
