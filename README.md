@@ -56,7 +56,8 @@ target/debug/autosched --demo               # a seeded throwaway database with a
 
 `--demo` seeds the demo dataset (spec 09) into a temporary directory and reads
 nothing of your machine: its work reports, its plugin and its secrets live
-inside that directory. `--db` also accepts `~/…`.
+inside that directory, and it runs no command on any machine (no plugin
+install, no history import, no Restore). `--db` also accepts `~/…`.
 
 ## First-time setup
 
