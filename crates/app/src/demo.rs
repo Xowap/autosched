@@ -134,6 +134,25 @@ const WORKFLOW_STATES: [(&str, &str, &str, f64); 10] = [
     ("duplicate", "Duplicate", "canceled", 9.0),
 ];
 
+/// Every demo state, as `(slug, name, Linear type, position)`.
+///
+/// `docs/spec/02-linear-sync.md` §Mutations: the states are what the `team`
+/// query of a workspace answers with. The e2e `FakeLinear` serves exactly this
+/// table through that query (`docs/spec/10-e2e.md`: the fake **is** the demo
+/// fixture), so a workspace synced from it holds what `--demo` seeds — the
+/// three `completed` states included, which is what makes **Mark done** a menu.
+pub fn workflow_states() -> &'static [(&'static str, &'static str, &'static str, f64)] {
+    &WORKFLOW_STATES
+}
+
+/// The demo state a Linear `name` names, as [`workflow_states`] holds it.
+pub fn state_named(name: &str) -> Option<(&'static str, &'static str, &'static str, f64)> {
+    workflow_states()
+        .iter()
+        .copied()
+        .find(|(_, state_name, _, _)| *state_name == name)
+}
+
 /// The Linear UUID of one state of a team: `<TEAM>-<slug>`, e.g. `KFF-done`.
 pub fn state_id(team_key: &str, slug: &str) -> String {
     format!("{team_key}-{slug}")
@@ -173,7 +192,7 @@ fn team_states() -> Vec<autosched_linear::TeamStates> {
             id: format!("team-{key}"),
             key: key.to_owned(),
             name: key.to_owned(),
-            states: WORKFLOW_STATES
+            states: workflow_states()
                 .iter()
                 .map(
                     |(slug, name, state_type, position)| autosched_linear::WorkflowState {

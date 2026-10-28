@@ -292,10 +292,18 @@ impl TriageView {
             while let Ok(kind) = events.recv().await {
                 // A saved settings section changes the working week, the
                 // review states and the deadline label, so the tab reloads
-                // (spec 12 §2: applied live).
+                // (spec 12 §2: applied live). The estimates are part of the
+                // rows (spec 08: the estimate of a ticket is shown when it is
+                // known), and the estimation job is what produces them
+                // (spec 06 §6): without them here, a ticket the job just
+                // estimated keeps showing "no estimate" until something else
+                // changes.
                 if !matches!(
                     kind,
-                    DataChanged::Issues | DataChanged::Buckets | DataChanged::Settings
+                    DataChanged::Issues
+                        | DataChanged::Buckets
+                        | DataChanged::Estimates
+                        | DataChanged::Settings
                 ) {
                     continue;
                 }

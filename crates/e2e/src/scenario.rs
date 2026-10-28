@@ -158,6 +158,28 @@ impl Scenario {
         self.use_linear(&fake.base_url(), LINEAR_KEY)
     }
 
+    /// Point the estimation at a [`FakeLlm`] and store the OpenRouter key its
+    /// job needs (`docs/spec/06-estimation.md`, `docs/spec/12-application.md`
+    /// §5): what `Settings › Estimation` writes, apart from the model names,
+    /// which stay the defaults.
+    pub fn use_fake_llm(&self, fake: &crate::fake::llm::FakeLlm) -> Result<()> {
+        let database = self.database()?;
+        let mut settings = self
+            .runtime
+            .block_on(repo::settings::load_settings(&database))
+            .context("reading the settings")?;
+        settings.estimation.base_url = fake.base_url();
+        self.runtime
+            .block_on(repo::settings::save_section(
+                &database,
+                autosched_db::settings::Section::Estimation,
+                &settings,
+            ))
+            .context("writing the estimation settings")?;
+        self.keyring
+            .set(autosched_db::settings::secret::OPENROUTER, OPENROUTER_KEY)
+    }
+
     /// Configure the backup of the database at `path` — what `Settings ›
     /// Backup` stores — and store its two keys in the test keyring
     /// (`docs/spec/12-application.md` §2: the credentials are secrets, the rest
@@ -428,6 +450,10 @@ const LOG: &str = "app.log";
 /// and the app only has to have *a* key stored for the sync job to count as
 /// configured (`docs/spec/12-application.md` §5).
 const LINEAR_KEY: &str = "linear-test-key";
+
+/// The key the estimation job needs to count as configured. The endpoint is
+/// local, so the value only has to exist (`docs/spec/12-application.md` §5).
+const OPENROUTER_KEY: &str = "openrouter-test-key";
 
 /// Empty a scenario's artifact directory, keeping a session directory that may
 /// still be in use (its `runtime` holds live sockets until its PIDs are gone).

@@ -354,16 +354,20 @@ fn bucket_content(
         // The killed tag comes before the weight, so the weight — the value
         // that is compared across rows — keeps the trailing edge (Design
         // Guides §Alignment details).
-        .when(killed, |this| {
-            this.child(Tag::new().outline().xsmall().child("killed"))
+        .when_some(bucket.filter(|_| killed), |this, bucket| {
+            this.child(Tag::new().outline().xsmall().child(crate::views::tag_text(
+                ("bucket-killed", bucket.id as u32),
+                "killed",
+                "killed",
+            )))
         })
         // The implicit root has no weight of its own to show (it is 1).
         .when_some(bucket, |this, bucket| {
-            this.child(
-                Tag::new()
-                    .xsmall()
-                    .child(SharedString::from(format!("\u{d7}{}", bucket.weight))),
-            )
+            this.child(Tag::new().xsmall().child(crate::views::tag_text(
+                ("bucket-weight", bucket.id as u32),
+                format!("\u{d7}{}", bucket.weight),
+                format!("weight {}", bucket.weight),
+            )))
         })
         .into_any_element()
 }
@@ -428,7 +432,11 @@ fn sequence_content(
             this.child(crate::views::account_tag(&account))
         })
         .when_some(sequence.project_name.clone(), |this, project| {
-            this.child(crate::views::project_tag(&project))
+            this.child(crate::views::project_tag(
+                "seq-row-project",
+                &sequence.identifier,
+                &project,
+            ))
         })
         .when(sequence.hard_deadline().is_some(), |this| {
             this.child(Tag::danger().xsmall().child("Hard"))

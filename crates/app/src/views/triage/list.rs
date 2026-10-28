@@ -336,7 +336,11 @@ impl TriageView {
                         this.child(crate::views::account_tag(&account))
                     })
                     .when_some(row.project_name.clone(), |this, project| {
-                        this.child(crate::views::project_tag(&project))
+                        this.child(crate::views::project_tag(
+                            "triage-row-project",
+                            &row.identifier,
+                            &project,
+                        ))
                     })
                     .when_some(row.due, |this, due| this.child(due_badge(due, cx)))
                     .when(row.sub_issues > 0, |this| {
@@ -347,7 +351,11 @@ impl TriageView {
                         )))
                     })
                     .when_some(row.estimate_hours, |this, hours| {
-                        this.child(SharedString::from(format!("~{}", format_hours(hours))))
+                        this.child(crate::views::tag_text(
+                            (ElementId::from("triage-estimate"), row.identifier.clone()),
+                            format!("~{}", format_hours(hours)),
+                            format!("estimate {}", format_hours(hours)),
+                        ))
                     }),
             )
             .into_any_element()

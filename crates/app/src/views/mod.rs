@@ -30,7 +30,10 @@ pub use triage::{TRIAGE_VIEW_ID, TriageView};
 pub use worklog::{WORKLOG_VIEW_ID, WorklogView};
 
 use gpui_kit::component::{Sizable as _, tag::Tag, tooltip::Tooltip};
-use gpui_kit::{AnyView, App, ParentElement as _, SharedString, Styled as _, Window, rems};
+use gpui_kit::{
+    AnyView, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, rems,
+};
 
 /// The tooltip of a value the layout had to shorten: the whole text, wrapped.
 ///
@@ -72,11 +75,38 @@ pub fn account_tag(account: &str) -> Tag {
 /// A project is a way of grouping work, not a state of the ticket, so it wears
 /// the same quiet treatment as the account tag: it is read once and then
 /// ignored while scanning a list.
-pub fn project_tag(project: &str) -> Tag {
-    Tag::new()
-        .outline()
-        .xsmall()
-        .child(SharedString::from(project.to_owned()))
+///
+/// `surface` and `row_id` identify the node: the same ticket is drawn on a
+/// list, in a details pane and in an inspector, and two nodes of one window
+/// never share an element id.
+pub fn project_tag(surface: &'static str, row_id: &str, project: &str) -> Tag {
+    Tag::new().outline().xsmall().child(tag_text(
+        (ElementId::from(surface), row_id.to_owned()),
+        project.to_owned(),
+        format!("Project {project}"),
+    ))
+}
+
+/// The text of a tag, as a node a screen reader — and the UI driver of
+/// `docs/spec/10-e2e.md` — can reach.
+///
+/// `AccessKit` drops a role-less `div` (the E1 finding of spec 10 §Harness), so
+/// a tag that carries information of its own says it in a node of its own:
+/// `Role::Label` with what the tag *means*, which is not always what it shows
+/// (`Kerfufoo` → "Project Kerfufoo", `×10` → "weight 10", `killed` → "killed").
+///
+/// The text of a `Label` node is its **value**, not its label: that is how
+/// AccessKit models a label, and what an AT-SPI client reads as its name.
+pub fn tag_text(
+    id: impl Into<ElementId>,
+    visible: impl Into<SharedString>,
+    announced: impl Into<SharedString>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .role(Role::Label)
+        .aria_value(announced.into())
+        .child(visible.into())
 }
 
 /// The accessible name of a row that shows a ticket: the identity its lines

@@ -49,28 +49,6 @@ struct Workspace {
 }
 
 /// One issue of the workspace, in the shape the GraphQL fragments select.
-/// The workflow states the fake workspace has (`name`, Linear `type`,
-/// `position` — spec 02 §Mutations).
-const STATES: [(&str, &str, f64); 6] = [
-    ("Triage", "triage", 0.),
-    ("Backlog", "backlog", 1.),
-    ("Todo", "unstarted", 2.),
-    ("In Progress", "started", 3.),
-    ("Done", "completed", 4.),
-    ("Canceled", "canceled", 5.),
-];
-
-/// The Linear UUID this fake gives one of the workspace's teams.
-fn team_id_of(team_key: &str) -> String {
-    format!("team-{team_key}")
-}
-
-/// The Linear UUID this fake gives one state of one team: `<TEAM>-<name>` with
-/// the spaces taken out, e.g. `KFF-InProgress`.
-fn state_id(team_key: &str, state_name: &str) -> String {
-    format!("{team_key}-{}", state_name.replace(' ', ""))
-}
-
 struct Issue {
     id: String,
     identifier: String,
@@ -78,7 +56,14 @@ struct Issue {
     description: Option<String>,
     url: String,
     team_key: String,
+    /// The Linear project the issue belongs to (spec 01 `issue.project_name`).
+    project: Option<String>,
+    /// The Linear `state.name`, as `docs/spec/01-data-model.md` stores it.
     state_name: String,
+    /// The slug of that state in the demo's own table
+    /// ([`demo::workflow_states`]): the fake serves the demo workspace, so its
+    /// state ids are the ids `--demo` caches (`KFF-done`, never `KFF-Done`).
+    state_slug: String,
     state_type: String,
     priority: i32,
     estimate: Option<f64>,
@@ -109,6 +94,22 @@ const CURSOR_PREFIX: &str = "cursor:";
 /// Every relation of the demo workspace is a `blocks` relation
 /// (`docs/spec/01-data-model.md`).
 const BLOCKS: &str = "blocks";
+
+/// The Linear UUID this fake gives one of the workspace's teams.
+fn team_id_of(team_key: &str) -> String {
+    format!("team-{team_key}")
+}
+
+/// The slug of the demo state Linear shows as `name` (`Done` → `done`).
+///
+/// The demo workspace is the only thing this fake knows
+/// (`docs/spec/10-e2e.md`: the fake serves the demo fixture), so a state name
+/// outside its table is a bug in the fixture, not something to guess at.
+fn state_slug_of(name: &str) -> Result<String> {
+    demo::state_named(name)
+        .map(|(slug, _, _, _)| slug.to_owned())
+        .with_context(|| format!("the demo workspace has no state named {name:?}"))
+}
 
 impl FakeLinear {
     /// Serve the demo workspace, one page of up to 100 nodes.
@@ -178,6 +179,7 @@ impl FakeLinear {
             .issue_mut(identifier)
             .with_context(|| format!("FakeLinear has no issue {identifier}"))?;
         issue.state_name = Lifecycle::Completed.state_name().to_owned();
+        issue.state_slug = state_slug_of(&issue.state_name)?;
         issue.state_type = Lifecycle::Completed.state_type().to_owned();
         issue.completed_at = Some(now);
         issue.updated_at = now;
@@ -202,7 +204,9 @@ impl FakeLinear {
             description: None,
             url: format!("https://linear.app/autosched/issue/{}", issue.identifier),
             team_key,
+            project: None,
             state_name: issue.state.state_name().to_owned(),
+            state_slug: state_slug_of(issue.state.state_name())?,
             state_type: issue.state.state_type().to_owned(),
             priority: i32::from(issue.priority),
             estimate: None,
@@ -243,6 +247,21 @@ impl FakeLinear {
             .iter()
             .map(|issue| issue.identifier.clone())
             .collect()
+    }
+
+    /// The Linear state of `identifier`, as the workspace holds it: the slug
+    /// this fake builds the state id from, and the name Linear shows.
+    ///
+    /// Only an `issueUpdate` moves an issue here (spec 02 §Mutations), so what
+    /// this answers is what the application's mutation really did.
+    pub fn state_of(&self, identifier: &str) -> Result<(String, String)> {
+        let state = self.state.lock().expect("the workspace lock");
+        let issue = state
+            .issues
+            .iter()
+            .find(|issue| issue.identifier == identifier)
+            .with_context(|| format!("FakeLinear has no issue {identifier}"))?;
+        Ok((issue.state_slug.clone(), issue.state_name.clone()))
     }
 
     /// How many requests the server answered (a cheap liveness check).
@@ -340,7 +359,9 @@ impl Workspace {
     }
 
     /// The workflow states of the team `team_id` names (spec 02 §Mutations):
-    /// the states its issues are in, plus the two a ticket can be moved to.
+    /// the demo workspace's own table, so the ids a sync caches are the ids
+    /// `demo::state_id` builds (`KFF-done`) and the three `completed` states of
+    /// the fixture make **Mark done** the menu of spec 08.
     fn team_states(&self, team_id: &str) -> Value {
         let key = self
             .issues
@@ -354,10 +375,10 @@ impl Workspace {
             "name": key,
             "states": {
                 "pageInfo": { "hasNextPage": false, "endCursor": Value::Null },
-                "nodes": STATES
+                "nodes": demo::workflow_states()
                     .iter()
-                    .map(|(name, state_type, position)| json!({
-                        "id": state_id(key, name),
+                    .map(|(slug, name, state_type, position)| json!({
+                        "id": demo::state_id(key, slug),
                         "name": name,
                         "type": state_type,
                         "position": position,
@@ -378,27 +399,21 @@ impl Workspace {
             .get("stateId")
             .and_then(Value::as_str)
             .ok_or("the mutation carries no state id")?;
-        let name = STATES
-            .iter()
-            .find(|(candidate, _, _)| {
-                self.issues
-                    .iter()
-                    .find(|issue| issue.id == id)
-                    .is_some_and(|issue| state_id(&issue.team_key, candidate) == state)
-            })
-            .map(|(name, _, _)| *name)
-            .ok_or_else(|| format!("no state {state} belongs to the issue {id}"))?;
-        let state_type = STATES
-            .iter()
-            .find(|(candidate, _, _)| *candidate == name)
-            .map(|(_, state_type, _)| *state_type)
-            .ok_or_else(|| format!("unknown state {name}"))?;
 
         let index = self
             .issues
             .iter()
             .position(|issue| issue.id == id)
             .ok_or_else(|| format!("no issue {id} is cached"))?;
+        // The state is one of the issue's own team's (`team-<KEY>-<slug>`): the
+        // demo table says which, and a state of another team is an error.
+        let (slug, name, state_type) = demo::workflow_states()
+            .iter()
+            .find(|(slug, _, _, _)| demo::state_id(&self.issues[index].team_key, slug) == state)
+            .map(|(slug, name, state_type, _)| (*slug, *name, *state_type))
+            .ok_or_else(|| format!("no state {state} belongs to the issue {id}"))?;
+
+        self.issues[index].state_slug = slug.to_owned();
         self.issues[index].state_name = name.to_owned();
         self.issues[index].state_type = state_type.to_owned();
         let issue = &self.issues[index];
@@ -588,9 +603,9 @@ impl Workspace {
             "canceledAt": issue.canceled_at,
             "archivedAt": issue.archived_at,
             "team": { "id": team_id_of(&issue.team_key), "key": issue.team_key },
-            "project": Value::Null,
+            "project": issue.project.as_ref().map(|name| json!({ "name": name })),
             "state": {
-                "id": state_id(&issue.team_key, &issue.state_name),
+                "id": demo::state_id(&issue.team_key, &issue.state_slug),
                 "name": issue.state_name,
                 "type": issue.state_type,
             },
@@ -878,7 +893,9 @@ impl Issue {
             description: row.description.clone(),
             url: row.url.clone(),
             team_key: row.team_key.clone(),
+            project: row.project_name.clone().filter(|name| !name.is_empty()),
             state_name: row.state_name.clone(),
+            state_slug: state_slug_of(&row.state_name)?,
             state_type: row.state_type.clone(),
             priority: row.priority,
             estimate: row.linear_estimate,

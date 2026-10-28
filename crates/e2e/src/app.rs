@@ -28,6 +28,26 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
 /// appear.
 const PAINT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How many moves a pointer drag makes between its two ends.
+///
+/// GPUI starts a drag once the pointer has moved past its threshold and every
+/// row along the path decides where a drop would land, so the path — not just
+/// its end — is what a drop needs (`App::drag`).
+const DRAG_STEPS: i32 = 10;
+
+/// How long a drag waits between two moves: enough for the frames that follow
+/// the pointer to be drawn.
+const DRAG_STEP_MILLIS: u64 = 60;
+
+/// How long `xdotool type` waits between keystrokes, in milliseconds.
+///
+/// A text field's value arrives a keystroke at a time, and GPUI's input drops
+/// keystrokes that land in the same frame as the one before.
+const TYPE_DELAY: &str = "40";
+
+/// The same, for `xdotool key`.
+const KEY_DELAY: &str = "60";
+
 /// A running application.
 pub struct App {
     child: Child,
@@ -280,13 +300,7 @@ impl App {
     /// and a wheel event is one of those: the accessibility tree says where a
     /// control is, not that a pointer has to reach it.
     pub fn scroll(&self, window: u32, x: i32, y: i32, steps: u32) -> Result<()> {
-        self.xdotool(&[
-            "mousemove",
-            "--window",
-            &window.to_string(),
-            &x.to_string(),
-            &y.to_string(),
-        ])?;
+        self.point_inside(window, x, y)?;
         self.xdotool(&[
             "click",
             "--repeat",
@@ -294,6 +308,84 @@ impl App {
             // Button 5 is the wheel's "down" notch.
             "5",
         ])?;
+        Ok(())
+    }
+
+    /// Move the pointer to `(x, y)` inside `window`, in window-relative pixels.
+    ///
+    /// The wheel is aimed at a *form* rather than at a node the accessibility
+    /// tree knows (`App::scroll`), so this one takes the pane's own
+    /// coordinates; [`App::click_at`] and [`App::drag`] take the desktop ones
+    /// the node bounds are reported in.
+    fn point_inside(&self, window: u32, x: i32, y: i32) -> Result<()> {
+        self.xdotool(&[
+            "mousemove",
+            "--window",
+            &window.to_string(),
+            &x.to_string(),
+            &y.to_string(),
+        ])?;
+        Ok(())
+    }
+
+    /// Click the left button at `(x, y)`, in **desktop** pixels.
+    ///
+    /// A pointer click is what AT-SPI cannot carry: a control that registers no
+    /// `click` action — a text field, whose node says where it is and nothing
+    /// else — is reached with the pointer, exactly as a user reaches it.
+    pub fn click_at(&self, x: i32, y: i32) -> Result<()> {
+        self.xdotool(&["mousemove", &x.to_string(), &y.to_string()])?;
+        self.xdotool(&["click", "1"])?;
+        Ok(())
+    }
+
+    /// Drag from `(from_x, from_y)` to `(to_x, to_y)`, in **desktop** pixels:
+    /// press, move in steps, release — a real drag & drop, which is what
+    /// spec 10 §E2E-2 asks for ("drag a sequence into another bucket").
+    ///
+    /// The pointer moves in [`DRAG_STEPS`] steps rather than jumping: GPUI
+    /// starts a drag once the pointer has moved past its threshold, and every
+    /// row under the pointer decides where the drop lands, so the path — not
+    /// just its end — is what makes a drop land on the right target.
+    pub fn drag(&self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        self.xdotool(&["mousemove", &from.0.to_string(), &from.1.to_string()])?;
+        self.xdotool(&["mousedown", "1"])?;
+        for step in 1..=DRAG_STEPS {
+            let x = from.0 + (to.0 - from.0) * step / DRAG_STEPS;
+            let y = from.1 + (to.1 - from.1) * step / DRAG_STEPS;
+            self.xdotool(&["mousemove", &x.to_string(), &y.to_string()])?;
+            std::thread::sleep(Duration::from_millis(DRAG_STEP_MILLIS));
+        }
+        self.xdotool(&["mouseup", "1"])?;
+        Ok(())
+    }
+
+    /// Type `text` into `window`, as a keyboard user does.
+    ///
+    /// The keystrokes go to the window's own keyboard focus — the input GPUI
+    /// has focused — which is the one way to say something to a text field: its
+    /// AT-SPI node carries no text interface to write through
+    /// (spec 10 §Harness).
+    pub fn type_text(&self, window: u32, text: &str) -> Result<()> {
+        self.focus_window(window)?;
+        self.xdotool(&["type", "--delay", TYPE_DELAY, text])?;
+        Ok(())
+    }
+
+    /// Press the keys of `keys` (`alt+Down`, `ctrl+a`, `Return`) in `window`.
+    pub fn press_keys(&self, window: u32, keys: &[&str]) -> Result<()> {
+        self.focus_window(window)?;
+        let mut args = vec!["key", "--delay", KEY_DELAY];
+        args.extend_from_slice(keys);
+        self.xdotool(&args)?;
+        Ok(())
+    }
+
+    /// Give `window` the keyboard, the way a window manager's focus click does:
+    /// the X input focus follows the pointer on a bare `Xvfb`, and GPUI only
+    /// delivers keys to the window it considers focused.
+    fn focus_window(&self, window: u32) -> Result<()> {
+        self.xdotool(&["windowfocus", "--sync", &window.to_string()])?;
         Ok(())
     }
 
