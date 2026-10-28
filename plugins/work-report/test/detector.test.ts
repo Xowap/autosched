@@ -362,6 +362,21 @@ const rows: Row[] = [
   { name: "deny: RFC-* denied", msg: user("RFC-7231 defines it"), expect: [] },
   { name: "deny: HTTP-2 denied", msg: user("HTTP-2 is required"), expect: [] },
   { name: "deny: X-11 denied", msg: user("X-11 forwarding"), expect: [] },
+  {
+    name: "deny: a fragment of a Linear user id is not a ticket",
+    msg: user("the owner <hex> is c00c3222-1775, do not touch it"),
+    expect: [],
+  },
+  {
+    name: "deny: a UUID segment pasted with a tool input is not a ticket",
+    msg: assistant("", [{ name: "linear_list_issues", input: { team: "9a4786c1-d5f8-4442-b3d0-bf5a01f24ffe" } }]),
+    expect: [],
+  },
+  {
+    name: "deny: a hex key with fewer than 4 digits is left to the other rules",
+    msg: user("Implement F5F6-12"),
+    expect: ["F5F6-12:user_intent"],
+  },
 
   // ------------------------------------------------------------------ team keys
   {
@@ -639,6 +654,18 @@ const rows: Row[] = [
       },
     ]),
     expect: [],
+  },
+  {
+    name: "S4: a code-mode read keeps its ticket while the write next to it is dropped",
+    msg: assistant("", [
+      {
+        name: "execute",
+        input: {
+          code: 'const issue = await tools.linear.get_issue({ id: "FAH-84" }); await tools["linear"].save_issue({ id: "KFF-129", state: "In Review" });',
+        },
+      },
+    ]),
+    expect: ["FAH-84:linear_tool"],
   },
   {
     name: "S4: an unknown Linear verb is not evidence of work",

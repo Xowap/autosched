@@ -262,47 +262,46 @@ function inBranchName(text: string, hit: TicketHit): boolean {
 }
 
 /**
- * S4: does the user ask for an action *on* this ticket — create it, re-parent
- * it, mark it, assign it, close it — instead of work on it?
+ * S4: the tickets the user asks to *manage* — create them, re-parent them, mark
+ * them, assign them, close them (spec 05 §2, research §12) — instead of working
+ * on them.
  *
  * The shape must sit within a few words of *an occurrence* of the id (before it,
- * or right after it), so `Reassign FAH-193 to me. FAH-193 is in progress` manages
- * the ticket. A work shape next to any occurrence wins: the research's own label
+ * or right after it), so `Reassign FAH-193 to me. FAH-193 is in progress` is
+ * management. A work shape next to any occurrence wins: the research's own label
  * for `… I'll start working on it after FAH-193. Reassign FAH-193 to me, and make
  * sure it's in progress` is a work start (case 19 of the cases file), and
  * `Gather all the GAZ-207 commits … Then: - Drop a comment on GAZ-207 …` is a
  * work session. A management-only message is never work.
  */
-function isManagementRequest(
+function managedTickets(
   text: string,
-  hit: TicketHit,
-  intents: WordHit[],
-  pastedBody: boolean,
-): boolean {
-  const mentions = findTicketMentions(text, hit.ticket);
-  let managed = false;
-  let worked = pastedBody;
-  for (const mention of mentions) {
-    const before = text.slice(
-      Math.max(0, mention.index - MANAGEMENT_BEFORE_CHARS),
-      mention.index,
-    );
-    const after = text.slice(
-      mention.index + mention.length,
-      mention.index + mention.length + MANAGEMENT_AFTER_CHARS,
-    );
-    if (MANAGEMENT_BEFORE_RE.test(before) || MANAGEMENT_AFTER_RE.test(after)) {
-      managed = true;
+  hits: readonly TicketHit[],
+  intents: readonly WordHit[],
+): Set<string> {
+  const managed = new Set<string>();
+  for (const hit of hits) {
+    let asked = false;
+    let worked = false;
+    for (const mention of findTicketMentions(text, hit.ticket)) {
+      const before = text.slice(
+        Math.max(0, mention.index - MANAGEMENT_BEFORE_CHARS),
+        mention.index,
+      );
+      const after = text.slice(
+        mention.index + mention.length,
+        mention.index + mention.length + MANAGEMENT_AFTER_CHARS,
+      );
+      if (MANAGEMENT_BEFORE_RE.test(before) || MANAGEMENT_AFTER_RE.test(after)) asked = true;
+      if (hasIntentVerb(text, mention, intents) || inBranchName(text, mention)) worked = true;
     }
-    if (hasIntentVerb(text, mention, intents) || inBranchName(text, mention)) {
-      worked = true;
-    }
+    if (asked && !worked) managed.add(hit.ticket);
   }
-  return managed && !worked;
+  return managed;
 }
 
 /** R2: is an intent verb close enough to the id (≤ 40 chars before / ≤ 25 after)? */
-function hasIntentVerb(text: string, hit: TicketHit, verbs: WordHit[]): boolean {
+function hasIntentVerb(text: string, hit: TicketHit, verbs: readonly WordHit[]): boolean {
   return verbs.some((verb) => {
     const distance = gap(verb.index, verb.index + verb.length, hit.index, hit.index + hit.length);
     if (verb.index + verb.length <= hit.index) return distance <= INTENT_BEFORE_CHARS;
@@ -361,12 +360,15 @@ export function userTextMarkers(msg: MessageInput, options: DetectorOptions): Ma
   const fields = msg.subagent ? fieldTickets(text, options.teamKeys) : [];
   const pastedBody = msg.firstInSession === true && isPastedTicketBody(text);
   const evidenceOf = (hit: TicketHit) => excerpt(text, hit.index, hit.index + hit.length);
+  // S4, once for the whole message: `hits` carries every ticket of the text, so
+  // the URL and branch rules below consult the same verdict as the loop.
+  const managed = managedTickets(text, hits, intents);
 
   // R1 (linear_url): the ticket is carried by a Linear issue URL, and the
   // message is short enough for the URL to be its subject.
   if (text.trim().length <= LINEAR_URL_MAX_CHARS) {
     for (const url of findLinearUrls(text, options.teamKeys)) {
-      if (!isStatusShape(text, url) && !isManagementRequest(text, url, intents, pastedBody)) {
+      if (!isStatusShape(text, url) && !managed.has(url.ticket)) {
         markers.push(marker(url, "linear_url", evidenceOf(url)));
       }
     }
@@ -374,7 +376,7 @@ export function userTextMarkers(msg: MessageInput, options: DetectorOptions): Ma
 
   // R4 (git_branch): a branch name whose slug carries the id.
   for (const hit of hits) {
-    if (inBranchName(text, hit) && !isManagementRequest(text, hit, intents, pastedBody)) {
+    if (inBranchName(text, hit) && !managed.has(hit.ticket)) {
       markers.push(marker(hit, "git_branch", evidenceOf(hit)));
     }
   }
@@ -387,9 +389,10 @@ export function userTextMarkers(msg: MessageInput, options: DetectorOptions): Ma
   for (const hit of hits) {
     const status = isStatusShape(text, hit);
 
-    // S4: a management request creates, re-parents, marks or assigns the ticket — it does not start work on it. The ticket stays a
-    // mention, which interval derivation ignores (spec 05 §6 rule 1).
-    if (isManagementRequest(text, hit, intents, pastedBody)) {
+    // S4: the ticket is created, re-parented, marked or assigned here — that is
+    // not a work start. It stays a mention, which interval derivation ignores
+    // (spec 05 §6 rule 1).
+    if (managed.has(hit.ticket)) {
       markers.push(marker(hit, "user_mention", evidenceOf(hit)));
       continue;
     }

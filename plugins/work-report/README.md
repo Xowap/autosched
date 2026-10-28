@@ -145,9 +145,10 @@ whether the session is a subagent session (`parent_id`).
 
 Ticket regex `\b([A-Za-z][A-Za-z0-9]{1,9})-(\d{1,6})\b` (case-insensitive so
 branch names match, canonicalised to upper case, leading zeros stripped),
-minus a deny list (`UTF-8`, `SHA-*`, `ISO-8601`, `HTTP-2`, `CVE-*`, `RFC-*`, …)
-and, when configured, the `teamKeys` allow-list. Assistant *text* never creates
-markers.
+minus a deny list (`UTF-8`, `SHA-*`, `ISO-8601`, `HTTP-2`, `CVE-*`, `RFC-*`, …), a
+hex run of ≥ 4 characters with a ≥ 4 digit number (`F5F6-4252`: a Linear user id
+or a cursor pasted into a conversation, research §13), and, when configured, the
+`teamKeys` allow-list. Assistant *text* never creates markers.
 
 ## Development
 

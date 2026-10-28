@@ -43,12 +43,17 @@ table in `plugins/work-report/src/detector.ts`.
    them.
 7. **Ticket *management* is the largest false-positive source of the whole
    detector** (§12): the assistant makes **584** Linear *write* calls (509
-   `linear_save_issue`, 101 `linear_save_comment`, …), 521 of them naming a
-   ticket, and the old rule (`linear_*issue*`) claimed **318** of those messages
+   `linear_save_issue`, 101 `linear_save_comment`, …), 509 of them naming a
+   ticket, and the old rule (`linear_*issue*`) claimed **311** of those messages
    as work — 24 sessions were attributed a ticket **only** by a write call, and
-   125 (session, ticket) pairs came from them. Suppressing writes drops the
-   real history from 438.9 h to 418.8 h of "work" (−20.1 h, −4.6 %) and 292
-   tickets to 248.
+   119 (session, ticket) pairs came from them. Suppressing writes drops the
+   real history from 439.7 h to 419.6 h of "work" (−20.1 h, −4.6 %) and 293
+   tickets to 249.
+8. **The ticket regex also matches hex fragments** (§13): 52 markers of the real
+   history name a run of ≥ 4 hex characters with a ≥ 4 digit number
+   (`C00C3222-1775`, `F5F6-4252`) — pieces of Linear user ids, project ids and
+   pagination cursors that arrive with pasted tool inputs. The deny list rejects
+   them.
 
 ---
 
@@ -381,12 +386,12 @@ The code-mode executor calls the same tools (`tools.linear.save_issue` 12×,
 
 ### 12.2 What the old rule did with them
 
-* **584** assistant messages carry a Linear write call, **521** of them name a
+* **584** assistant messages carry a Linear write call, **509** of them name a
   ticket (the parent of a created sub-issue, the ticket of a status change, the
   issue of a comment).
-* The old rule claimed a ≥ 0.6 work marker on **318** of those messages.
+* The old rule claimed a ≥ 0.6 work marker on **311** of those messages.
 * **24 sessions** (of the 91 sessions that touch Linear with a write) were
-  attributed a ticket **only** by a write call — **125 (session, ticket) pairs**
+  attributed a ticket **only** by a write call — **119 (session, ticket) pairs**
   in total. They are the bulk of the problem: the "RFP infrastructure analysis
   report" session (15 ids), "Implement Linear security engineering issues"
   (creating a batch of KFF tickets), "Afternoon task triage and scheduling",
@@ -456,16 +461,18 @@ the text side was never where the false work came from.
 
 Two backfills of the same reduced copy (3 394 sessions, 101 617 messages, 106
 files), the owner's configuration (45 min idle gap, 15 min pad, ≥ 0.6), his
-`issue` identifiers:
+`issue` identifiers. Both columns carry the hex-fragment deny list of §13, so
+this table measures S4 alone (the deny list moves the numbers by the amounts §13
+gives):
 
 | | before | after |
 | --- | --- | --- |
-| markers | 3 177 | 2 614 |
-| `linear_tool` markers | 1 139 | 569 |
+| markers | 3 129 | 2 580 |
+| `linear_tool` markers | 1 104 | 548 |
 | `commit` markers | 457 | 463 |
-| intervals | 2 876 | 2 399 |
-| tickets with hours | 292 | 248 |
-| total hours | 438.9 | 418.8 (−20.1, −4.6 %) |
+| intervals | 2 880 | 2 401 |
+| tickets with hours | 293 | 249 |
+| total hours | 439.7 | 419.6 (−20.1, −4.6 %) |
 
 Days the owner recognises (same day, tickets that changed):
 
@@ -490,10 +497,15 @@ write marker used to outrank the real `commit` marker of the same message.
 ### 12.6 What S4 does not do
 
 * **A read after a creation is still a read.** The created ticket's identifier
-  arrives in the tool *result*, which the plugin does not parse (spec 05 §2
-  keeps `input` only), so an agent that creates `KFF-129` and then reads it back
-  marks it. Rare (creations are followed by writes and commits, both handled),
-  but it is the one management shape S4 cannot see.
+  arrives in the tool *result*, which this pipeline cannot use: the live plugin
+  does see results (`session.tool.success` carries their `content`), but the
+  stored history does not — 0 of 106 433 tool parts of `session_message` carry an
+  output (the results are files under
+  `~/.local/share/opencode/tool-output/`), so the backfill cannot learn which id
+  a creation produced. Closing the gap in the live plugin only would make one
+  session mean two different things before and after a re-import, which the
+  replacement rule of spec 05 §4 forbids. Rare anyway: creations are followed by
+  writes and commits, both handled.
 * **A write call at the end of a real work session stops adding evidence**: the
   session's earlier signals (`user_intent`, `git_branch`, `commit`, a `get_issue`
   read) still carry it, which is why only 20.7 h moved between tickets.
@@ -501,3 +513,51 @@ write marker used to outrank the real `commit` marker of the same message.
   treated as management: writing nothing is the safe direction for a detector
   whose problem is false work, and the spec says so explicitly rather than
   guessing.
+
+---
+
+## 13. Ticket look-alikes: hex fragments (deny list)
+
+A Linear user, project, milestone, attachment or cursor identifier is a UUID
+(`"teamId":"41004d28-cf27-4842-87e1-90ac2d41aa47"`,
+`"cursor":"d2af3b1d-4476-4e71-bc41-e3e445ea9948"`), and download names are built
+from them (`~/Downloads/tfsEposSync-recette-8e141351-bb2e-4748-….zip`). When such
+a fragment starts with a letter a–f, the ticket regex of spec 05 §2 takes it for
+a ticket:
+
+| | markers naming a hex fragment |
+| --- | --- |
+| pre-S4 rules (§12 "before") | 52 |
+| S4 rules (§12 "after") | 34 |
+
+Examples from the history: `C00C3222-1775` (an `assignee`), `F5F6-4252`,
+`FBEFA8D6-6591` (a `projectId`), `D2AF3B1D-4476` (a cursor). Fragments that start
+with a digit (`3613-12404`, a Figma `node-id`) never matched the regex, which is
+why the rule below is about *both sides* looking like a hex run — 4 characters or
+more on the key, 4 digits or more on the number.
+
+They are not tickets (none of them is among the owner's 6 564 `issue`
+identifiers, and no team key of the workspace is a hex run), they carry
+`linear_tool` 0.9 when they sit in a `linear_get_issue` input next to a real id,
+and they distort the counts the rules reason about: a message naming a real
+ticket plus one fragment reaches R3's `≤ 2 ids` — this is why `LOG-163` and
+`LOG-167`, both real pasted ticket bodies, are only `user_mention` without the
+rule — and a tool call naming one real and one fake ticket reaches the
+`≤ 2 tickets` limit of the `linear_tool` rule.
+
+On the real history the deny rule:
+
+* removes **all 52** of the pre-S4 markers (34 under the S4 rules);
+* upgrades the `LOG-163` / `LOG-167` pasted ticket bodies from `user_mention` to
+  `user_intent` (+0.8 h, one more ticket with hours on both sides of §12.5:
+  438.9 h / 292 → 439.7 h / 293 before S4, 418.8 h / 248 → 419.6 h / 249 after);
+* revives 4 markers the fragments had pushed past a limit on the pre-S4 rules —
+  `KFF-175`/`KFF-178` (real, their write call named one fake id too many) and
+  `DELOS-2`/`FRONT-56`, which are look-alikes in their own right (a
+  `delos-2.gitbook.io` link, a Sentry slug `PIZAGRAM-FRONT-56`). Under the S4
+  rules none of them comes back: all four sit in a *write* call, which S4 drops.
+
+Deliberate limit: this is a shape, not a list, so a team key of ≥ 4 hex
+characters with a ≥ 4 digit number would be rejected too. No workspace in the
+corpus has one, and `opts.teamKeys` does not override the deny list — as for
+every other entry of it.

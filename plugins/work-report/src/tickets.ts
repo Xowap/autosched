@@ -2,8 +2,9 @@
  * Linear ticket identity in text (spec 05 §2).
  *
  * The lowest layer shared by every marker rule: the ticket pattern, the deny
- * list, the team-key filter, the `linear.app/<ws>/issue/<KEY-N>` URL form, the
- * evidence excerpt and the `Marker` factory. Pure and IO-free.
+ * list (look-alike words and UUID fragments), the team-key filter, the
+ * `linear.app/<ws>/issue/<KEY-N>` URL form, the evidence excerpt and the
+ * `Marker` factory. Pure and IO-free.
  */
 
 import type { Marker, MarkerSource } from "./types.ts";
@@ -95,6 +96,21 @@ function isDenied(ticket: string): boolean {
   return false;
 }
 
+/**
+ * A hex run of ≥ 4 characters with a ≥ 4 digit number — the shape of a piece of
+ * a Linear user id or UUID: `F5F6-4252`, `C00C3222-1775`, `FBEFA8D6-6591`
+ * (owner, project, milestone and attachment ids, pagination cursors). They
+ * arrive with the tool inputs and download names pasted into a conversation, and
+ * 52 of them were work markers on the real history (research §13). No team key
+ * is written that way; the deny list wins over `opts.teamKeys`, like every other
+ * entry of it.
+ */
+const HEX_FRAGMENT_KEY_RE = /^[0-9a-f]{4,}$/i;
+
+function isHexFragment(key: string, digits: string): boolean {
+  return digits.length >= 4 && HEX_FRAGMENT_KEY_RE.test(key);
+}
+
 function normaliseKey(prefix: string, digits: string): string {
   // `kff-0129` and `KFF-129` are the same Linear ticket.
   return `${prefix.toUpperCase()}-${String(Number(digits))}`;
@@ -110,7 +126,7 @@ export function findTickets(text: string, teamKeys?: readonly string[]): TicketH
     const digits = match[2] ?? "";
     const ticket = normaliseKey(prefix, digits);
     const index = match.index ?? 0;
-    if (isDenied(ticket)) continue;
+    if (isDenied(ticket) || isHexFragment(prefix, digits)) continue;
     if (allowed.size > 0 && !allowed.has(ticket.split("-")[0] ?? "")) continue;
     // Keep the first occurrence of each ticket; later ones add no information.
     if (seen.has(ticket)) continue;

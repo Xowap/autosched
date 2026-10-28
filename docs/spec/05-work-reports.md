@@ -53,7 +53,10 @@ detect(msg: MessageInput, opts: DetectorOptions): Marker[]   // { ticket, source
 Ticket regex: `\b([A-Z][A-Z0-9]{1,9})-(\d{1,6})\b`, case-insensitive for
 branch names (`feature/kff-129-…` → `KFF-129`). Reject a deny-list
 (`UTF-8`, `SHA-1`, `SHA-256`, `ISO-8601`, `HTTP-2`, `X-11`, `CVE-*`, `RFC-*`,
-…) and, if `opts.teamKeys` is non-empty, any key not in it.
+…; research §13: also a hex run of ≥ 4 characters with a ≥ 4 digit number,
+`F5F6-4252`, `C00C3222-1775` — the fragments of the Linear user, project and
+cursor ids pasted into conversations) and, if `opts.teamKeys` is non-empty, any
+key not in it.
 
 User-text rules are **data-driven**: they come from the analysis of the
 user's real history in `docs/research/work-start-patterns.md` §7 (rules

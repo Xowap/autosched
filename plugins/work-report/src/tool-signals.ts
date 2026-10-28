@@ -12,7 +12,7 @@
  * `stateId`, `parentId`), `linear_save_comment` or any other mutation mean it
  * is *managing* it — the user's own words: "you're making no difference between
  * when I just create an issue and when I work on it". On the real history 584
- * assistant messages carry a Linear write and 318 of them were claimed as work
+ * assistant messages carry a Linear write and 311 of them were claimed as work
  * before this rule existed.
  */
 
@@ -36,8 +36,10 @@ const MAX_TICKETS_PER_TOOL_CALL = 2;
 
 /**
  * Linear call names: `linear_get_issue` (MCP tool name), `tools.linear.get_issue`
- * and the bracket form `tools["linear"].get_issue` (the same call written in a
- * code-mode executor). The verb decides between work evidence and management (S4).
+ * (a namespaced one) and the bracket form `tools["linear"].get_issue` (the same
+ * call written in a code-mode executor). The namespaced forms are matched whole,
+ * so that a region starts right after the call name. The verb decides between
+ * work evidence and management (S4).
  */
 const LINEAR_CALL_RE =
   /\b(?:tools\s*\[\s*["']linear["']\s*\]|tools\.linear|linear)[._]([a-z]+)_([a-z][a-z0-9_]*)/g;
@@ -110,9 +112,12 @@ function isShellTool(name: string): boolean {
  */
 function linearRegions(name: string, input: unknown): { verb: string; text: string }[] {
   const lower = name.toLowerCase();
-  const direct = [...lower.matchAll(LINEAR_CALL_RE)];
-  if (direct.length === 1 && direct[0]?.[0] === lower) {
-    return [{ verb: direct[0][1] ?? "", text: toText(input) }];
+  // The tool *is* the Linear call (`linear_get_issue`, a namespaced
+  // `tools.linear.get_issue`, …): its whole input is the arguments of that one
+  // call, whatever prefix the tool name carries.
+  const direct = [...lower.matchAll(LINEAR_CALL_RE)][0];
+  if (direct && lower.endsWith(direct[0])) {
+    return [{ verb: direct[1] ?? "", text: toText(input) }];
   }
   if (!CODE_TOOL_RE.test(lower)) return [];
   const text = toText(input).replaceAll('\\"', '"').replaceAll("\\'", "'");
