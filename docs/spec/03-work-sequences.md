@@ -76,6 +76,21 @@ root's placement if any, else the new root appears in triage carrying a
 done-ish of `max(estimate_hours − worked_hours, 0.25 × estimate_hours, 0.25)`;
 leaves without an estimate use `default_estimate_hours = 2.0`.
 
+The same sum with the estimate's `p90` instead of its mean gives
+`remaining_hours_p90`: the scheduler weighs a hard deadline with it
+(04 §Hard deadlines are guarantees).
+
+## Work required by a hard deadline
+
+`hard_deadline_work(seq, estimates, estimates_p90, worked)` = for every hard
+deadline of the sequence (see §Deadline of a sequence) the sum, over the
+unfinished members that must be done for it, of their remaining work — all the
+sub-issues of a member that has members below it, the members before it in
+sequence order plus itself for anything else — at the mean estimates and at the
+`p90`, with the number of members the work covers. Several members sharing a
+hard date require the union of their work. The scheduler decides from the
+`p90` and serves the mean (04 §Hard deadlines are guarantees).
+
 ## Deadline of a sequence
 
 Earliest `due_date` among the sequence's non-done-ish members (root
@@ -86,6 +101,9 @@ different dates, the scheduler evaluates both and keeps the larger urgency.
 ## Unit tests (required)
 
 Build graphs with a small `GraphBuilder` test helper. Cover: single ticket;
+(table-driven) who carries a hard deadline: a parent requires its whole
+subtree, a leaf the members before it plus itself; done and non-mine leaves
+never count; soft deadlines require nothing;
 nested tree flattening order; head skips in-review and done; head skips leaf
 assigned to someone else; blocker on leaf; blocker on ancestor; blocker that is
 completed (not active); unknown blocker; root stops at non-mine parent;

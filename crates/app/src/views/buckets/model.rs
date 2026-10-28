@@ -66,6 +66,10 @@ pub struct PlacedSequence {
     pub priority: u8,
     /// Remaining work of the sequence, in hours (spec 03).
     pub remaining_hours: f64,
+    /// The same remaining work at the `p90` of the estimates (spec 03): what a
+    /// hard deadline is weighed against (spec 04 §Hard deadlines are
+    /// guarantees).
+    pub remaining_hours_p90: f64,
     /// Worked hours of the whole sequence, all time (spec 05).
     pub worked_hours: f64,
     /// Every member, depth first from the root (spec 03).
@@ -164,6 +168,7 @@ pub enum DropTarget {
 pub struct BucketModel {
     graph: IssueGraph,
     estimates: HashMap<String, f64>,
+    estimates_p90: HashMap<String, f64>,
     worked: HashMap<String, f64>,
     worked_recent: HashMap<String, f64>,
     schedule: WorkSchedule,
@@ -189,6 +194,7 @@ impl BucketModel {
         let mut model = Self {
             graph: data.graph,
             estimates: data.estimates,
+            estimates_p90: data.estimates_p90,
             worked: data.worked,
             worked_recent: data.worked_recent,
             schedule: data.schedule,
@@ -446,6 +452,7 @@ impl BucketModel {
         sequence_urgency(
             &sequence.deadlines,
             sequence.remaining_hours,
+            sequence.remaining_hours_p90,
             &ScheduleFocusHours::new(self.now, &self.schedule),
             &StrategyParams::default(),
         )
@@ -705,6 +712,12 @@ impl BucketModel {
                     &self.graph,
                     &sequence,
                     &self.estimates,
+                    &self.worked,
+                ),
+                remaining_hours_p90: sequence::remaining_hours(
+                    &self.graph,
+                    &sequence,
+                    &self.estimates_p90,
                     &self.worked,
                 ),
                 worked_hours: sequence

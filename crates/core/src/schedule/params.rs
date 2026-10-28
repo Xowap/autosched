@@ -36,6 +36,16 @@ pub struct StrategyParams {
     pub k_soft: f64,
     /// `k_hard`: slope of the hard-deadline urgency curve.
     pub k_hard: f64,
+    /// Fraction of the focus hours left before a hard deadline a sequence may
+    /// take to finish (`safety`, spec 04 §Hard deadlines are guarantees):
+    /// `0.7` leaves a 30 % margin.
+    pub safety: f64,
+    /// A hard deadline within this many working days floors the urgency at
+    /// `hard_floor_urgency` (spec 04 §Node weights).
+    pub hard_floor_days: u32,
+    /// The urgency floor of a hard deadline in its last `hard_floor_days`
+    /// working days (spec 04 §Node weights).
+    pub hard_floor_urgency: f64,
     /// Base quantum of the surplus round robin, in hours.
     pub quantum_hours: f64,
     /// Maximum number of suggested packets.
@@ -104,6 +114,12 @@ impl StrategyPreset {
             lookback_days: 28.0,
             k_soft: 2.0,
             k_hard: 3.0,
+            // The guarantee of spec 04 §Hard deadlines are guarantees is the
+            // same under every preset: a safety margin, a calendar floor and
+            // the urgency it lifts, none of them a matter of taste.
+            safety: 0.7,
+            hard_floor_days: 2,
+            hard_floor_urgency: 10.0,
             quantum_hours: 2.0,
             max_suggestions: 25,
             horizon_hours: 40.0,

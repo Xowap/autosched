@@ -28,10 +28,17 @@ pub const EXPLAIN_SCROLL_ID: &str = "schedule-explain-scroll";
 /// selecting a row does.
 pub const EXPLAIN_EMPTY_ID: &str = "schedule-explain-empty";
 
-/// The tag vocabulary of spec 08: `Hard deadline`, `Deadline`, `Overlooked`,
-/// the Linear priorities and `Quick win`.
+/// Element id prefix of the reason sentences of the panel
+/// (`("schedule-reason", index)`, spec 08).
+pub const REASON_ID: &str = "schedule-reason";
+
+/// The tag vocabulary of spec 08: `Hard deadlines`, `Hard deadline`,
+/// `Deadline`, `Overlooked`, the Linear priorities and `Quick win`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReasonTag {
+    /// The ticket is served from the *Hard deadlines* super bucket
+    /// (spec 04 §Hard deadlines are guarantees).
+    HardDeadlines,
     /// A hard deadline is at risk.
     HardDeadline,
     /// A soft deadline is at risk.
@@ -48,7 +55,9 @@ impl ReasonTag {
     /// The tag of a reason sentence, `None` for a sentence spec 08 has no tag
     /// for. The sentences come from `autosched_core::schedule::explain`.
     pub(super) fn of(reason: &str) -> Option<Self> {
-        if reason.starts_with("Hard deadline") {
+        if reason.starts_with("In Hard deadlines") {
+            Some(ReasonTag::HardDeadlines)
+        } else if reason.starts_with("Hard deadline") {
             Some(ReasonTag::HardDeadline)
         } else if reason.starts_with("Soft deadline") {
             Some(ReasonTag::Deadline)
@@ -72,6 +81,7 @@ impl ReasonTag {
     /// The tag's text.
     pub(super) fn label(self) -> &'static str {
         match self {
+            ReasonTag::HardDeadlines => "Hard deadlines",
             ReasonTag::HardDeadline => "Hard deadline",
             ReasonTag::Deadline => "Deadline",
             ReasonTag::Overlooked => "Overlooked",
@@ -84,7 +94,7 @@ impl ReasonTag {
     /// it is the one reason that changes what the user does.
     pub(super) fn element(self) -> Tag {
         let tag = match self {
-            ReasonTag::HardDeadline => Tag::danger(),
+            ReasonTag::HardDeadlines | ReasonTag::HardDeadline => Tag::danger(),
             _ => Tag::secondary(),
         };
         tag.outline().small().child(self.label())
@@ -266,12 +276,21 @@ impl ScheduleView {
                 cx,
             )))
             .child(
-                section("REASONS", cx).children(suggestion.reasons.iter().map(|reason| {
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(reason.clone())
-                })),
+                section("REASONS", cx).children(suggestion.reasons.iter().enumerate().map(
+                    |(index, reason)| {
+                        // The sentence is the panel's *information*, so a reader —
+                        // and the UI tests of spec 09 — can reach it: `AccessKit`
+                        // drops a role-less `div`.
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(crate::views::tag_text(
+                                (REASON_ID, index),
+                                reason.clone(),
+                                reason.clone(),
+                            ))
+                    },
+                )),
             );
 
         // The explanation scrolls; the actions of the suggestion it describes
@@ -401,6 +420,12 @@ mod tests {
     #[test]
     fn reason_tags_follow_the_scheduler_sentences() {
         assert_eq!(
+            ReasonTag::of(
+                "In Hard deadlines: needs 2.9h (p90) of 12.8 focus hours left — the normal plan completes it at +14.9h"
+            ),
+            Some(ReasonTag::HardDeadlines)
+        );
+        assert_eq!(
             ReasonTag::of("Hard deadline in 6.5 focus hours (needs 5h)"),
             Some(ReasonTag::HardDeadline)
         );
@@ -429,6 +454,7 @@ mod tests {
 
     #[test]
     fn tags_carry_the_spec_labels() {
+        assert_eq!(ReasonTag::HardDeadlines.label(), "Hard deadlines");
         assert_eq!(ReasonTag::HardDeadline.label(), "Hard deadline");
         assert_eq!(ReasonTag::Deadline.label(), "Deadline");
         assert_eq!(ReasonTag::Overlooked.label(), "Overlooked");

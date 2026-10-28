@@ -201,12 +201,13 @@ impl Dataset {
     /// Load the whole dataset from the database and the configuration.
     pub async fn load(db: &DatabaseConnection, settings: &Settings) -> Result<Self> {
         let cache = load_cache(db, settings).await?;
+        let (mean, _) = estimates(db).await?;
         Ok(Self {
             issues: cache.issues,
             graph: cache.graph,
             accounts: cache.accounts,
             states: cache.states,
-            estimates: estimates(db).await?,
+            estimates: mean,
             worked: worked(db).await?,
             placed: repo::placements::placed_issue_ids(db)
                 .await?
@@ -220,13 +221,23 @@ impl Dataset {
     }
 }
 
-/// Estimated hours per issue id.
-pub async fn estimates(db: &DatabaseConnection) -> Result<HashMap<String, f64>> {
-    Ok(repo::estimates::estimates(db)
-        .await?
-        .into_iter()
-        .map(|estimate| (estimate.issue_id, estimate.hours))
-        .collect())
+/// The estimated hours of every issue, keyed by issue id, at the estimate's
+/// mean and at its `p90` (spec 06): one read of the table fills both.
+///
+/// The scheduler needs them side by side: a soft deadline is weighed with the
+/// mean and a hard one with the worst case of the work it requires, which is
+/// also what the promise is measured against (spec 04 §Hard deadlines are
+/// guarantees).
+async fn estimates(
+    db: &DatabaseConnection,
+) -> Result<(HashMap<String, f64>, HashMap<String, f64>)> {
+    let mut mean = HashMap::new();
+    let mut p90 = HashMap::new();
+    for estimate in repo::estimates::estimates(db).await? {
+        mean.insert(estimate.issue_id.clone(), estimate.hours);
+        p90.insert(estimate.issue_id, estimate.p90);
+    }
+    Ok((mean, p90))
 }
 
 /// Worked hours per ticket identifier (spec 05: the union of the work
@@ -750,6 +761,9 @@ pub struct BucketData {
     pub graph: IssueGraph,
     /// Estimated hours per issue id (spec 06).
     pub estimates: HashMap<String, f64>,
+    /// The `p90` of those estimates, per issue id (spec 06): the worst case a
+    /// hard deadline is promised against (spec 04).
+    pub estimates_p90: HashMap<String, f64>,
     /// The derived work intervals (spec 05): the scheduling history, the
     /// "Working now" banner and both worked-hour maps come from this one list.
     pub intervals: Vec<WorkInterval>,
@@ -792,6 +806,7 @@ impl BucketData {
         let intervals = repo::worklog::intervals(db).await?;
         let cache = load_cache(db, settings).await?;
         let from = now - Duration::days(WORKED_WINDOW_DAYS);
+        let (estimates, estimates_p90) = estimates(db).await?;
         Ok(Self {
             buckets: repo::buckets::list(db).await?,
             placements: repo::placements::list(db).await?,
@@ -800,7 +815,8 @@ impl BucketData {
             projects: projects_of(&cache.issues),
             facts: ticket_facts(&cache.issues),
             states: cache.states,
-            estimates: estimates(db).await?,
+            estimates,
+            estimates_p90,
             worked: worked_hours(&intervals, Attribution::Full),
             worked_recent: worked_hours_between(&intervals, from, now),
             intervals,
@@ -826,6 +842,7 @@ struct Assembly<'a> {
     params: &'a StrategyParams,
     now: DateTime<Utc>,
     estimates: &'a HashMap<String, f64>,
+    estimates_p90: &'a HashMap<String, f64>,
     worked: &'a HashMap<String, f64>,
     intervals: &'a [WorkInterval],
     buckets: HashMap<i32, &'a BucketRow>,
@@ -840,6 +857,7 @@ impl<'a> Assembly<'a> {
             params,
             now: data.now,
             estimates: &data.estimates,
+            estimates_p90: &data.estimates_p90,
             worked: &data.worked,
             intervals: &data.intervals,
             buckets: data
@@ -920,6 +938,19 @@ impl Assembly<'_> {
                 self.graph,
                 &seq,
                 self.estimates,
+                self.worked,
+            ),
+            remaining_hours_p90: sequence::remaining_hours(
+                self.graph,
+                &seq,
+                self.estimates_p90,
+                self.worked,
+            ),
+            deadline_work: sequence::hard_deadline_work(
+                self.graph,
+                &seq,
+                self.estimates,
+                self.estimates_p90,
                 self.worked,
             ),
             served_hours_decayed: self.served_hours(&seq),
@@ -1524,10 +1555,13 @@ mod tests {
             .iter()
             .map(|pick| pick.suggestion.identifier.clone())
             .collect();
-        assert_eq!(picks[0], "LOG-22", "the strategy on screen leads here");
+        assert_eq!(
+            picks[0], "FAH-52",
+            "the strategy on screen leads with the ticket its plan would miss"
+        );
         assert!(
-            picks.iter().any(|identifier| identifier != "LOG-22"),
-            "another strategy suggests another ticket first: {picks:?}"
+            picks.iter().any(|identifier| identifier != "FAH-52"),
+            "another strategy's own plan is on track (or leads elsewhere): {picks:?}"
         );
     }
 
@@ -1625,12 +1659,36 @@ mod tests {
             "every suggested ticket has its Linear url"
         );
 
+        // The demo's hard deadline (FAH-52, Friday) is not met by the plain
+        // round robin, so the *Hard deadlines* super bucket serves it first,
+        // ahead of the queue (spec 04 §Hard deadlines are guarantees).
         let first = &scheduling.suggestions[0];
-        assert_eq!(first.identifier, "LOG-22");
-        assert_eq!(first.bucket_path, Vec::<String>::new());
-        assert!(first.bucket_weights.is_empty());
+        assert_eq!(first.identifier, "FAH-52");
         assert!(
-            first
+            first.reasons[0]
+                .starts_with("In Hard deadlines: needs 9.6h (p90) of 17.5 focus hours left — "),
+            "reasons: {:?}",
+            first.reasons
+        );
+        assert_eq!(
+            first.bucket_path,
+            vec!["Clients".to_owned(), "Food@Home".to_owned()]
+        );
+        assert!(
+            (first.deadline_math[0].remaining_hours - 9.6).abs() < 1e-9,
+            "a hard deadline is weighed with the p90 of its work: {:?}",
+            first.deadline_math[0]
+        );
+
+        // The overdue soft deadline of the logistics sequence is still the
+        // reason its own row is up there.
+        let overdue = scheduling
+            .suggestions
+            .iter()
+            .find(|suggestion| suggestion.identifier == "LOG-22")
+            .expect("LOG-22 is scheduled");
+        assert!(
+            overdue
                 .deadline_math
                 .iter()
                 .all(|deadline| deadline.available_focus_hours == 0.0),
