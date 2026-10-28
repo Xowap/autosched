@@ -16,12 +16,27 @@ pub struct SeqInfo {
                                    // actionable leaves the sequence would move to
     pub priority: u8,              // max urgency among members: min non-zero Linear priority (1 = urgent)
     pub deadlines: Vec<Deadline>,  // { date: NaiveDate, hard: bool }
+    pub deadline_work: Vec<DeadlineWork>, // per hard deadline: what it requires, see
+                                   // §Hard deadlines are guarantees
     pub remaining_hours: f64,      // see 03
+    pub remaining_hours_p90: f64,  // the same at the estimate's p90, see 03 and §Hard
+                                   // deadlines are guarantees
     pub served_hours_decayed: f64, // from work intervals, see "History"
 }
 pub struct HeadInfo { pub issue_id: String, pub identifier: String, pub title: String, pub remaining_hours: f64 }
+pub struct DeadlineWork {
+    pub date: NaiveDate,     // one of the sequence's hard deadlines
+    pub hours: f64,          // work it requires at the mean estimates
+    pub hours_p90: f64,      // the same at the p90 estimates
+    pub members: usize,      // how many unfinished members that work covers
+}
 pub struct WorkSchedule { pub tz: chrono_tz::Tz, pub days: Vec<Weekday>, pub start: NaiveTime, pub end: NaiveTime, pub meeting_fraction: f64 }
 ```
+
+The scheduler never reads the clock: the deadline clock (focus hours left and
+working days) comes in behind the `FocusHours` trait, whose production
+implementation `ScheduleFocusHours` adapts `now` + `WorkSchedule` to it, and
+whose test double is `FixedFocusHours`.
 
 The root of the tree is an implicit `Bucket { weight: 1 }` containing
 top-level buckets and root-level sequences, ordered by `position`.
@@ -41,12 +56,22 @@ only `days` and the `[start, end]` window, multiplied by
 weekends, DST change (Europe/Madrid, last Sunday of October), now inside and
 outside work hours, same-day deadline.
 
+`working_days_until(now, deadline_date, &WorkSchedule) -> u32` = the working
+days `d` with `today < d ≤ deadline_date`, `today` being the local date of
+`now` in `tz`: a deadline met later today is `0` working days away, one on the
+next working day `1`. It is the calendar distance of the urgency floor below,
+not an amount of focus time. Test it with weekends, with a past deadline (0)
+and across the timezone boundary.
+
 ## Node weights
 
 Priority factor `P(priority)`: urgent(1)=4.0, high(2)=2.0, medium(3)=1.0,
 low(4)=0.6, none(0)=0.8.
 
-Urgency `U` of a deadline with `A = available_focus_hours`, `R = remaining_hours`, `r = R / max(A, 0.1)`:
+Urgency `U` of a deadline with `A = available_focus_hours`,
+`R = remaining_hours_p90` for a **hard** deadline and `remaining_hours` for a
+soft one (a promise is measured against the worst case, spec 06),
+`r = R / max(A, 0.1)`:
 
 | case | U |
 | --- | --- |
@@ -57,6 +82,13 @@ Urgency `U` of a deadline with `A = available_focus_hours`, `R = remaining_hours
 | hard, `r ≥ 0.95` or past | 100 |
 
 Sequence urgency = max over its deadlines. Defaults `k_soft = 2`, `k_hard = 3`.
+
+**Calendar floor.** A hard deadline within the last `hard_floor_days` working
+days (`working_days_until ≤ hard_floor_days`, default 2) keeps at least
+`hard_floor_urgency` (default 10), whatever the curve says: near the deadline
+the remaining work is small, which is exactly when `r` alone would let the
+urgency fade away. The deadline sentence of the explanation says so
+(`…, in the last 2 working days`).
 
 Size factor (quick wins only): `S = (1 / (1 + head.remaining_hours))^δ`, else 1.
 
@@ -104,6 +136,70 @@ Classic SRR per level (Adiseshu, Parulkar & Varghese 1996), nested:
   surplus, whether an over-served child is skipped this round. Done sequences
   (no heads left) leave the rotation, so the queue simply moves up.
 
+## Hard deadlines are guarantees
+
+A hard deadline is a promise, not a weight: the round robin *weighs* deadlines,
+and a ticket whose urgency is diluted by a large sibling tree still lands
+wherever the queue puts it. Autosched therefore serves the hard deadlines its
+own plan would miss from a virtual top-level **Hard deadlines super bucket**,
+strictly before every normal bucket.
+
+**What a hard deadline requires.** The work needed for a deadline is summed
+over every unfinished member that must be done for it — for a member with
+members below it (a parent), all its unfinished sub-issues; for anything else,
+the members before it in sequence order plus itself. Several members sharing a
+hard date require the union of their work. The app computes it per hard
+deadline, twice: at the mean estimates (`DeadlineWork::hours`, what the super
+bucket serves, because the plan's slices are the mean ones) and at the `p90`
+(spec 06, `DeadlineWork::hours_p90`, what the promise is *measured* against).
+`DeadlineWork::members` counts the members the work covers, for the sentence of
+the explanation (`sequence::hard_deadline_work` → `SeqInfo::deadline_work`).
+
+**Promotion.** Let `A = available_focus_hours(date)` and
+`limit = safety · A` (`safety` defaults to `0.7`: the promise keeps a 30 %
+margin). A sequence is promoted into the super bucket when the work its
+deadline requires
+
+- does not fit the limit at all (`hours_p90 > limit`), or
+- fits, but the *normal* plan — the round robin run on its own — completes that
+  work after it (`completion > limit`). The completion is the simulated offset
+  at the end of the plan packet during which the sequence's emitted hours reach
+  `hours_p90`; a plan that stopped on the horizon before the sequence was done
+  is extended by the missing hours. A sequence the plan does not hold at all
+  (the round robin never reached it) has no completion to compare: it is
+  promoted on its work alone. A sequence in a killed bucket or idle is not a
+  candidate: it is not in the round robin's plan either.
+
+**Serving.** The super bucket is served first: every promoted sequence emits
+packets, in head order, until the work its deadline requires is served
+(`hours`, the mean), before any normal bucket runs. Each packet of a promoted sequence says why it is there —
+`In Hard deadlines: needs 6.4h (3 sub-issues, p90) of 12.8 focus hours left —
+the normal plan completes it at +14.9h` (or `— more than the 7.0h its deadline
+may take` when the work does not fit). Inside the super bucket the earliest
+deadline goes first, ties by least slack (`limit − hours_p90`).
+
+A promoted sequence is *not* drained: it serves the deadline's work and the
+rest of it stays in its own bucket, where the normal rounds continue. Its
+packets are charged to the surplus counters of its regular bucket chain —
+every bucket from the ticket's own bucket up to the root — as if that bucket
+had emitted them. So the horizon stays fair: the buckets that own the ticket
+have already spent their share and their siblings catch up, and a reordered
+queue is still the schedule.
+
+The super bucket appears in Scheduling (the tickets it serves lead the list and
+carry the `Hard deadlines` tag); the Work buckets tree is unchanged, and the
+history is untouched — a promoted ticket's work intervals stay part of its
+regular bucket's `served_hours_decayed`, and every ancestor's (see "History").
+
+**Soft deadlines are not promises.** A sequence whose packets would finish
+after a soft deadline is *not* moved: it carries
+`Soft deadline at risk: would finish after it — needs 20.0h, 2.0 focus hours
+left` and stays where the queue put it.
+
+**On track.** A hard-deadline sequence the normal plan meets inside the limit
+stays in its own bucket with its own weights — the super bucket only holds the
+promises at risk.
+
 ## Placement order
 
 When a sequence is placed into a bucket — assigned from triage, or dropped on
@@ -136,9 +232,20 @@ pub struct Suggestion {
                                             //   available_focus_hours: f64, remaining_hours: f64 }
     pub initial_surplus: f64,
     pub reasons: Vec<String>,       // human readable, e.g. "Hard deadline in 6.5 focus hours (needs 5h)",
-                                    // "Overlooked: 0.4h in 14d vs 3.1h fair share", "Priority: Urgent"
+                                    // "Overlooked: 0.4h in 14d vs 3.1h fair share", "Priority: Urgent",
+                                    // "In Hard deadlines: needs 6.4h (3 sub-issues, p90) of 12.8 focus
+                                    //  hours left — the normal plan completes it at +14.9h",
+                                    // "Soft deadline at risk: would finish after it — needs 20.0h,
+                                    //  2.0 focus hours left"
 }
 ```
+
+`DeadlineMath::remaining_hours` is the number the deadline was weighed with:
+the sequence's `p90` remaining for a hard deadline, the mean one for a soft
+deadline. A packet served from the super bucket carries the super bucket's
+sentence first in `reasons` and its own weight, urgency and bucket path like
+any other packet — those say where the sequence lives, the sentence says why it
+is first.
 
 `size_factor`, `bucket_weights` and `deadline_math` exist for the explanation
 panel of 08 ("weight breakdown (P^α, U^β, S, bucket weights along the path,
@@ -149,7 +256,10 @@ weight formula — and the bucket weights and remaining hours are the values *at
 the moment the packet was emitted*, which the simulation has already changed by
 the time the list is on screen.
 
-`schedule(root: &SchedNode, params: &StrategyParams, now, &WorkSchedule) -> Vec<Suggestion>`.
+`schedule(root: &SchedNode, params: &StrategyParams, focus: &dyn FocusHours) -> Vec<Suggestion>`
+— `now` and the working week reach it through the `FocusHours` provider
+(`types::FocusHours`, whose production implementation is
+`ScheduleFocusHours`).
 
 ## Strategies (presets of `StrategyParams`)
 
@@ -163,7 +273,11 @@ the time the list is on screen.
 | Custom | user-edited copy of any preset | | | | | | |
 
 `StrategyParams` also holds `k_soft`, `k_hard`, `quantum_hours`,
-`max_suggestions`, `horizon_hours`, `default_estimate_hours`.
+`max_suggestions`, `horizon_hours`, `default_estimate_hours`, and the guarantee
+of §Hard deadlines are guarantees: `safety` (0.7), `hard_floor_days` (2) and
+`hard_floor_urgency` (10). The three are the same under every preset — a
+promise is not a matter of strategy — so tuning any of them makes the
+parameters "Custom" like the exponents do.
 
 ## Required tests
 
@@ -183,3 +297,19 @@ the time the list is on screen.
 - Property test (`proptest`): for random trees, every suggestion's issue is a
   head of an active sequence at its emission time, and no killed bucket's
   descendants appear.
+- Hard deadlines (§Hard deadlines are guarantees), table-driven over
+  (work required, focus hours left, completion in the normal plan) ⇒ promoted
+  or not; the promotion order inside the super bucket (earliest deadline first,
+  ties by least slack); a past deadline, a deadline whose work is done and a
+  sequence outside the plan are never promoted; the completion of a work the
+  plan only partly carries.
+- The super bucket is charged to the regular bucket chain: over a long horizon
+  the buckets keep their weight ratio (30:10 ⇒ ≈3:1) with the promoted hours
+  counted in the owning bucket's share.
+- Soft deadlines are never promoted: a missed one carries the "at risk"
+  sentence.
+- The fixture of the real case (REMY-454 in `Internal(30) › Cybersec
+  Crisis(10)`, hard deadline Friday, 0.86h mean / 2.9h p90, next to the
+  100-weighted Niji Merger bucket, now Wednesday 10:30, 09:00–18:00 Mon–Fri
+  with half of it in meetings): the ticket is served from the super bucket
+  first, completes inside `safety · A`, and its urgency is floored.

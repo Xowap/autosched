@@ -28,6 +28,31 @@ pub struct Deadline {
     pub hard: bool,
 }
 
+/// What one hard deadline of a sequence requires
+/// (`docs/spec/04` §Hard deadlines are guarantees).
+///
+/// A deadline sits on a member of the sequence, and satisfying it means
+/// finishing every unfinished member that must be done for it: for a member
+/// with members below it (a parent), all those sub-issues; for anything else,
+/// the members before it in sequence order plus itself. Their `p90` remaining
+/// hours are what the scheduler compares against the focus hours the deadline
+/// leaves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeadlineWork {
+    /// Date of the hard deadline (one of the sequence's [`Deadline`]s).
+    pub date: NaiveDate,
+    /// Remaining hours of the members that must be done for it, at the mean
+    /// estimates: how much of the sequence the super bucket serves first (the
+    /// plan's slices are built on the mean).
+    pub hours: f64,
+    /// The same at the `p90` estimates: what the deadline is measured against
+    /// (spec 04 §Hard deadlines are guarantees).
+    pub hours_p90: f64,
+    /// How many unfinished members that work covers (the "n sub-issues" of the
+    /// explanation).
+    pub members: usize,
+}
+
 /// A decomposed work sequence: pre-order members (non-canceled only) and the
 /// leaves among them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +210,108 @@ fn no_active_blocker_up_to_root(graph: &IssueGraph, seq: &WorkSequence, leaf_id:
         current = graph.node(&id).and_then(|node| node.parent_id.clone());
     }
     true
+}
+
+/// The work each hard deadline of a sequence requires
+/// (`docs/spec/04` §Hard deadlines are guarantees).
+///
+/// A hard deadline sits on a member of the sequence, and satisfying it means
+/// finishing every unfinished member that must be done for it: for a member
+/// with members below it (a parent), all those sub-issues; for anything else,
+/// the members before it in sequence order plus itself. Several members sharing
+/// the same hard date require the union of their work.
+///
+/// `estimates` is the mean estimate of spec 06 and `estimates_p90` its `p90`:
+/// the work a promise is *measured* against is the worst case, and the work the
+/// super bucket *serves* is the plan's own (mean) hours.
+pub fn hard_deadline_work(
+    graph: &IssueGraph,
+    seq: &WorkSequence,
+    estimates: &HashMap<String, f64>,
+    estimates_p90: &HashMap<String, f64>,
+    worked: &HashMap<String, f64>,
+) -> Vec<DeadlineWork> {
+    let positions: HashMap<&str, usize> = seq
+        .members
+        .iter()
+        .enumerate()
+        .map(|(position, member)| (member.as_str(), position))
+        .collect();
+
+    sequence_deadlines(graph, seq)
+        .into_iter()
+        .filter(|deadline| deadline.hard)
+        .filter_map(|deadline| {
+            // The last member of the sequence the deadline requires: the end of
+            // the subtree of every unfinished member carrying it.
+            let end = seq
+                .members
+                .iter()
+                .filter(|member_id| {
+                    let member = graph.node(member_id);
+                    member.is_some_and(|member| member.due_date == Some(deadline.date))
+                        && !graph.is_done_ish(member_id)
+                })
+                .filter_map(|member_id| positions.get(member_id.as_str()).copied())
+                .map(|position| subtree_end(graph, seq, position))
+                .max()?;
+
+            let required: Vec<&IssueNode> = seq
+                .leaves
+                .iter()
+                .filter_map(|leaf_id| positions.get(leaf_id.as_str()).map(|p| (*p, leaf_id)))
+                .take_while(|(position, _)| *position <= end)
+                .filter_map(|(_, leaf_id)| graph.node(leaf_id))
+                .filter(|leaf| leaf.is_mine && !graph.is_done_ish(&leaf.id))
+                .collect();
+            let mean: f64 = required
+                .iter()
+                .map(|leaf| leaf_remaining_hours(leaf, estimates, worked))
+                .sum();
+            let hours_p90: f64 = required
+                .iter()
+                .map(|leaf| leaf_remaining_hours(leaf, estimates_p90, worked))
+                .sum();
+            Some(DeadlineWork {
+                date: deadline.date,
+                hours: mean,
+                hours_p90,
+                members: required.len(),
+            })
+        })
+        .collect()
+}
+
+/// The position in `seq.members` of the last member of the subtree of the
+/// member at `position` (pre-order: the subtree is a contiguous run).
+fn subtree_end(graph: &IssueGraph, seq: &WorkSequence, position: usize) -> usize {
+    let Some(member_id) = seq.members.get(position) else {
+        return position;
+    };
+    let mut end = position;
+    for (after, id) in seq.members.iter().enumerate().skip(position + 1) {
+        if !descends_from(graph, &seq.root_id, id, member_id) {
+            break;
+        }
+        end = after;
+    }
+    end
+}
+
+/// Whether `id` is `ancestor` or a descendant of it inside the sequence rooted
+/// at `root_id`.
+fn descends_from(graph: &IssueGraph, root_id: &str, id: &str, ancestor: &str) -> bool {
+    let mut current = Some(id.to_owned());
+    while let Some(node_id) = current {
+        if node_id == ancestor {
+            return true;
+        }
+        if node_id == root_id {
+            return false;
+        }
+        current = graph.node(&node_id).and_then(|node| node.parent_id.clone());
+    }
+    false
 }
 
 /// Remaining work of a sequence, in hours (`docs/spec/03`).
@@ -364,7 +491,7 @@ fn compare_due_dates(a: Option<NaiveDate>, b: Option<NaiveDate>) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::issue::{GraphBuilder, StateType};
+    use crate::issue::{GraphBuilder, NodeBuilder, StateType};
     use chrono::{DateTime, NaiveDate, Utc};
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
@@ -921,5 +1048,170 @@ mod tests {
             .node("A", "KFF-1", |n| n.mine().state(StateType::Started))
             .build();
         assert!(!graph.is_closed("A"));
+    }
+
+    /// The graph of the `hard_deadline_work` cases:
+    /// `root ─┬─ parent ─┬─ a (3h)`, `│        └─ b (5h, 1h worked)`,
+    /// `       └─ later (4h)`, `       └─ theirs (100h, not mine)`.
+    fn deadline_graph(deadline_on: &str, hard: bool) -> (IssueGraph, WorkSequence) {
+        let deadline = |n: NodeBuilder| match hard {
+            true => n.due_on(2026, 10, 30).label("Hard Deadline"),
+            false => n.due_on(2026, 10, 30),
+        };
+        let builder = GraphBuilder::new().me("me");
+        let builder = builder.node("root", "KFF-1", |n| n.mine().creator("me"));
+        let builder = builder.node("parent", "KFF-2", |n| match deadline_on == "parent" {
+            true => deadline(n.parent("root").mine().sub_issue_sort_order(1.0)),
+            false => n.parent("root").mine().sub_issue_sort_order(1.0),
+        });
+        let builder = builder.node("a", "KFF-3", |n| match deadline_on == "a" {
+            true => deadline(n.parent("parent").mine().sub_issue_sort_order(1.0)),
+            false => n.parent("parent").mine().sub_issue_sort_order(1.0),
+        });
+        let builder = builder.node("b", "KFF-4", |n| match deadline_on == "b" {
+            true => deadline(n.parent("parent").mine().sub_issue_sort_order(2.0)),
+            false => n.parent("parent").mine().sub_issue_sort_order(2.0),
+        });
+        let builder = builder.node("later", "KFF-5", |n| match deadline_on == "later" {
+            true => deadline(n.parent("root").mine().sub_issue_sort_order(2.0)),
+            false => n.parent("root").mine().sub_issue_sort_order(2.0),
+        });
+        let graph = builder
+            .node("theirs", "KFF-6", |n| {
+                n.parent("root").not_mine().sub_issue_sort_order(3.0)
+            })
+            .build();
+        let seq = sequence_for_root(&graph, "root").expect("sequence");
+        assert_eq!(
+            seq.leaves,
+            ["a", "b", "later", "theirs"],
+            "the cases below follow the sequence order"
+        );
+        (graph, seq)
+    }
+
+    /// The work a hard deadline requires (spec 04 §Hard deadlines are
+    /// guarantees): a parent requires its whole subtree, anything else the
+    /// members before it in sequence order plus itself.
+    #[test]
+    fn hard_deadline_work_is_table_driven_over_who_carries_the_deadline() {
+        let estimates = HashMap::from([
+            ("a".to_string(), 3.0),
+            ("b".to_string(), 5.0),
+            ("later".to_string(), 4.0),
+            // A leaf that is not mine never counts.
+            ("theirs".to_string(), 100.0),
+        ]);
+        let worked = HashMap::from([("b".to_string(), 1.0)]);
+
+        // (who carries the 2026-10-30 hard deadline, p90 hours required,
+        //  unfinished members they cover)
+        let cases = [
+            // A parent: every unfinished sub-issue below it.
+            ("parent", 7.0, 2),
+            // The first leaf: itself.
+            ("a", 3.0, 1),
+            // A leaf behind another one: the members before it plus itself.
+            ("b", 7.0, 2),
+            ("later", 11.0, 3),
+        ];
+        for (carrier, hours, members) in cases {
+            let (graph, seq) = deadline_graph(carrier, true);
+            assert_eq!(
+                hard_deadline_work(&graph, &seq, &estimates, &estimates, &worked),
+                vec![DeadlineWork {
+                    date: date(2026, 10, 30),
+                    hours,
+                    hours_p90: hours,
+                    members,
+                }],
+                "the hard deadline on {carrier} requires {hours}h of {members} members"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_deadline_work_ignores_done_leaves_and_soft_deadlines() {
+        let estimates = HashMap::from([("a".to_string(), 3.0), ("b".to_string(), 5.0)]);
+        let worked = HashMap::new();
+
+        // A done sub-issue is not work anymore.
+        let done = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("parent", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .due_on(2026, 10, 30)
+                    .label("Hard Deadline")
+            })
+            .node("a", "KFF-3", |n| {
+                n.parent("parent")
+                    .mine()
+                    .completed()
+                    .sub_issue_sort_order(1.0)
+            })
+            .node("b", "KFF-4", |n| {
+                n.parent("parent").mine().sub_issue_sort_order(2.0)
+            })
+            .build();
+        let seq = sequence_for_root(&done, "root").expect("sequence");
+        assert_eq!(
+            hard_deadline_work(&done, &seq, &estimates, &estimates, &worked),
+            vec![DeadlineWork {
+                date: date(2026, 10, 30),
+                hours: 5.0,
+                hours_p90: 5.0,
+                members: 1,
+            }]
+        );
+
+        // A soft deadline has no required work: it is not a promise.
+        let (soft_graph, soft_seq) = deadline_graph("parent", false);
+        assert_eq!(
+            sequence_deadlines(&soft_graph, &soft_seq),
+            vec![Deadline {
+                date: date(2026, 10, 30),
+                hard: false
+            }]
+        );
+        assert!(
+            hard_deadline_work(&soft_graph, &soft_seq, &estimates, &estimates, &worked).is_empty()
+        );
+    }
+
+    #[test]
+    fn hard_deadline_work_takes_the_widest_carrier_of_a_date() {
+        // Two members share the hard date: the union of their work is the
+        // widest of the two (the members are prefixes of the leaf order).
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("a", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .due_on(2026, 10, 30)
+                    .label("Hard Deadline")
+                    .sub_issue_sort_order(1.0)
+            })
+            .node("b", "KFF-3", |n| {
+                n.parent("root")
+                    .mine()
+                    .due_on(2026, 10, 30)
+                    .label("Hard Deadline")
+                    .sub_issue_sort_order(2.0)
+            })
+            .build();
+        let seq = sequence_for_root(&graph, "root").expect("sequence");
+        let estimates = HashMap::from([("a".to_string(), 2.0), ("b".to_string(), 6.0)]);
+        assert_eq!(
+            hard_deadline_work(&graph, &seq, &estimates, &estimates, &HashMap::new()),
+            vec![DeadlineWork {
+                date: date(2026, 10, 30),
+                hours: 8.0,
+                hours_p90: 8.0,
+                members: 2,
+            }]
+        );
     }
 }

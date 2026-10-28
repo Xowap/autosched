@@ -42,13 +42,14 @@
 //! Everything is pure and deterministic: floating point operations only, no
 //! hashing, and the input order of the tree is the visit order.
 
+use crate::schedule::deadlines::{self, Promotion};
 use crate::schedule::explain::{self, ReasonContext};
 use crate::schedule::params::StrategyParams;
 use crate::schedule::types::{
     BucketWeight, DeadlineMath, FocusHours, HeadInfo, SchedNode, Suggestion,
 };
 use crate::schedule::weights;
-use crate::sequence::Deadline;
+use crate::sequence::{Deadline, DeadlineWork};
 
 /// Tolerance below which a remaining duration counts as exhausted.
 const EPS: f64 = 1e-9;
@@ -80,8 +81,13 @@ struct RtSeq {
     head_idx: usize,
     priority: u8,
     deadlines: Vec<Deadline>,
+    /// What each hard deadline of the sequence requires (spec 04 §Hard
+    /// deadlines are guarantees).
+    deadline_work: Vec<DeadlineWork>,
     /// Mutable total remaining hours (used for urgency).
     remaining: f64,
+    /// Mutable `p90` remaining hours (a hard deadline is weighed with these).
+    remaining_p90: f64,
     served: f64,
     /// Bucket names from the top-level bucket down to this sequence.
     bucket_path: Vec<String>,
@@ -102,18 +108,52 @@ pub(crate) struct Sim<'a> {
     focus: &'a dyn FocusHours,
     nodes: Vec<RtNode>,
     root: usize,
+    /// For every node, the bucket that holds it and the slot it occupies there
+    /// (the root has none). This is the chain a packet charges; a packet the
+    /// *Hard deadlines* super bucket serves walks it exactly like a packet of
+    /// the sequence's own bucket would (spec 04 §Hard deadlines are
+    /// guarantees).
+    parents: Vec<Option<(usize, usize)>>,
     suggestions: Vec<Suggestion>,
     cumulative: f64,
 }
 
-/// Run the algorithm and return the ordered suggestion list.
-pub(crate) fn run(
+/// The plan of `docs/spec/04`: the surplus round robin, with the *Hard
+/// deadlines* super bucket served strictly first (spec 04 §Hard deadlines are
+/// guarantees).
+///
+/// The super bucket is decided from the plan the round robin emits on its own:
+/// that provisional plan says where the work of each hard deadline would
+/// complete, which is what the promotion of [`deadlines::promotions`] compares
+/// against `safety · A`. The soft-deadline check reads the final plan, because
+/// serving the super bucket first pushes everything else later.
+pub(crate) fn plan(
     root: &SchedNode,
     params: &StrategyParams,
     focus: &dyn FocusHours,
 ) -> Vec<Suggestion> {
+    let provisional = serve(root, params, focus, &[]);
+    let promotions = Sim::new(root, params, focus).promotions(&provisional, focus, params);
+    let mut suggestions = match promotions.is_empty() {
+        true => provisional,
+        false => serve(root, params, focus, &promotions),
+    };
+    deadlines::flag_soft_at_risk(&mut suggestions);
+    suggestions
+}
+
+/// Run the algorithm, serving `promotions` strictly before the tree.
+fn serve(
+    root: &SchedNode,
+    params: &StrategyParams,
+    focus: &dyn FocusHours,
+    promotions: &[Promotion],
+) -> Vec<Suggestion> {
     let mut sim = Sim::new(root, params, focus);
     sim.init_surplus();
+    for promotion in promotions {
+        sim.serve_super(promotion, params);
+    }
 
     // The simulation normally stops on `max_suggestions`, on the horizon, or
     // when nothing is active: a visit charges a positive quantum and every
@@ -156,17 +196,114 @@ impl<'a> Sim<'a> {
             order: Vec::new(),
             round: 0,
         }));
+
+        let mut parents = vec![None; nodes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            if let RtNode::Bucket(bucket) = node {
+                for (slot, &child) in bucket.children.iter().enumerate() {
+                    parents[child] = Some((index, slot));
+                }
+            }
+        }
+
         Self {
             params,
             focus,
             nodes,
             root: root_idx,
+            parents,
             suggestions: Vec::new(),
             cumulative: 0.0,
         }
     }
 
     // ----- small accessors ------------------------------------------------
+
+    /// The runtime node of a sequence, by root id.
+    fn node_of(&self, root_id: &str) -> Option<usize> {
+        self.nodes.iter().position(|node| match node {
+            RtNode::Seq(seq) => seq.root_id == root_id,
+            RtNode::Bucket(_) => false,
+        })
+    }
+
+    /// The *Hard deadlines* super bucket for a provisional plan (spec 04
+    /// §Hard deadlines are guarantees): the hard-deadline sequences the
+    /// provisional plan would miss, in the order they are served.
+    ///
+    /// Only the sequences the simulation built are candidates, so a killed
+    /// bucket or an idle sequence stays out, exactly like it stays out of the
+    /// plan.
+    fn promotions(
+        &self,
+        provisional: &[Suggestion],
+        focus: &dyn FocusHours,
+        params: &StrategyParams,
+    ) -> Vec<Promotion> {
+        let candidates: Vec<deadlines::Candidate<'_>> = self
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                RtNode::Seq(seq) => Some(deadlines::Candidate {
+                    root_id: &seq.root_id,
+                    deadline_work: &seq.deadline_work,
+                }),
+                RtNode::Bucket(_) => None,
+            })
+            .collect();
+        deadlines::promotions(&candidates, provisional, focus, params)
+    }
+
+    /// Serve one promoted sequence strictly first: the packets of the work its
+    /// deadline requires, in head order (spec 04 §Hard deadlines are
+    /// guarantees).
+    ///
+    /// The sequence serves until the required hours are emitted — it is not
+    /// drained: the rest of it stays in its own bucket and competes there. The
+    /// work served is charged to that bucket's surplus counters, so the horizon
+    /// stays fair over the whole plan.
+    fn serve_super(&mut self, promotion: &Promotion, params: &StrategyParams) {
+        let Some(node) = self.node_of(&promotion.root_id) else {
+            return;
+        };
+        let mut emitted = 0.0;
+        let mut budget = (params.max_suggestions as u64).saturating_add(1_000_000);
+        while self.node_active(node)
+            && !self.should_stop()
+            && emitted < promotion.serves - EPS
+            && budget > 0
+        {
+            let hours = self.emit_seq(node);
+            if hours <= 0.0 {
+                break;
+            }
+            self.charge_ancestors(node, hours);
+            emitted += hours;
+            budget -= 1;
+        }
+        if emitted > 0.0 {
+            deadlines::push_reason(
+                &mut self.suggestions,
+                &promotion.root_id,
+                promotion.reason(params),
+            );
+        }
+    }
+
+    /// Credit `hours` to the surplus counter of every bucket on the chain of
+    /// `c`, exactly like the visit that emitted a packet of its own bucket
+    /// would (spec 04 §Hard deadlines are guarantees).
+    ///
+    /// This is what keeps the horizon fair when the super bucket took the work
+    /// early: the bucket that owns the ticket — and every bucket above it — has
+    /// spent its share, so its siblings get theirs.
+    fn charge_ancestors(&mut self, c: usize, hours: f64) {
+        let mut current = c;
+        while let Some((bucket, slot)) = self.parents[current] {
+            self.set_sc(bucket, slot, self.get_sc(bucket, slot) + hours);
+            current = bucket;
+        }
+    }
 
     fn child_count(&self, b: usize) -> usize {
         match &self.nodes[b] {
@@ -235,9 +372,13 @@ impl<'a> Sim<'a> {
 
     fn seq_urgency(&self, c: usize) -> f64 {
         match &self.nodes[c] {
-            RtNode::Seq(s) => {
-                weights::sequence_urgency(&s.deadlines, s.remaining, self.focus, self.params)
-            }
+            RtNode::Seq(s) => weights::sequence_urgency(
+                &s.deadlines,
+                s.remaining,
+                s.remaining_p90,
+                self.focus,
+                self.params,
+            ),
             RtNode::Bucket(_) => 1.0,
         }
     }
@@ -471,7 +612,11 @@ impl<'a> Sim<'a> {
                 date: deadline.date,
                 hard: deadline.hard,
                 available_focus_hours: self.focus.available_focus_hours(deadline.date).max(0.0),
-                remaining_hours: remaining,
+                remaining_hours: if deadline.hard {
+                    seq.remaining_p90
+                } else {
+                    remaining
+                },
             })
             .collect();
         let reasons = explain::build(&ReasonContext {
@@ -480,6 +625,7 @@ impl<'a> Sim<'a> {
             priority: seq.priority,
             deadlines: &seq.deadlines,
             remaining,
+            remaining_p90: seq.remaining_p90,
             head_remaining,
             served: seq.initial_served,
             fair: seq.initial_fair,
@@ -509,6 +655,7 @@ impl<'a> Sim<'a> {
         if let RtNode::Seq(s) = &mut self.nodes[c] {
             s.head_rem[hi] -= slice;
             s.remaining = (s.remaining - slice).max(0.0);
+            s.remaining_p90 = (s.remaining_p90 - slice).max(0.0);
         }
         if matches!(&self.nodes[c], RtNode::Seq(s) if s.head_rem[hi] <= EPS) {
             self.advance_head(c);
@@ -587,7 +734,9 @@ fn build_node(
                 head_idx,
                 priority: info.priority,
                 deadlines: info.deadlines.clone(),
+                deadline_work: info.deadline_work.clone(),
                 remaining: info.remaining_hours,
+                remaining_p90: info.remaining_hours_p90,
                 served: info.served_hours_decayed,
                 bucket_path: parent_path.to_vec(),
                 ancestors: ancestors.to_vec(),

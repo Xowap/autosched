@@ -41,11 +41,18 @@ pub enum Param {
     MaxSlice,
     /// Half-life of the served-hours decay, in days.
     HalfLife,
+    /// Fraction of the focus hours left before a hard deadline a sequence may
+    /// take to finish (spec 04 §Hard deadlines are guarantees).
+    Safety,
+    /// A hard deadline within this many working days floors the urgency.
+    HardFloorDays,
+    /// The urgency floor of a hard deadline in its last working days.
+    HardFloorUrgency,
 }
 
 impl Param {
     /// Every parameter, in the order the panel shows them.
-    pub const ALL: [Param; 7] = [
+    pub const ALL: [Param; 10] = [
         Param::Alpha,
         Param::Beta,
         Param::Gamma,
@@ -53,6 +60,9 @@ impl Param {
         Param::Delta,
         Param::MaxSlice,
         Param::HalfLife,
+        Param::Safety,
+        Param::HardFloorDays,
+        Param::HardFloorUrgency,
     ];
 
     /// Position of the parameter in [`Param::ALL`].
@@ -73,6 +83,9 @@ impl Param {
             Param::Delta => "Size δ",
             Param::MaxSlice => "Max slice (h)",
             Param::HalfLife => "Half-life (d)",
+            Param::Safety => "Deadline safety",
+            Param::HardFloorDays => "Hard floor (days)",
+            Param::HardFloorUrgency => "Hard floor U",
         }
     }
 
@@ -87,6 +100,12 @@ impl Param {
             Param::Rho => (0.0, 1.0, 0.05),
             Param::MaxSlice => (0.5, 8.0, 0.5),
             Param::HalfLife => (1.0, 60.0, 1.0),
+            // The guarantee of spec 04 §Hard deadlines are guarantees: how much
+            // of the focus hours a deadline leaves the work may take, and the
+            // calendar floor that lifts a deadline about to arrive.
+            Param::Safety => (0.1, 1.0, 0.05),
+            Param::HardFloorDays => (0.0, 10.0, 1.0),
+            Param::HardFloorUrgency => (1.0, 100.0, 1.0),
         }
     }
 
@@ -100,6 +119,9 @@ impl Param {
             Param::Delta => params.delta,
             Param::MaxSlice => params.max_slice_hours,
             Param::HalfLife => params.half_life_days,
+            Param::Safety => params.safety,
+            Param::HardFloorDays => f64::from(params.hard_floor_days),
+            Param::HardFloorUrgency => params.hard_floor_urgency,
         }
     }
 
@@ -113,6 +135,9 @@ impl Param {
             Param::Delta => params.delta = value,
             Param::MaxSlice => params.max_slice_hours = value,
             Param::HalfLife => params.half_life_days = value,
+            Param::Safety => params.safety = value,
+            Param::HardFloorDays => params.hard_floor_days = days_from_number(value),
+            Param::HardFloorUrgency => params.hard_floor_urgency = value,
         }
     }
 
@@ -140,6 +165,17 @@ impl Param {
     /// Element id of the parameter's number input.
     pub fn number_id(self) -> ElementId {
         ElementId::from(("tune-value", self.index()))
+    }
+}
+
+/// A day count from a number input.
+///
+/// A value the field cannot mean (negative, `NaN`) is no working day at all, so
+/// the calendar floor of spec 04 never gets an impossible calendar.
+fn days_from_number(value: f64) -> u32 {
+    match value.is_finite() && value > 0.0 {
+        true => value.round() as u32,
+        false => 0,
     }
 }
 
@@ -296,9 +332,23 @@ mod tests {
     fn get_and_set_round_trip() {
         for param in Param::ALL {
             let mut params = StrategyParams::default();
-            param.set(&mut params, 2.5);
-            assert_eq!(param.get(&params), 2.5, "{}", param.label());
+            param.set(&mut params, 2.0);
+            assert_eq!(param.get(&params), 2.0, "{}", param.label());
         }
+    }
+
+    /// The floor's day count is a count: the field rounds it, and a value it
+    /// cannot mean is no working day at all.
+    #[test]
+    fn the_floor_day_count_is_rounded_and_never_impossible() {
+        let mut params = StrategyParams::default();
+        Param::HardFloorDays.set(&mut params, 3.4);
+        assert_eq!(params.hard_floor_days, 3);
+        Param::HardFloorDays.set(&mut params, -2.0);
+        assert_eq!(params.hard_floor_days, 0);
+        Param::HardFloorDays.set(&mut params, f64::NAN);
+        assert_eq!(params.hard_floor_days, 0);
+        assert_eq!(Param::HardFloorDays.get(&params), 0.0);
     }
 
     #[test]
@@ -322,7 +372,10 @@ mod tests {
     fn a_parameter_keeps_its_position_in_the_panel() {
         assert_eq!(Param::Alpha.index(), 0);
         assert_eq!(Param::HalfLife.index(), 6);
+        assert_eq!(Param::Safety.index(), 7);
+        assert_eq!(Param::HardFloorUrgency.index(), 9);
         assert_eq!(Param::Alpha.number_id().to_string(), "tune-value-0");
         assert_eq!(Param::HalfLife.slider_id().to_string(), "tune-slider-6");
+        assert_eq!(Param::Safety.number_id().to_string(), "tune-value-7");
     }
 }

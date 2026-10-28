@@ -40,7 +40,7 @@ use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::space;
 use crate::shell::{Page, PageHeader};
 
-pub use explain::EXPLAIN_EMPTY_ID;
+pub use explain::{EXPLAIN_EMPTY_ID, REASON_ID};
 pub use picks::{RAIL_ID, TOP_PICKS_ID, pick_id};
 pub use tune::Param;
 
@@ -1262,11 +1262,7 @@ fn rows_of(suggestions: Vec<Suggestion>) -> Vec<Row> {
         .into_iter()
         .map(|suggestion| {
             let continuation = !seen.insert(suggestion.issue_id.clone());
-            let tags = suggestion
-                .reasons
-                .iter()
-                .filter_map(|reason| ReasonTag::of(reason))
-                .collect();
+            let tags = tags_of(&suggestion.reasons);
             Row {
                 suggestion,
                 continuation,
@@ -1274,6 +1270,24 @@ fn rows_of(suggestions: Vec<Suggestion>) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// The reason tags of a row, without the redundant one: a ticket served from the
+/// *Hard deadlines* super bucket carries that tag *instead of* its own hard
+/// deadline's (spec 08, spec 04 §Hard deadlines are guarantees) — the second
+/// says nothing the first does not.
+fn tags_of(reasons: &[String]) -> Vec<ReasonTag> {
+    let tags: Vec<ReasonTag> = reasons
+        .iter()
+        .filter_map(|reason| ReasonTag::of(reason))
+        .collect();
+    match tags.contains(&ReasonTag::HardDeadlines) {
+        true => tags
+            .into_iter()
+            .filter(|tag| *tag != ReasonTag::HardDeadline)
+            .collect(),
+        false => tags,
+    }
 }
 
 /// The bucket breadcrumb of a suggestion, with the implicit root named.
@@ -1406,6 +1420,32 @@ mod tests {
         assert_eq!(strategy_index(&custom), None, "a tuned copy reads Custom");
     }
 
+    /// A row served from the super bucket is not tagged with its own hard
+    /// deadline on top of the bucket's tag.
+    #[test]
+    fn the_super_bucket_tag_replaces_the_hard_deadline_one() {
+        let promoted = tags_of(&[
+            "In Hard deadlines: needs 2.9h (p90) of 12.8 focus hours left — the normal plan completes it at +14.9h"
+                .to_owned(),
+            "Hard deadline in 12.8 focus hours (needs 3h)".to_owned(),
+            "Priority: High".to_owned(),
+        ]);
+        assert_eq!(
+            promoted,
+            [ReasonTag::HardDeadlines, ReasonTag::Priority("High")]
+        );
+
+        // On track: the deadline's own tag stays.
+        let on_track = tags_of(&[
+            "Hard deadline in 40.0 focus hours (needs 2h)".to_owned(),
+            "Priority: High".to_owned(),
+        ]);
+        assert_eq!(
+            on_track,
+            [ReasonTag::HardDeadline, ReasonTag::Priority("High")]
+        );
+    }
+
     #[test]
     fn a_repeated_ticket_is_marked_as_a_continuation() {
         let rows = rows_of(vec![
@@ -1470,5 +1510,32 @@ mod tests {
             .await
             .expect("the parameters are stored");
         assert_eq!(persisted_params(&db, &settings).await.unwrap(), tuned);
+    }
+
+    /// The parameters a database saved before the hard-deadline rules exist
+    /// load with the defaults of those rules (spec 04 §Strategies): the new
+    /// keys are simply missing from the stored JSON.
+    #[tokio::test]
+    async fn saved_parameters_without_the_new_keys_load_with_their_defaults() {
+        let db = autosched_db::testing::memory_db().await;
+        let settings = Settings::default();
+        repo::settings::set_raw(
+            &db,
+            PARAMS_SETTING,
+            r#"{"alpha":0.5,"beta":2.0,"gamma":0.3,"rho":1.0,"delta":0.0,
+                "max_slice_hours":3.0,"half_life_days":7.0,"lookback_days":28.0,
+                "k_soft":2.0,"k_hard":3.0,"quantum_hours":2.0,"max_suggestions":25,
+                "horizon_hours":40.0,"default_estimate_hours":2.0}"#,
+        )
+        .await
+        .expect("the old parameters are stored");
+
+        let params = persisted_params(&db, &settings).await.unwrap();
+        assert_eq!(params.alpha, 0.5, "what the user had tuned is kept");
+        assert_eq!(params.beta, 2.0);
+        let defaults = StrategyParams::default();
+        assert_eq!(params.safety, defaults.safety);
+        assert_eq!(params.hard_floor_days, defaults.hard_floor_days);
+        assert_eq!(params.hard_floor_urgency, defaults.hard_floor_urgency);
     }
 }

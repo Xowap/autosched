@@ -1274,20 +1274,20 @@ async fn a_sequence_dropped_on_a_bucket_row_takes_its_priority_slot(cx: &mut Tes
 async fn an_alt_move_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAppContext) {
     let (handle, app_view) = open_buckets(cx).await;
     let clients = bucket_id(cx, &app_view, "Clients");
-    let primagaz = bucket_id(cx, &app_view, "Primagaz");
-    let food_at_home = bucket_id(cx, &app_view, "Food@Home");
+    let internal = bucket_id(cx, &app_view, "Internal");
+    let someday = bucket_id(cx, &app_view, "Someday");
     let before = show_schedule_until_current(cx, handle, &app_view);
 
-    // `Alt+↓` moves the selected row one place down, inside its own bucket
+    // `Alt+↓` moves the selected row one place down, inside its own level
     // (spec 08 §Work buckets).
     click_page(handle, Page::Buckets, cx);
     cx.update_window(handle, |_, window, cx| {
-        window.click(bucket_row_id(primagaz), cx);
+        window.click(bucket_row_id(clients), cx);
         window.press("alt-down", cx);
     })
     .expect("window update");
     wait_until(cx, |cx| {
-        stored_position(cx, &app_view, primagaz) > stored_position(cx, &app_view, food_at_home)
+        stored_position(cx, &app_view, clients) > stored_position(cx, &app_view, internal)
     });
 
     cx.update_window(handle, |_, window, cx| {
@@ -1298,14 +1298,18 @@ async fn an_alt_move_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAp
             .read(cx)
             .model()
             .expect("the rows are loaded");
+        let buckets: Vec<i32> = model
+            .children_of(None)
+            .iter()
+            .filter_map(|child| match child.row {
+                RowId::Bucket(id) => Some(id),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            model
-                .children_of(Some(clients))
-                .iter()
-                .map(|child| child.row.clone())
-                .collect::<Vec<_>>(),
-            vec![RowId::Bucket(food_at_home), RowId::Bucket(primagaz)],
-            "the two buckets swapped"
+            buckets,
+            vec![internal, clients, someday],
+            "the two buckets swapped at the root"
         );
     })
     .expect("window update");
@@ -1320,16 +1324,18 @@ async fn an_alt_move_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAp
 #[gpui_kit::test]
 async fn a_dragged_row_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAppContext) {
     let (handle, app_view) = open_buckets(cx).await;
-    let primagaz = bucket_id(cx, &app_view, "Primagaz");
-    let food_at_home = bucket_id(cx, &app_view, "Food@Home");
+    // The two top-level buckets both hold work the plan reaches, so the swap is
+    // one the schedule can show (the queue of §Work buckets *is* the schedule).
+    let clients = bucket_id(cx, &app_view, "Clients");
+    let internal = bucket_id(cx, &app_view, "Internal");
     let before = show_schedule_until_current(cx, handle, &app_view);
 
-    // Drag Food@Home on the *upper* quarter of Primagaz: it lands before it
+    // Drag Internal on the *upper* quarter of Clients: it lands before it
     // (spec 08 §Work buckets).
     click_page(handle, Page::Buckets, cx);
     cx.update_window(handle, |_, window, cx| {
-        let from = window.find(bucket_row_id(food_at_home)).bounds().center();
-        let to = quarter_point(window.find(bucket_row_id(primagaz)).bounds(), false);
+        let from = window.find(bucket_row_id(internal)).bounds().center();
+        let to = quarter_point(window.find(bucket_row_id(clients)).bounds(), false);
         window.pointer_down(from, MouseButton::Left, cx);
         for step in 1..=8 {
             let fraction = step as f32 / 8.;
@@ -1346,7 +1352,7 @@ async fn a_dragged_row_reorders_the_queue_and_the_scheduling_order(cx: &mut Test
     })
     .expect("window update");
     wait_until(cx, |cx| {
-        stored_position(cx, &app_view, food_at_home) < stored_position(cx, &app_view, primagaz)
+        stored_position(cx, &app_view, internal) < stored_position(cx, &app_view, clients)
     });
 
     let after = show_schedule_until_current(cx, handle, &app_view);

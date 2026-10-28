@@ -1,5 +1,5 @@
-//! Working hours and the focus hours available before a deadline
-//! (`docs/spec/04-scheduling.md` §Work hours).
+//! Working hours, the focus hours available before a deadline and the working
+//! days before it (`docs/spec/04-scheduling.md` §Work hours).
 //!
 //! Pure and timezone-aware: the schedule carries a [`chrono_tz::Tz`] and the
 //! only time input is the caller-provided `now`.
@@ -101,6 +101,29 @@ pub fn available_focus_hours(
 
     let meeting_fraction = schedule.meeting_fraction.clamp(0.0, 1.0);
     raw_hours * (1.0 - meeting_fraction)
+}
+
+/// The number of working days between `now` and `deadline`, in the schedule's
+/// timezone.
+///
+/// Counts the days of the schedule with `today < d <= deadline`, `today` being
+/// the local date of `now`: a deadline met later *today* is `0` working days
+/// away, one on the next working day `1`, and so on. It is the calendar
+/// distance of the hard-deadline urgency floor (spec 04 §Node weights), not an
+/// amount of focus time — a deadline in the past is `0` working days away, like
+/// its focus hours are `0.0`.
+pub fn working_days_until(now: DateTime<Utc>, deadline: NaiveDate, schedule: &WorkSchedule) -> u32 {
+    let today = now.with_timezone(&schedule.tz).date_naive();
+    if deadline <= today {
+        return 0;
+    }
+    let days = today
+        .iter_days()
+        .skip(1)
+        .take_while(|day| *day <= deadline)
+        .filter(|day| schedule.is_workday(day.weekday()))
+        .count();
+    u32::try_from(days).unwrap_or(u32::MAX)
 }
 
 /// Resolves a local wall-clock time in `tz`, taking the earlier instant of an
@@ -369,5 +392,58 @@ mod tests {
             &schedule,
         );
         assert_eq!(hours, 0.0);
+    }
+
+    #[test]
+    fn working_days_until_counts_the_working_days_before_the_deadline() {
+        let schedule = office_hours();
+        // Wednesday 2026-10-28 10:30 CET: later today is 0 working days away,
+        // Thursday 1, Friday 2, the weekend keeps Saturday at 2 and Monday 3.
+        let now = now("2026-10-28T10:30:00+01:00");
+        assert_eq!(working_days_until(now, date(2026, 10, 28), &schedule), 0);
+        assert_eq!(working_days_until(now, date(2026, 10, 29), &schedule), 1);
+        assert_eq!(working_days_until(now, date(2026, 10, 30), &schedule), 2);
+        assert_eq!(working_days_until(now, date(2026, 10, 31), &schedule), 2);
+        assert_eq!(working_days_until(now, date(2026, 11, 2), &schedule), 3);
+    }
+
+    #[test]
+    fn working_days_until_is_zero_for_a_past_deadline_and_for_weekends() {
+        let schedule = office_hours();
+        let wednesday = now("2026-10-28T10:30:00+01:00");
+        assert_eq!(
+            working_days_until(wednesday, date(2026, 10, 27), &schedule),
+            0
+        );
+
+        // A working week of Saturdays only: from Saturday 31 to the next one.
+        let saturdays = WorkSchedule {
+            days: vec![Weekday::Sat],
+            ..office_hours()
+        };
+        assert_eq!(
+            working_days_until(
+                now("2026-10-31T09:00:00+01:00"),
+                date(2026, 11, 7),
+                &saturdays
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn working_days_until_follows_the_schedule_timezone() {
+        let schedule = office_hours();
+        // 2026-10-28 23:30 UTC is 2026-10-29 00:30 in Madrid: the local today
+        // is Thursday, so Friday is one working day away.
+        let instant = now("2026-10-28T23:30:00+00:00");
+        assert_eq!(
+            working_days_until(instant, date(2026, 10, 29), &schedule),
+            0
+        );
+        assert_eq!(
+            working_days_until(instant, date(2026, 10, 30), &schedule),
+            1
+        );
     }
 }

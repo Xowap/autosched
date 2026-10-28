@@ -5,11 +5,12 @@
 use std::collections::{HashMap, HashSet};
 
 use autosched_core::schedule::{
-    FixedFocusHours, HeadInfo, SchedNode, SeqInfo, StrategyParams, StrategyPreset,
-    insertion_position, schedule,
+    FixedFocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams,
+    StrategyPreset, insertion_position, schedule,
 };
-use autosched_core::sequence::Deadline;
-use chrono::NaiveDate;
+use autosched_core::sequence::{Deadline, DeadlineWork};
+use autosched_core::workhours::{WorkSchedule, available_focus_hours};
+use chrono::{DateTime, NaiveDate, Utc};
 use pretty_assertions::assert_eq;
 use proptest::prelude::*;
 
@@ -30,6 +31,21 @@ fn head(issue_id: &str, identifier: &str, remaining: f64) -> HeadInfo {
     }
 }
 
+/// The work each hard deadline of a synthetic sequence requires: the whole
+/// sequence at its `p90` (spec 04 §Hard deadlines are guarantees).
+fn work_of(deadlines: &[Deadline], hours_p90: f64) -> Vec<DeadlineWork> {
+    deadlines
+        .iter()
+        .filter(|deadline| deadline.hard)
+        .map(|deadline| DeadlineWork {
+            date: deadline.date,
+            hours: hours_p90,
+            hours_p90,
+            members: 1,
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seq(
     root_id: &str,
@@ -39,12 +55,31 @@ fn seq(
     deadlines: Vec<Deadline>,
     heads: Vec<HeadInfo>,
 ) -> SchedNode {
+    seq_with(
+        root_id, remaining, remaining, served, priority, deadlines, heads,
+    )
+}
+
+/// [`seq`] with a `p90` remaining different from the mean one.
+#[allow(clippy::too_many_arguments)]
+fn seq_with(
+    root_id: &str,
+    remaining: f64,
+    remaining_p90: f64,
+    served: f64,
+    priority: u8,
+    deadlines: Vec<Deadline>,
+    heads: Vec<HeadInfo>,
+) -> SchedNode {
+    let deadline_work = work_of(&deadlines, remaining_p90);
     SchedNode::Sequence(SeqInfo {
         root_id: root_id.to_owned(),
         heads,
         priority,
         deadlines,
+        deadline_work,
         remaining_hours: remaining,
+        remaining_hours_p90: remaining_p90,
         served_hours_decayed: served,
     })
 }
@@ -583,7 +618,9 @@ fn root_sequence_is_wrapped_in_implicit_bucket() {
         heads: vec![head("solo", "SOLO-1", 5.0)],
         priority: 2,
         deadlines: Vec::new(),
+        deadline_work: Vec::new(),
         remaining_hours: 5.0,
+        remaining_hours_p90: 5.0,
         served_hours_decayed: 0.0,
     });
     let out = schedule(
@@ -596,8 +633,419 @@ fn root_sequence_is_wrapped_in_implicit_bucket() {
 }
 
 // ---------------------------------------------------------------------------
-// proptest
+// hard deadlines are guarantees (spec 04)
 // ---------------------------------------------------------------------------
+
+/// A [`seq`] whose hard deadline requires `work` (spec 04 §Hard deadlines are
+/// guarantees), as a sequence of sub-issues does.
+fn required_seq(
+    root_id: &str,
+    priority: u8,
+    work: DeadlineWork,
+    heads: Vec<HeadInfo>,
+) -> SchedNode {
+    let remaining: f64 = heads.iter().map(|head| head.remaining_hours).sum();
+    SchedNode::Sequence(SeqInfo {
+        root_id: root_id.to_owned(),
+        heads,
+        priority,
+        deadlines: vec![Deadline {
+            date: work.date,
+            hard: true,
+        }],
+        deadline_work: vec![work],
+        remaining_hours: remaining,
+        remaining_hours_p90: work.hours_p90,
+        served_hours_decayed: 0.0,
+    })
+}
+
+fn instant(rfc3339: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(rfc3339)
+        .expect("a valid RFC 3339 instant")
+        .with_timezone(&Utc)
+}
+
+/// The user's real case (T34): `Internal(30) › Cybersec Crisis(10)` holds
+/// `REMY-454` (High, hard deadline Friday 30 October, 0.86 h mean / 2.9 h p90)
+/// next to the 100-weighted Niji Merger bucket and the rest of the tree, with
+/// the working week of the app (09:00–18:00, half of it in meetings).
+///
+/// The normal plan ranks it far down, so the *Hard deadlines* super bucket
+/// serves it first, and the promise — 2.9 h inside `0.7 · A` — is kept.
+#[test]
+fn the_remy_454_fixture_is_served_first_from_the_super_bucket() {
+    let now = instant("2026-10-28T10:30:00+01:00");
+    let week = WorkSchedule {
+        meeting_fraction: 0.5,
+        ..WorkSchedule::default()
+    };
+    let focus = ScheduleFocusHours::new(now, &week);
+    let deadline = NaiveDate::from_ymd_opt(2026, 10, 30).expect("valid date");
+    let available = available_focus_hours(now, deadline, &week);
+    assert_eq!(
+        available, 12.75,
+        "Wednesday 10:30 → Friday 18:00, half of it in meetings"
+    );
+
+    let niji = (1..=4)
+        .map(|index| simple_seq(&format!("niji{index}"), &format!("REMY-46{index}"), 8.0))
+        .collect();
+    // The queue of `Internal` is the user's: the 100-weighted Niji Merger
+    // bucket and the rest of the work come first, and `Cybersec Crisis` — with
+    // REMY-454 — last. That is what dilutes it to a few percent of the plan and
+    // puts its completion far past Friday.
+    let tree = root(vec![bucket(
+        1,
+        "Internal",
+        30,
+        vec![
+            bucket(3, "Niji Merger", 100, niji),
+            simple_seq("ai-transition", "REMY-500", 12.0),
+            simple_seq("kerfufoo", "REMY-600", 8.0),
+            bucket(
+                4,
+                "Billable",
+                10,
+                vec![
+                    simple_seq("avv", "REMY-700", 10.0),
+                    simple_seq("partnerships", "REMY-800", 10.0),
+                ],
+            ),
+            bucket(
+                2,
+                "Cybersec Crisis",
+                10,
+                vec![seq_with(
+                    "remy454",
+                    0.86,
+                    2.9,
+                    0.0,
+                    2,
+                    vec![Deadline {
+                        date: deadline,
+                        hard: true,
+                    }],
+                    vec![head("remy454", "REMY-454", 0.86)],
+                )],
+            ),
+        ],
+    )]);
+
+    let params = StrategyParams::default();
+    let out = schedule(&tree, &params, &focus);
+    println!("T34 fixture plan: {:?}", ids(&out));
+
+    let first = &out[0];
+    assert_eq!(
+        first.identifier, "REMY-454",
+        "the super bucket is served strictly first"
+    );
+    assert!(
+        first.reasons[0].starts_with(
+            "In Hard deadlines: needs 2.9h (p90) of 12.8 focus hours left — the normal plan completes it at"
+        ),
+        "reasons: {:?}",
+        first.reasons
+    );
+    assert_eq!(
+        first.deadline_math[0].remaining_hours, 2.9,
+        "a hard deadline is weighed with the p90"
+    );
+    let limit = params.safety * available;
+    assert!(
+        first.cumulative_hours + first.slice_hours <= limit,
+        "REMY-454 completes at +{}h, after the {limit}h its deadline leaves",
+        first.cumulative_hours + first.slice_hours
+    );
+    assert!(
+        first.urgency >= params.hard_floor_urgency,
+        "two working days before the deadline the urgency is floored: {}",
+        first.urgency
+    );
+    // The super bucket holds the ticket, not the plan: the rest of the tree
+    // follows in its own queue order.
+    assert!(out.iter().any(|s| s.identifier == "REMY-461"));
+}
+
+/// A parent whose sub-issues are each small but whose sum does not fit is
+/// promoted: the work of a deadline is summed over every unfinished member it
+/// requires (spec 04 §Hard deadlines are guarantees).
+#[test]
+fn a_parent_whose_sub_issues_do_not_fit_together_is_promoted() {
+    // 7 focus hours may be used; the three sub-issues need 9 together.
+    let focus = FixedFocusHours::new(0.0).with(date(10), 10.0);
+    let parent = required_seq(
+        "parent",
+        2,
+        DeadlineWork {
+            date: date(10),
+            hours: 9.0,
+            hours_p90: 9.0,
+            members: 3,
+        },
+        vec![
+            head("sub1", "SUB-1", 3.0),
+            head("sub2", "SUB-2", 3.0),
+            head("sub3", "SUB-3", 3.0),
+        ],
+    );
+    // The queue puts 20h of other work first: each sub-issue would fit, their
+    // sum never does.
+    let tree = root(vec![simple_seq("other", "OTHER-1", 20.0), parent]);
+
+    let params = StrategyParams::default();
+    let out = schedule(&tree, &params, &focus);
+    assert_eq!(ids(&out)[0], "SUB-1", "plan: {:?}", ids(&out));
+    assert!(
+        out[0].reasons[0]
+            == "In Hard deadlines: needs 9.0h (3 sub-issues, p90) of 10.0 focus hours left — more than the 7.0h its deadline may take",
+        "reasons: {:?}",
+        out[0].reasons
+    );
+}
+
+/// A hard deadline the normal plan meets stays where the queue put it, with its
+/// own weight (spec 04 §Hard deadlines are guarantees).
+#[test]
+fn an_on_track_hard_deadline_stays_in_its_bucket() {
+    // 70 focus hours may be used; the work needs 4, and the plan completes it
+    // at +10h.
+    let focus = FixedFocusHours::new(0.0).with(date(10), 100.0);
+    let tree = root(vec![
+        simple_seq("first", "FIRST-1", 6.0),
+        seq(
+            "hard",
+            4.0,
+            0.0,
+            2,
+            vec![Deadline {
+                date: date(10),
+                hard: true,
+            }],
+            vec![head("hard", "HARD-1", 4.0)],
+        ),
+    ]);
+
+    let out = schedule(&tree, &StrategyParams::default(), &focus);
+    assert_eq!(
+        ids(&out)[0],
+        "FIRST-1",
+        "the queue order is untouched: {:?}",
+        ids(&out)
+    );
+    assert!(
+        out.iter().all(|suggestion| !suggestion
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("In Hard deadlines"))),
+        "nothing is promoted"
+    );
+    assert!(ids(&out).contains(&"HARD-1".to_owned()));
+}
+
+/// Inside the super bucket the earliest deadline goes first, and its work is
+/// served before the first packet of the later one (spec 04 §Hard deadlines are
+/// guarantees).
+#[test]
+fn the_super_bucket_serves_the_earliest_deadline_first() {
+    // Both sequences are far too big for the focus hours left before their own
+    // deadline; the heavier, later one leads the queue.
+    let focus = FixedFocusHours::new(0.0)
+        .with(date(10), 10.0)
+        .with(date(12), 6.0);
+    let tree = root(vec![
+        bucket(
+            1,
+            "Heavy",
+            200,
+            vec![seq(
+                "later",
+                20.0,
+                0.0,
+                1,
+                vec![Deadline {
+                    date: date(12),
+                    hard: true,
+                }],
+                vec![head("later", "LATER-1", 20.0)],
+            )],
+        ),
+        seq(
+            "sooner",
+            20.0,
+            0.0,
+            3,
+            vec![Deadline {
+                date: date(10),
+                hard: true,
+            }],
+            vec![head("sooner", "SOONER-1", 20.0)],
+        ),
+    ]);
+
+    let out = schedule(&tree, &StrategyParams::default(), &focus);
+    assert_eq!(ids(&out)[0], "SOONER-1", "plan: {:?}", ids(&out));
+    let later = out
+        .iter()
+        .position(|suggestion| suggestion.identifier == "LATER-1")
+        .expect("the later deadline is served too");
+    let sooner = out
+        .iter()
+        .rposition(|suggestion| suggestion.identifier == "SOONER-1")
+        .expect("the earlier deadline is served");
+    assert!(
+        sooner < later,
+        "the earlier deadline's work is served first ({sooner} < {later})"
+    );
+}
+
+/// The super bucket spends the *owning* bucket's share: a packet served there
+/// is charged to the surplus counters of the ticket's regular bucket chain, so
+/// the siblings catch up over the horizon (spec 04 §Hard deadlines are
+/// guarantees).
+#[test]
+fn a_promoted_packet_is_charged_to_its_regular_bucket_chain() {
+    // `A` (weight 30) owns an infeasible hard deadline: its 30 hours are served
+    // from the super bucket. `B` (weight 10) has all the rest of the horizon to
+    // itself. The 3:1 of the bucket weights still holds — 30 hours for A, 10 for
+    // B — because A's bucket paid for the work it got first.
+    let focus = FixedFocusHours::new(0.0).with(date(10), 5.0);
+    let tree = root(vec![
+        bucket(
+            1,
+            "A",
+            30,
+            vec![
+                seq(
+                    "deadline",
+                    30.0,
+                    0.0,
+                    3,
+                    vec![Deadline {
+                        date: date(10),
+                        hard: true,
+                    }],
+                    vec![head("deadline", "A-1", 30.0)],
+                ),
+                simple_seq("after", "A-2", 5_000.0),
+            ],
+        ),
+        bucket(2, "B", 10, vec![simple_seq("sibling", "B-1", 5_000.0)]),
+    ]);
+    let params = StrategyParams {
+        max_suggestions: 200,
+        horizon_hours: 200.0,
+        ..StrategyParams::default()
+    };
+
+    let out = schedule(&tree, &params, &focus);
+    let hours_in = |bucket_name: &str| {
+        out.iter()
+            .filter(|suggestion| suggestion.bucket_path == vec![bucket_name.to_owned()])
+            .map(|suggestion| suggestion.slice_hours)
+            .sum::<f64>()
+    };
+    let (a, b) = (hours_in("A"), hours_in("B"));
+    println!(
+        "T34 charged chain: A = {a:.1}h, B = {b:.1}h over {:.0}h",
+        a + b
+    );
+    assert_eq!(out[0].identifier, "A-1", "the promise goes first");
+    let ratio = a / b;
+    println!("T34 charged chain ratio = {ratio:.4}");
+    assert!(
+        (ratio - 3.0).abs() <= 0.3,
+        "A and B still share the horizon 3:1, super bucket included: {a}h vs {b}h"
+    );
+}
+
+/// A hard deadline the plan never reaches is served first all the same when its
+/// work does not fit `safety · A`: the promise cannot be kept wherever it lands
+/// (spec 04 §Hard deadlines are guarantees).
+#[test]
+fn a_hard_deadline_the_plan_never_reaches_is_promoted() {
+    // Five packets of other work fill the whole plan (the horizon stops it
+    // there), and the hard deadline is last in the queue.
+    let focus = FixedFocusHours::new(0.0).with(date(10), 10.0);
+    let tree = root(vec![
+        simple_seq("other", "OTHER-1", 100.0),
+        seq(
+            "hard",
+            9.0,
+            0.0,
+            3,
+            vec![Deadline {
+                date: date(10),
+                hard: true,
+            }],
+            vec![head("hard", "HARD-1", 9.0)],
+        ),
+    ]);
+    let params = StrategyParams {
+        max_suggestions: 5,
+        horizon_hours: 1_000.0,
+        ..StrategyParams::default()
+    };
+
+    let out = schedule(&tree, &params, &focus);
+    assert_eq!(ids(&out)[0], "HARD-1", "plan: {:?}", ids(&out));
+    assert!(
+        out[0].reasons[0]
+            .starts_with("In Hard deadlines: needs 9.0h (p90) of 10.0 focus hours left"),
+        "reasons: {:?}",
+        out[0].reasons
+    );
+    assert!(
+        out[0].reasons[0].contains("more than the 7.0h its deadline may take"),
+        "reasons: {:?}",
+        out[0].reasons
+    );
+}
+
+/// A soft deadline is not a promise: the sequence keeps its place and says it
+/// would miss it (spec 04 §Hard deadlines are guarantees).
+#[test]
+fn a_soft_deadline_the_plan_misses_is_flagged_at_risk() {
+    let focus = FixedFocusHours::new(0.0).with(date(10), 2.0);
+    let tree = root(vec![
+        simple_seq("first", "FIRST-1", 20.0),
+        seq(
+            "soft",
+            20.0,
+            0.0,
+            3,
+            vec![Deadline {
+                date: date(10),
+                hard: false,
+            }],
+            vec![head("soft", "SOFT-1", 20.0)],
+        ),
+    ]);
+
+    let out = schedule(&tree, &StrategyParams::default(), &focus);
+    let soft = out
+        .iter()
+        .find(|suggestion| suggestion.identifier == "SOFT-1")
+        .expect("the soft-deadline sequence is scheduled");
+    assert_eq!(
+        soft.reasons[0],
+        "Soft deadline at risk: would finish after it — needs 20.0h, 2.0 focus hours left"
+    );
+    assert!(
+        out.iter().all(|suggestion| !suggestion
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("In Hard deadlines"))),
+        "a soft deadline is never promoted"
+    );
+    assert_eq!(
+        ids(&out)[0],
+        "FIRST-1",
+        "and nothing is moved: {:?}",
+        ids(&out)
+    );
+}
 
 #[derive(Debug, Clone)]
 enum GenNode {
@@ -664,19 +1112,22 @@ fn materialize(node: &GenNode, counter: &mut usize) -> SchedNode {
                     remaining_hours: *rem,
                 })
                 .collect();
-            let deadlines = deadlines
+            let deadlines: Vec<Deadline> = deadlines
                 .iter()
                 .map(|(day, hard)| Deadline {
                     date: date(*day),
                     hard: *hard,
                 })
                 .collect();
+            let deadline_work = work_of(&deadlines, *remaining);
             SchedNode::Sequence(SeqInfo {
                 root_id,
                 heads,
                 priority: *priority,
                 deadlines,
+                deadline_work,
                 remaining_hours: *remaining,
+                remaining_hours_p90: *remaining,
                 served_hours_decayed: *served,
             })
         }
