@@ -32,6 +32,7 @@ use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, IconName};
+use gpui_kit::component::date_picker::DatePickerState;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString,
@@ -43,6 +44,8 @@ use autosched_db::repo;
 use autosched_db::repo::buckets::{MAX_WEIGHT, MIN_WEIGHT};
 
 use crate::data::{self, Placement, RowId};
+use crate::issue_state::CloseKind;
+use crate::quick_actions;
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::{Page, PageHeader};
@@ -131,6 +134,16 @@ pub enum Reveal {
     Nowhere,
 }
 
+/// Key context of the tab: the quick actions it shares with the other pages
+/// (`docs/spec/08-ui.md` §Quick actions) are bound to it.
+pub const KEY_CONTEXT: &str = "Buckets";
+
+/// Bind the tab's shortcuts: the quick actions it shares with the other pages
+/// (`docs/spec/08-ui.md` §Quick actions).
+pub fn bind_keys(cx: &mut gpui_kit::App) {
+    quick_actions::bind_keys(cx, KEY_CONTEXT);
+}
+
 /// What the tab knows about its rows: loading, loaded, or failed
 /// (Coding Guides, "represent async operations with explicit states").
 enum LoadState {
@@ -189,6 +202,8 @@ pub struct BucketsView {
     /// before one of them answers with the rows as they were, and publishing
     /// them would undo it (see [`Self::apply_load`]).
     writes: u64,
+    /// The date picker the hard-deadline dialog edits (spec 08 §Quick actions).
+    due_date: Entity<DatePickerState>,
     /// The tree and inspector panes, with the widths the user left behind
     /// (spec 08 §Layout & balance).
     panes: Panes,
@@ -255,6 +270,7 @@ impl BucketsView {
             loading: false,
             reload_queued: false,
             writes: 0,
+            due_date: quick_actions::due_date_picker(window, cx),
             panes,
             _subscriptions: subscriptions,
         };
@@ -1369,10 +1385,31 @@ impl Render for BucketsView {
             .role(Role::Region)
             // The tab is observed by the UI tests and the screenshot driver.
             .test_support()
+            .key_context(KEY_CONTEXT)
             .flex()
             .flex_col()
             .size_full()
             .min_h_0()
+            // The quick actions of spec 08: the same commands as the
+            // inspector's buttons and the tree's context menu.
+            .on_action(cx.listener(|this, _: &quick_actions::ToggleHardDeadline, window, cx| {
+                quick_actions::run(this, quick_actions::QuickCommand::HardDeadline { due: None }, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
+                quick_actions::run(this, quick_actions::QuickCommand::Working, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &quick_actions::MarkDone, window, cx| {
+                quick_actions::run(this, quick_actions::QuickCommand::Close(CloseKind::Done), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &quick_actions::MarkCanceled, window, cx| {
+                quick_actions::run(this, quick_actions::QuickCommand::Close(CloseKind::Canceled), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &quick_actions::CopyIdentifier, window, cx| {
+                quick_actions::run(this, quick_actions::QuickCommand::CopyIdentifier, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &quick_actions::CopyStartPrompt, window, cx| {
+                quick_actions::run(this, quick_actions::QuickCommand::CopyStartPrompt, window, cx);
+            }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_header(cx))
@@ -1438,5 +1475,25 @@ mod tests {
         assert_eq!(weight_from(""), None);
         assert_eq!(weight_from("-"), None);
         assert_eq!(weight_from("abc"), None);
+    }
+}
+
+impl quick_actions::QuickHost for BucketsView {
+    fn services(&self) -> &Services {
+        &self.services
+    }
+
+    fn quick_issue(&self) -> Option<quick_actions::QuickIssue> {
+        let LoadState::Loaded(model) = &self.state else {
+            return None;
+        };
+        match self.selection()? {
+            RowId::Sequence(root_id) => model.quick_issue(root_id),
+            _ => None,
+        }
+    }
+
+    fn due_date_picker(&self) -> &Entity<DatePickerState> {
+        &self.due_date
     }
 }

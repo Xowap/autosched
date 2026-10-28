@@ -30,6 +30,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, WindowExt as _,
     button::Button,
     command::CommandState,
+    date_picker::DatePickerState,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     notification::Notification,
     spinner::Spinner,
@@ -43,6 +44,11 @@ use gpui_kit::{
 };
 
 use crate::data::{self, RowId};
+use crate::issue_state::CloseKind;
+use crate::quick_actions::{
+    self, CopyIdentifier, CopyStartPrompt, MarkCanceled, MarkDone, QuickCommand, QuickHost,
+    QuickIssue, ToggleHardDeadline, ToggleWorking,
+};
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
 use crate::shell::{Page, PageHeader, undo};
@@ -89,6 +95,7 @@ gpui_kit::actions!(
 /// Bind the tab's shortcuts. The shell calls this where it binds its own, so
 /// the key map has one owner.
 pub fn bind_keys(cx: &mut App) {
+    quick_actions::bind_keys(cx, KEY_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("up", SelectPreviousTicket, Some(KEY_CONTEXT)),
         KeyBinding::new("down", SelectNextTicket, Some(KEY_CONTEXT)),
@@ -185,6 +192,8 @@ pub struct TriageView {
     picker_kept: SharedString,
     /// The picker's search field and keyboard navigation.
     picker: Entity<CommandState>,
+    /// The date picker the hard-deadline dialog edits (spec 08 §Quick actions).
+    due_date: Entity<DatePickerState>,
     /// Whether the discarded sequences are listed (spec 08 `show-discarded`).
     show_discarded: bool,
     /// The list and details panes, with the widths the user left behind
@@ -201,6 +210,7 @@ impl TriageView {
     /// Build the tab and start loading its rows.
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let picker = cx.new(|cx| CommandState::new(window, cx));
+        let due_date = quick_actions::due_date_picker(window, cx);
         let panes = Panes::new(&services, Screen::Triage, triage_panes(), cx);
 
         let mut view = Self {
@@ -213,6 +223,7 @@ impl TriageView {
             picker_open: false,
             picker_kept: SharedString::default(),
             picker,
+            due_date,
             show_discarded: false,
             panes,
             shown: false,
@@ -229,6 +240,17 @@ impl TriageView {
             |view: &mut Self| &mut view.panes,
         );
         view
+    }
+
+    /// The quick actions of the selected sequence (spec 08 §Quick actions):
+    /// the tab's own model holds them, so the commands act on exactly what the
+    /// pane shows.
+    pub(super) fn quick_issue(&self) -> Option<QuickIssue> {
+        let data = self.data()?;
+        let root_id = self.selected.as_deref()?;
+        data.sequence(root_id)
+            .or_else(|| data.discarded.iter().find(|row| row.root_id == root_id))
+            .map(|row| row.quick.clone())
     }
 
     /// The rows of the tab, once they are loaded.
@@ -326,6 +348,10 @@ impl TriageView {
                         | DataChanged::Buckets
                         | DataChanged::Estimates
                         | DataChanged::Settings
+                        // The row tag of the work in progress and the estimate
+                        // of a ticket just worked on come from the intervals
+                        // (spec 08 §Quick actions).
+                        | DataChanged::Work
                 ) {
                     continue;
                 }
@@ -757,11 +783,45 @@ impl Render for TriageView {
             .on_action(cx.listener(|this, _: &DiscardSelected, window, cx| {
                 this.discard_selected(window, cx);
             }))
+            // The quick actions of spec 08: the same commands as the details
+            // pane's buttons and the rows' context menu.
+            .on_action(cx.listener(|this, _: &ToggleHardDeadline, window, cx| {
+                quick_actions::run(this, QuickCommand::HardDeadline { due: None }, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleWorking, window, cx| {
+                quick_actions::run(this, QuickCommand::Working, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MarkDone, window, cx| {
+                quick_actions::run(this, QuickCommand::Close(CloseKind::Done), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MarkCanceled, window, cx| {
+                quick_actions::run(this, QuickCommand::Close(CloseKind::Canceled), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyIdentifier, window, cx| {
+                quick_actions::run(this, QuickCommand::CopyIdentifier, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyStartPrompt, window, cx| {
+                quick_actions::run(this, QuickCommand::CopyStartPrompt, window, cx);
+            }))
             // The page's commands — and the discarded toggle — act on the
             // selected row, so they stay with the list they act on; the header
             // carries the page's own actions, and this page has none of its own.
             .child(PageHeader::new(Page::Triage))
             // The panes take what the header leaves ([`Panes::group`]).
             .child(content)
+    }
+}
+
+impl QuickHost for TriageView {
+    fn services(&self) -> &Services {
+        &self.services
+    }
+
+    fn quick_issue(&self) -> Option<QuickIssue> {
+        TriageView::quick_issue(self)
+    }
+
+    fn due_date_picker(&self) -> &Entity<DatePickerState> {
+        &self.due_date
     }
 }

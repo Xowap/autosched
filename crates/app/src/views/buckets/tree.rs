@@ -441,6 +441,15 @@ fn sequence_content(
         .when(sequence.hard_deadline().is_some(), |this| {
             this.child(Tag::danger().xsmall().child("Hard"))
         })
+        // The ticket this machine is working on now (spec 08 §Quick actions).
+        .when_some(
+            model
+                .working()
+                .filter(|work| work.ticket == sequence.identifier),
+            |this, work| {
+                this.child(crate::quick_actions::working_tag(work.started, model.now()))
+            },
+        )
         .when(idle, |this| {
             this.child(Tag::new().outline().xsmall().child("idle"))
         })

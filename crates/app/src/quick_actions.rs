@@ -232,8 +232,9 @@ pub struct QuickIssue {
     pub due_date: Option<NaiveDate>,
     /// Whether it carries the configured hard-deadline label right now.
     pub hard_deadline: bool,
-    /// Whether this machine declared it is working on it now.
-    pub working: bool,
+    /// The work this machine declared on it and has not stopped, when there is
+    /// one (spec 08 §Quick actions: the row tag and the status panel).
+    pub working: Option<Working>,
     /// **Mark done** / **Mark canceled** (spec 02 §Mutations); `None` when the
     /// sync never cached the ticket's team states, and the commands are not
     /// drawn then.
@@ -253,7 +254,7 @@ impl QuickIssue {
             state_id: facts.state_id.clone(),
             due_date: node.due_date,
             hard_deadline: has_hard_deadline(node, config),
-            working: false,
+            working: None,
             close: None,
         }
     }
@@ -273,7 +274,7 @@ impl QuickIssue {
             hard_deadline: labels_of(row)
                 .iter()
                 .any(|label| config.is_hard_deadline_label(label)),
-            working: false,
+            working: None,
             close: None,
         }
     }
@@ -284,9 +285,11 @@ impl QuickIssue {
         self
     }
 
-    /// The same issue, flagged when this machine is working on it.
+    /// The same issue, carrying the work this machine declared on it.
     pub fn with_working(mut self, working: Option<&Working>) -> Self {
-        self.working = working.is_some_and(|work| work.ticket == self.identifier);
+        self.working = working
+            .filter(|work| work.ticket == self.identifier)
+            .cloned();
         self
     }
 
@@ -537,13 +540,13 @@ fn controls<H: QuickHost>(
     out.push(
         action_button(
             WORKING_ID,
-            if issue.working {
+            if issue.working.is_some() {
                 "Stop working"
             } else {
                 "Start working"
             },
             QuickAction::Working,
-            issue.working,
+            issue.working.is_some(),
             QuickCommand::Working,
             view.clone(),
         )
@@ -627,7 +630,7 @@ pub fn menu(menu: PopupMenu, issue: &QuickIssue) -> PopupMenu {
     } else {
         "Hard deadline"
     };
-    let working = if issue.working {
+    let working = if issue.working.is_some() {
         "Stop working"
     } else {
         "Start working"
@@ -643,7 +646,7 @@ pub fn menu(menu: PopupMenu, issue: &QuickIssue) -> PopupMenu {
         .item(
             PopupMenuItem::new(working)
                 .icon(Icon::new(IconName::Play))
-                .checked(issue.working)
+                .checked(issue.working.is_some())
                 .action(QuickAction::Working.action()),
         )
         .separator();
@@ -891,7 +894,7 @@ fn set_working<T: 'static>(
     window: &mut Window,
     cx: &mut Context<T>,
 ) {
-    let starting = !issue.working;
+    let starting = issue.working.is_none();
     let identifier = issue.identifier.clone();
     let machine = services
         .settings()

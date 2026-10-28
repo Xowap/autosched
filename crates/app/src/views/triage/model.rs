@@ -18,6 +18,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::data::{self, Accounts, Dataset};
 use crate::issue_state::{CloseCommands, StateCatalog};
+use crate::quick_actions::{QuickIssue, Working};
 
 /// The parts of a cached issue the details pane shows that the issue graph
 /// does not carry (`docs/spec/01`): where the ticket lives in Linear, its team
@@ -142,6 +143,11 @@ pub struct Sequence {
     /// Every member, in the sequence's own order, the head among them
     /// ([`Member::is_head`], `docs/spec/03`).
     pub members: Vec<Member>,
+    /// The quick actions of the root ticket (`docs/spec/08-ui.md` §Quick
+    /// actions): the label toggle, the manual work marker, the close commands
+    /// and the copies, all derived here so the pane renders and acts on the
+    /// same facts.
+    pub quick: QuickIssue,
 }
 
 /// One entry of the "Assign to bucket…" picker (`docs/spec/08`): a bucket path
@@ -188,13 +194,28 @@ impl TriageData {
             .map(|row| (row.id.as_str(), IssueDetail::of(row, &dataset.accounts)))
             .collect();
 
+        // The quick actions of every cached ticket, built once: the details
+        // pane and the rows read the same value (spec 08 §Quick actions).
+        let quick: HashMap<&str, QuickIssue> = dataset
+            .issues
+            .iter()
+            .map(|row| {
+                (
+                    row.id.as_str(),
+                    QuickIssue::of_row(row, graph.config()),
+                )
+            })
+            .collect();
+
         let rows = Rows {
             graph,
             details: &details,
+            quick: &quick,
             estimates: &dataset.estimates,
             worked: &dataset.worked,
             placed: &dataset.placed,
             states: &dataset.states,
+            working: dataset.working.as_ref(),
         };
 
         let sequences = sequence::triage(graph, &dataset.placed, &dataset.discarded)
@@ -319,6 +340,10 @@ struct Rows<'a> {
     placed: &'a HashSet<String>,
     /// The workflow states the commands offer (spec 02 §Mutations).
     states: &'a StateCatalog,
+    /// The quick actions of every cached issue (spec 08 §Quick actions).
+    quick: &'a HashMap<&'a str, QuickIssue>,
+    /// What this machine is working on now, for the row tags.
+    working: Option<&'a Working>,
 }
 
 impl Rows<'_> {
@@ -363,6 +388,19 @@ impl Rows<'_> {
             ),
             estimate_hours: estimate_hours(self.graph, seq, self.estimates, self.worked),
             members: members(self.graph, seq, head.as_deref())?,
+            quick: self
+                .quick
+                .get(root.id.as_str())
+                .with_context(|| format!("issue {} has no cached row", root.identifier))?
+                .clone()
+                .with_close(self.states.commands(
+                    &root.id,
+                    &root.identifier,
+                    detail.account_id,
+                    &detail.team_key,
+                    detail.state_id.as_deref(),
+                ))
+                .with_working(self.working),
         })
     }
 }

@@ -77,6 +77,8 @@ pub fn bind_keys(cx: &mut App) {
     // A page binds the shortcuts of the commands it owns; the shell only calls
     // them, so one place still owns the key map.
     crate::views::triage::bind_keys(cx);
+    crate::views::buckets::bind_keys(cx);
+    crate::views::schedule::bind_keys(cx);
 
     // "Settings…" opens a window, so it takes the desktop shortcut for it
     // (⌘, / Ctrl+,). The alias resolves against the host platform, which is why

@@ -15,6 +15,7 @@ use gpui_kit::component::empty::{
 };
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::link::Link;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -27,7 +28,6 @@ use autosched_core::issue::StateType;
 use autosched_core::sequence::Deadline;
 
 use crate::data::RowId;
-use crate::issue_state::{close_controls, close_issue};
 use crate::shell::space;
 use crate::views::buckets::model::{BucketModel, PlacedSequence, SequenceMember};
 use crate::views::buckets::{
@@ -201,11 +201,19 @@ fn render_sequence(
     sequence: &PlacedSequence,
     cx: &mut Context<BucketsView>,
 ) -> (AnyElement, Option<AnyElement>) {
+    let quick = model.quick_issue(&sequence.root_id);
+    let menu_issue = quick.clone();
     let panel = div()
         .id(SEQ_INSPECTOR_ID)
         .test_support()
         .flex()
         .flex_col()
+        // The inspector carries the same quick actions as the tree's rows
+        // (spec 08 §Quick actions).
+        .context_menu(move |menu, _, _| match &menu_issue {
+            Some(issue) => crate::quick_actions::menu(menu, issue),
+            None => menu,
+        })
         .gap(rems(space::SECTION_GAP))
         .p(rems(space::PANE_PAD))
         .child(section_title("Sequence", cx))
@@ -258,7 +266,13 @@ fn render_sequence(
                     .child(format!("Labels: {}", sequence.labels.join(", "))),
             )
         })
-        .child(close_section(view, model, sequence, cx))
+        .when_some(quick, |this, issue| {
+            this.child(crate::quick_actions::action_row(
+                &issue,
+                &crate::quick_actions::hard_deadline_label(&view.services),
+                cx.weak_entity(),
+            ))
+        })
         .child(work_section(sequence, cx))
         .child(deadline_section(model, sequence, cx))
         .child(members_section(sequence, cx));
@@ -273,38 +287,6 @@ fn render_sequence(
         .into_any_element();
 
     (panel.into_any_element(), Some(move_to_triage))
-}
-
-/// The quick actions that close the ticket (spec 08 §Work buckets, spec 02
-/// §Mutations): **Mark done** and **Mark canceled**, with the team's states when
-/// it has several of a kind.
-///
-/// Nothing is drawn for a ticket whose team's states the sync never cached.
-fn close_section(
-    view: &BucketsView,
-    model: &BucketModel,
-    sequence: &PlacedSequence,
-    cx: &mut Context<BucketsView>,
-) -> AnyElement {
-    let issue_id = sequence.root_id.as_str();
-    let Some(commands) = model.close_commands(issue_id) else {
-        return div().into_any_element();
-    };
-    let services = view.services.clone();
-    let for_run = commands.clone();
-
-    h_flex()
-        .w_full()
-        .flex_wrap()
-        .gap(rems(space::GROUP_GAP))
-        .children(close_controls(
-            &commands,
-            cx.weak_entity(),
-            move |_, window, cx, state| {
-                close_issue(&services, window, cx, for_run.clone(), state);
-            },
-        ))
-        .into_any_element()
 }
 
 /// The head and the estimate of a sequence.

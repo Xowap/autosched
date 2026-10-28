@@ -12,6 +12,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
+    menu::ContextMenuExt as _,
     scroll::Scrollbar,
     tag::Tag,
     v_flex,
@@ -295,6 +296,13 @@ impl TriageView {
                 this.focus_handle.focus(window, cx);
                 this.select(&root_id, cx);
             }))
+            // The quick actions of the row, without leaving the list
+            // (spec 08 §Quick actions): the same commands as the buttons of
+            // the details pane.
+            .context_menu({
+                let issue = row.quick.clone();
+                move |menu, _, _| crate::quick_actions::menu(menu, &issue)
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -346,6 +354,12 @@ impl TriageView {
                             "triage-row-project",
                             &row.identifier,
                             &project,
+                        ))
+                    })
+                    .when_some(row.quick.working.clone(), |this, work| {
+                        this.child(crate::quick_actions::working_tag(
+                            work.started,
+                            self.services.now(),
                         ))
                     })
                     .when_some(row.due, |this, due| this.child(due_badge(due, cx)))
