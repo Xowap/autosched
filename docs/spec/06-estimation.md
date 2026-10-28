@@ -22,9 +22,32 @@ intermediate step, so a re-run costs nothing unless inputs changed.
 | --- | --- | --- |
 | Aspect extraction | `sha256(issue content) + chat_model + prompt_version` | `estimate_aspect` (`content_hash` covers all three) |
 | Embedding | `sha256(aspect text) + embedding_model` — keyed by the **text**, not the issue, so identical aspect texts (across issues or after an issue edit that did not change that aspect) are embedded once | `embedding` (lookup by text hash first) |
-| PCA + feature matrix | `model_version` = hash of (training set ids + their embedding hashes + feature code version) | `model_artifact` blob |
+| PCA + feature matrix | `model_version` = hash of (training set ids + their labels on the coarse grid of §0.1 + chat model + prompt version + embedding model + feature code version) | `model_artifact` blob |
 | Trained model + CV metrics | same `model_version` — retraining is skipped when unchanged | `model_artifact` |
 | Predictions | `(issue content_hash, model_version)` — only recomputed when either changes | `estimate` |
+
+### 0.1 What `model_version` moves on
+
+Refitting is the expensive step of the pipeline (a full cross-validation and a
+GBM fit: minutes on a real history), so `model_version` moves only when the
+training set changed *meaningfully*:
+
+- **Labels** enter it quantised: `ln(hours)` rounded to a `1/16` step
+  (≈6.4 % relative, `LABEL_GRID`). A re-derived interval that moves a label by
+  seconds or a couple of minutes is the same label and does not retrain; hours
+  genuinely moved between tickets do.
+- **The set of examples** enters it: a new label, a lost label, a ticket that
+  became completed, all retrain.
+- **The aspect texts of the examples do not enter it.** Editing one ticket
+  re-extracts that ticket (1 chat call), re-embeds the texts it changed, and
+  recomputes *its own* prediction — the prediction cache key is that ticket's
+  content hash, so an edit is a cache miss for that ticket only. Refitting the
+  model for every other ticket because one wording moved costs minutes of CPU
+  and is not what the user asked for.
+- **Everything that decides what the features mean** enters it: the chat model
+  and the prompt version (they re-derive *every* aspect text), the embedding
+  model (every vector is redone) and the feature code version. An artefact
+  built by other code or over another vector space is never reused.
 
 Scope: a run only extracts and embeds the issues worth paying for — the
 **open** ones (to predict) and the completed ones that are **labels** (§3).
@@ -121,6 +144,13 @@ between anchors and clamped outside) instead.
   summary (calls made vs cache hits, model metrics) is in Activity; the
   Estimation settings section shows cache stats and a **Dry run** button
   that reports how many calls a run would make.
+- The expensive steps — the cross-validation, the fit and the prediction loop
+  — run on the **blocking pool**, on data they own, never on an async worker
+  (spec 08 §Async): a worker kept busy in sync code does not run the tasks
+  queued behind it, starting with the task sqlx spawns to put a released
+  connection back into the pool, and every page load then waits for the whole
+  section ("Failed to acquire connection from pool: Connection pool timed
+  out"). The database reads that stay in the async path are short queries.
 - Each issue's estimate (hours, p10–p90, method) and, on demand, its aspects
   and nearest neighbours are shown in the issue details (Triage / Buckets).
 

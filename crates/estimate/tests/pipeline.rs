@@ -5,6 +5,7 @@
 
 mod common;
 
+use autosched_core::worklog::WorkInterval;
 use autosched_db::repo;
 use autosched_estimate::{
     ASPECT_KEYS, AspectExtractor, Embedder, Error, EvalReport, FOLDS, FakeEmbedder, FakeExtractor,
@@ -442,6 +443,109 @@ async fn a_new_label_retrains_the_model() {
     assert_eq!(
         second.predicted, 14,
         "the model changed: every estimate too"
+    );
+}
+
+/// Hours of an interval of the corpus.
+fn hours_of(interval: &WorkInterval) -> f64 {
+    (interval.end - interval.start).num_milliseconds() as f64 / 3_600_000.0
+}
+
+/// A label that moved by seconds — what a re-derived work interval does — is
+/// the same label, so the artefact is reused and nothing is recomputed
+/// (spec 06 §0).
+#[tokio::test]
+async fn a_label_jitter_does_not_retrain() {
+    let db = db().await;
+    let corpus = synthetic(40, 29);
+    seed_synthetic(&db, &corpus).await;
+
+    let extractor = FakeExtractor::new();
+    let embedder = FakeEmbedder::with_dim(DIM);
+    let first = run(&db, &extractor, &embedder, RunOptions::new(), now())
+        .await
+        .expect("first run");
+    assert!(first.trained);
+
+    // The ingestion recomputes the intervals: one of them ends 36 s later than
+    // it did, which moves one label by a hundredth of an hour.
+    let mut intervals = corpus.intervals.clone();
+    let moved = &corpus.intervals[0];
+    intervals[0] = interval(&moved.ticket, 0, hours_of(moved) + 36.0 / 3600.0);
+    seed_intervals(&db, &intervals).await;
+
+    let second = run(&db, &extractor, &embedder, RunOptions::new(), now())
+        .await
+        .expect("second run");
+    assert!(!second.trained, "a jittered label is the same label");
+    assert_eq!(second.model_version, first.model_version);
+    assert_eq!(second.predicted, 0);
+    assert_eq!(second.predictions_cached, 40);
+    assert_eq!(
+        repo::estimates::artifacts(&db)
+            .await
+            .expect("artefacts")
+            .len(),
+        1,
+        "no second artefact"
+    );
+
+    // A real edit — hours moved between tickets — is a new version.
+    intervals[0] = interval(&moved.ticket, 0, hours_of(moved) + 2.0);
+    seed_intervals(&db, &intervals).await;
+    let third = run(&db, &extractor, &embedder, RunOptions::new(), now())
+        .await
+        .expect("third run");
+    assert!(third.trained, "two hours more is a meaningful change");
+    assert_ne!(third.model_version, first.model_version);
+}
+
+/// One ticket edited (a Linear label added to it, its title rewritten): one
+/// extraction, one embedding request, one prediction — and no retraining,
+/// because the training set itself did not change (spec 06 §0).
+#[tokio::test]
+async fn one_edited_ticket_is_one_extraction_and_one_prediction() {
+    let db = db().await;
+    let corpus = synthetic(40, 31);
+    seed_synthetic(&db, &corpus).await;
+
+    let extractor = CountingExtractor::new();
+    let embedder = CountingEmbedder::new(DIM);
+    let first = run(&db, &extractor, &embedder, RunOptions::new(), now())
+        .await
+        .expect("first run");
+    assert!(first.trained);
+    let calls = embedder.calls();
+
+    // One label added to one ticket that is a training example.
+    let mut edited = corpus.issues[3].clone();
+    edited.labels_json = r#"["Hard Deadline"]"#.to_owned();
+    seed_issues(&db, &[edited]).await;
+
+    let second = run(&db, &extractor, &embedder, RunOptions::new(), now())
+        .await
+        .expect("run after the edit");
+    assert_eq!(second.chat_calls, 1, "one issue to extract");
+    assert_eq!(second.chat_calls_cached, 39);
+    assert_eq!(second.embedding_calls, 1, "the edited texts in one request");
+    assert_eq!(embedder.calls(), calls + 1);
+    assert_eq!(
+        second.training_examples, 40,
+        "the training set itself is unchanged"
+    );
+    assert!(
+        !second.trained,
+        "one edited ticket is not a reason to refit"
+    );
+    assert_eq!(second.model_version, first.model_version);
+    assert_eq!(second.predicted, 1, "the edited ticket only");
+    assert_eq!(second.predictions_cached, 39);
+    assert_eq!(
+        repo::estimates::artifacts(&db)
+            .await
+            .expect("artefacts")
+            .len(),
+        1
     );
 }
 

@@ -171,14 +171,6 @@ impl IssueFeatures {
     pub fn numeric(&self) -> NumericInput {
         self.issue.numeric(&self.aspects)
     }
-
-    /// `sha256` of the five embedded aspect texts, in [`TEXT_ASPECTS`] order:
-    /// what `model_version` hashes (spec 06 §0).
-    pub fn aspect_text_hashes(&self) -> [String; TEXT_ASPECTS.len()] {
-        self.aspects
-            .texts()
-            .map(|text| crate::embedder::text_hash(&text))
-    }
 }
 
 /// The issues whose aspect texts and embeddings are complete, ready to be

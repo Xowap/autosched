@@ -187,6 +187,7 @@ use autosched_estimate::{FakeEmbedder, FakeExtractor};
 pub struct FakeJobClients {
     linear_base_url: Option<String>,
     openrouter_base_url: Option<String>,
+    estimation: Option<Estimation>,
     backup: Arc<dyn Backup>,
     everhour: Arc<dyn ExportApi>,
     machines: Arc<crate::machines::FakeMachines>,
@@ -203,6 +204,7 @@ impl FakeJobClients {
         Self {
             linear_base_url: Some(linear_base_url.into()),
             openrouter_base_url: None,
+            estimation: None,
             backup,
             everhour: Arc::new(autosched_everhour::FakeEverhour::new()),
             machines: Arc::new(crate::machines::FakeMachines::new()),
@@ -229,6 +231,7 @@ impl FakeJobClients {
         Self {
             linear_base_url: None,
             openrouter_base_url: None,
+            estimation: None,
             backup,
             everhour: Arc::new(autosched_everhour::FakeEverhour::new()),
             machines: Arc::new(crate::machines::FakeMachines::new()),
@@ -246,6 +249,20 @@ impl FakeJobClients {
     /// server), instead of the offline extractor and embedder.
     pub fn with_openrouter(mut self, base_url: impl Into<String>) -> Self {
         self.openrouter_base_url = Some(base_url.into());
+        self
+    }
+
+    /// The offline estimator of `extractor` and `embedder` (spec 06 §2), for a
+    /// test that needs a corpus of its own shape.
+    pub fn with_estimation(
+        mut self,
+        extractor: Arc<dyn autosched_estimate::AspectExtractor>,
+        embedder: Arc<dyn autosched_estimate::Embedder>,
+    ) -> Self {
+        self.estimation = Some(Estimation {
+            extractor,
+            embedder,
+        });
         self
     }
 }
@@ -267,6 +284,12 @@ impl JobClients for FakeJobClients {
         chat_model: &str,
         embedding_model: &str,
     ) -> Result<Estimation> {
+        if let Some(estimation) = &self.estimation {
+            return Ok(Estimation {
+                extractor: Arc::clone(&estimation.extractor),
+                embedder: Arc::clone(&estimation.embedder),
+            });
+        }
         match &self.openrouter_base_url {
             Some(base_url) => openrouter_pair(base_url, api_key, chat_model, embedding_model),
             // The offline pipeline of spec 06 §2: deterministic, no network.
