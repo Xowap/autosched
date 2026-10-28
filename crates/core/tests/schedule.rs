@@ -234,10 +234,12 @@ fn killed_bucket_never_appears() {
 /// largest share of the first rounds' hours under all presets (but killed
 /// buckets stay excluded)."
 ///
-/// Under the queue-order visit rule the deadline cannot be *rank 1* — the
-/// ticket at the head of the queue is — but its weight gives it the largest
-/// quantum, so it takes the largest share of the simulated hours, whatever
-/// the preset's exponents do.
+/// The deadline is 10 000 hours of work in 10 focus hours, so it cannot fit
+/// `safety · A` and the *Hard deadlines* super bucket serves it strictly first:
+/// it takes the whole horizon, whatever the preset's exponents do. (Before the
+/// super bucket the queue-order visit rule made this a question of quanta —
+/// the ticket at the head of the queue led the list and the deadline only took
+/// the largest share of the hours.)
 #[test]
 fn hard_deadline_gets_the_largest_share_under_every_preset() {
     // 10 000 h of work in 10 focus hours: r = 1000, so the hard urgency
