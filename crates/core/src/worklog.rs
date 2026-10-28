@@ -742,12 +742,16 @@ pub fn derive_intervals(events: &[WorkEvent], p: &IntervalParams) -> Vec<WorkInt
         // The spans the user declared himself: one per accepted manual marker,
         // closed by the next one or by the session's next `end`.
         for (start, ticket) in &sd.spans {
+            // The span is closed by the next marker of the session (strictly
+            // later: a marker at its own instant is the same declaration) or by
+            // any `end` at or after it — a Stop in the same millisecond ends
+            // the work right away, it does not reopen it.
             let closed_at = sd
                 .spans
                 .iter()
                 .map(|(ts, _)| *ts)
-                .chain(sd.ends.iter().copied())
                 .filter(|ts| *ts > *start)
+                .chain(sd.ends.iter().copied().filter(|ts| *ts >= *start))
                 .min();
             let end = closed_at.unwrap_or(*start + p.trailing_pad);
             out.push(WorkInterval {
@@ -856,15 +860,19 @@ pub struct ManualWork {
 /// The work `machine` declared with **Start working** and never stopped.
 ///
 /// The last event of the machine's manual session decides: a manual marker says
-/// the user is on that ticket, an `end` that he stopped. Reading the events
-/// themselves (rather than the derived intervals) is what makes the answer
-/// immediate and exact: a span that is still open is exactly the work in
-/// progress, and it does not depend on the idle gap or the trailing pad.
+/// the user is on that ticket, an `end` that he stopped. Two events can share
+/// one instant (a Start and a Stop in the same millisecond) and the `end` is
+/// then the later one: the Stop is the last thing the user did.
+///
+/// Reading the events themselves (rather than the derived intervals) is what
+/// makes the answer immediate and exact: a span that is still open is exactly
+/// the work in progress, and it does not depend on the idle gap or the
+/// trailing pad.
 pub fn current_manual(events: &[WorkEvent], machine: &str) -> Option<ManualWork> {
     let last = events
         .iter()
         .filter(|event| event.machine == machine && event.session_id == MANUAL_SESSION)
-        .max_by(|left, right| (left.ts, &left.id).cmp(&(right.ts, &right.id)))?;
+        .max_by_key(|event| (event.ts, event.kind == EventKind::End))?;
     if last.kind != EventKind::Marker {
         return None;
     }
@@ -2034,6 +2042,24 @@ mod tests {
         let fah = out.iter().find(|i| i.ticket == "FAH-84").expect("FAH-84");
         assert_eq!(fah.start, t("2026-10-20T09:30:00Z"));
         assert_eq!(fah.end, t("2026-10-20T10:00:00Z"));
+    }
+
+    /// A Start and a Stop in the same millisecond: the work lasted nothing,
+    /// and the `end` is the last thing the user did.
+    #[test]
+    fn a_stop_in_the_same_instant_ends_the_span_and_the_work() {
+        let start = manual("zbook", "2026-10-20T09:00:00Z", "KFF-129", "start");
+        let stop = end("zbook", MANUAL_SESSION, "2026-10-20T09:00:00Z");
+        let p = params(&["KFF-129"]);
+
+        assert_eq!(
+            current_manual(&[start.clone(), stop.clone()], "zbook"),
+            None,
+            "the Stop wins over the Start it shares an instant with"
+        );
+        let out = derive_intervals(&[start, stop], &p);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].start, out[0].end, "{out:?}");
     }
 
     #[test]

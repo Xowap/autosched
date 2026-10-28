@@ -35,7 +35,6 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::date_picker::{
     DatePicker, DatePickerState, DateRangePreset,
 };
-use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
@@ -433,30 +432,48 @@ fn ask_due_date<H: QuickHost>(
                             .child(DatePicker::new(&picker).presets(presets.clone())),
                     ),
             )
-            .button_props(
-                DialogButtonProps::default()
-                    .show_cancel(true)
-                    .ok_text("Set deadline")
-                    .cancel_text("Cancel"),
+            // The footer is this dialog's own: the confirm button is what runs
+            // the command, and it refuses to when no date is picked — a hard
+            // deadline without one is not a deadline (spec 00 §Glossary).
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(rems(space::GROUP_GAP))
+                    .child(
+                        Button::new("cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("ok")
+                            .primary()
+                            .label("Set deadline")
+                            .on_click(move |_, window, cx| {
+                                let Some(due) = picked_date(&ok_picker, cx) else {
+                                    window.push_notification(
+                                        Notification::warning("Pick a due date, or cancel."),
+                                        cx,
+                                    );
+                                    return;
+                                };
+                                let _ = ok_view.update(cx, |host, cx| {
+                                    run(
+                                        host,
+                                        QuickCommand::HardDeadline { due: Some(due) },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
             )
-            .on_ok(move |_, window, cx| {
-                let Some(due) = picked_date(&ok_picker, cx) else {
-                    window.push_notification(
-                        Notification::warning("Pick a due date, or cancel."),
-                        cx,
-                    );
-                    return false;
-                };
-                let _ = ok_view.update(cx, |host, cx| {
-                    run(host, QuickCommand::HardDeadline { due: Some(due) }, window, cx);
-                });
-                true
-            })
     });
 }
 
 /// The presets the due-date dialog offers: a click and the date is set.
-pub fn due_date_presets(today: NaiveDate) -> Vec<DateRangePreset> {
+fn due_date_presets(today: NaiveDate) -> Vec<DateRangePreset> {
     vec![
         DateRangePreset::single("Today", today),
         DateRangePreset::single("In a week", today + chrono::Duration::days(7)),
@@ -688,12 +705,26 @@ pub fn hard_deadline_label(services: &Services) -> String {
 
 /// The row tag that says a ticket is being worked on now (spec 08 §Quick
 /// actions: "visible … row tag").
-pub fn working_tag(started: DateTime<Utc>, now: DateTime<Utc>) -> AnyElement {
+///
+/// The identifier is not decoration: it is the tag's own [`ElementId`], so the
+/// UI tests (and a screen reader) name the ticket the tag belongs to.
+pub fn working_tag(
+    identifier: &str,
+    started: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> AnyElement {
     let ago = crate::shell::ago(started, now);
+    // The tag itself carries no `ElementId` (a kit `Tag` is a styled chip), so
+    // the ticket is named by a node of its own, like every other tag of a row
+    // (`crate::views::tag_text`, spec 10 §Harness).
     Tag::success()
         .outline()
         .xsmall()
-        .child(SharedString::from(format!("working · {ago}")))
+        .child(crate::views::tag_text(
+            working_tag_id(identifier),
+            format!("working · {ago}"),
+            format!("{identifier} is being worked on now, started {ago}"),
+        ))
         .into_any_element()
 }
 

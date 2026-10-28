@@ -358,6 +358,7 @@ impl TriageView {
                     })
                     .when_some(row.quick.working.clone(), |this, work| {
                         this.child(crate::quick_actions::working_tag(
+                            &row.identifier,
                             work.started,
                             self.services.now(),
                         ))

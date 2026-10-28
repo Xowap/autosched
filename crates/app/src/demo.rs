@@ -158,6 +158,12 @@ pub fn state_id(team_key: &str, slug: &str) -> String {
     format!("{team_key}-{slug}")
 }
 
+/// The Linear UUID of one team of the demo workspace: `team-<KEY>`, the id the
+/// cached workflow states and the e2e `FakeLinear` use (spec 02 §Mutations).
+pub fn team_id(team_key: &str) -> String {
+    format!("team-{team_key}")
+}
+
 /// The slug of the demo state a lifecycle is in (`Lifecycle::Completed` →
 /// `done`).
 fn state_slug(state: Lifecycle) -> &'static str {
@@ -189,7 +195,7 @@ fn team_states() -> Vec<autosched_linear::TeamStates> {
     team_keys()
         .into_iter()
         .map(|key| autosched_linear::TeamStates {
-            id: format!("team-{key}"),
+            id: team_id(key),
             key: key.to_owned(),
             name: key.to_owned(),
             states: workflow_states()

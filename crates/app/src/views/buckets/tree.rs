@@ -447,7 +447,11 @@ fn sequence_content(
                 .working()
                 .filter(|work| work.ticket == sequence.identifier),
             |this, work| {
-                this.child(crate::quick_actions::working_tag(work.started, model.now()))
+                this.child(crate::quick_actions::working_tag(
+                    &sequence.identifier,
+                    work.started,
+                    model.now(),
+                ))
             },
         )
         .when(idle, |this| {
