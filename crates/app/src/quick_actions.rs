@@ -310,7 +310,7 @@ impl QuickIssue {
 
 /// Whether `node` carries the configured hard-deadline label
 /// (`docs/spec/00-overview.md` §Glossary: case-insensitive).
-pub fn has_hard_deadline(node: &IssueNode, config: &GraphConfig) -> bool {
+fn has_hard_deadline(node: &IssueNode, config: &GraphConfig) -> bool {
     node.labels
         .iter()
         .any(|label| config.is_hard_deadline_label(label))

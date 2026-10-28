@@ -33,11 +33,11 @@ async fn a_manual_start_and_stop_become_the_declared_interval() {
         .expect("cache the ticket the user is working on");
 
     ManualEvent::start("zbook", "KFF-129", at("2026-10-27T09:00:00.000Z"))
-        .write(&machine_dir)
+        .append(&machine_dir)
         .await
         .expect("the Start is written");
     ManualEvent::stop("zbook", at("2026-10-27T12:30:00.000Z"))
-        .write(&machine_dir)
+        .append(&machine_dir)
         .await
         .expect("the Stop is written");
 
@@ -96,7 +96,7 @@ async fn an_open_manual_start_is_the_work_in_progress() {
         .expect("cache the ticket");
 
     ManualEvent::start("zbook", "KFF-129", at("2026-10-27T09:00:00.000Z"))
-        .write(&machine_dir)
+        .append(&machine_dir)
         .await
         .expect("the Start is written");
     ingest_local(&db, &machine_dir, now())

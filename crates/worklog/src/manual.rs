@@ -56,21 +56,6 @@ impl ManualEvent {
         &self.event
     }
 
-    /// The machine the event declares itself from.
-    pub fn machine(&self) -> &str {
-        &self.event.machine
-    }
-
-    /// The ticket a Start names; `None` for a Stop.
-    pub fn ticket(&self) -> Option<&str> {
-        self.event.ticket.as_deref()
-    }
-
-    /// The instant of the event.
-    pub fn ts(&self) -> DateTime<Utc> {
-        self.event.ts
-    }
-
     /// The JSONL line of the event, `\n` terminated (spec 05 §1).
     pub fn line(&self) -> Result<String> {
         let mut line = serde_json::to_string(&self.event).map_err(|error| Error::Manual {
@@ -176,34 +161,6 @@ pub fn event_path(machine_dir: &Path, ts: DateTime<Utc>) -> PathBuf {
     machine_dir
         .join(LIVE)
         .join(format!("{}.jsonl", ts.format("%Y-%m-%d")))
-}
-
-/// Whether `machine_dir` holds anything yet.
-///
-/// The Work reports settings show and the commands say where the reports go; a
-/// machine that never produced one has no directory at all (spec 05 §1: the
-/// plugin creates it), which is "nothing yet", not an error.
-pub fn reports_exist(machine_dir: &Path) -> bool {
-    machine_dir.is_dir()
-}
-
-/// What one manual command wrote, for the notification the pages show.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManualWrite {
-    /// The file the event was appended to.
-    pub path: PathBuf,
-    /// The instants of the event.
-    pub ts: DateTime<Utc>,
-}
-
-impl ManualEvent {
-    /// Append the event and report what was written.
-    pub async fn write(&self, machine_dir: &Path) -> Result<ManualWrite> {
-        Ok(ManualWrite {
-            path: self.append(machine_dir).await?,
-            ts: self.event.ts,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -334,17 +291,16 @@ mod tests {
         let machine_dir = dir.path().join("zbook");
 
         let start = ManualEvent::start("zbook", "KFF-129", at(2026, 10, 20, 9));
-        let write = start.write(&machine_dir).await.unwrap();
-        assert_eq!(
-            write.path,
-            machine_dir.join("live/2026-10-20.jsonl"),
-            "the directories are created for the first event"
-        );
+        let path = start
+            .append(&machine_dir)
+            .await
+            .expect("the first event creates the directories");
+        assert_eq!(path, machine_dir.join("live/2026-10-20.jsonl"));
 
         let stop = ManualEvent::stop("zbook", at(2026, 10, 20, 11));
-        stop.write(&machine_dir).await.unwrap();
+        stop.append(&machine_dir).await.unwrap();
 
-        let lines: Vec<String> = tokio::fs::read_to_string(&write.path)
+        let lines: Vec<String> = tokio::fs::read_to_string(&path)
             .await
             .unwrap()
             .lines()
@@ -357,7 +313,5 @@ mod tests {
             .collect();
         assert_eq!(events[0], *start.event());
         assert_eq!(events[1], *stop.event());
-        assert!(!reports_exist(&dir.path().join("other")), "another machine");
-        assert!(reports_exist(&machine_dir));
     }
 }
