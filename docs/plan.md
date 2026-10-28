@@ -123,6 +123,14 @@ B. Hard deadlines use the p90 estimate for R in U and in the feasibility pass (s
 D. Calendar floor: within the last `hard_floor_days` (default 2) working days before a hard deadline, U ≥ `hard_floor_urgency` (default 10).
 Pure core, spec 04 updated, table-driven tests incl. the REMY-454 tree reproduced as a fixture (asserts it lands in the first slots needed to finish by Fri with margin), existing SRR tests kept green; Tune exposes the new params; top picks per strategy follow.
 
+### T35 — Quick actions on any selected issue (user, 2026-10-28) — status: todo — deps T28
+One shared quick-action set on the selected issue in Triage, Work buckets, Scheduling (and Work log where it makes sense): buttons in the details/inspector/explanation + context menu + keyboard shortcuts (listed in the UI, spec 08):
+1. **Hard deadline** toggle: adds/removes the `Hard Deadline` label (the configured `hard_deadline_label`) in Linear (`issueUpdate` labelIds or `issueAddLabel`/`issueRemoveLabel`; label id looked up by name for the issue's team/workspace and cached; create nothing silently — if the label does not exist, say so). If the issue has no due date, ask for one (date picker) and set `dueDate` in the same action. Undoable.
+2. **Start / Stop working** (declarative): writes a `manual` marker (confidence 1.0) / an `end` event into this machine's own work-report JSONL (same schema, spec 05 §1) so the ordinary pipeline derives the interval; the app shows which issue is being worked on now (status panel + row tag) and Stop ends it; starting another issue switches. Manual markers never suppressed by S1–S4. Does not touch Linear.
+3. **Mark done / Mark canceled** (exists from T28) available everywhere above + shortcuts.
+4. **Copy**: Ctrl+C copies the identifier of the selected issue; Ctrl+Shift+C copies a starting prompt (e.g. `Work on REMY-454 — <title>\n<linear url>`) that the plugin's detector recognizes as a work start (assert with the real detector: user_intent ≥ 0.85); a toast confirms.
+Tests (core/worklog/plugin/app UI), wiremock for Linear writes, shots light/dark.
+
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
 Spec 12 §2, 00 §Configuration, 13 (account tables). Replace the TOML `Config` by the typed `Settings` model stored in `setting` (`config.<section>`), `Secrets` trait (keyring via the Secret Service crate already in the dependency graph — check `oo7`/`keyring` — + in-memory impl), migrations for `linear_account`, `everhour_account`, `issue.account_id` (+ uniqueness `(account_id, identifier)`), multi-account viewer set in `GraphConfig`. Remove the CLI subcommands of T10a (keep `--db`, `--demo`). Settings window with all sections and Test buttons (Test buttons call the real clients). UI tests + screenshots per section.
 
