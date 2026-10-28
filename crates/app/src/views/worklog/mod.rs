@@ -665,11 +665,18 @@ impl WorklogView {
 
         h_flex()
             .id(week_id(week.week))
+            // The row says the week's wall clock; its name also carries the
+            // days it holds and, while tickets ran in parallel, the attributed
+            // sum the range and the days show (spec 14 §Header).
             .aria_label(SharedString::from(format!(
-                "{} · {} · {} of wall clock",
+                "{} · {} · {} of wall clock{}",
                 week.label(),
                 days_text(week.worked_days()),
-                wall_text(week.wall_hours)
+                wall_text(week.wall_hours),
+                match attributed_note(week.hours, week.wall_hours) {
+                    Some(note) => format!(" · {note}"),
+                    None => String::new(),
+                }
             )))
             .test_support()
             .w_full()

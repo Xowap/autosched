@@ -257,13 +257,13 @@ pub struct WeekTotals {
     pub days: Vec<DayTotals>,
 }
 
-/// One day of a week strip: a date of the range and what it holds.
+/// One day of a week strip: a date of the range and the wall clock it holds
+/// (spec 14 §Header). The day's attributed sum is the day card's own, a step
+/// below the strip.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DayTotals {
     /// The day, as the boundary names it.
     pub date: NaiveDate,
-    /// Hours attributed to its tickets.
-    pub hours: f64,
     /// Wall-clock hours it covers.
     pub wall_hours: f64,
 }
@@ -705,7 +705,6 @@ fn week_totals(range: &DateRange, days: &[WorklogDay]) -> Vec<WeekTotals> {
         });
         total.days.push(DayTotals {
             date,
-            hours: worked.map(|day| day.hours).unwrap_or(0.0),
             wall_hours: worked.map(|day| day.wall_hours).unwrap_or(0.0),
         });
     }
@@ -1461,7 +1460,7 @@ mod tests {
             data.weeks
                 .iter()
                 .flat_map(|week| week.days.iter())
-                .all(|day| day.wall_hours == 0.0 && day.hours == 0.0)
+                .all(|day| day.wall_hours == 0.0)
         );
         assert_eq!(data.hours, 0.0);
         assert_eq!(data.worked_days, 0);
