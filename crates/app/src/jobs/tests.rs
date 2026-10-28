@@ -1491,8 +1491,12 @@ async fn training_on_the_history_fetches_what_the_markers_name_first() {
         panic!("the training failed: {event:?}");
     };
     assert!(summary.contains("1 tickets named by markers"), "{summary}");
-    assert!(summary.contains("1 not cached"), "{summary}");
-    assert!(summary.contains("1 fetched from Linear"), "{summary}");
+    // The startup ingestion may have fetched it first (it fetches what the
+    // markers name too); either way it is cached before the estimation.
+    assert!(
+        summary.contains("1 not cached (1 fetched from Linear") || summary.contains("0 not cached"),
+        "{summary}"
+    );
     assert!(summary.contains("estimated"), "{summary}");
 
     // The fetched ticket is cached under the account, and the run is in
@@ -1507,6 +1511,70 @@ async fn training_on_the_history_fetches_what_the_markers_name_first() {
         .await;
     assert_eq!(run.status, repo::jobs::OK);
     assert_eq!(run.trigger, "manual");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingesting_fetches_the_tickets_the_markers_name() {
+    let server = fake_linear_with_identifiers().await;
+    let (db, settings) = database().await;
+    let account =
+        repo::accounts::create_linear(&db, "work", &format!("{}/graphql", server.uri()), now())
+            .await
+            .expect("the account is created")
+            .id;
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(&secret::linear(account), "test-key")
+        .await
+        .expect("the key is stored");
+    let marker = {
+        use autosched_core::worklog::{EventKind, MarkerSource, WORK_EVENT_VERSION, WorkEvent};
+        WorkEvent {
+            v: WORK_EVENT_VERSION,
+            id: "old-marker".to_owned(),
+            kind: EventKind::Marker,
+            ts: now() - TimeDelta::days(400),
+            machine: "testmachine".to_owned(),
+            session_id: "ses_old".to_owned(),
+            parent_session_id: None,
+            directory: Some("/home/remys/dev/kff".to_owned()),
+            role: None,
+            message_id: Some("msg_old".to_owned()),
+            ticket: Some("KFF-129".to_owned()),
+            source: Some(MarkerSource::UserIntent),
+            confidence: Some(0.9),
+            evidence: Some("Implement KFF-129".to_owned()),
+        }
+    };
+    repo::worklog::insert_events(&db, &[marker])
+        .await
+        .expect("the marker is stored");
+
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let clients = Arc::new(FakeJobClients::new(
+        format!("{}/graphql", server.uri()),
+        no_backup(clock),
+    ));
+    let harness = Harness::start(db.clone(), None, settings, clients, secrets);
+
+    // A ticket worked on long ago is neither open nor mine any more: the
+    // sync never cached it, so the ingestion fetches it (spec 05 §5).
+    harness.runner.run_now(JobId::WorkReports);
+    let run = harness
+        .wait_run("work-reports", "finished", |run| {
+            !run.is_running() && run.summary().is_some_and(|text| text.contains("fetched"))
+        })
+        .await;
+    assert_eq!(run.status, repo::jobs::OK, "{run:?}");
+    assert!(
+        run.summary()
+            .is_some_and(|text| text.contains("1 fetched from Linear")),
+        "{run:?}"
+    );
+    repo::issues::get_by_identifier(&db, "KFF-129")
+        .await
+        .expect("the issue is readable")
+        .expect("the ticket the marker named was fetched");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
