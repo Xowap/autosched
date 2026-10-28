@@ -348,8 +348,12 @@ pub async fn run(
         .map(|row| (row.issue_id.clone(), row))
         .collect();
 
-    let (fitted, metrics, trained) = match model::active(db).await? {
-        Some(active) if active.version == version => (active.model, active.metrics, false),
+    // A model of the same feature space trained less than a day ago stands in
+    // for this training set (spec 06 §0.1): its version keys the predictions.
+    let (fitted, metrics, trained, version) = match model::active(db).await? {
+        Some(active) if model::reusable(&active, &version, now) => {
+            (active.model, active.metrics, false, active.version)
+        }
         _ => {
             let (fitted, metrics) = blocking("the cross-validation and the fit", move || {
                 let metrics = cross_validate(&examples, FOLDS)?;
@@ -358,7 +362,7 @@ pub async fn run(
             })
             .await?;
             model::save(db, &fitted, &metrics, &version, now).await?;
-            (fitted, metrics, true)
+            (fitted, metrics, true, version)
         }
     };
 

@@ -418,12 +418,21 @@ async fn a_new_label_retrains_the_model() {
     intervals[0] = interval(&corpus.intervals[0].ticket, 0, 9.0);
     seed_intervals(&db, &intervals).await;
 
-    let second = run(&db, &extractor, &embedder, RunOptions::new(), now())
+    // Within the day the model trained, it stands in for the new set (spec 06
+    // §0.1: at most one refit a day).
+    let same_day = run(&db, &extractor, &embedder, RunOptions::new(), now())
+        .await
+        .expect("same-day run");
+    assert!(!same_day.trained, "a model less than a day old is kept");
+    assert_eq!(same_day.model_version, first.model_version);
+
+    let next_day = now() + chrono::TimeDelta::hours(25);
+    let second = run(&db, &extractor, &embedder, RunOptions::new(), next_day)
         .await
         .expect("second run");
     assert_eq!(second.chat_calls, 0, "the aspects are still cached");
     assert_eq!(second.embedding_calls, 0, "the texts did not change");
-    assert!(second.trained, "a new label retrains");
+    assert!(second.trained, "a new label retrains the next day");
     assert_ne!(second.model_version, first.model_version);
     assert_eq!(
         repo::estimates::artifacts(&db)
@@ -493,10 +502,19 @@ async fn a_label_jitter_does_not_retrain() {
     // A real edit — hours moved between tickets — is a new version.
     intervals[0] = interval(&moved.ticket, 0, hours_of(moved) + 2.0);
     seed_intervals(&db, &intervals).await;
-    let third = run(&db, &extractor, &embedder, RunOptions::new(), now())
-        .await
-        .expect("third run");
-    assert!(third.trained, "two hours more is a meaningful change");
+    let third = run(
+        &db,
+        &extractor,
+        &embedder,
+        RunOptions::new(),
+        now() + chrono::TimeDelta::hours(25),
+    )
+    .await
+    .expect("third run");
+    assert!(
+        third.trained,
+        "two hours more is a meaningful change, a day later"
+    );
     assert_ne!(third.model_version, first.model_version);
 }
 

@@ -73,21 +73,48 @@ pub fn model_version(
     entries.sort();
 
     let mut hasher = Sha256::new();
-    hasher.update(FEATURE_VERSION.as_bytes());
-    hasher.update(b"\n");
-    // The vectors, not just the texts: the same text embedded by another
-    // model is another vector (spec 06 §0).
-    hasher.update(embedding_model.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(chat_model.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(crate::aspects::PROMPT_VERSION.as_bytes());
     for entry in entries {
-        hasher.update(b"\n");
         hasher.update(entry.as_bytes());
+        hasher.update(b"\n");
+    }
+    let set = hex::encode(hasher.finalize());
+    format!(
+        "{}-{}",
+        feature_space(embedding_model, chat_model),
+        &set[..16]
+    )
+}
+
+/// What decides what the features *mean*: [`FEATURE_VERSION`], the embedding
+/// model (the same text embedded by another model is another vector) and the
+/// extraction contract (chat model + [`PROMPT_VERSION`]). The prefix of every
+/// `model_version`: two versions sharing it can predict each other's issues.
+fn feature_space(embedding_model: &str, chat_model: &str) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        FEATURE_VERSION,
+        embedding_model,
+        chat_model,
+        crate::aspects::PROMPT_VERSION,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\n");
     }
     let digest = hex::encode(hasher.finalize());
-    format!("{FEATURE_VERSION}-{}", &digest[..16])
+    format!("{FEATURE_VERSION}-{}", &digest[..8])
+}
+
+/// How long a model whose feature space is still current is kept although its
+/// training set moved (spec 06 §0.1): the data changes slowly, a refit costs
+/// minutes of CPU, so it happens at most once a day.
+pub const RETRAIN_INTERVAL: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
+/// `true` when the artefact of `active` can stand in for a model of
+/// `version`: same feature space, trained less than [`RETRAIN_INTERVAL`] ago.
+pub fn reusable(active: &ActiveModel, version: &str, now: DateTime<Utc>) -> bool {
+    let space = |version: &str| version.rsplit_once('-').map(|(space, _)| space.to_owned());
+    active.version == version
+        || (space(&active.version) == space(version) && now - active.trained_at < RETRAIN_INTERVAL)
 }
 
 /// The label of one example as `model_version` sees it: a positive hour count
@@ -225,6 +252,8 @@ pub struct ActiveModel {
     pub model: FittedModel,
     /// The metrics stored with the artefact (`metrics_json`).
     pub metrics: EvalReport,
+    /// When it was trained.
+    pub trained_at: DateTime<Utc>,
 }
 
 /// Store `model` under `version` and make it the active artefact (spec 06 §5).
@@ -275,6 +304,7 @@ pub async fn active(db: &DatabaseConnection) -> Result<Option<ActiveModel>> {
         version: row.version,
         model,
         metrics,
+        trained_at: row.trained_at,
     }))
 }
 

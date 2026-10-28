@@ -51,7 +51,14 @@ training set changed *meaningfully*:
 - **Everything that decides what the features mean** enters it: the chat model
   and the prompt version (they re-derive *every* aspect text), the embedding
   model (every vector is redone) and the feature code version. An artefact
-  built by other code or over another vector space is never reused.
+  built by other code or over another vector space is never reused. These
+  form the version's prefix (the *feature space*).
+- **At most one refit a day** (user, 2026-10-28: "data doesn't change that
+  fast"). An active artefact of the same feature space trained less than 24 h
+  ago (`RETRAIN_INTERVAL`) stands in for a moved training set: predictions are
+  made — and keyed — with it. The next run past the 24 h refits. A change of
+  feature space always refits at once (the old model cannot read the new
+  features).
 
 Scope: a run only extracts and embeds the issues worth paying for — the
 **open** ones (to predict) and the completed ones that are **labels** (§3).
