@@ -80,20 +80,18 @@ fn deadline_reason(ctx: &ReasonContext<'_>, deadline: Deadline) -> String {
         ctx.remaining
     };
     let r = remaining / available.max(0.1);
-    let floor = weights::deadline_urgency(
+    // The calendar floor of spec 04 §Node weights is what makes a deadline in
+    // its last working days urgent, over what the curve alone says; the
+    // sentence names those days when it is what decided the urgency.
+    let curve = weights::deadline_urgency_curve(
         deadline,
         ctx.remaining,
         ctx.remaining_p90,
         ctx.focus,
         ctx.params,
-    ) > weights::deadline_urgency_curve(
-        deadline,
-        ctx.remaining,
-        ctx.remaining_p90,
-        ctx.focus,
-        ctx.params,
-    ) + 1e-9;
-    let in_its_last_days = floor.then(|| ctx.focus.working_days_until(deadline.date));
+    );
+    let floored = weights::calendar_floor(deadline, ctx.focus, ctx.params) > curve;
+    let in_its_last_days = floored.then(|| ctx.focus.working_days_until(deadline.date));
 
     if deadline.hard {
         if available <= 0.0 {

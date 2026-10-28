@@ -181,9 +181,6 @@ pub struct Dataset {
     /// Estimated hours per issue id (spec 06); leaves that are missing fall
     /// back to the core default.
     pub estimates: HashMap<String, f64>,
-    /// The `p90` of those estimates, per issue id (spec 06): what a hard
-    /// deadline is weighed against.
-    pub estimates_p90: HashMap<String, f64>,
     /// Worked hours per ticket identifier (spec 05).
     pub worked: HashMap<String, f64>,
     /// Root issue ids placed in a bucket.
@@ -204,13 +201,13 @@ impl Dataset {
     /// Load the whole dataset from the database and the configuration.
     pub async fn load(db: &DatabaseConnection, settings: &Settings) -> Result<Self> {
         let cache = load_cache(db, settings).await?;
+        let (mean, _) = estimates(db).await?;
         Ok(Self {
             issues: cache.issues,
             graph: cache.graph,
             accounts: cache.accounts,
             states: cache.states,
-            estimates: estimates(db).await?,
-            estimates_p90: estimates_p90(db).await?,
+            estimates: mean,
             worked: worked(db).await?,
             placed: repo::placements::placed_issue_ids(db)
                 .await?
@@ -224,26 +221,23 @@ impl Dataset {
     }
 }
 
-/// Estimated hours per issue id (the estimate's mean, spec 06).
-pub async fn estimates(db: &DatabaseConnection) -> Result<HashMap<String, f64>> {
-    Ok(repo::estimates::estimates(db)
-        .await?
-        .into_iter()
-        .map(|estimate| (estimate.issue_id, estimate.hours))
-        .collect())
-}
-
-/// The `p90` of the estimates, per issue id (spec 06).
+/// The estimated hours of every issue, keyed by issue id, at the estimate's
+/// mean and at its `p90` (spec 06): one read of the table fills both.
 ///
-/// The app hands it to the scheduler next to the mean: a hard deadline is
-/// weighed and promised against the worst case of the work it requires
-/// (spec 04 §Hard deadlines are guarantees).
-pub async fn estimates_p90(db: &DatabaseConnection) -> Result<HashMap<String, f64>> {
-    Ok(repo::estimates::estimates(db)
-        .await?
-        .into_iter()
-        .map(|estimate| (estimate.issue_id, estimate.p90))
-        .collect())
+/// The scheduler needs them side by side: a soft deadline is weighed with the
+/// mean and a hard one with the worst case of the work it requires, which is
+/// also what the promise is measured against (spec 04 §Hard deadlines are
+/// guarantees).
+async fn estimates(
+    db: &DatabaseConnection,
+) -> Result<(HashMap<String, f64>, HashMap<String, f64>)> {
+    let mut mean = HashMap::new();
+    let mut p90 = HashMap::new();
+    for estimate in repo::estimates::estimates(db).await? {
+        mean.insert(estimate.issue_id.clone(), estimate.hours);
+        p90.insert(estimate.issue_id, estimate.p90);
+    }
+    Ok((mean, p90))
 }
 
 /// Worked hours per ticket identifier (spec 05: the union of the work
@@ -812,6 +806,7 @@ impl BucketData {
         let intervals = repo::worklog::intervals(db).await?;
         let cache = load_cache(db, settings).await?;
         let from = now - Duration::days(WORKED_WINDOW_DAYS);
+        let (estimates, estimates_p90) = estimates(db).await?;
         Ok(Self {
             buckets: repo::buckets::list(db).await?,
             placements: repo::placements::list(db).await?,
@@ -820,8 +815,8 @@ impl BucketData {
             projects: projects_of(&cache.issues),
             facts: ticket_facts(&cache.issues),
             states: cache.states,
-            estimates: estimates(db).await?,
-            estimates_p90: estimates_p90(db).await?,
+            estimates,
+            estimates_p90,
             worked: worked_hours(&intervals, Attribution::Full),
             worked_recent: worked_hours_between(&intervals, from, now),
             intervals,

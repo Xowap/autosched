@@ -132,10 +132,14 @@ pub(crate) fn plan(
     params: &StrategyParams,
     focus: &dyn FocusHours,
 ) -> Vec<Suggestion> {
-    let provisional = serve(root, params, focus, &[]);
-    let promotions = Sim::new(root, params, focus).promotions(&provisional, focus, params);
+    let mut provisional = Sim::new(root, params, focus);
+    provisional.init_surplus();
+    provisional.run();
+    let plan = std::mem::take(&mut provisional.suggestions);
+    let promotions = provisional.promotions(&plan);
+
     let mut suggestions = match promotions.is_empty() {
-        true => provisional,
+        true => plan,
         false => serve(root, params, focus, &promotions),
     };
     deadlines::flag_soft_at_risk(&mut suggestions);
@@ -152,25 +156,9 @@ fn serve(
     let mut sim = Sim::new(root, params, focus);
     sim.init_surplus();
     for promotion in promotions {
-        sim.serve_super(promotion, params);
+        sim.serve_super(promotion);
     }
-
-    // The simulation normally stops on `max_suggestions`, on the horizon, or
-    // when nothing is active: a visit charges a positive quantum and every
-    // packet it credits back is positive, so the surplus counters always
-    // drain. A hand-edited `StrategyParams` (NaN quantum, …) can freeze that
-    // accounting and turn visits into no-ops; the step budget turns that
-    // livelock into a truncated suggestion list.
-    let step_budget = (params.max_suggestions as u64)
-        .saturating_mul(4096)
-        .saturating_add(1_000_000);
-    let root = sim.root;
-    for _ in 0..step_budget {
-        if sim.should_stop() || !sim.node_active(root) {
-            break;
-        }
-        sim.visit(root);
-    }
+    sim.run();
     sim.suggestions
 }
 
@@ -219,6 +207,27 @@ impl<'a> Sim<'a> {
 
     // ----- small accessors ------------------------------------------------
 
+    /// Take visit steps of the root until the plan stops.
+    ///
+    /// The simulation normally stops on `max_suggestions`, on the horizon, or
+    /// when nothing is active: a visit charges a positive quantum and every
+    /// packet it credits back is positive, so the surplus counters always
+    /// drain. A hand-edited `StrategyParams` (NaN quantum, …) can freeze that
+    /// accounting and turn visits into no-ops; the step budget turns that
+    /// livelock into a truncated suggestion list.
+    fn run(&mut self) {
+        let step_budget = (self.params.max_suggestions as u64)
+            .saturating_mul(4096)
+            .saturating_add(1_000_000);
+        let root = self.root;
+        for _ in 0..step_budget {
+            if self.should_stop() || !self.node_active(root) {
+                break;
+            }
+            self.visit(root);
+        }
+    }
+
     /// The runtime node of a sequence, by root id.
     fn node_of(&self, root_id: &str) -> Option<usize> {
         self.nodes.iter().position(|node| match node {
@@ -234,12 +243,7 @@ impl<'a> Sim<'a> {
     /// Only the sequences the simulation built are candidates, so a killed
     /// bucket or an idle sequence stays out, exactly like it stays out of the
     /// plan.
-    fn promotions(
-        &self,
-        provisional: &[Suggestion],
-        focus: &dyn FocusHours,
-        params: &StrategyParams,
-    ) -> Vec<Promotion> {
+    fn promotions(&self, provisional: &[Suggestion]) -> Vec<Promotion> {
         let candidates: Vec<deadlines::Candidate<'_>> = self
             .nodes
             .iter()
@@ -251,7 +255,7 @@ impl<'a> Sim<'a> {
                 RtNode::Bucket(_) => None,
             })
             .collect();
-        deadlines::promotions(&candidates, provisional, focus, params)
+        deadlines::promotions(&candidates, provisional, self.focus, self.params)
     }
 
     /// Serve one promoted sequence strictly first: the packets of the work its
@@ -262,12 +266,15 @@ impl<'a> Sim<'a> {
     /// drained: the rest of it stays in its own bucket and competes there. The
     /// work served is charged to that bucket's surplus counters, so the horizon
     /// stays fair over the whole plan.
-    fn serve_super(&mut self, promotion: &Promotion, params: &StrategyParams) {
+    fn serve_super(&mut self, promotion: &Promotion) {
         let Some(node) = self.node_of(&promotion.root_id) else {
             return;
         };
         let mut emitted = 0.0;
-        let mut budget = (params.max_suggestions as u64).saturating_add(1_000_000);
+        // A hand-edited `max_slice_hours` (NaN, say) would make every packet
+        // negative-sized and the required hours unreachable: the budget turns
+        // that livelock into a truncated super bucket.
+        let mut budget = (self.params.max_suggestions as u64).saturating_add(1_000_000);
         while self.node_active(node)
             && !self.should_stop()
             && emitted < promotion.serves - EPS
@@ -285,7 +292,7 @@ impl<'a> Sim<'a> {
             deadlines::push_reason(
                 &mut self.suggestions,
                 &promotion.root_id,
-                promotion.reason(params),
+                promotion.reason(self.params),
             );
         }
     }
