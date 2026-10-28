@@ -10,11 +10,11 @@ trust (or question) the time attributed to tickets.
   the range in it (Mon…Sun, `1h20m` or `·` when nothing was worked on that
   day) and the week's own wall clock at its trailing edge. The
   Full-attribution sum — every ticket credited its own time — is the page's
-  *second* number: muted, beside the wall clock, and shown only while tickets
-  ran in parallel. It is never the page's first number.
+  *second* number: muted, beside every wall clock (range, week, day), always shown so both
+  read at once (user, 2026-10-28). It is never the page's first number.
 - **Day list** (scrollable, `("worklog-day", date)`): per day (04:00–04:00
   window, spec 11), the day's **wall clock** as its headline ("Tue 27 Oct ·
-  3h12m", the attributed sum muted beside it when it differs), a **timeline**
+  3h12m", the attributed sum muted beside it), a **timeline**
   of the day (horizontal bars per ticket, colour per ticket, same component as
   the Everhour preview — one shared timeline view, not two), then the tickets
   of the day as rows with fixed trailing columns: identifier and title

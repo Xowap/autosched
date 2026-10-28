@@ -418,7 +418,7 @@ fn the_week_is_listed_day_by_day_with_its_totals(cx: &mut TestAppContext) {
 
     // The headline is the wall clock — the time that actually passed — over
     // the range and over its ISO week; the attributed sum is the muted note
-    // beside it, and only while tickets ran in parallel (spec 14 §Header).
+    // beside every one of them (spec 14 §Header).
     let total = label_of(cx, handle, TOTAL_ID);
     assert!(
         total.contains("of wall clock over"),
@@ -452,6 +452,15 @@ fn the_week_is_listed_day_by_day_with_its_totals(cx: &mut TestAppContext) {
     assert!(
         day.contains("of wall clock"),
         "and says which clock it is: {day:?}"
+    );
+    assert!(
+        day.contains("attributed"),
+        "and the attributed sum beside it, parallel tickets or not: {day:?}"
+    );
+    let week_row = label_of(cx, handle, week_id(week));
+    assert!(
+        week_row.contains("of wall clock") && week_row.contains("attributed"),
+        "the week gives both too: {week_row:?}"
     );
 }
 

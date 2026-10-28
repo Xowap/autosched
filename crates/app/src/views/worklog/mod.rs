@@ -52,7 +52,7 @@ use model::{TicketDetail, WeekTotals, WorklogData, WorklogRequest, minutes_of};
 /// The width of the week total at the trailing edge of a strip row, in rem:
 /// the week's own figure, which the seven day cells of the strip share what is
 /// left of the row with.
-const WEEK_TOTAL_REMS: f32 = 5.;
+const WEEK_TOTAL_REMS: f32 = 7.;
 
 /// The width of the intervals column of a ticket row, in rem: the row's title
 /// shrinks around it, never the other way (spec 08 §Layout & balance).
@@ -650,7 +650,7 @@ impl WorklogView {
                     .font_medium()
                     .child(SharedString::from(total)),
             )
-            .when_some(attributed_note(data.hours, data.wall_hours), |row, note| {
+            .when_some(attributed_note(data.hours), |row, note| {
                 row.child(
                     div()
                         .flex_none()
@@ -698,10 +698,11 @@ impl WorklogView {
                     // & balance). A cell too narrow for its own text ellipsizes
                     // it and keeps the whole of it in its tooltip and its
                     // accessible name (spec 14 §Layout).
+                    // Weekday over hours: the cell needs the width of "2h55m"
+                    // only, so a week still reads at the minimum window.
                     .flex_1()
                     .min_w_0()
-                    .items_baseline()
-                    .gap(rems(space::LABEL_GAP))
+                    .flex_col()
                     .text_xs()
                     .when(!worked, |cell| cell.text_color(cx.theme().muted_foreground))
                     .tooltip(full_text_tooltip(text.clone()))
@@ -732,7 +733,7 @@ impl WorklogView {
                 week.label(),
                 days_text(week.worked_days()),
                 hours_text(week.wall_hours),
-                match attributed_note(week.hours, week.wall_hours) {
+                match attributed_note(week.hours) {
                     Some(note) => format!(" · {note}"),
                     None => String::new(),
                 }
@@ -756,14 +757,27 @@ impl WorklogView {
             )
             .children(days)
             .child(div().flex_1().min_w_0())
+            // The week's wall clock, its attributed sum under it: stacked, so
+            // the day cells keep the row's width at the minimum window.
             .child(
-                div()
+                v_flex()
                     .flex_none()
                     .w(rems(WEEK_TOTAL_REMS))
-                    .text_right()
-                    .text_sm()
-                    .font_medium()
-                    .child(SharedString::from(hours_text(week.wall_hours))),
+                    .items_end()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .child(SharedString::from(hours_text(week.wall_hours))),
+                    )
+                    .when_some(attributed_note(week.hours), |column, note| {
+                        column.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(SharedString::from(note)),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -952,7 +966,7 @@ impl WorklogView {
                     .child(SharedString::from(window_label(day, data.tz))),
             )
             .child(div().flex_1().min_w_0());
-        header = match attributed_note(day.hours, day.wall_hours) {
+        header = match attributed_note(day.hours) {
             Some(note) => header.child(
                 div()
                     .flex_none()
@@ -970,7 +984,7 @@ impl WorklogView {
                 "{} · {} of wall clock{}",
                 day_label(day.date),
                 hours_text(day.wall_hours),
-                match attributed_note(day.hours, day.wall_hours) {
+                match attributed_note(day.hours) {
                     Some(note) => format!(" · {note}"),
                     None => String::new(),
                 }
@@ -1587,18 +1601,16 @@ fn hours_text(hours: f64) -> String {
     autosched_core::worklog::format_minutes(minutes_of(hours))
 }
 
-/// The Full-attribution sum, when it is larger than the wall clock: the page's
-/// second number, muted, and only while tickets were worked on in parallel
-/// (spec 11 §1).
+/// The Full-attribution sum: the page's second number, muted, beside every
+/// wall clock (range, week, day) so both can be read at once (spec 14
+/// §Header).
 ///
 /// Full attribution credits every ticket its own time, so the sum is larger
 /// than the clock as soon as two tickets ran at once: `4h0m` of work in a
 /// `3h0m` day is two shares of the same hours, not four hours at the desk.
-fn attributed_note(hours: f64, wall_hours: f64) -> Option<String> {
-    match minutes_of(hours) > minutes_of(wall_hours) {
-        true => Some(format!("{} attributed", hours_text(hours))),
-        false => None,
-    }
+/// A span with no work has nothing to attribute and carries no note.
+fn attributed_note(hours: f64) -> Option<String> {
+    (minutes_of(hours) > 0).then(|| format!("{} attributed", hours_text(hours)))
 }
 
 /// `14:10–14:19, +2 more`: the intervals of a ticket of a day, as its row shows
