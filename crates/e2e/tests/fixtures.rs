@@ -145,6 +145,57 @@ fn fake_linear_pages_every_connection_and_records_unknown_identifiers() -> Resul
     Ok(())
 }
 
+/// The one write of the app, through the real client: the fake caches the
+/// workflow states of its teams and answers an `issueUpdate` with the issue in
+/// its new state (`docs/spec/02-linear-sync.md` §Mutations).
+#[test]
+fn fake_linear_moves_an_issue_to_another_state() -> Result<()> {
+    let runtime = runtime();
+    let fake = FakeLinear::start()?;
+    let db = memory_db(&runtime);
+    let account = runtime.block_on(repo::accounts::create_linear(
+        &db,
+        "Demo workspace",
+        &fake.base_url(),
+        demo::now(),
+    ))?;
+    let client = LinearClient::new(fake.base_url(), "test-key")?;
+    runtime.block_on(sync(&db, &client, account.id, SyncMode::Full, demo::now()))?;
+
+    // The sync cached the states of the workspace's teams.
+    let states = runtime.block_on(autosched_linear::team_states(&db, account.id))?;
+    assert!(!states.is_empty(), "no team's states were cached");
+    let issue_id = demo::issue_id("GAZ-110");
+    let team = states
+        .iter()
+        .find(|team| team.key == "GAZ")
+        .expect("the fake workspace has a GAZ team");
+    let done = team
+        .states
+        .iter()
+        .find(|state| state.state_type == "completed")
+        .expect("the fake team has a completed state")
+        .clone();
+
+    let row = runtime.block_on(autosched_linear::set_issue_state(
+        &db,
+        &client,
+        account.id,
+        &issue_id,
+        &done.id,
+        demo::now(),
+    ))?;
+
+    assert_eq!(row.state_id.as_deref(), Some(done.id.as_str()));
+    assert_eq!(row.state_name, done.name);
+    assert_eq!(row.state_type, "completed");
+    let cached = runtime
+        .block_on(repo::issues::get(&db, &issue_id))?
+        .expect("the ticket is cached");
+    assert_eq!(cached.state_name, done.name, "the cache follows the write");
+    Ok(())
+}
+
 #[test]
 fn fake_linear_answers_the_test_connection_query() -> Result<()> {
     let runtime = runtime();
