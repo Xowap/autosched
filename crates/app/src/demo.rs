@@ -767,11 +767,9 @@ pub fn workspace() -> &'static [IssueFixture] {
             .at_root()
             .closed_ago(30),
         IssueFixture::new("LOG-41", "Nettoyer les anciennes étiquettes")
-            .child_of("LOG-40")
             .state(Lifecycle::Completed)
             .priority(4)
-            .worked(1.0)
-            .closed_ago(30),
+            .worked(1.0),
         // ---- Site perso
         IssueFixture::new("REMY-5", "Site perso : refonte du portfolio")
             .state(Lifecycle::Started)
@@ -790,7 +788,9 @@ pub fn workspace() -> &'static [IssueFixture] {
             .state(Lifecycle::Completed)
             .priority(3)
             .worked(1.0)
-            .closed_ago(60),
+            // Done three days ago: it would show on its own, but its hidden
+            // parent takes it out with its subtree (spec 08 §Work buckets).
+            .closed_ago(3),
         IssueFixture::new("REMY-20", "Newsletter perso")
             .state(Lifecycle::Started)
             .priority(4)

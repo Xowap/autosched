@@ -1511,7 +1511,8 @@ mod tests {
     }
 
     /// A member closed for more than a week leaves the inspector with its
-    /// subtree; one closed inside the week stays (spec 08 §Work buckets).
+    /// subtree, even when the member itself is recent; one closed inside the
+    /// week stays (spec 08 §Work buckets).
     #[tokio::test]
     async fn an_old_closed_member_leaves_the_inspector_with_its_subtree() {
         let model = demo_model().await;
@@ -1519,6 +1520,14 @@ mod tests {
             .sequence(&demo::issue_id("REMY-20"))
             .expect("REMY-20 is placed");
 
+        assert!(
+            !model
+                .graph
+                .node(&demo::issue_id("REMY-7"))
+                .expect("REMY-7 is cached")
+                .hidden_from_buckets(model.now()),
+            "REMY-7 is recent: only its hidden parent takes it (and its subtree) out"
+        );
         assert_eq!(
             newsletter
                 .members
@@ -1526,7 +1535,7 @@ mod tests {
                 .map(|member| member.identifier.as_str())
                 .collect::<Vec<_>>(),
             ["REMY-20", "REMY-21"],
-            "REMY-22 (60 days) and its child REMY-7 are gone; REMY-21 (2 days) stays"
+            "REMY-22 (60 days) is gone; its child REMY-7 (3 days) goes with it; REMY-21 (2 days) stays"
         );
     }
 }
