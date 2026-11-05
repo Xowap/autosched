@@ -65,6 +65,29 @@ pub struct SeqInfo {
     pub remaining_hours_p90: f64,
     /// Decayed served hours from work intervals (spec 04 §History).
     pub served_hours_decayed: f64,
+    /// The promise this sequence is the virtual sequence of (spec 04 §Hard
+    /// deadlines are guarantees); `None` for a regular sequence.
+    pub hard_set: Option<HardSeq>,
+}
+
+/// The tag of a hard deadline promise's virtual sequence (spec 04 §Hard
+/// deadlines are guarantees).
+///
+/// The scheduler uses it to say *why* a head is hard: an inherited head carries
+/// `Blocks hard` (`inherited`), and a blocker that is not mine is named
+/// (`foreign_blockers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardSeq {
+    /// Identifier of the carrier whose promise this sequence is.
+    pub carrier: String,
+    /// The hard date.
+    pub date: NaiveDate,
+    /// `(issue id, carrier identifier)` of the heads that only *block* the
+    /// carrier: they are hard because of the promise, not because they carry
+    /// the label.
+    pub inherited: Vec<(String, String)>,
+    /// Identifiers of active blockers that are not mine: named, not served.
+    pub foreign_blockers: Vec<String>,
 }
 
 /// One actionable leaf of a sequence.

@@ -39,12 +39,14 @@
 //! - `placement`: [`insertion_index`] / [`insertion_position`] — where a newly
 //!   placed sequence lands in a bucket's queue (spec 04 §Placement order).
 //! - `srr`: the simulation itself.
+//! - `hard`: [`apply_hard_deadlines`] — the promise split of the input tree.
 //! - `deadlines`: the *Hard deadlines* super bucket and the deadline checks
 //!   over the emitted plan (spec 04 §Hard deadlines are guarantees).
 //! - `explain`: human-readable reasons.
 
 mod deadlines;
 mod explain;
+mod hard;
 mod history;
 mod params;
 mod placement;
@@ -52,11 +54,13 @@ mod srr;
 mod types;
 mod weights;
 
-pub use history::served_hours_decayed;
+pub use hard::apply_hard_deadlines;
+pub use history::{served_hours_by_ticket, served_hours_decayed};
 pub use params::{StrategyParams, StrategyPreset};
 pub use placement::{insertion_index, insertion_position};
 pub use types::{
-    FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, Suggestion,
+    FixedFocusHours, FocusHours, HardSeq, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo,
+    Suggestion,
 };
 pub use weights::sequence_urgency;
 

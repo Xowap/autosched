@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 
 use crate::schedule::params::StrategyParams;
 use crate::util::hours;
+use crate::worklog::WorkInterval;
 
 /// `served_hours_decayed` of a sequence: Σ over `intervals` of
 /// `duration_hours · 0.5^(age_days / half_life_days)`, where the age is
@@ -40,6 +41,32 @@ pub fn served_hours_decayed(
         served += duration * 0.5_f64.powf(age_days / params.half_life_days);
     }
     served
+}
+
+/// The intervals of every ticket, grouped by identifier.
+type TicketSpans = std::collections::HashMap<String, Vec<(DateTime<Utc>, DateTime<Utc>)>>;
+
+/// `served_hours_decayed` per ticket identifier (spec 04 §History).
+///
+/// Decay is linear, so the sum over an identifier's intervals is that ticket's
+/// served hours. The hard-deadline split uses this to keep a promise's history
+/// with the promise and what stays behind with the rest of the sequence.
+pub fn served_hours_by_ticket(
+    intervals: &[WorkInterval],
+    now: DateTime<Utc>,
+    params: &StrategyParams,
+) -> std::collections::HashMap<String, f64> {
+    let mut spans: TicketSpans = std::collections::HashMap::new();
+    for interval in intervals {
+        spans
+            .entry(interval.ticket.clone())
+            .or_default()
+            .push((interval.start, interval.end));
+    }
+    spans
+        .into_iter()
+        .map(|(ticket, spans)| (ticket, served_hours_decayed(&spans, now, params)))
+        .collect()
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ use autosched_app::views::schedule::{
 };
 use autosched_core::schedule::{StrategyParams, StrategyPreset};
 use autosched_db::repo;
+use chrono::Duration;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Role, TestAppContext, Window};
 use sea_orm::DatabaseConnection;
@@ -141,9 +142,11 @@ fn pick_cards(window: &mut Window) -> Vec<(String, bool)> {
 /// its history) suggest another ticket first, and the Scheduling tab shows more
 /// than one card.
 ///
-/// The demo's own hard deadline is made an easy one (`p90` = mean) at the same
-/// time: it then stays out of the *Hard deadlines* super bucket (spec 04 §Hard
-/// deadlines are guarantees) and every strategy's plan is its own.
+/// The demo's own hard deadline is pushed far away at the same time: T37 makes
+/// the promise of a hard deadline its own sequence, served first when it is at
+/// risk (spec 04 §Hard deadlines are guarantees), which would have every preset
+/// agree on FAH-52 again. With the deadline out of reach it competes on its own
+/// weight, and every strategy's plan is its own.
 fn stage_a_heavy_queue_head(
     handle: AnyWindowHandle,
     cx: &mut TestAppContext,
@@ -169,16 +172,21 @@ fn stage_a_heavy_queue_head(
                 .await?
                 .expect("the demo dataset estimates FAH-52");
             estimate.p90 = estimate.hours;
-            repo::estimates::upsert_estimate(&database, &estimate).await
+            repo::estimates::upsert_estimate(&database, &estimate).await?;
+
+            let mut row = issue;
+            row.due_date = Some(demo::date() + Duration::days(40));
+            repo::issues::upsert(&database, &row).await
         })
         .expect("the estimates are written");
 
     let services = cx.read_entity(app_view, |view, _| view.services().clone());
     services.notify(DataChanged::Estimates);
+    services.notify(DataChanged::Issues);
     // The staging is what splits the cards: wait for the second card, not for
     // the ticket the plain demo already leads with.
     wait_for_ui(cx, handle, "the recomputed picks", |window, _| {
-        window.try_find(pick_id("FAH-52")).is_some() && window.try_find(pick_id("LOG-22")).is_some()
+        pick_cards(window).len() == 2
     });
 }
 
@@ -234,43 +242,42 @@ fn a_card_of_another_strategy_selects_its_ticket_and_switches(cx: &mut TestAppCo
         window.render_frame(cx);
 
         let cards = pick_cards(window);
-        assert_eq!(cards.len(), 2, "Balanced and Quick wins disagree");
+        assert_eq!(cards.len(), 2, "the presets disagree");
         let (first, first_highlighted) = &cards[0];
         let (second, second_highlighted) = &cards[1];
-        assert!(first.contains("Balanced · Priority first"), "{first:?}");
-        assert!(first.contains("LOG-22"), "{first:?}");
         assert!(
-            second.starts_with("FAH-52 — Stripe : gérer les échecs de paiement"),
-            "{second:?}"
+            first.contains("Balanced") && first.contains("Priority first"),
+            "{first:?}"
         );
-        assert!(second.contains("Deadline first"), "{second:?}");
+        assert!(first.contains("LOG-22"), "{first:?}");
+        assert!(second.contains("Quick wins"), "{second:?}");
+        assert!(second.starts_with("GAZ-103"), "{second:?}");
         assert!(first_highlighted, "the current strategy's card leads");
         assert!(!second_highlighted, "another strategy's card is not");
 
-        // FAH-52 is not in the list Balanced shows (its plan never reaches it),
-        // so clicking the card switches the strategy and selects the row it
-        // brings in.
-        window.click(pick_id("FAH-52"), cx);
+        // GAZ-103 is not in the list Balanced shows, so clicking the card
+        // switches the strategy and selects the row it brings in.
+        window.click(pick_id("GAZ-103"), cx);
     })
     .expect("window update");
 
     cx.executor().advance_clock(RECOMPUTE_DEBOUNCE);
     wait_for_ui(cx, handle, "the switched strategy", |window, _| {
-        value_is(window, STRATEGY_ID, "Deadline first") && window.try_find(EXPLAIN_ID).is_some()
+        value_is(window, STRATEGY_ID, "Quick wins") && window.try_find(EXPLAIN_ID).is_some()
     });
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
             label_of(window, EXPLAIN_ID),
-            "Explanation of FAH-52",
+            "Explanation of GAZ-103",
             "the row the card brought in is selected"
         );
         let cards = pick_cards(window);
         assert!(
             cards
                 .iter()
-                .any(|(label, highlighted)| label.contains("Deadline first") && *highlighted),
+                .any(|(label, highlighted)| label.contains("Quick wins") && *highlighted),
             "the highlight follows the switched strategy: {cards:?}"
         );
         assert!(
@@ -282,7 +289,7 @@ fn a_card_of_another_strategy_selects_its_ticket_and_switches(cx: &mut TestAppCo
 
     assert_eq!(
         stored_params(&database(cx, &app_view)),
-        StrategyPreset::DeadlineFirst.params(),
+        StrategyPreset::QuickWins.params(),
         "the card switched the strategy, and it is persisted"
     );
 }

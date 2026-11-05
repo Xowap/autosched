@@ -80,32 +80,71 @@ The same sum with the estimate's `p90` instead of its mean gives
 `remaining_hours_p90`: the scheduler weighs a hard deadline with it
 (04 §Hard deadlines are guarantees).
 
-## Work required by a hard deadline
+## Deadlines of a sequence (rows)
 
-`hard_deadline_work(seq, estimates, estimates_p90, worked)` = for every hard
-deadline of the sequence (see §Deadline of a sequence) the sum, over the
-unfinished members that must be done for it, of their remaining work — all the
-sub-issues of a member that has members below it, the members before it in
-sequence order plus itself for anything else — at the mean estimates and at the
-`p90`, with the number of members the work covers. Several members sharing a
-hard date require the union of their work. The scheduler decides from the
-`p90` and serves the mean (04 §Hard deadlines are guarantees).
+`sequence_deadlines(graph, seq)` is the *row* view: the earliest `due_date`
+among the sequence's non-done-ish members (root included), plus, separately, a
+possibly later earliest date a member carries the hard-deadline label on.
+`is_hard` marks a date some member with that date carries the label on. It is
+what the triage and bucket rows badge (`Hard`, 08). The *scheduler* does not
+use it for promises: a hard deadline has its own scope below
+(04 §Hard deadlines are guarantees).
 
-## Deadline of a sequence
+## Hard deadlines: scope and blockers
 
-Earliest `due_date` among the sequence's non-done-ish members (root
-included). `is_hard` = that member (or any member sharing the same earliest
-date) has the hard-deadline label. If both a hard and a soft deadline exist on
-different dates, the scheduler evaluates both and keeps the larger urgency.
+A **hard deadline** is a promise. It is carried by a member with the
+hard-deadline label *and* a due date, and its scope is that carrier's
+**subtree only** — the carrier plus its non-canceled descendants. The members
+before it in sequence order, and its siblings, are **not** part of the promise
+and get no hard urgency, no `p90` weighting, no calendar floor and no promotion
+from it. The hard ticket jumps ahead on its own when its promise is at risk
+(04); its siblings keep their normal place in the round robin.
+
+`hard_deadline_sets(graph, placed_roots, estimates, estimates_p90, worked)`
+returns one [`HardSet`] per `(sequence root, hard date)`, for the carriers
+that live in a placed sequence (a promise is only scheduled when its carrier is
+placed — like any sequence, it is not in the round-robin's plan otherwise):
+
+- `carriers`: the label-carrying members sharing that date.
+- `heads`: the promise's servable leaves, in service order. A `HardSetHead`
+  is either a leaf of a carrier's subtree, or an inherited blocker
+  (`blocks = Some(carrier identifier)`). **Blockers first**: to start a leaf
+  its blockers (and the blockers of its ancestors, §Head step 3) must be done,
+  so an inherited blocker's own subtree is served before what it blocks. A
+  `blocks` cycle is broken deterministically (a back-edge is skipped) instead
+  of looping.
+- `hours` / `hours_p90`: the remaining work of the promise's leaves
+  ([`remaining_hours`] terms) at the mean and at the `p90`. Blocker work counts
+  in both. A leaf that is not actionable by me (§Head step 2), or whose active
+  blockers are not all in the promise, stays in `hours` but is not a head: it
+  cannot be started.
+- `members`: how many leaves that work covers.
+- `foreign_blockers`: active blockers that are not actionable by me (not
+  assigned to me and not unassigned-and-created-by-me, §Head step 2). They are
+  not work and are not served; the explanation names them.
+
+**Blockers inherit.** Any issue that *blocks* a promise member — directly or
+transitively (a blocker of a blocker), including a blocker of an ancestor of
+the carrier (it blocks the whole subtree, §Head step 3) — is itself hard with
+the **same date**, and its own non-canceled subtree joins the promise's work. A
+blocker that blocks promises on several dates inherits the earliest one. A
+blocker that is closed is not active and is ignored. A blocker keeps its own
+place in its own sequence otherwise.
+
+A promise claims every issue id in it (`HardSet::claims`): the carrier and
+blocker subtrees. The app removes those from their regular sequences and serves
+the promise as its own virtual sequence (04 §Hard deadlines are guarantees).
 
 ## Unit tests (required)
 
 Build graphs with a small `GraphBuilder` test helper. Cover: single ticket;
-(table-driven) who carries a hard deadline: a parent requires its whole
-subtree, a leaf the members before it plus itself; done and non-mine leaves
-never count; soft deadlines require nothing;
 nested tree flattening order; head skips in-review and done; head skips leaf
 assigned to someone else; blocker on leaf; blocker on ancestor; blocker that is
 completed (not active); unknown blocker; root stops at non-mine parent;
 canceled children ignored; triage excludes placed/discarded/closed; triage
-ordering.
+ordering. For hard deadlines (table-driven): a carrier leaf after unfinished
+siblings requires only the carrier; a carrier parent requires its subtree; a
+sibling never inherits the hard date; a direct blocker, a transitive blocker, a
+blocker of an ancestor and a blocker in Triage are inherited (served before
+what they block); a blocker that is not mine is foreign (named, not served); a
+`blocks` cycle terminates.

@@ -33,7 +33,8 @@ pub const EXPLAIN_EMPTY_ID: &str = "schedule-explain-empty";
 pub const REASON_ID: &str = "schedule-reason";
 
 /// The tag vocabulary of spec 08: `Hard deadlines`, `Hard deadline`,
-/// `Deadline`, `Overlooked`, the Linear priorities and `Quick win`.
+/// `Blocks hard`, `Deadline`, `Overlooked`, the Linear priorities and
+/// `Quick win`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReasonTag {
     /// The ticket is served from the *Hard deadlines* super bucket
@@ -41,6 +42,9 @@ pub(super) enum ReasonTag {
     HardDeadlines,
     /// A hard deadline is at risk.
     HardDeadline,
+    /// The ticket is hard only because it *blocks* a hard-deadline ticket
+    /// (spec 04 §Hard deadlines are guarantees).
+    BlocksHard,
     /// A soft deadline is at risk.
     Deadline,
     /// The sequence was under-served compared to its fair share.
@@ -57,6 +61,8 @@ impl ReasonTag {
     pub(super) fn of(reason: &str) -> Option<Self> {
         if reason.starts_with("In Hard deadlines") {
             Some(ReasonTag::HardDeadlines)
+        } else if reason.starts_with("Hard deadline (blocks ") {
+            Some(ReasonTag::BlocksHard)
         } else if reason.starts_with("Hard deadline") {
             Some(ReasonTag::HardDeadline)
         } else if reason.starts_with("Soft deadline") {
@@ -83,6 +89,7 @@ impl ReasonTag {
         match self {
             ReasonTag::HardDeadlines => "Hard deadlines",
             ReasonTag::HardDeadline => "Hard deadline",
+            ReasonTag::BlocksHard => "Blocks hard",
             ReasonTag::Deadline => "Deadline",
             ReasonTag::Overlooked => "Overlooked",
             ReasonTag::Priority(priority) => priority,
@@ -94,7 +101,9 @@ impl ReasonTag {
     /// it is the one reason that changes what the user does.
     pub(super) fn element(self) -> Tag {
         let tag = match self {
-            ReasonTag::HardDeadlines | ReasonTag::HardDeadline => Tag::danger(),
+            ReasonTag::HardDeadlines | ReasonTag::HardDeadline | ReasonTag::BlocksHard => {
+                Tag::danger()
+            }
             _ => Tag::secondary(),
         };
         tag.outline().small().child(self.label())
@@ -447,6 +456,10 @@ mod tests {
             Some(ReasonTag::HardDeadline)
         );
         assert_eq!(
+            ReasonTag::of("Hard deadline (blocks REMY-454, due Fri 30 Oct)"),
+            Some(ReasonTag::BlocksHard)
+        );
+        assert_eq!(
             ReasonTag::of("Soft deadline in 20.0 focus hours (needs 100h)"),
             Some(ReasonTag::Deadline)
         );
@@ -469,6 +482,7 @@ mod tests {
     fn tags_carry_the_spec_labels() {
         assert_eq!(ReasonTag::HardDeadlines.label(), "Hard deadlines");
         assert_eq!(ReasonTag::HardDeadline.label(), "Hard deadline");
+        assert_eq!(ReasonTag::BlocksHard.label(), "Blocks hard");
         assert_eq!(ReasonTag::Deadline.label(), "Deadline");
         assert_eq!(ReasonTag::Overlooked.label(), "Overlooked");
         assert_eq!(ReasonTag::Priority("Urgent").label(), "Urgent");

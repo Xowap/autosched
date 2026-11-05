@@ -1149,11 +1149,16 @@ fn schedule_loaded(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> boo
 }
 
 /// Whether the top-picks column holds two cards: the ticket the queue leads
-/// with, and the demo's hard deadline that only some strategy leads with
+/// with, and the one the size-favouring preset picks instead
 /// (spec 08 §Top pick per strategy).
+///
+/// Since T37 a hard deadline is its own promise, served first when the plan
+/// would miss it (spec 04 §Hard deadlines are guarantees), so [`heavy_queue_head`]
+/// pushes the demo's deadline out of reach and the disagreement is on the
+/// queue again.
 fn two_pick_cards(window: &mut Window, _: &mut App, _: &Entity<AppView>) -> bool {
     window.try_find(pick_id(HEAVY_QUEUE_HEAD)).is_some()
-        && window.try_find(pick_id(DEMO_DEADLINE)).is_some()
+        && window.try_find(pick_id(QUICK_WINS_PICK)).is_some()
 }
 
 // ----- staged datasets ----------------------------------------------------
@@ -1213,23 +1218,31 @@ const HEAVY_QUEUE_HEAD_HOURS: f64 = 40.0;
 /// The demo's own hard deadline (Friday, `FAH-52`).
 const DEMO_DEADLINE: &str = "FAH-52";
 
+/// The ticket the size-favouring preset ("Quick wins") picks while the others
+/// lead with [`HEAVY_QUEUE_HEAD`]: the second top-pick card.
+const QUICK_WINS_PICK: &str = "GAZ-103";
+
 /// Make the ticket the queue leads with need most of the suggestion horizon, so
 /// the top-picks column shows a card per group of strategies that agree.
 ///
-/// The demo's hard deadline gets a `p90` equal to its mean in the same staging:
-/// a hard deadline the plan would miss is served strictly first whatever the
-/// queue says (spec 04 §Hard deadlines are guarantees), so every strategy would
-/// lead with it instead of disagreeing on the queue's order.
+/// The demo's hard deadline is pushed out of reach in the same staging: T37
+/// makes a hard deadline its own sequence, served strictly first when the plan
+/// would miss it (spec 04 §Hard deadlines are guarantees), so every strategy
+/// would lead with it instead of disagreeing on the queue's order.
 fn heavy_queue_head(services: &Services) -> Undo {
     let previous = set_estimate_hours(services, HEAVY_QUEUE_HEAD, HEAVY_QUEUE_HEAD_HOURS)
         .expect("the shot stages the estimate");
-    let deadline = flatten_estimate_p90(services, DEMO_DEADLINE)
+    let deadline_p90 = flatten_estimate_p90(services, DEMO_DEADLINE)
+        .expect("the shot stages the demo's hard deadline");
+    let deadline_due = push_due_date(services, DEMO_DEADLINE, 40)
         .expect("the shot stages the demo's hard deadline");
 
     Box::new(move |services: &Services| {
         set_estimate_hours(services, HEAVY_QUEUE_HEAD, previous)
             .expect("the shot restores the estimate");
-        set_estimate_p90(services, DEMO_DEADLINE, deadline)
+        set_estimate_p90(services, DEMO_DEADLINE, deadline_p90)
+            .expect("the shot restores the demo's hard deadline");
+        set_due_date(services, DEMO_DEADLINE, deadline_due)
             .expect("the shot restores the demo's hard deadline");
     })
 }
@@ -1239,19 +1252,51 @@ fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Resu
     Ok(edit_estimate(services, identifier, move |estimate| estimate.hours = hours)?.0)
 }
 
-/// Put back the `p90` `flatten_estimate_p90` replaced.
-fn set_estimate_p90(services: &Services, identifier: &str, p90: f64) -> Result<f64> {
-    Ok(edit_estimate(services, identifier, move |estimate| estimate.p90 = p90)?.1)
-}
-
-/// Give `identifier`'s estimate a `p90` equal to its mean — the work a hard
-/// deadline is measured against, made as small as the plan's own — returning the
-/// `p90` it held.
+/// Give `identifier`'s estimate a `p90` equal to its mean, returning the `p90`
+/// it held.
 fn flatten_estimate_p90(services: &Services, identifier: &str) -> Result<f64> {
     Ok(edit_estimate(services, identifier, |estimate| {
         estimate.p90 = estimate.hours;
     })?
     .1)
+}
+
+/// Put back the `p90` [`flatten_estimate_p90`] replaced.
+fn set_estimate_p90(services: &Services, identifier: &str, p90: f64) -> Result<f64> {
+    Ok(edit_estimate(services, identifier, move |estimate| estimate.p90 = p90)?.1)
+}
+
+/// Set `identifier`'s due date, returning the one it held.
+fn set_due_date(
+    services: &Services,
+    identifier: &str,
+    date: Option<chrono::NaiveDate>,
+) -> Result<Option<chrono::NaiveDate>> {
+    let db = services.database().clone();
+    let identifier = identifier.to_owned();
+    blocking(services, async move {
+        let mut issue = repo::issues::get_by_identifier(&db, &identifier)
+            .await?
+            .with_context(|| format!("{identifier} is not cached"))?;
+        let previous = issue.due_date;
+        issue.due_date = date;
+        repo::issues::upsert(&db, &issue).await?;
+        Ok(previous)
+    })
+}
+
+/// Move `identifier`'s due date `days` after the demo "today", returning the
+/// one it held.
+fn push_due_date(
+    services: &Services,
+    identifier: &str,
+    days: i64,
+) -> Result<Option<chrono::NaiveDate>> {
+    set_due_date(
+        services,
+        identifier,
+        Some(demo::date() + chrono::Duration::days(days)),
+    )
 }
 
 /// Edit the estimate of `identifier`, returning `(hours, p90)` as they were.

@@ -105,13 +105,21 @@ comes back to shows `(cont.)`.
 
 **Deadlines.** Every due date counts as a soft deadline (the closer it gets, the
 higher the urgency). A ticket carrying the **hard deadline label** (Settings ›
-Scheduling, default `Hard Deadline`) has a *strict* constraint: its due date is
-treated as nearly infeasible as the remaining work approaches the focus hours
-left, and its urgency climbs to the maximum when it no longer fits. The label
-shows as `Hard deadline` on the row and `Hard` on ticket rows elsewhere. The
-hours a deadline leaves you come from Settings › **Work hours** (working days,
-start, end, and the fraction lost to meetings), so a weekend or a short week
-raises urgency instead of hiding it.
+Scheduling, default `Hard Deadline`) has a *strict* constraint, and that
+constraint covers **only that ticket and its sub-issues** — not its siblings,
+even in the same work sequence. Its due date is treated as nearly infeasible as
+the remaining work approaches the focus hours left, and its urgency climbs to
+the maximum when it no longer fits. Anything that *blocks* a hard-deadlined
+ticket — directly or through another blocker — is hard with the same date and
+is lined up **before** what it blocks (a ticket that only blocks a promise is
+tagged `Blocks hard`, not `Hard deadline`). When the normal plan would miss the
+date, the whole promise (carrier, its sub-issues and its blockers) is served
+**first**, ahead of everything else, so the date is kept; a ticket that is
+merely in front of it in the queue does not dilute it. The label shows as
+`Hard deadline` on the row and `Hard` on ticket rows elsewhere. The hours a
+deadline leaves you come from Settings › **Work hours** (working days, start,
+end, and the fraction lost to meetings), so a weekend or a short week raises
+urgency instead of hiding it.
 
 **How the pick is made.** A nested *surplus round robin* walks the tree: every
 round visits a bucket's active children **in queue order**, each gets a quantum

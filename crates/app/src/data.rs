@@ -23,7 +23,7 @@ use anyhow::{Context as _, Result, bail};
 use autosched_core::issue::{GraphConfig, IssueGraph};
 use autosched_core::schedule::{
     HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams, StrategyPreset, Suggestion,
-    schedule, served_hours_decayed,
+    apply_hard_deadlines, schedule, served_hours_by_ticket, served_hours_decayed,
 };
 use autosched_core::sequence::{self, WorkSequence};
 use autosched_core::workhours::WorkSchedule;
@@ -869,13 +869,30 @@ impl BucketData {
     }
 
     /// The scheduling tree of `docs/spec/04` §Inputs for `params`.
+    ///
+    /// The hard-deadline promises are split out of their regular sequences
+    /// first ([`apply_hard_deadlines`], spec 04 §Hard deadlines are
+    /// guarantees), so a carrier behind unfinished siblings jumps ahead on its
+    /// own and a sibling never inherits the hard date.
     pub fn sched_tree(&self, params: &StrategyParams) -> Result<SchedNode> {
-        Ok(SchedNode::Bucket {
+        let tree = SchedNode::Bucket {
             id: ROOT_BUCKET_ID,
             name: String::new(),
             weight: ROOT_BUCKET_WEIGHT,
             children: Assembly::of(self, params).build(None)?,
-        })
+        };
+        // The decayed served hours per ticket, so the split can hand the promise
+        // the history of the tickets it claims and leave the rest behind
+        // (spec 04 §History).
+        let served = served_hours_by_ticket(&self.intervals, self.now, params);
+        Ok(apply_hard_deadlines(
+            &self.graph,
+            tree,
+            &self.estimates,
+            &self.estimates_p90,
+            &self.worked,
+            &served,
+        ))
     }
 }
 
@@ -989,14 +1006,11 @@ impl Assembly<'_> {
                 self.estimates_p90,
                 self.worked,
             ),
-            deadline_work: sequence::hard_deadline_work(
-                self.graph,
-                &seq,
-                self.estimates,
-                self.estimates_p90,
-                self.worked,
-            ),
+            // The hard-deadline promises are split out of this tree by
+            // `apply_hard_deadlines` (spec 04 §Hard deadlines are guarantees).
+            deadline_work: Vec::new(),
             served_hours_decayed: self.served_hours(&seq),
+            hard_set: None,
         }))
     }
 
@@ -1100,6 +1114,10 @@ mod tests {
     }
 
     fn sequence<'a>(tree: &'a SchedNode, root: &str) -> &'a SeqInfo {
+        find_sequence(tree, root).unwrap_or_else(|| panic!("sequence {root} is in the tree"))
+    }
+
+    fn find_sequence<'a>(tree: &'a SchedNode, root: &str) -> Option<&'a SeqInfo> {
         fn find<'a>(nodes: &'a [SchedNode], root: &str) -> Option<&'a SeqInfo> {
             for node in nodes {
                 match node {
@@ -1124,7 +1142,41 @@ mod tests {
             },
             root,
         )
-        .unwrap_or_else(|| panic!("sequence {root} is in the tree"))
+    }
+
+    /// The virtual sequence of the hard-deadline promise carried by
+    /// `carrier` (spec 04 §Hard deadlines are guarantees).
+    fn promise<'a>(tree: &'a SchedNode, carrier: &str) -> &'a SeqInfo {
+        fn find<'a>(nodes: &'a [SchedNode], carrier: &str) -> Option<&'a SeqInfo> {
+            for node in nodes {
+                match node {
+                    SchedNode::Bucket { children, .. } => {
+                        if let Some(found) = find(children, carrier) {
+                            return Some(found);
+                        }
+                    }
+                    SchedNode::Sequence(info)
+                        if info
+                            .hard_set
+                            .as_ref()
+                            .is_some_and(|hard| hard.carrier == carrier) =>
+                    {
+                        return Some(info);
+                    }
+                    SchedNode::Sequence(_) => {}
+                }
+            }
+            None
+        }
+
+        find(
+            match tree {
+                SchedNode::Bucket { children, .. } => children,
+                SchedNode::Sequence(_) => std::slice::from_ref(tree),
+            },
+            carrier,
+        )
+        .unwrap_or_else(|| panic!("the promise of {carrier} is in the tree"))
     }
 
     /// Everything the Work buckets tab and the scheduling tree read.
@@ -1349,8 +1401,15 @@ mod tests {
             "GAZ-100, GAZ-101 and GAZ-103 have work intervals"
         );
 
-        // Food@Home: the hard deadline of FAH-52 is the sequence deadline.
-        let food = sequence(&tree, "FAH-50");
+        // Food@Home: FAH-52 is the only leaf of FAH-50 and carries the hard
+        // deadline, so the split (spec 04 §Hard deadlines are guarantees) gives
+        // it its own promise and the regular sequence is empty — it is not in
+        // the schedulable tree anymore.
+        assert!(
+            find_sequence(&tree, "FAH-50").is_none(),
+            "FAH-50 has no leaf left outside the promise"
+        );
+        let food = promise(&tree, "FAH-52");
         assert_eq!(food.heads[0].identifier, "FAH-52");
         assert_eq!(
             food.heads[0].remaining_hours, 6.0,
@@ -1569,46 +1628,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_strategy_is_computed_with_its_own_parameters() {
-        let params = StrategyParams::default();
-        let (db, _, _) = demo_tree(&params).await;
-
-        // The ticket the queue leads with needs most of the horizon: what each
-        // strategy would suggest first grows further apart than the order of
-        // the current strategy's list, so a pick copied from it would show.
-        let issue = repo::issues::get_by_identifier(&db, "LOG-22")
-            .await
-            .expect("the issue row")
-            .expect("the cached issue");
-        let mut estimate = repo::estimates::get_estimate(&db, &issue.id)
-            .await
-            .expect("the estimate row")
-            .expect("LOG-22 has an estimate");
-        estimate.hours = 40.0;
-        repo::estimates::upsert_estimate(&db, &estimate)
-            .await
-            .expect("the estimate is written");
-
-        let scheduling = scheduling(&db, &fresh_settings(), &params, demo::now())
-            .await
-            .expect("the tab");
-
-        let picks: Vec<_> = scheduling
-            .top_picks
-            .iter()
-            .map(|pick| pick.suggestion.identifier.clone())
-            .collect();
-        assert_eq!(
-            picks[0], "FAH-52",
-            "the strategy on screen leads with the ticket its plan would miss"
-        );
-        assert!(
-            picks.iter().any(|identifier| identifier != "FAH-52"),
-            "another strategy's own plan is on track (or leads elsewhere): {picks:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn every_strategy_shows_the_pick_it_would_make_first() {
         let params = StrategyParams::default();
         let (db, _, _) = demo_tree(&params).await;
@@ -1635,6 +1654,29 @@ mod tests {
             scheduling.top_picks[0].suggestion.issue_id, scheduling.suggestions[0].issue_id,
             "the pick of the strategy on screen is its first row"
         );
+    }
+
+    /// Every top pick is its own strategy's rank 1: the picks are recomputed
+    /// with that strategy's parameters, never copied from the list on screen.
+    #[tokio::test]
+    async fn a_strategy_is_computed_with_its_own_parameters() {
+        let params = StrategyParams::default();
+        let (db, _, _) = demo_tree(&params).await;
+        let data = bucket_data(&db).await;
+        let focus = ScheduleFocusHours::new(demo::now(), &data.schedule);
+        let scheduling = scheduling(&db, &fresh_settings(), &params, demo::now())
+            .await
+            .expect("the tab");
+
+        for pick in &scheduling.top_picks {
+            let strategy = pick.strategy.expect("Balanced is a preset");
+            let tree = data.sched_tree(&strategy.params()).expect("the tree");
+            let own = schedule(&tree, &strategy.params(), &focus);
+            assert_eq!(
+                pick.suggestion, own[0],
+                "{strategy:?} must pick the rank 1 of its own plan"
+            );
+        }
     }
 
     #[tokio::test]

@@ -81,6 +81,7 @@ fn seq_with(
         remaining_hours: remaining,
         remaining_hours_p90: remaining_p90,
         served_hours_decayed: served,
+        hard_set: None,
     })
 }
 
@@ -624,6 +625,7 @@ fn root_sequence_is_wrapped_in_implicit_bucket() {
         remaining_hours: 5.0,
         remaining_hours_p90: 5.0,
         served_hours_decayed: 0.0,
+        hard_set: None,
     });
     let out = schedule(
         &tree,
@@ -659,6 +661,7 @@ fn required_seq(
         remaining_hours: remaining,
         remaining_hours_p90: work.hours_p90,
         served_hours_decayed: 0.0,
+        hard_set: None,
     })
 }
 
@@ -1125,6 +1128,7 @@ fn materialize(node: &GenNode, counter: &mut usize) -> SchedNode {
                 remaining_hours: *remaining,
                 remaining_hours_p90: *remaining,
                 served_hours_decayed: *served,
+                hard_set: None,
             })
         }
         GenNode::Bucket { weight, children } => {
