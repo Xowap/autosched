@@ -168,17 +168,11 @@ fn stage_a_heavy_queue_head(
             let issue = repo::issues::get_by_identifier(&database, "FAH-52")
                 .await?
                 .expect("the demo dataset caches FAH-52");
-            let mut estimate = repo::estimates::get_estimate(&database, &issue.id)
-                .await?
-                .expect("the demo dataset estimates FAH-52");
-            estimate.p90 = estimate.hours;
-            repo::estimates::upsert_estimate(&database, &estimate).await?;
-
             let mut row = issue;
             row.due_date = Some(demo::date() + Duration::days(40));
             repo::issues::upsert(&database, &row).await
         })
-        .expect("the estimates are written");
+        .expect("the staging is written");
 
     let services = cx.read_entity(app_view, |view, _| view.services().clone());
     services.notify(DataChanged::Estimates);

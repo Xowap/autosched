@@ -49,6 +49,6 @@ pub use schedule::{
     FixedFocusHours, FocusHours, HardSeq, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo,
     StrategyParams, StrategyPreset, Suggestion, apply_hard_deadlines,
 };
-pub use sequence::{Deadline, HardSet, HardSetHead, WorkSequence, hard_deadline_sets};
+pub use sequence::{Deadline, WorkSequence};
 pub use workhours::{WorkSchedule, available_focus_hours};
 pub use worklog::{Attribution, IntervalParams, WorkEvent, WorkInterval};

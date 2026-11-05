@@ -8,6 +8,8 @@
 //!
 //! Pure: the only time input is the caller's `now`.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 
 use crate::schedule::params::StrategyParams;
@@ -44,7 +46,7 @@ pub fn served_hours_decayed(
 }
 
 /// The intervals of every ticket, grouped by identifier.
-type TicketSpans = std::collections::HashMap<String, Vec<(DateTime<Utc>, DateTime<Utc>)>>;
+type TicketSpans = HashMap<String, Vec<(DateTime<Utc>, DateTime<Utc>)>>;
 
 /// `served_hours_decayed` per ticket identifier (spec 04 §History).
 ///
@@ -55,8 +57,8 @@ pub fn served_hours_by_ticket(
     intervals: &[WorkInterval],
     now: DateTime<Utc>,
     params: &StrategyParams,
-) -> std::collections::HashMap<String, f64> {
-    let mut spans: TicketSpans = std::collections::HashMap::new();
+) -> HashMap<String, f64> {
+    let mut spans: TicketSpans = HashMap::new();
     for interval in intervals {
         spans
             .entry(interval.ticket.clone())

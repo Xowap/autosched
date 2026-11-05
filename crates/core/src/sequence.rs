@@ -220,7 +220,7 @@ fn no_active_blocker_up_to_root(graph: &IssueGraph, seq: &WorkSequence, leaf_id:
 /// One servable leaf of a hard-deadline promise (`docs/spec/03` §Hard
 /// deadlines: scope and blockers).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HardSetHead {
+pub(crate) struct HardSetHead {
     /// Issue id of the leaf.
     pub issue_id: String,
     /// Human identifier, e.g. `KFF-129`.
@@ -241,7 +241,7 @@ pub struct HardSetHead {
 /// app turns it into its own virtual sequence, so a carrier behind unfinished
 /// siblings jumps ahead without dragging them along.
 #[derive(Debug, Clone, PartialEq)]
-pub struct HardSet {
+pub(crate) struct HardSet {
     /// Root of the sequence the carriers belong to (where the promise lives).
     pub root_id: String,
     /// The hard date.
@@ -274,8 +274,7 @@ pub struct HardSet {
 /// is not actionable by me is a `foreign_blocker` (named, not served). A
 /// blocker that is closed is not active and is ignored. A `blocks` cycle is
 /// broken deterministically instead of looping.
-#[allow(clippy::too_many_arguments)]
-pub fn hard_deadline_sets(
+pub(crate) fn hard_deadline_sets(
     graph: &IssueGraph,
     placed_roots: &HashSet<String>,
     estimates: &HashMap<String, f64>,
@@ -358,6 +357,39 @@ fn is_hard_carrier(graph: &IssueGraph, node: &IssueNode) -> bool {
             .any(|label| graph.config().is_hard_deadline_label(label))
 }
 
+/// What one blocker of a promise member means (spec 03 §Hard deadlines: scope
+/// and blockers).
+enum Blocker {
+    /// Mine, open: the promise takes its subtree in.
+    Promise,
+    /// Closed: it does not block anymore.
+    Done,
+    /// Not mine, in review or not cached: the promise names it, it cannot serve
+    /// it.
+    Foreign(String),
+}
+
+/// Classify `blocker` against the issues the promise already claims: the rule
+/// is the promise's *scope* — the carrier's subtree plus every mine, open issue
+/// blocking a member.
+fn classify_blocker(graph: &IssueGraph, promised: &HashSet<String>, blocker: &str) -> Blocker {
+    if promised.contains(blocker) {
+        return Blocker::Promise;
+    }
+    let Some(node) = graph.node(blocker) else {
+        // Not cached: we cannot prove it is done, and it is not work.
+        return Blocker::Foreign(blocker.to_owned());
+    };
+    if node.is_closed() {
+        return Blocker::Done;
+    }
+    if is_mine_actionable(graph, node) && !graph.is_in_review(blocker) {
+        Blocker::Promise
+    } else {
+        Blocker::Foreign(node.identifier.clone())
+    }
+}
+
 /// The promise of one `(root, date)` group of carriers.
 #[allow(clippy::too_many_arguments)]
 fn promise(
@@ -401,35 +433,35 @@ fn promise(
             if here.contains(&blocker) {
                 continue;
             }
-            let Some(blocker_node) = graph.node(&blocker) else {
-                // Not cached: we cannot prove it is done, and it is not work.
-                foreign.push(blocker);
-                continue;
-            };
-            if blocker_node.is_closed() {
-                // Not active: it does not block anymore.
-                continue;
-            }
-            if !is_mine_actionable(graph, blocker_node) || graph.is_in_review(&blocker) {
-                // Someone else's, or in review: named, not served.
-                foreign.push(blocker_node.identifier.clone());
-                continue;
-            }
-            for id in subtree_members(graph, &blocker) {
-                here.insert(id.clone());
-                origin.entry(id.clone()).or_insert(index);
-                if gate_seen.insert(id.clone()) {
-                    gate.push_back((id, index));
-                }
-            }
-            for id in gate_path(graph, &blocker) {
-                origin.entry(id.clone()).or_insert(index);
-                if gate_seen.insert(id.clone()) {
-                    gate.push_back((id, index));
+            match classify_blocker(graph, &here, &blocker) {
+                // Closed: it does not block anymore.
+                Blocker::Done => {}
+                Blocker::Foreign(identifier) => foreign.push(identifier),
+                Blocker::Promise => {
+                    for id in subtree_members(graph, &blocker) {
+                        here.insert(id.clone());
+                        origin.entry(id.clone()).or_insert(index);
+                        if gate_seen.insert(id.clone()) {
+                            gate.push_back((id, index));
+                        }
+                    }
+                    for id in gate_path(graph, &blocker) {
+                        origin.entry(id.clone()).or_insert(index);
+                        if gate_seen.insert(id.clone()) {
+                            gate.push_back((id, index));
+                        }
+                    }
                 }
             }
         }
     }
+
+    // Another promise may already hold part of this subtree — a nested carrier,
+    // or a blocker shared with an earlier promise, which "inherits the earliest
+    // one" (spec 03 §Hard deadlines: scope and blockers). That work belongs to
+    // the other promise, served first: it is not claimed twice.
+    here.retain(|id| !claimed.contains(id));
+    carrier_subtree.retain(|id| here.contains(id));
 
     // The promise's work: the graph leaves it claims that are mine and open.
     let leaves: Vec<&IssueNode> = here
@@ -447,23 +479,15 @@ fn promise(
         if !is_mine_actionable(graph, leaf) {
             continue;
         }
-        let mut blocked = false;
-        for node in gate_path(graph, &leaf.id) {
-            for blocker in graph.blockers_of(&node) {
-                if here.contains(blocker) {
-                    continue;
-                }
-                let identifier = graph
-                    .node(blocker)
-                    .map(|node| node.identifier.clone())
-                    .unwrap_or_else(|| blocker.clone());
-                if graph.node(blocker).is_some_and(|node| node.is_closed()) {
-                    continue;
-                }
+        let blocked = gate_path(graph, &leaf.id).iter().any(|node| {
+            graph.blockers_of(node).iter().any(|blocker| {
+                let Blocker::Foreign(identifier) = classify_blocker(graph, &here, blocker) else {
+                    return false;
+                };
                 foreign.push(identifier);
-                blocked = true;
-            }
-        }
+                true
+            })
+        });
         if !blocked {
             servable.push(leaf);
         }
@@ -1448,6 +1472,105 @@ mod tests {
         assert!(
             !promise.claims.contains("first"),
             "the sibling before the carrier is not work for the promise"
+        );
+    }
+
+    /// Two hard carriers on different dates, one inside the other's subtree: the
+    /// earlier one keeps its own promise and the outer one does not claim its
+    /// work again — no issue is served twice.
+    #[test]
+    fn a_nested_carrier_keeps_its_own_promise() {
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("outer", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .due_on(2026, 11, 6)
+                    .label("Hard Deadline")
+            })
+            .node("inner", "KFF-3", |n| {
+                n.parent("outer")
+                    .mine()
+                    .creator("me")
+                    .due_on(2026, 10, 30)
+                    .label("Hard Deadline")
+            })
+            .node("own", "KFF-4", |n| {
+                n.parent("outer")
+                    .mine()
+                    .creator("me")
+                    .sub_issue_sort_order(2.0)
+            })
+            .build();
+        let sets = hard_deadline_sets(
+            &graph,
+            &placed(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(sets.len(), 2, "one promise per date");
+        assert_eq!(sets[0].claims, set(&["inner"]));
+        assert_eq!(
+            sets[1].claims,
+            set(&["outer", "own"]),
+            "the outer promise does not re-claim the inner's work"
+        );
+        let mut seen: HashSet<&String> = HashSet::new();
+        for set in &sets {
+            for id in &set.claims {
+                assert!(seen.insert(id), "{id} is claimed twice");
+            }
+        }
+    }
+
+    /// A blocker of two promises on different dates inherits the earliest one
+    /// (spec 03 §Hard deadlines: scope and blockers): the later promise does not
+    /// claim it again.
+    #[test]
+    fn a_shared_blocker_joins_the_earliest_promise_only() {
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("early", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .due_on(2026, 10, 30)
+                    .label("Hard Deadline")
+            })
+            .node("late", "KFF-3", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .sub_issue_sort_order(2.0)
+                    .due_on(2026, 11, 6)
+                    .label("Hard Deadline")
+            })
+            .node("blocker", "KFF-4", |n| n.mine().creator("me").started())
+            .blocker("blocker", "early")
+            .blocker("blocker", "late")
+            .build();
+        let sets = hard_deadline_sets(
+            &graph,
+            &placed(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].claims, set(&["early", "blocker"]));
+        assert_eq!(sets[1].claims, set(&["late"]));
+        assert_eq!(
+            sets[1]
+                .heads
+                .iter()
+                .map(|h| h.issue_id.as_str())
+                .collect::<Vec<_>>(),
+            ["late"],
+            "the later promise serves what it can start"
         );
     }
 

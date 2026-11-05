@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context as _, Result, bail};
 use autosched_core::issue::{GraphConfig, IssueGraph};
 use autosched_core::schedule::{
-    HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams, StrategyPreset, Suggestion,
+    SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams, StrategyPreset, Suggestion,
     apply_hard_deadlines, schedule, served_hours_by_ticket, served_hours_decayed,
 };
 use autosched_core::sequence::{self, WorkSequence};
@@ -984,58 +984,17 @@ impl Assembly<'_> {
             return None;
         };
 
-        let heads = self.heads(&seq);
-        if heads.is_empty() {
-            return None;
-        }
-
-        Some(SchedNode::Sequence(SeqInfo {
-            root_id: seq.root_id.clone(),
-            heads,
-            priority: sequence::sequence_priority(self.graph, &seq),
-            deadlines: sequence::sequence_deadlines(self.graph, &seq),
-            remaining_hours: sequence::remaining_hours(
-                self.graph,
-                &seq,
-                self.estimates,
-                self.worked,
-            ),
-            remaining_hours_p90: sequence::remaining_hours(
-                self.graph,
-                &seq,
-                self.estimates_p90,
-                self.worked,
-            ),
-            // The hard-deadline promises are split out of this tree by
-            // `apply_hard_deadlines` (spec 04 §Hard deadlines are guarantees).
-            deadline_work: Vec::new(),
-            served_hours_decayed: self.served_hours(&seq),
-            hard_set: None,
-        }))
-    }
-
-    /// The actionable heads of `seq`, in the order the scheduler would consume
-    /// them (spec 04 `SeqInfo::heads`).
-    fn heads(&self, seq: &WorkSequence) -> Vec<HeadInfo> {
-        sequence::heads_in_order(self.graph, seq, &HashSet::new())
-            .into_iter()
-            .map(|issue_id| {
-                let node = self
-                    .graph
-                    .node(&issue_id)
-                    .expect("heads_in_order only returns cached leaves");
-                HeadInfo {
-                    issue_id,
-                    identifier: node.identifier.clone(),
-                    title: node.title.clone(),
-                    remaining_hours: sequence::leaf_remaining_hours(
-                        node,
-                        self.estimates,
-                        self.worked,
-                    ),
-                }
-            })
-            .collect()
+        let mut info = SeqInfo::of(
+            self.graph,
+            &seq,
+            self.estimates,
+            self.estimates_p90,
+            self.worked,
+        )?;
+        // The hard-deadline promises are split out of this tree by
+        // `apply_hard_deadlines` (spec 04 §Hard deadlines are guarantees).
+        info.served_hours_decayed = self.served_hours(&seq);
+        Some(SchedNode::Sequence(info))
     }
 
     /// Served hours of `seq`, decayed (spec 04 §History).

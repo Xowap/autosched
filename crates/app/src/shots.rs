@@ -1242,16 +1242,12 @@ const QUICK_WINS_PICK: &str = "GAZ-103";
 fn heavy_queue_head(services: &Services) -> Undo {
     let previous = set_estimate_hours(services, HEAVY_QUEUE_HEAD, HEAVY_QUEUE_HEAD_HOURS)
         .expect("the shot stages the estimate");
-    let deadline_p90 = flatten_estimate_p90(services, DEMO_DEADLINE)
-        .expect("the shot stages the demo's hard deadline");
     let deadline_due = push_due_date(services, DEMO_DEADLINE, 40)
         .expect("the shot stages the demo's hard deadline");
 
     Box::new(move |services: &Services| {
         set_estimate_hours(services, HEAVY_QUEUE_HEAD, previous)
             .expect("the shot restores the estimate");
-        set_estimate_p90(services, DEMO_DEADLINE, deadline_p90)
-            .expect("the shot restores the demo's hard deadline");
         set_due_date(services, DEMO_DEADLINE, deadline_due)
             .expect("the shot restores the demo's hard deadline");
     })
@@ -1259,21 +1255,20 @@ fn heavy_queue_head(services: &Services) -> Undo {
 
 /// Replace the mean hours of `identifier`'s estimate, returning what it held.
 fn set_estimate_hours(services: &Services, identifier: &str, hours: f64) -> Result<f64> {
-    Ok(edit_estimate(services, identifier, move |estimate| estimate.hours = hours)?.0)
-}
-
-/// Give `identifier`'s estimate a `p90` equal to its mean, returning the `p90`
-/// it held.
-fn flatten_estimate_p90(services: &Services, identifier: &str) -> Result<f64> {
-    Ok(edit_estimate(services, identifier, |estimate| {
-        estimate.p90 = estimate.hours;
-    })?
-    .1)
-}
-
-/// Put back the `p90` [`flatten_estimate_p90`] replaced.
-fn set_estimate_p90(services: &Services, identifier: &str, p90: f64) -> Result<f64> {
-    Ok(edit_estimate(services, identifier, move |estimate| estimate.p90 = p90)?.1)
+    let db = services.database().clone();
+    let identifier = identifier.to_owned();
+    blocking(services, async move {
+        let issue = repo::issues::get_by_identifier(&db, &identifier)
+            .await?
+            .with_context(|| format!("{identifier} is not cached"))?;
+        let mut estimate = repo::estimates::get_estimate(&db, &issue.id)
+            .await?
+            .with_context(|| format!("{identifier} has no estimate"))?;
+        let previous = estimate.hours;
+        estimate.hours = hours;
+        repo::estimates::upsert_estimate(&db, &estimate).await?;
+        Ok(previous)
+    })
 }
 
 /// Set `identifier`'s due date, returning the one it held.
@@ -1307,28 +1302,6 @@ fn push_due_date(
         identifier,
         Some(demo::date() + chrono::Duration::days(days)),
     )
-}
-
-/// Edit the estimate of `identifier`, returning `(hours, p90)` as they were.
-fn edit_estimate(
-    services: &Services,
-    identifier: &str,
-    edit: impl FnOnce(&mut autosched_db::row::EstimateRow) + Send + 'static,
-) -> Result<(f64, f64)> {
-    let db = services.database().clone();
-    let identifier = identifier.to_owned();
-    blocking(services, async move {
-        let issue = repo::issues::get_by_identifier(&db, &identifier)
-            .await?
-            .with_context(|| format!("{identifier} is not cached"))?;
-        let mut estimate = repo::estimates::get_estimate(&db, &issue.id)
-            .await?
-            .with_context(|| format!("{identifier} has no estimate"))?;
-        let previous = (estimate.hours, estimate.p90);
-        edit(&mut estimate);
-        repo::estimates::upsert_estimate(&db, &estimate).await?;
-        Ok(previous)
-    })
 }
 
 /// Add two work intervals that overlap and end at the demo "now", on two

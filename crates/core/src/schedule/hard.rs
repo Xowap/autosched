@@ -139,33 +139,38 @@ fn rebuild(node: SchedNode, split: &Split) -> SchedNode {
 /// carrier's own sequence.
 fn push_promises(root_id: &str, out: &mut Vec<SchedNode>, split: &Split) {
     for set in split.sets.iter().filter(|set| set.root_id == root_id) {
-        if let Some(node) = promise_sequence(set, split) {
-            out.push(node);
-        }
+        out.push(promise_sequence(set, split));
     }
 }
 
 /// The virtual sequence of one promise (spec 04 §Hard deadlines are
 /// guarantees): its heads in service order, the one hard date, and the work it
 /// requires.
-fn promise_sequence(set: &HardSet, split: &Split) -> Option<SchedNode> {
+fn promise_sequence(set: &HardSet, split: &Split) -> SchedNode {
     let heads: Vec<HeadInfo> = set
         .heads
         .iter()
-        .map(|head| HeadInfo {
-            issue_id: head.issue_id.clone(),
-            identifier: head.identifier.clone(),
-            title: head.title.clone(),
-            remaining_hours: split
+        .map(|head| {
+            let node = split
                 .graph
                 .node(&head.issue_id)
-                .map(|node| sequence::leaf_remaining_hours(node, split.estimates, split.worked))
-                .unwrap_or(0.0),
+                .expect("a promise head is a cached issue");
+            HeadInfo {
+                issue_id: head.issue_id.clone(),
+                identifier: head.identifier.clone(),
+                title: head.title.clone(),
+                remaining_hours: sequence::leaf_remaining_hours(
+                    node,
+                    split.estimates,
+                    split.worked,
+                ),
+            }
         })
         .collect();
-    if heads.is_empty() {
-        return None;
-    }
+    let carrier = set
+        .carriers
+        .first()
+        .expect("a promise has at least one carrier");
 
     let priority = set
         .claims
@@ -185,17 +190,11 @@ fn promise_sequence(set: &HardSet, split: &Split) -> Option<SchedNode> {
         })
         .collect();
 
-    Some(SchedNode::Sequence(SeqInfo {
+    SchedNode::Sequence(SeqInfo {
         // Stable across a due-date change: the Schedule tab's selection names
         // the promise by this id, and re-dating a hard deadline must not drop
         // the ticket the user is reading (spec 08 §Async & state rules).
-        root_id: format!(
-            "hard:{}",
-            set.carriers
-                .first()
-                .cloned()
-                .unwrap_or_else(|| set.root_id.clone())
-        ),
+        root_id: format!("hard:{carrier}"),
         heads,
         priority,
         deadlines: vec![Deadline {
@@ -212,21 +211,20 @@ fn promise_sequence(set: &HardSet, split: &Split) -> Option<SchedNode> {
         remaining_hours_p90: set.hours_p90,
         served_hours_decayed: served_of(split, &set.claims),
         hard_set: Some(HardSeq {
-            carrier: set.carriers.first().cloned().unwrap_or_default(),
+            carrier: carrier.clone(),
             date: set.date,
             inherited,
             foreign_blockers: set.foreign_blockers.clone(),
         }),
-    }))
+    })
 }
 
 /// Rebuild a regular sequence without the issues a promise claimed. `None` when
 /// nothing actionable is left (the sequence is dropped), the sequence itself
 /// when no claimed issue is one of its members.
 fn regular_sequence(info: &SeqInfo, split: &Split) -> Option<SeqInfo> {
-    let Some(original) = sequence::sequence_for_root(split.graph, &info.root_id) else {
-        return Some(info.clone());
-    };
+    let original = sequence::sequence_for_root(split.graph, &info.root_id)
+        .expect("the tree was built from this graph");
     if !original
         .members
         .iter()
@@ -236,57 +234,24 @@ fn regular_sequence(info: &SeqInfo, split: &Split) -> Option<SeqInfo> {
     }
 
     let reduced = work_sequence_without(&original, &split.claimed);
-    let heads: Vec<HeadInfo> = sequence::heads_in_order(split.graph, &reduced, &HashSet::new())
-        .into_iter()
-        .filter_map(|issue_id| {
-            let node = split.graph.node(&issue_id)?;
-            Some(HeadInfo {
-                issue_id,
-                identifier: node.identifier.clone(),
-                title: node.title.clone(),
-                remaining_hours: sequence::leaf_remaining_hours(
-                    node,
-                    split.estimates,
-                    split.worked,
-                ),
-            })
-        })
-        .collect();
-    if heads.is_empty() {
-        return None;
-    }
-
-    Some(SeqInfo {
-        root_id: info.root_id.clone(),
-        heads,
-        priority: sequence::sequence_priority(split.graph, &reduced),
-        deadlines: sequence::sequence_deadlines(split.graph, &reduced),
-        // The hard deadline of the sequence moved to its own virtual sequence.
-        deadline_work: Vec::new(),
-        remaining_hours: sequence::remaining_hours(
-            split.graph,
-            &reduced,
-            split.estimates,
-            split.worked,
-        ),
-        remaining_hours_p90: sequence::remaining_hours(
-            split.graph,
-            &reduced,
-            split.estimates_p90,
-            split.worked,
-        ),
-        // The promise carries the history of the tickets it claims; the
-        // sequence keeps the history of what stays with it.
-        served_hours_decayed: (info.served_hours_decayed
-            - original
-                .members
-                .iter()
-                .filter(|member| split.claimed.contains(*member))
-                .map(|member| served_of_issue(split, member))
-                .sum::<f64>())
-        .max(0.0),
-        hard_set: None,
-    })
+    let mut rebuilt = SeqInfo::of(
+        split.graph,
+        &reduced,
+        split.estimates,
+        split.estimates_p90,
+        split.worked,
+    )?;
+    // The promise carries the history of the tickets it claims; the sequence
+    // keeps the history of what stays with it.
+    rebuilt.served_hours_decayed = (info.served_hours_decayed
+        - original
+            .members
+            .iter()
+            .filter(|member| split.claimed.contains(*member))
+            .map(|member| served_of_issue(split, member))
+            .sum::<f64>())
+    .max(0.0);
+    Some(rebuilt)
 }
 
 /// The decayed served hours of every claimed issue of `ids`.
@@ -686,6 +651,58 @@ mod tests {
         );
         assert!(ids(&out).contains(&"KFF-2".to_owned()));
         assert!(ids(&out).contains(&"KFF-3".to_owned()));
+    }
+
+    /// A blocker placed in a killed bucket is still served: it is a head of the
+    /// promise, whose virtual sequence lives in the carrier's bucket — the
+    /// promise wins (spec 04 §Hard deadlines are guarantees).
+    #[test]
+    fn a_blocker_in_a_killed_bucket_is_served() {
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("carrier", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .due_on(2026, 6, 10)
+                    .label("Hard Deadline")
+            })
+            .node("blocker", "KFF-3", |n| n.mine().creator("me").started())
+            .blocker("blocker", "carrier")
+            .build();
+        let est = estimates(&[("carrier", 2.0), ("blocker", 2.0)]);
+        let placed = SchedNode::Bucket {
+            id: 0,
+            name: String::new(),
+            weight: 1,
+            children: vec![
+                sequence_node(&graph, "root", &est),
+                SchedNode::Bucket {
+                    id: 9,
+                    name: "Killed".to_owned(),
+                    weight: 0,
+                    children: vec![sequence_node(&graph, "blocker", &est)],
+                },
+            ],
+        };
+
+        // Its own bucket is killed: on its own the blocker is never served.
+        let plain = schedule(
+            &placed,
+            &params(),
+            &FixedFocusHours::new(0.0).with(date(10), 2.0),
+        );
+        assert!(!ids(&plain).contains(&"KFF-3".to_owned()));
+
+        let split =
+            apply_hard_deadlines(&graph, placed, &est, &est, &HashMap::new(), &HashMap::new());
+        let out = schedule(
+            &split,
+            &params(),
+            &FixedFocusHours::new(0.0).with(date(10), 2.0),
+        );
+        assert_eq!(&ids(&out)[..2], &["KFF-3".to_owned(), "KFF-2".to_owned()]);
     }
 
     /// A tree without hard deadlines comes back unchanged.

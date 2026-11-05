@@ -42,7 +42,7 @@ pub struct HardSeq {         // the tag of a promise's virtual sequence
 pub struct WorkSchedule { pub tz: chrono_tz::Tz, pub days: Vec<Weekday>, pub start: NaiveTime, pub end: NaiveTime, pub meeting_fraction: f64 }
 ```
 
-`schedule::apply_hard_deadlines(graph, tree, estimates, estimates_p90, worked)`
+`schedule::apply_hard_deadlines(graph, tree, estimates, estimates_p90, worked, served)`
 is the input step of §Hard deadlines are guarantees: it rewrites the tree so
 each promise is a virtual sequence (`HardSeq`) in the carrier's bucket.
 
@@ -346,7 +346,8 @@ parameters "Custom" like the exponents do.
   ancestor blocker are served before the carrier; a blocker in Triage and a
   blocker in a killed bucket are served; a blocker that is not mine is named,
   not served; a `blocks` cycle terminates; a Triage carrier (unplaced) gets no
-  promise.
+  promise; two promises never claim the same issue (a nested hard carrier, a
+  blocker shared by two dates).
 - The super bucket is charged to the regular bucket chain: over a long horizon
   the buckets keep their weight ratio (30:10 ⇒ ≈3:1) with the promoted hours
   counted in the owning bucket's share.

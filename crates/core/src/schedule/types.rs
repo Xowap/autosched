@@ -8,11 +8,12 @@
 //! [`crate::workhours::available_focus_hours`] (and [`FixedFocusHours`] for
 //! tests and synthetic horizons).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 
-use crate::sequence::{Deadline, DeadlineWork};
+use crate::issue::IssueGraph;
+use crate::sequence::{self, Deadline, DeadlineWork, WorkSequence};
 use crate::workhours::{WorkSchedule, available_focus_hours};
 
 /// A node of the hierarchical scheduling tree.
@@ -68,6 +69,52 @@ pub struct SeqInfo {
     /// The promise this sequence is the virtual sequence of (spec 04 §Hard
     /// deadlines are guarantees); `None` for a regular sequence.
     pub hard_set: Option<HardSeq>,
+}
+
+impl SeqInfo {
+    /// The schedulable sequence of `seq` (spec 04 §Inputs), or `None` when it
+    /// has no actionable head — an idle sequence is never scheduled (spec 03).
+    ///
+    /// `deadline_work`, `served_hours_decayed` and `hard_set` stay at their
+    /// empty values: the caller fills them (`served_hours_decayed` from the
+    /// work history, the promise fields from
+    /// [`crate::schedule::apply_hard_deadlines`]).
+    pub fn of(
+        graph: &IssueGraph,
+        seq: &WorkSequence,
+        estimates: &HashMap<String, f64>,
+        estimates_p90: &HashMap<String, f64>,
+        worked: &HashMap<String, f64>,
+    ) -> Option<SeqInfo> {
+        let heads: Vec<HeadInfo> = sequence::heads_in_order(graph, seq, &HashSet::new())
+            .into_iter()
+            .map(|issue_id| {
+                let node = graph
+                    .node(&issue_id)
+                    .expect("heads_in_order only returns cached leaves");
+                HeadInfo {
+                    issue_id,
+                    identifier: node.identifier.clone(),
+                    title: node.title.clone(),
+                    remaining_hours: sequence::leaf_remaining_hours(node, estimates, worked),
+                }
+            })
+            .collect();
+        if heads.is_empty() {
+            return None;
+        }
+        Some(SeqInfo {
+            root_id: seq.root_id.clone(),
+            heads,
+            priority: sequence::sequence_priority(graph, seq),
+            deadlines: sequence::sequence_deadlines(graph, seq),
+            deadline_work: Vec::new(),
+            remaining_hours: sequence::remaining_hours(graph, seq, estimates, worked),
+            remaining_hours_p90: sequence::remaining_hours(graph, seq, estimates_p90, worked),
+            served_hours_decayed: 0.0,
+            hard_set: None,
+        })
+    }
 }
 
 /// The tag of a hard deadline promise's virtual sequence (spec 04 §Hard

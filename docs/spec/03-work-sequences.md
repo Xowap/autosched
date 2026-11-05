@@ -138,7 +138,10 @@ blocker that is closed is not active and is ignored. A blocker keeps its own
 place in its own sequence otherwise.
 
 A promise claims every issue id in it (`HardSet::claims`): the carrier and
-blocker subtrees. The app removes those from their regular sequences and serves
+blocker subtrees. Promises never overlap: when an issue is already claimed by
+an earlier promise (the earliest date wins — a nested hard carrier, or a
+blocker shared by two promises), a later promise leaves it and its subtree to
+that one. The app removes those from their regular sequences and serves
 the promise as its own virtual sequence (04 §Hard deadlines are guarantees).
 
 ## Unit tests (required)
