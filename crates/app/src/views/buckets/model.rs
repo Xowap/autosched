@@ -679,6 +679,12 @@ impl BucketModel {
         // `sequence_for_root` only builds a sequence whose root is cached, so
         // the node below is the one it started from.
         let root = self.graph.node(&sequence.root_id)?;
+        // A sequence closed for more than a week leaves the tree (spec 08
+        // §Work buckets); its placement row stays in the database, so it never
+        // comes back to Triage.
+        if root.hidden_from_buckets(self.now) {
+            return None;
+        }
         let head = sequence::head(&self.graph, &sequence);
         let head = head
             .and_then(|issue_id| self.graph.node(&issue_id))
@@ -693,11 +699,7 @@ impl BucketModel {
                 ),
             });
 
-        let members = sequence
-            .members
-            .iter()
-            .filter_map(|issue_id| self.member(&sequence, issue_id, head.as_ref()))
-            .collect();
+        let members = self.visible_members(&sequence, head.as_ref());
 
         Some((
             root_id.to_owned(),
@@ -735,6 +737,42 @@ impl BucketModel {
                 members,
             },
         ))
+    }
+
+    /// The members an inspector shows: a member closed for more than a week
+    /// leaves the list with its subtree (spec 08 §Work buckets), the sequence
+    /// itself staying (its root is not hidden, or there would be no row).
+    fn visible_members(
+        &self,
+        sequence: &WorkSequence,
+        head: Option<&HeadInfo>,
+    ) -> Vec<SequenceMember> {
+        let mut members = Vec::with_capacity(sequence.members.len());
+        // Depth of the hidden member whose subtree is being skipped; members
+        // come depth first, so the next one at that depth or above is a
+        // different subtree.
+        let mut hidden_below: Option<usize> = None;
+        for issue_id in &sequence.members {
+            let Some(member) = self.member(sequence, issue_id, head) else {
+                continue;
+            };
+            if let Some(depth) = hidden_below {
+                if member.depth > depth {
+                    continue;
+                }
+                hidden_below = None;
+            }
+            if self
+                .graph
+                .node(issue_id)
+                .is_some_and(|node| node.hidden_from_buckets(self.now))
+            {
+                hidden_below = Some(member.depth);
+                continue;
+            }
+            members.push(member);
+        }
+        members
     }
 
     /// One member of `sequence`, or `None` when it is not cached.
@@ -1436,5 +1474,59 @@ mod tests {
         assert!(!rows[0].expandable, "there is nothing to expand");
         assert_eq!(model.stats(None).sequences, 0);
         assert_eq!(model.stats(None).remaining_hours, 0.0);
+    }
+
+    /// A sequence closed for more than a week leaves the tree, its placement
+    /// row staying (spec 08 §Work buckets: it must never come back to Triage).
+    #[tokio::test]
+    async fn an_old_closed_sequence_has_no_row_but_keeps_its_placement() {
+        let model = demo_model().await;
+        let log40 = demo::issue_id("LOG-40");
+
+        assert!(
+            model.sequence(&log40).is_none(),
+            "LOG-40 was closed 30 days ago"
+        );
+        assert!(
+            !row_names(&model, &everything(&model))
+                .iter()
+                .any(|name| name == "LOG-40"),
+            "and its row is not in the tree"
+        );
+        assert_eq!(
+            model.parent_of(&RowId::Sequence(log40.clone())),
+            Some(None),
+            "the placement row stays in the database"
+        );
+        assert_eq!(
+            model.row_of("LOG-40"),
+            None,
+            "nothing to locate for a ticket the tree does not show"
+        );
+        assert_eq!(
+            model.stats(None).sequences,
+            8,
+            "the hidden sequence is not counted either"
+        );
+    }
+
+    /// A member closed for more than a week leaves the inspector with its
+    /// subtree; one closed inside the week stays (spec 08 §Work buckets).
+    #[tokio::test]
+    async fn an_old_closed_member_leaves_the_inspector_with_its_subtree() {
+        let model = demo_model().await;
+        let newsletter = model
+            .sequence(&demo::issue_id("REMY-20"))
+            .expect("REMY-20 is placed");
+
+        assert_eq!(
+            newsletter
+                .members
+                .iter()
+                .map(|member| member.identifier.as_str())
+                .collect::<Vec<_>>(),
+            ["REMY-20", "REMY-21"],
+            "REMY-22 (60 days) and its child REMY-7 are gone; REMY-21 (2 days) stays"
+        );
     }
 }
