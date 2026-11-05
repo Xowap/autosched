@@ -8,8 +8,12 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+
+/// How long a closed ticket keeps its row in the Work buckets tree
+/// (`docs/spec/08-ui.md` §Work buckets). Fixed by the spec, not a setting.
+pub const CLOSED_BUCKETS_VISIBLE_DAYS: i64 = 7;
 
 /// The kind of a Linear workflow state (Linear's `state.type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,6 +115,9 @@ pub struct IssueNode {
     pub is_mine: bool,
     /// Archived in Linear.
     pub archived: bool,
+    /// When the issue was closed (`completed_at`, else `canceled_at`),
+    /// `None` for an open or never-closed one.
+    pub closed_at: Option<DateTime<Utc>>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -124,6 +131,19 @@ impl IssueNode {
     /// Canceled (and not via `archived`).
     pub fn is_canceled(&self) -> bool {
         self.state_type.is_canceled()
+    }
+
+    /// `true` when the ticket was closed — state type `Completed` or `Canceled`
+    /// — more than [`CLOSED_BUCKETS_VISIBLE_DAYS`] before `now`: the Work
+    /// buckets tree hides it and its subtree (spec 08 §Work buckets).
+    ///
+    /// A closed row without a `closed_at` stays visible: it was cached before
+    /// the column existed, and the next sync fills it.
+    pub fn hidden_from_buckets(&self, now: DateTime<Utc>) -> bool {
+        self.state_type.is_closed()
+            && self.closed_at.is_some_and(|closed_at| {
+                now.signed_duration_since(closed_at) > TimeDelta::days(CLOSED_BUCKETS_VISIBLE_DAYS)
+            })
     }
 
     /// The sort key used to order this issue among its siblings.
@@ -345,7 +365,7 @@ fn compare_children(a: Option<&IssueNode>, b: Option<&IssueNode>) -> Ordering {
 #[cfg(any(test, feature = "testing"))]
 mod testing {
     use super::{GraphConfig, IssueGraph, IssueNode, StateType};
-    use chrono::{DateTime, NaiveDate, Utc};
+    use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 
     /// Fluent builder for an [`IssueGraph`].
     ///
@@ -465,6 +485,7 @@ mod testing {
                         creator_id: builder.creator_id,
                         is_mine,
                         archived: builder.archived,
+                        closed_at: builder.closed_at,
                         created_at: builder.created_at,
                     }
                 })
@@ -497,6 +518,7 @@ mod testing {
         creator_id: Option<String>,
         mine: Option<bool>,
         archived: bool,
+        closed_at: Option<DateTime<Utc>>,
         created_at: DateTime<Utc>,
     }
 
@@ -528,6 +550,7 @@ mod testing {
                 creator_id: None,
                 mine: None,
                 archived: false,
+                closed_at: None,
                 created_at: DateTime::UNIX_EPOCH,
             }
         }
@@ -658,6 +681,18 @@ mod testing {
             self
         }
 
+        /// The instant the issue was closed (`completed_at` / `canceled_at`).
+        pub fn closed_at(mut self, closed_at: DateTime<Utc>) -> Self {
+            self.closed_at = Some(closed_at);
+            self
+        }
+
+        /// Closes the issue `days` before `now`: the timestamp
+        /// [`IssueNode::hidden_from_buckets`] reads.
+        pub fn closed_days_ago(self, now: DateTime<Utc>, days: i64) -> Self {
+            self.closed_at(now - TimeDelta::days(days))
+        }
+
         /// Creation timestamp.
         pub fn created_at(mut self, created_at: DateTime<Utc>) -> Self {
             self.created_at = created_at;
@@ -672,6 +707,81 @@ pub use testing::{GraphBuilder, NodeBuilder};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The instant the closed-at cases are measured against.
+    fn now() -> DateTime<Utc> {
+        NaiveDate::from_ymd_opt(2026, 11, 5)
+            .expect("a valid date")
+            .and_hms_opt(10, 0, 0)
+            .expect("a valid time")
+            .and_utc()
+    }
+
+    /// Table-driven: state × how long ago it closed × whether `closed_at` is
+    /// set (`docs/spec/08-ui.md` §Work buckets).
+    #[test]
+    fn a_closed_ticket_leaves_the_buckets_after_a_week() {
+        let cases: &[(StateType, Option<i64>, bool, &str)] = &[
+            (
+                StateType::Completed,
+                Some(6),
+                false,
+                "six days: still shown",
+            ),
+            (
+                StateType::Completed,
+                Some(7),
+                false,
+                "exactly a week: still shown",
+            ),
+            (StateType::Completed, Some(8), true, "over a week: hidden"),
+            (
+                StateType::Canceled,
+                Some(8),
+                true,
+                "canceled counts like done",
+            ),
+            (
+                StateType::Canceled,
+                Some(6),
+                false,
+                "a recent cancel is shown",
+            ),
+            (
+                StateType::Duplicate,
+                Some(8),
+                true,
+                "a duplicate is a cancellation",
+            ),
+            (
+                StateType::Started,
+                Some(8),
+                false,
+                "an open ticket is never hidden",
+            ),
+            (
+                StateType::Completed,
+                None,
+                false,
+                "closed without a timestamp stays",
+            ),
+            (
+                StateType::Canceled,
+                None,
+                false,
+                "and so does a cancel without one",
+            ),
+        ];
+        for (state, days, hidden, why) in cases {
+            let mut builder = NodeBuilder::new("A", "KFF-1").state(*state);
+            if let Some(days) = days {
+                builder = builder.closed_days_ago(now(), *days);
+            }
+            let node = GraphBuilder::new().node("A", "KFF-1", |_| builder).build();
+            let node = node.node("A").expect("the node is cached");
+            assert_eq!(node.hidden_from_buckets(now()), *hidden, "{why}");
+        }
+    }
 
     #[test]
     fn state_type_closed() {

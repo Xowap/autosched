@@ -18,6 +18,7 @@ pub struct IssueNode {
     pub assignee_id: Option<String>, pub creator_id: Option<String>,
     pub is_mine: bool,
     pub archived: bool,
+    pub closed_at: Option<DateTime<Utc>>, // completed_at, else canceled_at
     pub created_at: DateTime<Utc>,
 }
 pub struct IssueGraph { /* nodes by id, children (sorted), blockers by blocked id */ }
@@ -25,6 +26,11 @@ pub struct GraphConfig { pub me: String, pub review_state_names: Vec<String>, pu
 ```
 
 - **Closed**: `state_type ∈ {Completed, Canceled}` or archived.
+- **Hidden from the buckets tree**: a ticket whose `state_type` is
+  `Completed`/`Canceled`/`Duplicate` and whose `closed_at` is **more than
+  7 days** before the page's `now` (`IssueNode::hidden_from_buckets`). Fixed by
+  the spec, not a setting. A closed row without a `closed_at` — cached before
+  the column existed — stays visible until the next sync fills it.
 - **In review**: not closed and `state_name` matches one of
   `review_state_names` case-insensitively.
 - **Done-ish** = closed or in review.

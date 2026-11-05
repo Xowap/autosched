@@ -94,5 +94,5 @@ fn the_demo_app_opens_on_the_seeded_dataset(cx: &mut TestAppContext) {
     });
     assert_eq!(viewers, vec![demo::USER.to_owned()]);
     assert_eq!(issues, demo::workspace().len());
-    assert_eq!(placements, 8);
+    assert_eq!(placements, 9);
 }

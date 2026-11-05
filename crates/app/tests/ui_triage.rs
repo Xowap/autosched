@@ -791,7 +791,7 @@ fn the_picker_keeps_the_filter_for_the_next_ticket(cx: &mut TestAppContext) {
 
     // First ticket: open the picker, filter it, take the target.
     assign_with_filter(cx, handle, "primagaz");
-    wait_for_db(|| placements(&services), |ids| ids.len() == 9);
+    wait_for_db(|| placements(&services), |ids| ids.len() == 10);
     assert!(
         window_has_query(cx, handle, &app_view, "primagaz"),
         "the filter stays in the field"
@@ -812,8 +812,8 @@ fn the_picker_keeps_the_filter_for_the_next_ticket(cx: &mut TestAppContext) {
     })
     .expect("window update");
 
-    let placed = wait_for_db(|| placements(&services), |ids| ids.len() == 10);
-    assert_eq!(placed.len(), 10, "both tickets are placed");
+    let placed = wait_for_db(|| placements(&services), |ids| ids.len() == 11);
+    assert_eq!(placed.len(), 11, "both tickets are placed");
     let bucket_of = |identifier: &str| {
         let root = identifiers_root(&services, identifier);
         let database = services.database().clone();

@@ -2,7 +2,7 @@
 //!
 //! `autosched dev seed --db <path>` and the app's `--demo` flag write exactly
 //! this workspace through the repositories of `autosched-db`: ~45 issues of
-//! five teams, four nested work sequences, buckets with weights, placements,
+//! five teams, five nested work sequences, buckets with weights, placements,
 //! discards, work history for the last three weeks on two machines and
 //! estimates for the open tickets. Nothing here touches the network, and with
 //! the same `--seed` the resulting database is byte-for-byte reproducible.
@@ -392,6 +392,9 @@ pub struct IssueFixture {
     pub home: Home,
     /// Reason of the discard, for the sequences that left triage that way.
     pub discarded: Option<&'static str>,
+    /// Days before the demo instant the issue was closed; `None` uses the
+    /// default of the fixture's state. Only meaningful on a closed issue.
+    pub closed_days_ago: Option<i64>,
 }
 
 impl IssueFixture {
@@ -412,6 +415,7 @@ impl IssueFixture {
             worked_hours: 0.0,
             home: Home::Triage,
             discarded: None,
+            closed_days_ago: None,
         }
     }
 
@@ -475,6 +479,14 @@ impl IssueFixture {
         self
     }
 
+    /// Closes the issue `days` before the demo instant (spec 08: how long a
+    /// closed ticket stays in the Work buckets tree). `None` keeps the
+    /// fixture's default, months back.
+    const fn closed_ago(mut self, days: i64) -> Self {
+        self.closed_days_ago = Some(days);
+        self
+    }
+
     /// Markdown description.
     const fn about(mut self, description: &'static str) -> Self {
         self.description = Some(description);
@@ -503,8 +515,8 @@ impl IssueFixture {
 
 /// The demo workspace: every issue of the dataset, in table order.
 ///
-/// The four nested sequences are `KFF-300` (depth 2), `GAZ-100` (depth 3),
-/// `FAH-50` (depth 3) and `LOG-20` (depth 3).
+/// The five nested sequences are `KFF-300` (depth 2), `GAZ-100` (depth 3),
+/// `FAH-50` (depth 3), `LOG-20` (depth 3) and `REMY-20` (depth 2).
 pub fn workspace() -> &'static [IssueFixture] {
     static WORKSPACE: &[IssueFixture] = &[
         // ---- Kerfufoo (internal search engine), placed in Internal/Kerfufoo
@@ -749,7 +761,11 @@ pub fn workspace() -> &'static [IssueFixture] {
         IssueFixture::new("LOG-40", "Correctif : encodage des adresses")
             .state(Lifecycle::Completed)
             .priority(2)
-            .worked(3.0),
+            .worked(3.0)
+            // The sequence stays in the tree's placement table but has been
+            // done for long enough to leave it (spec 08 §Work buckets).
+            .at_root()
+            .closed_ago(30),
         IssueFixture::new("LOG-41", "Nettoyer les anciennes étiquettes")
             .state(Lifecycle::Completed)
             .priority(4)
@@ -768,9 +784,13 @@ pub fn workspace() -> &'static [IssueFixture] {
             .priority(3)
             .estimate(3.0),
         IssueFixture::new("REMY-7", "Portfolio : maquette Figma")
+            .child_of("REMY-22")
             .state(Lifecycle::Completed)
             .priority(3)
-            .worked(1.0),
+            .worked(1.0)
+            // Done three days ago: it would show on its own, but its hidden
+            // parent takes it out with its subtree (spec 08 §Work buckets).
+            .closed_ago(3),
         IssueFixture::new("REMY-20", "Newsletter perso")
             .state(Lifecycle::Started)
             .priority(4)
@@ -780,12 +800,17 @@ pub fn workspace() -> &'static [IssueFixture] {
             .child_of("REMY-20")
             .state(Lifecycle::Completed)
             .priority(4)
-            .worked(1.5),
+            .worked(1.5)
+            // Done two days ago: still shown in the sequence's inspector.
+            .closed_ago(2),
         IssueFixture::new("REMY-22", "Blog : migration des articles")
+            .child_of("REMY-20")
             .project("Portfolio")
             .state(Lifecycle::Completed)
             .priority(3)
-            .worked(5.0),
+            .worked(5.0)
+            // Done months ago: it and its subtree have left the tree.
+            .closed_ago(60),
     ];
     WORKSPACE
 }
@@ -1270,10 +1295,13 @@ fn issue_row(
         Lifecycle::Started | Lifecycle::InReview | Lifecycle::Completed
     )
     .then(|| created_at + Duration::days(2));
-    let completed_at =
-        (fixture.state == Lifecycle::Completed).then(|| created_at + Duration::days(9));
-    let canceled_at =
-        (fixture.state == Lifecycle::Canceled).then(|| created_at + Duration::days(4));
+    let closed_at = fixture
+        .closed_days_ago
+        .map(|days| synced_at - Duration::days(days));
+    let completed_at = (fixture.state == Lifecycle::Completed)
+        .then(|| closed_at.unwrap_or(created_at + Duration::days(9)));
+    let canceled_at = (fixture.state == Lifecycle::Canceled)
+        .then(|| closed_at.unwrap_or(created_at + Duration::days(4)));
 
     Ok(IssueRow {
         id: issue_id(fixture.identifier),
@@ -1472,8 +1500,27 @@ mod tests {
         assert_eq!(bucket_tree().len(), 6);
         assert_eq!(
             fixtures().iter().filter(|f| f.is_placed()).count(),
-            8,
-            "placements"
+            9,
+            "placements, the old done sequence included (spec 08)"
+        );
+        // One placed sequence has been done for months: it stays placed but
+        // leaves the tree (spec 08 §Work buckets). A sub-issue done two days
+        // ago (REMY-21) is still inside a live sequence.
+        assert_eq!(
+            fixtures()
+                .iter()
+                .filter(|f| f.is_placed() && f.state.is_closed())
+                .map(|f| f.identifier)
+                .collect::<Vec<_>>(),
+            ["LOG-40"]
+        );
+        assert_eq!(
+            fixtures()
+                .iter()
+                .filter(|f| f.parent == Some("REMY-20"))
+                .map(|f| (f.identifier, f.closed_days_ago))
+                .collect::<Vec<_>>(),
+            [("REMY-21", Some(2)), ("REMY-22", Some(60))]
         );
         assert_eq!(blockers().len(), 2);
         assert!(
@@ -1543,6 +1590,12 @@ mod tests {
                     "{} is closed but has a deadline",
                     fixture.identifier
                 );
+            } else {
+                assert!(
+                    fixture.closed_days_ago.is_none(),
+                    "{} is open but carries a close date",
+                    fixture.identifier
+                );
             }
         }
         for (blocker, blocked) in blockers() {
@@ -1597,7 +1650,7 @@ mod tests {
         assert_eq!(summary.issues, 45);
         assert_eq!(summary.relations, 2);
         assert_eq!(summary.buckets, 6);
-        assert_eq!(summary.placements, 8);
+        assert_eq!(summary.placements, 9);
         assert_eq!(summary.discards, 2);
         assert_eq!(summary.estimates, 28, "estimates for most open issues");
         assert!(summary.work_events > 100);
@@ -1624,7 +1677,7 @@ mod tests {
                 .await
                 .expect("placements")
                 .len(),
-            8
+            9
         );
         assert_eq!(
             autosched_db::repo::discards::list(&db)
@@ -1693,7 +1746,7 @@ mod tests {
             "triage order is priority, then due date, then recency"
         );
 
-        // The four nested sequences keep their shape, blockers included.
+        // The five nested sequences keep their shape, blockers included.
         let primagaz = sequence::sequence_for_root(&graph, &issue_id("GAZ-100")).expect("sequence");
         assert_eq!(
             primagaz

@@ -220,6 +220,41 @@ mod tests {
         );
         assert_eq!(find_label(&labels, "Urgent", Some("T1")), None);
     }
+
+    /// Linear always sends the close timestamp of a closed issue; the row the
+    /// sync writes keeps it (spec 08 §Work buckets reads it).
+    #[test]
+    fn a_closed_issue_keeps_its_close_timestamp() {
+        let raw: IssueRaw = serde_json::from_value(serde_json::json!({
+            "id": "id-1", "identifier": "KFF-1", "title": "Done",
+            "url": "https://linear.app/KFF-1", "priority": 3.0, "sortOrder": 1.0,
+            "createdAt": "2026-10-01T08:00:00.000Z",
+            "updatedAt": "2026-10-05T08:00:00.000Z",
+            "completedAt": "2026-10-04T08:00:00.000Z",
+            "canceledAt": null,
+            "team": {"id": "t1", "key": "KFF"},
+            "state": {"id": "s1", "name": "Done", "type": "completed"},
+            "labels": {"nodes": []},
+            "children": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+            "relations": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+            "inverseRelations": {"pageInfo": {"hasNextPage": false}, "nodes": []}
+        }))
+        .unwrap();
+
+        let row = raw
+            .to_row("user-me", 1, "2026-10-05T00:00:00Z".parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            row.completed_at,
+            Some("2026-10-04T08:00:00Z".parse().unwrap())
+        );
+        assert_eq!(row.canceled_at, None);
+        assert_eq!(
+            row.to_issue_node().unwrap().closed_at,
+            Some("2026-10-04T08:00:00Z".parse().unwrap()),
+            "the graph node carries the completed_at of the row"
+        );
+    }
 }
 
 /// One entry of `relations`: this issue is the source of the relation.

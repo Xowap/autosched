@@ -22,7 +22,7 @@ use autosched_app::shell::Page;
 use autosched_app::testing::{apply_settings, click_page, open_demo_app};
 use autosched_app::views::buckets::{
     BUCKET_DELETE_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, NEW_BUCKET_ID, RETRY_ID, SEQ_TO_TRIAGE_ID,
-    TREE_ID, bucket_row_id, quarter_point, sequence_row_id,
+    TREE_ID, bucket_row_id, member_row_id, quarter_point, sequence_row_id,
 };
 use autosched_core::schedule::{ScheduleFocusHours, StrategyParams, schedule};
 use autosched_db::repo;
@@ -1611,6 +1611,52 @@ async fn a_sequence_row_tags_its_account_when_several_are_connected(cx: &mut Tes
         })
         .expect("window update")
     });
+}
+
+/// A sequence closed for more than a week leaves the tree, a member of a live
+/// sequence leaves its inspector, and the recent ones stay (spec 08 §Work
+/// buckets).
+#[gpui_kit::test]
+async fn old_closed_tickets_leave_the_work_buckets_tree(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_buckets(cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        // An old done sequence has no row, though the database still places it
+        // (asserted below).
+        assert!(
+            window.try_find(sequence_row_id("LOG-40")).is_none(),
+            "LOG-40 was closed 30 days ago"
+        );
+        // A live sequence stays.
+        assert!(
+            window.try_find(sequence_row_id("REMY-20")).is_some(),
+            "REMY-20 is not closed"
+        );
+
+        // Its inspector keeps the member done two days ago, and drops the one
+        // done 60 days ago together with its child.
+        window.click(sequence_row_id("REMY-20"), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(member_row_id("REMY-21")).is_some(),
+            "REMY-21 was done 2 days ago and stays"
+        );
+        assert!(
+            window.try_find(member_row_id("REMY-22")).is_none(),
+            "REMY-22 was done 60 days ago"
+        );
+        assert!(
+            window.try_find(member_row_id("REMY-7")).is_none(),
+            "and its subtree goes with it"
+        );
+    })
+    .expect("window update");
+
+    assert_eq!(
+        placed_bucket(cx, &app_view, "LOG-40"),
+        Some(None),
+        "the placement stays: the sequence never comes back to Triage"
+    );
 }
 
 /// The accessible name of a sequence row.
