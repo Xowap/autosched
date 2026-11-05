@@ -1030,6 +1030,7 @@ mod tests {
             creator_id: None,
             is_mine: true,
             archived: false,
+            closed_at: None,
             created_at: Utc.with_ymd_and_hms(2026, 10, 1, 8, 0, 0).single().unwrap(),
         }
     }

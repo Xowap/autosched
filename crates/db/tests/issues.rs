@@ -140,7 +140,11 @@ async fn load_issue_graph_converts_the_cache_to_core_types() {
     child.parent_id = Some("id-1".to_owned());
     let mut blocker = issue("id-3", "KFF-3");
     blocker.state_type = "completed".to_owned();
-    issues::upsert_many(&db, &[parent, child, blocker])
+    blocker.completed_at = Some(at(9));
+    let mut canceled = issue("id-4", "KFF-4");
+    canceled.state_type = "canceled".to_owned();
+    canceled.canceled_at = Some(at(8));
+    issues::upsert_many(&db, &[parent, child, blocker, canceled])
         .await
         .expect("issues");
 
@@ -162,7 +166,7 @@ async fn load_issue_graph_converts_the_cache_to_core_types() {
         .await
         .expect("graph");
 
-    assert_eq!(graph.nodes().count(), 3);
+    assert_eq!(graph.nodes().count(), 4);
     assert_eq!(graph.config(), &config());
     assert_eq!(
         graph.children_of("id-1"),
@@ -189,6 +193,16 @@ async fn load_issue_graph_converts_the_cache_to_core_types() {
         "the blocker is completed"
     );
     assert!(graph.blockers_of("id-1").is_empty());
+
+    // The close timestamp the buckets tree reads comes from the closed state's
+    // own column (spec 08 §Work buckets).
+    assert_eq!(graph.node("id-3").expect("node").closed_at, Some(at(9)));
+    assert_eq!(graph.node("id-4").expect("node").closed_at, Some(at(8)));
+    assert_eq!(
+        graph.node("id-1").expect("node").closed_at,
+        None,
+        "an open row has no close timestamp"
+    );
 }
 
 #[tokio::test]

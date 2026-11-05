@@ -32,7 +32,7 @@ use crate::shell::space;
 use crate::views::buckets::model::{BucketModel, PlacedSequence, SequenceMember};
 use crate::views::buckets::{
     BUCKET_DELETE_ID, BUCKET_INSPECTOR_ID, BUCKET_NAME_ID, BUCKET_WEIGHT_ID, BucketsView,
-    INSPECTOR_SCROLL_ID, RETRY_ID, SEQ_INSPECTOR_ID, SEQ_TO_TRIAGE_ID,
+    INSPECTOR_SCROLL_ID, RETRY_ID, SEQ_INSPECTOR_ID, SEQ_TO_TRIAGE_ID, member_row_id,
 };
 
 /// Lane a member row keeps for its state name, so the states line up on every
@@ -424,6 +424,8 @@ fn member_row(member: &SequenceMember, cx: &App) -> AnyElement {
     };
 
     v_flex()
+        .id(member_row_id(&member.identifier))
+        .test_support()
         .w_full()
         .min_w_0()
         .gap(rems(space::LABEL_GAP))

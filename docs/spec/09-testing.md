@@ -27,9 +27,13 @@ opens a fresh database seeded with it) creates a deterministic,
 realistic dataset (no network):
 
 - me = `user-me`; ~45 issues across teams `KFF`, `GAZ`, `FAH`, `LOG`, `REMY`
-  with realistic titles; 4 nested sequences (depth up to 3), 2 blocker
+  with realistic titles; 5 nested sequences (depth up to 3), 2 blocker
   relations (one active, one resolved), states incl. "In Review", 1 hard
-  deadline in 3 days, 2 soft deadlines, 1 overdue soft deadline.
+  deadline in 3 days, 2 soft deadlines, 1 overdue soft deadline. One placed
+  sequence (`LOG-40`) was closed 30 days ago and one sub-issue of a live
+  sequence (`REMY-22`) 60 days ago: both leave the Work buckets tree, `REMY-22`
+  taking its child `REMY-7` (done 3 days ago, hidden only with its parent),
+  while `REMY-21`, done 2 days ago, stays (spec 08 §Work buckets).
 - Buckets: `Clients` (w 20) › `Primagaz` (w 10), `Food@Home` (w 10);
   `Internal` (w 10) › `Kerfufoo` (w 15); `Someday` (w 0). ~8 issues left in
   triage, 2 discarded.
@@ -60,7 +64,7 @@ target/shots/<scenario>-<theme>.png
 Scenarios: `shell` (the window chrome of spec 12 §1: title bar, sidebar,
 page header with a destination hovered), `triage`, `triage-assign-open`,
 `triage-nested`, `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`,
-`buckets-inspector-sequence`, `schedule`, `schedule-picks`, `schedule-explain`,
+`buckets-inspector-sequence`, `buckets-inspector-closed`, `schedule`, `schedule-picks`, `schedule-explain`,
 `schedule-tune`, `schedule-working-now`, `empty-triage`.
 Each scenario is a function `fn(&mut Window, &mut App, &Entity<AppView>)`
 that drives the view (select page, select row, open popover) before capture.

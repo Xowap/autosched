@@ -1446,7 +1446,7 @@ mod tests {
         let dataset = Dataset::load(&db, &fresh_settings())
             .await
             .expect("dataset");
-        assert_eq!(dataset.placed.len(), 8);
+        assert_eq!(dataset.placed.len(), 9);
         assert_eq!(dataset.discarded.len(), 2);
         assert_eq!(dataset.estimates.len(), 28);
         assert!(dataset.worked["GAZ-100"] > 0.0);

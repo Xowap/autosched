@@ -202,6 +202,16 @@ pub fn scenarios() -> &'static [Scenario] {
             ready: Some(buckets_loaded),
             drive: |window, cx, app_view| select_sequence(window, cx, app_view, "KFF-300"),
         },
+        // A live sequence whose members were closed days or months ago
+        // (spec 08 §Work buckets): the recently done one is shown, the old one
+        // and its subtree are not.
+        Scenario {
+            name: "buckets-inspector-closed",
+            page: Page::Buckets,
+            setup: None,
+            ready: Some(buckets_loaded),
+            drive: |window, cx, app_view| select_sequence(window, cx, app_view, "REMY-20"),
+        },
         // The same two workspaces on the tree (spec 13): the tag on the
         // sequence rows, including the members of the selected sequence.
         Scenario {

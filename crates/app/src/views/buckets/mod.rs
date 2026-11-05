@@ -1348,6 +1348,12 @@ pub fn sequence_row_id(identifier: &str) -> ElementId {
     ElementId::from((ElementId::from("seq-row"), identifier.to_owned()))
 }
 
+/// Element id of an inspector member row: `("member-row", identifier)`
+/// (spec 08 §Work buckets).
+pub fn member_row_id(identifier: &str) -> ElementId {
+    ElementId::from((ElementId::from("member-row"), identifier.to_owned()))
+}
+
 /// The tree's element id for a row.
 pub fn row_element_id(row: &RowId, model: &BucketModel) -> ElementId {
     match row {

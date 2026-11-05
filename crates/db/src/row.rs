@@ -88,6 +88,7 @@ impl IssueRow {
             creator_id: self.creator_id.clone(),
             is_mine: self.is_mine,
             archived: self.archived_at.is_some(),
+            closed_at: self.completed_at.or(self.canceled_at),
             created_at: self.created_at,
         })
     }
