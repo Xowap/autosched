@@ -22,6 +22,8 @@ pub struct SeqInfo {
     pub remaining_hours_p90: f64,  // the same at the estimate's p90, see 03 and §Hard
                                    // deadlines are guarantees
     pub served_hours_decayed: f64, // from work intervals, see "History"
+    pub hard_set: Option<HardSeq>, // set on the virtual sequence of a hard-deadline
+                                   // promise, see §Hard deadlines are guarantees
 }
 pub struct HeadInfo { pub issue_id: String, pub identifier: String, pub title: String, pub remaining_hours: f64 }
 pub struct DeadlineWork {
@@ -30,8 +32,19 @@ pub struct DeadlineWork {
     pub hours_p90: f64,      // the same at the p90 estimates
     pub members: usize,      // how many unfinished members that work covers
 }
+pub struct HardSeq {         // the tag of a promise's virtual sequence
+    pub carrier: String,     // identifier of the carrier, for the explanation
+    pub date: NaiveDate,
+    pub inherited: Vec<(String, String)>, // (issue id, carrier identifier) of the
+                                          // heads that only block the carrier
+    pub foreign_blockers: Vec<String>,    // identifiers not served ("not mine")
+}
 pub struct WorkSchedule { pub tz: chrono_tz::Tz, pub days: Vec<Weekday>, pub start: NaiveTime, pub end: NaiveTime, pub meeting_fraction: f64 }
 ```
+
+`schedule::apply_hard_deadlines(graph, tree, estimates, estimates_p90, worked, served)`
+is the input step of §Hard deadlines are guarantees: it rewrites the tree so
+each promise is a virtual sequence (`HardSeq`) in the carrier's bucket.
 
 The scheduler never reads the clock: the deadline clock (focus hours left and
 working days) comes in behind the `FocusHours` trait, whose production
@@ -144,47 +157,69 @@ wherever the queue puts it. Autosched therefore serves the hard deadlines its
 own plan would miss from a virtual top-level **Hard deadlines super bucket**,
 strictly before every normal bucket.
 
-**What a hard deadline requires.** The work needed for a deadline is summed
-over every unfinished member that must be done for it — for a member with
-members below it (a parent), all its unfinished sub-issues; for anything else,
-the members before it in sequence order plus itself. Several members sharing a
-hard date require the union of their work. The app computes it per hard
-deadline, twice: at the mean estimates (`DeadlineWork::hours`, what the super
-bucket serves, because the plan's slices are the mean ones) and at the `p90`
-(spec 06, `DeadlineWork::hours_p90`, what the promise is *measured* against).
-`DeadlineWork::members` counts the members the work covers, for the sentence of
-the explanation (`sequence::hard_deadline_work` → `SeqInfo::deadline_work`).
+**What a hard deadline requires.** A hard deadline is carried by a member with
+the label and a due date, and its promise covers only that carrier's subtree
+(03 §Hard deadlines: scope and blockers), plus every issue blocking a promise
+member directly or transitively — a blocker's own subtree included. The app
+computes the promise once with `sequence::hard_deadline_sets`
+(`SeqInfo::deadline_work`), twice: at the mean estimates (`DeadlineWork::hours`,
+what the super bucket serves, because the plan's slices are the mean ones) and
+at the `p90` (spec 06, `DeadlineWork::hours_p90`, what the promise is *measured*
+against). `DeadlineWork::members` counts the leaves the work covers, for the
+sentence of the explanation.
+
+**The promise is its own sequence.** The work of a promise has a different
+urgency and a different scope than the sequence that carries it, so the app
+splits it out before scheduling: `schedule::apply_hard_deadlines` removes the
+promise's claimed issues from their regular sequences and replaces each promise
+with a virtual sequence — its heads in service order (blockers first), its
+`deadlines` the one hard date and its `deadline_work` the promise's hours —
+inserted in the carrier's bucket just before the carrier's regular sequence.
+A sequence the split empties is dropped. So a carrier behind unfinished
+siblings is served on its own, before them, and a sibling never inherits the
+hard date, its p90 weighting or its calendar floor. A blocker whose own
+sequence keeps other work stays there too; only the promise's issues move.
 
 **Promotion.** Let `A = available_focus_hours(date)` and
 `limit = safety · A` (`safety` defaults to `0.7`: the promise keeps a 30 %
-margin). A sequence is promoted into the super bucket when the work its
-deadline requires
+margin). A promise is promoted into the super bucket when the work it requires
 
 - does not fit the limit at all (`hours_p90 > limit`), or
 - fits, but the *normal* plan — the round robin run on its own — completes that
   work after it (`completion > limit`). The completion is the simulated offset
-  at the end of the plan packet during which the sequence's emitted hours reach
-  `hours_p90`; a plan that stopped on the horizon before the sequence was done
-  is extended by the missing hours. A sequence the plan does not hold at all
-  (the round robin never reached it) has no completion to compare: it is
-  promoted on its work alone. A sequence in a killed bucket or idle is not a
-  candidate: it is not in the round robin's plan either.
+  at the end of the plan packet during which the promise's emitted hours reach
+  `hours_p90`; a plan that stopped on the horizon before the promise was done
+  is extended by the missing hours. A promise the plan does not hold at all
+  (the round robin never reached its virtual sequence) has no completion to
+  compare: it is promoted on its work alone. A promise whose carrier sits in a
+  killed bucket is not a candidate (its virtual sequence is dropped with the
+  bucket like any other); its **blockers** in a killed bucket or in Triage are
+  served all the same, because the promise wins — they are heads of the
+  carrier's virtual sequence, which lives in the carrier's bucket.
 
-**Serving.** The super bucket is served first: every promoted sequence emits
-packets, in head order, until the work its deadline requires is served
-(`hours`, the mean), before any normal bucket runs. Each packet of a promoted sequence says why it is there —
+**Serving.** The super bucket is served first: every promoted promise emits
+packets, in head order — blockers before what they block — until the work its
+deadline requires is served (`hours`, the mean), before any normal bucket runs.
+Each packet of a promoted promise says why it is there —
 `In Hard deadlines: needs 6.4h (3 sub-issues, p90) of 12.8 focus hours left —
 the normal plan completes it at +14.9h` (or `— more than the 7.0h its deadline
-may take` when the work does not fit). Inside the super bucket the earliest
-deadline goes first, ties by least slack (`limit − hours_p90`).
+may take` when the work does not fit). A packet of an *inherited* head adds the
+reason `Hard deadline (blocks REMY-454, due Fri 30 Oct)` and is tagged
+`Blocks hard` on its row: it is hard because of the promise, not because it
+carries the label. A blocker that is not mine is not served: its identifier
+goes into the explanation as `Blocked by KFF-12 (not mine)`. Inside the super
+bucket the earliest deadline goes first, ties by least slack
+(`limit − hours_p90`).
 
-A promoted sequence is *not* drained: it serves the deadline's work and the
-rest of it stays in its own bucket, where the normal rounds continue. Its
-packets are charged to the surplus counters of its regular bucket chain —
-every bucket from the ticket's own bucket up to the root — as if that bucket
-had emitted them. So the horizon stays fair: the buckets that own the ticket
-have already spent their share and their siblings catch up, and a reordered
-queue is still the schedule.
+A promoted promise is *not* drained: it serves the deadline's work and the
+rest of it stays in its own sequence's bucket, where the normal rounds
+continue. Its packets are charged to the surplus counters of the bucket chain
+of the bucket the virtual sequence was inserted in — the carrier's chain — as
+if that bucket had emitted them. So the horizon stays fair: the bucket that
+owns the promise has already spent its share and its siblings catch up, and a
+reordered queue is still the schedule. The split keeps the history exact: the
+promise carries the decayed served hours of the tickets it claims, and the
+regular sequence keeps the rest (spec 04 §History).
 
 The super bucket appears in Scheduling (the tickets it serves lead the list and
 carry the `Hard deadlines` tag); the Work buckets tree is unchanged, and the
@@ -196,9 +231,10 @@ after a soft deadline is *not* moved: it carries
 `Soft deadline at risk: would finish after it — needs 20.0h, 2.0 focus hours
 left` and stays where the queue put it.
 
-**On track.** A hard-deadline sequence the normal plan meets inside the limit
-stays in its own bucket with its own weights — the super bucket only holds the
-promises at risk.
+**On track.** A promise the normal plan meets inside the limit stays in its
+bucket with its own weights — the super bucket only holds the promises at risk.
+The promise is a virtual sequence inserted before the carrier's own sequence, so
+when it is on track it is still visited before the carrier's siblings.
 
 ## Placement order
 
@@ -301,8 +337,17 @@ parameters "Custom" like the exponents do.
   (work required, focus hours left, completion in the normal plan) ⇒ promoted
   or not; the promotion order inside the super bucket (earliest deadline first,
   ties by least slack); a past deadline, a deadline whose work is done and a
-  sequence outside the plan are never promoted; the completion of a work the
+  promise outside the plan are never promoted; the completion of a work the
   plan only partly carries.
+- `apply_hard_deadlines` (§Hard deadlines are guarantees): a carrier leaf after
+  unfinished siblings ⇒ only the carrier is work, it is served first and the
+  siblings keep their place and their soft urgency; a carrier parent ⇒ its
+  subtree; a sibling never gets the hard date; a direct, a transitive and an
+  ancestor blocker are served before the carrier; a blocker in Triage and a
+  blocker in a killed bucket are served; a blocker that is not mine is named,
+  not served; a `blocks` cycle terminates; a Triage carrier (unplaced) gets no
+  promise; two promises never claim the same issue (a nested hard carrier, a
+  blocker shared by two dates).
 - The super bucket is charged to the regular bucket chain: over a long horizon
   the buckets keep their weight ratio (30:10 ⇒ ≈3:1) with the promoted hours
   counted in the owning bucket's share.

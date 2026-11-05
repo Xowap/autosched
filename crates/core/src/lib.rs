@@ -46,8 +46,8 @@ pub use clock::{Clock, FixedClock, SystemClock};
 pub use day::DayBoundary;
 pub use issue::{GraphConfig, IssueGraph, IssueNode, StateType, priority_rank};
 pub use schedule::{
-    FixedFocusHours, FocusHours, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo, StrategyParams,
-    StrategyPreset, Suggestion,
+    FixedFocusHours, FocusHours, HardSeq, HeadInfo, SchedNode, ScheduleFocusHours, SeqInfo,
+    StrategyParams, StrategyPreset, Suggestion, apply_hard_deadlines,
 };
 pub use sequence::{Deadline, WorkSequence};
 pub use workhours::{WorkSchedule, available_focus_hours};

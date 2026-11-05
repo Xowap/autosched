@@ -46,7 +46,7 @@ use crate::schedule::deadlines::{self, Promotion};
 use crate::schedule::explain::{self, ReasonContext};
 use crate::schedule::params::StrategyParams;
 use crate::schedule::types::{
-    BucketWeight, DeadlineMath, FocusHours, HeadInfo, SchedNode, Suggestion,
+    BucketWeight, DeadlineMath, FocusHours, HardSeq, HeadInfo, SchedNode, Suggestion,
 };
 use crate::schedule::weights;
 use crate::sequence::{Deadline, DeadlineWork};
@@ -84,6 +84,10 @@ struct RtSeq {
     /// What each hard deadline of the sequence requires (spec 04 §Hard
     /// deadlines are guarantees).
     deadline_work: Vec<DeadlineWork>,
+    /// The promise tag when the sequence is a promise's virtual sequence
+    /// (spec 04 §Hard deadlines are guarantees). Boxed: the tag is only read
+    /// for its reasons, and keeping it inline bloats every runtime node.
+    hard_set: Option<Box<HardSeq>>,
     /// Mutable total remaining hours (used for urgency).
     remaining: f64,
     /// Mutable `p90` remaining hours (a hard deadline is weighed with these).
@@ -579,6 +583,33 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// The reasons of a packet of a promise's virtual sequence (spec 04 §Hard
+    /// deadlines are guarantees): an inherited head says which carrier it
+    /// blocks, and a blocker that is not mine is named.
+    fn hard_reasons(seq: &RtSeq, hi: usize, mut reasons: Vec<String>) -> Vec<String> {
+        let Some(hard) = &seq.hard_set else {
+            return reasons;
+        };
+        let issue_id = &seq.heads[hi].issue_id;
+        if let Some((_, carrier)) = hard
+            .inherited
+            .iter()
+            .find(|(inherited, _)| inherited == issue_id)
+        {
+            reasons.insert(
+                0,
+                format!(
+                    "Hard deadline (blocks {carrier}, due {})",
+                    hard.date.format("%a %d %b")
+                ),
+            );
+        }
+        for blocker in &hard.foreign_blockers {
+            reasons.push(format!("Blocked by {blocker} (not mine)"));
+        }
+        reasons
+    }
+
     fn emit_seq(&mut self, c: usize) -> f64 {
         let Some(hi) = self.current_head(c) else {
             return 0.0;
@@ -638,6 +669,7 @@ impl<'a> Sim<'a> {
             fair: seq.initial_fair,
             initial_surplus: seq.initial_surplus,
         });
+        let reasons = Self::hard_reasons(seq, hi, reasons);
 
         self.suggestions.push(Suggestion {
             rank: self.suggestions.len() + 1,
@@ -742,6 +774,7 @@ fn build_node(
                 priority: info.priority,
                 deadlines: info.deadlines.clone(),
                 deadline_work: info.deadline_work.clone(),
+                hard_set: info.hard_set.clone().map(Box::new),
                 remaining: info.remaining_hours,
                 remaining_p90: info.remaining_hours_p90,
                 served: info.served_hours_decayed,

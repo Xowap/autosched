@@ -1273,21 +1273,27 @@ async fn a_sequence_dropped_on_a_bucket_row_takes_its_priority_slot(cx: &mut Tes
 #[gpui_kit::test]
 async fn an_alt_move_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAppContext) {
     let (handle, app_view) = open_buckets(cx).await;
-    let clients = bucket_id(cx, &app_view, "Clients");
-    let internal = bucket_id(cx, &app_view, "Internal");
-    let someday = bucket_id(cx, &app_view, "Someday");
+    // Two placed sequences at the root: swapping them is a queue change the
+    // schedule can show. (Swapping two *buckets* no longer has to: a hard
+    // deadline served first charges its own bucket chain, so that bucket waits
+    // and the queue order is masked — spec 04 §Hard deadlines are guarantees.)
+    assert!(
+        stored_placement_position(cx, &app_view, "LOG-20")
+            < stored_placement_position(cx, &app_view, "LOG-32")
+    );
     let before = show_schedule_until_current(cx, handle, &app_view);
 
     // `Alt+↓` moves the selected row one place down, inside its own level
     // (spec 08 §Work buckets).
     click_page(handle, Page::Buckets, cx);
     cx.update_window(handle, |_, window, cx| {
-        window.click(bucket_row_id(clients), cx);
+        window.click(sequence_row_id("LOG-20"), cx);
         window.press("alt-down", cx);
     })
     .expect("window update");
     wait_until(cx, |cx| {
-        stored_position(cx, &app_view, clients) > stored_position(cx, &app_view, internal)
+        stored_placement_position(cx, &app_view, "LOG-20")
+            > stored_placement_position(cx, &app_view, "LOG-32")
     });
 
     cx.update_window(handle, |_, window, cx| {
@@ -1298,19 +1304,20 @@ async fn an_alt_move_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAp
             .read(cx)
             .model()
             .expect("the rows are loaded");
-        let buckets: Vec<i32> = model
+        let order: Vec<RowId> = model
             .children_of(None)
             .iter()
-            .filter_map(|child| match child.row {
-                RowId::Bucket(id) => Some(id),
-                _ => None,
-            })
+            .map(|child| child.row.clone())
             .collect();
-        assert_eq!(
-            buckets,
-            vec![internal, clients, someday],
-            "the two buckets swapped at the root"
-        );
+        let log20 = order
+            .iter()
+            .position(|row| row == &RowId::Sequence(demo::issue_id("LOG-20")))
+            .expect("LOG-20 is a root row");
+        let log32 = order
+            .iter()
+            .position(|row| row == &RowId::Sequence(demo::issue_id("LOG-32")))
+            .expect("LOG-32 is a root row");
+        assert!(log32 < log20, "the two sequences swapped at the root");
     })
     .expect("window update");
 
@@ -1324,18 +1331,18 @@ async fn an_alt_move_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAp
 #[gpui_kit::test]
 async fn a_dragged_row_reorders_the_queue_and_the_scheduling_order(cx: &mut TestAppContext) {
     let (handle, app_view) = open_buckets(cx).await;
-    // The two top-level buckets both hold work the plan reaches, so the swap is
-    // one the schedule can show (the queue of §Work buckets *is* the schedule).
-    let clients = bucket_id(cx, &app_view, "Clients");
-    let internal = bucket_id(cx, &app_view, "Internal");
+    assert!(
+        stored_placement_position(cx, &app_view, "LOG-20")
+            < stored_placement_position(cx, &app_view, "LOG-32")
+    );
     let before = show_schedule_until_current(cx, handle, &app_view);
 
-    // Drag Internal on the *upper* quarter of Clients: it lands before it
+    // Drag LOG-20 on the *lower* quarter of LOG-32: it lands after it
     // (spec 08 §Work buckets).
     click_page(handle, Page::Buckets, cx);
     cx.update_window(handle, |_, window, cx| {
-        let from = window.find(bucket_row_id(internal)).bounds().center();
-        let to = quarter_point(window.find(bucket_row_id(clients)).bounds(), false);
+        let from = window.find(sequence_row_id("LOG-20")).bounds().center();
+        let to = quarter_point(window.find(sequence_row_id("LOG-32")).bounds(), true);
         window.pointer_down(from, MouseButton::Left, cx);
         for step in 1..=8 {
             let fraction = step as f32 / 8.;
@@ -1352,7 +1359,8 @@ async fn a_dragged_row_reorders_the_queue_and_the_scheduling_order(cx: &mut Test
     })
     .expect("window update");
     wait_until(cx, |cx| {
-        stored_position(cx, &app_view, internal) < stored_position(cx, &app_view, clients)
+        stored_placement_position(cx, &app_view, "LOG-20")
+            > stored_placement_position(cx, &app_view, "LOG-32")
     });
 
     let after = show_schedule_until_current(cx, handle, &app_view);
