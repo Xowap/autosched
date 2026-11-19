@@ -92,6 +92,9 @@ pub struct Member {
     pub in_review: bool,
     /// Whether this member is the sequence's head (`docs/spec/03`).
     pub is_head: bool,
+    /// When the member's snooze ends, while it is snoozed (spec 03 §Snoozed
+    /// tickets).
+    pub snoozed_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A triage row: a work sequence of mine that is in no bucket and not
@@ -403,7 +406,7 @@ impl Rows<'_> {
                 self.worked,
                 self.snoozes,
             ),
-            members: members(self.graph, seq, head.as_deref())?,
+            members: members(self.graph, seq, head.as_deref(), self.snoozes)?,
             quick: self
                 .quick
                 .get(root.id.as_str())
@@ -463,7 +466,12 @@ fn estimate_hours(
 /// The depths come from one walk of the member set. A member the walk cannot
 /// reach means the sequence is not the tree `docs/spec/03` defines, so it is
 /// an error rather than a row at depth zero.
-fn members(graph: &IssueGraph, seq: &WorkSequence, head: Option<&str>) -> Result<Vec<Member>> {
+fn members(
+    graph: &IssueGraph,
+    seq: &WorkSequence,
+    head: Option<&str>,
+    snoozes: &Snoozes,
+) -> Result<Vec<Member>> {
     let in_sequence: HashSet<&str> = seq.members.iter().map(String::as_str).collect();
     let mut depths: HashMap<&str, usize> = HashMap::new();
     let mut queue: Vec<(&str, usize)> = vec![(seq.root_id.as_str(), 0)];
@@ -501,6 +509,7 @@ fn members(graph: &IssueGraph, seq: &WorkSequence, head: Option<&str>) -> Result
                 state: node.state_type,
                 in_review: graph.is_in_review(&node.id),
                 is_head: head == Some(node.id.as_str()),
+                snoozed_until: snoozes.until(&node.id),
             })
         })
         .collect()

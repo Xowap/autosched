@@ -324,6 +324,17 @@ impl TriageView {
                     .text_ellipsis()
                     .child(SharedString::from(member.title.clone())),
             )
+            .when_some(member.snoozed_until, |this, until| {
+                this.child(crate::quick_actions::snoozed_tag(
+                    (
+                        ElementId::from("triage-member-snoozed"),
+                        member.identifier.clone(),
+                    ),
+                    &member.identifier,
+                    until,
+                    crate::views::timezone(&self.services.settings()),
+                ))
+            })
             .into_any_element()
     }
 }
