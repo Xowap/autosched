@@ -385,6 +385,7 @@ impl WorklogData {
         settings: &Settings,
         home: &Path,
         request: &WorklogRequest,
+        now: DateTime<Utc>,
     ) -> Result<Self> {
         if request.to < request.from {
             bail!(
@@ -427,6 +428,7 @@ impl WorklogData {
         let states = StateCatalog::load(db, &accounts).await?;
         let working =
             crate::quick_actions::working_now(db, &settings.work_reports.machine_name).await?;
+        let snoozes = crate::data::active_snoozes(db, now).await?;
         let tickets: HashSet<String> = data
             .days
             .iter()
@@ -446,7 +448,8 @@ impl WorklogData {
                         &row.team_key,
                         row.state_id.as_deref(),
                     ))
-                    .with_working(working.as_ref()),
+                    .with_working(working.as_ref())
+                    .with_snooze(&snoozes),
             );
         }
         Ok(data)
@@ -947,9 +950,15 @@ mod tests {
     async fn the_page_shows_the_work_the_reports_recorded() {
         let (db, settings) = demo_db().await;
         let request = ask(demo::date() - Duration::days(20), demo::date());
-        let data = WorklogData::load(&db, &settings, std::path::Path::new("/tmp"), &request)
-            .await
-            .expect("the page loads");
+        let data = WorklogData::load(
+            &db,
+            &settings,
+            std::path::Path::new("/tmp"),
+            &request,
+            demo::now(),
+        )
+        .await
+        .expect("the page loads");
 
         assert!(!data.days.is_empty(), "the demo dataset has work history");
         assert!(data.hours > 0.0, "and it is attributed to tickets");
@@ -1026,9 +1035,15 @@ mod tests {
         let monday =
             demo::date() - Duration::days(i64::from(demo::date().weekday().num_days_from_monday()));
         let request = ask(monday, monday + Duration::days(6));
-        let data = WorklogData::load(&db, &settings, std::path::Path::new("/tmp"), &request)
-            .await
-            .expect("the page loads");
+        let data = WorklogData::load(
+            &db,
+            &settings,
+            std::path::Path::new("/tmp"),
+            &request,
+            demo::now(),
+        )
+        .await
+        .expect("the page loads");
         assert!(
             !data.days.is_empty(),
             "no day of the demo week has work: {:?}",
@@ -1344,6 +1359,7 @@ mod tests {
             &settings,
             std::path::Path::new("/tmp"),
             &ask(wanted, wanted),
+            demo::now(),
         )
         .await
         .expect("the page loads");
@@ -1600,9 +1616,15 @@ mod tests {
     async fn load_refuses_a_reversed_range() {
         let (db, settings) = demo_db().await;
         let request = ask(demo::date(), demo::date() - Duration::days(3));
-        let error = WorklogData::load(&db, &settings, std::path::Path::new("/tmp"), &request)
-            .await
-            .expect_err("a range that ends before it starts");
+        let error = WorklogData::load(
+            &db,
+            &settings,
+            std::path::Path::new("/tmp"),
+            &request,
+            demo::now(),
+        )
+        .await
+        .expect_err("a range that ends before it starts");
         assert!(
             error.to_string().contains("before it starts"),
             "error was {error}"

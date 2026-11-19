@@ -11,6 +11,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::issue::{IssueGraph, IssueNode, priority_rank};
+use crate::snooze::Snoozes;
 
 /// Estimate used for leaves without one (`docs/spec/03`, remaining work).
 pub const DEFAULT_ESTIMATE_HOURS: f64 = 2.0;
@@ -129,21 +130,27 @@ pub fn sequence_for_root(graph: &IssueGraph, root_id: &str) -> Option<WorkSequen
 }
 
 /// The next actionable leaf of `seq`, or `None` when the sequence is idle.
-pub fn head(graph: &IssueGraph, seq: &WorkSequence) -> Option<String> {
-    head_excluding(graph, seq, &HashSet::new())
+///
+/// A leaf covered by `snoozed` is not a head (`Snoozes::covers`): the sequence
+/// advances to the next one while the snooze is in force.
+pub fn head(graph: &IssueGraph, seq: &WorkSequence, snoozed: &Snoozes) -> Option<String> {
+    head_excluding(graph, seq, &HashSet::new(), snoozed)
 }
 
 /// `heads_in_order(seq, simulated_done)`: the head first, then every following
 /// actionable leaf the sequence would move to after finishing the previous
 /// ones. The scheduler uses this to advance a sequence without mutating it.
+///
+/// Leaves covered by `snoozed` are skipped, like the ones already consumed.
 pub fn heads_in_order(
     graph: &IssueGraph,
     seq: &WorkSequence,
     simulated_done: &HashSet<String>,
+    snoozed: &Snoozes,
 ) -> Vec<String> {
     let mut done = simulated_done.clone();
     let mut heads = Vec::new();
-    while let Some(next) = head_excluding(graph, seq, &done) {
+    while let Some(next) = head_excluding(graph, seq, &done, snoozed) {
         done.insert(next.clone());
         heads.push(next);
     }
@@ -152,8 +159,8 @@ pub fn heads_in_order(
 
 /// A sequence with no head is idle: greyed in the buckets view and excluded
 /// from scheduling.
-pub fn is_idle(graph: &IssueGraph, seq: &WorkSequence) -> bool {
-    head(graph, seq).is_none()
+pub fn is_idle(graph: &IssueGraph, seq: &WorkSequence, snoozed: &Snoozes) -> bool {
+    head(graph, seq, snoozed).is_none()
 }
 
 /// The head rule of `docs/spec/03`, with a set of leaves treated as done.
@@ -161,10 +168,11 @@ fn head_excluding(
     graph: &IssueGraph,
     seq: &WorkSequence,
     simulated_done: &HashSet<String>,
+    snoozed: &Snoozes,
 ) -> Option<String> {
     seq.leaves
         .iter()
-        .find(|leaf_id| is_actionable(graph, seq, leaf_id, simulated_done))
+        .find(|leaf_id| is_actionable(graph, seq, leaf_id, simulated_done, snoozed))
         .cloned()
 }
 
@@ -173,8 +181,9 @@ fn is_actionable(
     seq: &WorkSequence,
     leaf_id: &str,
     simulated_done: &HashSet<String>,
+    snoozed: &Snoozes,
 ) -> bool {
-    if simulated_done.contains(leaf_id) {
+    if simulated_done.contains(leaf_id) || snoozed.covers(graph, leaf_id) {
         return false;
     }
     let Some(leaf) = graph.node(leaf_id) else {
@@ -265,6 +274,10 @@ pub(crate) struct HardSet {
 /// The hard-deadline promises of `graph` (`docs/spec/03` §Hard deadlines:
 /// scope and blockers).
 ///
+/// A snoozed ticket (03 §Snoozed tickets) is not a promise member: a snoozed
+/// carrier is skipped, a snoozed leaf is not counted nor served, and a snoozed
+/// blocker leaves what it gates unservable.
+///
 /// One [`HardSet`] per `(sequence root, hard date)`, for the carriers that live
 /// in a placed sequence (`placed_roots`): like any sequence, a promise is only
 /// scheduled when its carrier is placed. A promise claims the carrier's subtree
@@ -280,6 +293,7 @@ pub(crate) fn hard_deadline_sets(
     estimates: &HashMap<String, f64>,
     estimates_p90: &HashMap<String, f64>,
     worked: &HashMap<String, f64>,
+    snoozed: &Snoozes,
 ) -> Vec<HardSet> {
     struct Group {
         root_id: String,
@@ -290,6 +304,7 @@ pub(crate) fn hard_deadline_sets(
     let mut carriers: Vec<&IssueNode> = graph
         .nodes()
         .filter(|node| is_hard_carrier(graph, node))
+        .filter(|node| !snoozed.covers(graph, &node.id))
         .collect();
     carriers.sort_by(|a, b| a.due_date.cmp(&b.due_date).then_with(|| a.id.cmp(&b.id)));
 
@@ -338,6 +353,7 @@ pub(crate) fn hard_deadline_sets(
             estimates,
             estimates_p90,
             worked,
+            snoozed,
             &mut claimed,
         ) {
             sets.push(set);
@@ -400,6 +416,7 @@ fn promise(
     estimates: &HashMap<String, f64>,
     estimates_p90: &HashMap<String, f64>,
     worked: &HashMap<String, f64>,
+    snoozed: &Snoozes,
     claimed: &mut HashSet<String>,
 ) -> Option<HardSet> {
     // The issues the promise claims, and which carrier each was found for.
@@ -463,17 +480,20 @@ fn promise(
     here.retain(|id| !claimed.contains(id));
     carrier_subtree.retain(|id| here.contains(id));
 
-    // The promise's work: the graph leaves it claims that are mine and open.
+    // The promise's work: the graph leaves it claims that are mine, open and
+    // not deferred by a snooze (a snoozed ticket is not work until morning).
     let leaves: Vec<&IssueNode> = here
         .iter()
         .filter_map(|id| graph.node(id))
         .filter(|node| node.is_mine && !graph.is_done_ish(&node.id))
         .filter(|node| graph.children_of(&node.id).is_empty())
+        .filter(|node| !snoozed.covers(graph, &node.id))
         .collect();
 
-    // A leaf whose active blockers are not all in the promise, or which is not
-    // actionable by me (spec 03 §Head step 2), cannot be started: it stays in
-    // the hours but is not a head.
+    // A leaf whose active blockers are not all in the promise, which is not
+    // actionable by me (spec 03 §Head step 2), or whose blockers are snoozed
+    // cannot be started: it stays in the hours but is not a head. A snoozed
+    // blocker is not done — it just waits — so what it gates waits with it.
     let mut servable: Vec<&IssueNode> = Vec::new();
     for leaf in &leaves {
         if !is_mine_actionable(graph, leaf) {
@@ -481,6 +501,9 @@ fn promise(
         }
         let blocked = gate_path(graph, &leaf.id).iter().any(|node| {
             graph.blockers_of(node).iter().any(|blocker| {
+                if snoozed.covers(graph, blocker) {
+                    return true;
+                }
                 let Blocker::Foreign(identifier) = classify_blocker(graph, &here, blocker) else {
                     return false;
                 };
@@ -673,8 +696,8 @@ fn gate_path(graph: &IssueGraph, id: &str) -> Vec<String> {
 
 /// Remaining work of a sequence, in hours (`docs/spec/03`).
 ///
-/// Sums, over the leaves that are mine and not done-ish,
-/// [`leaf_remaining_hours`].
+/// Sums, over the leaves that are mine, not done-ish and not covered by a
+/// snooze, [`leaf_remaining_hours`].
 ///
 /// `estimates` and `worked` may be keyed either by issue id or by identifier
 /// (`KFF-129`), which is what the DB and the work-log produce respectively;
@@ -684,11 +707,13 @@ pub fn remaining_hours(
     seq: &WorkSequence,
     estimates: &HashMap<String, f64>,
     worked: &HashMap<String, f64>,
+    snoozed: &Snoozes,
 ) -> f64 {
     seq.leaves
         .iter()
         .filter_map(|leaf_id| graph.node(leaf_id))
         .filter(|leaf| leaf.is_mine && !graph.is_done_ish(&leaf.id))
+        .filter(|leaf| !snoozed.covers(graph, &leaf.id))
         .map(|leaf| leaf_remaining_hours(leaf, estimates, worked))
         .sum()
 }
@@ -849,7 +874,7 @@ fn compare_due_dates(a: Option<NaiveDate>, b: Option<NaiveDate>) -> Ordering {
 mod tests {
     use super::*;
     use crate::issue::{GraphBuilder, StateType};
-    use chrono::{DateTime, NaiveDate, Utc};
+    use chrono::{DateTime, NaiveDate, TimeZone as _, Utc};
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
@@ -876,7 +901,10 @@ mod tests {
         assert_eq!(seq.root_id, "A");
         assert_eq!(seq.members, ["A"]);
         assert_eq!(seq.leaves, ["A"]);
-        assert_eq!(head(&graph, &seq), Some("A".to_string()));
+        assert_eq!(
+            head(&graph, &seq, &Snoozes::default()),
+            Some("A".to_string())
+        );
     }
 
     #[test]
@@ -929,7 +957,10 @@ mod tests {
             .build();
         let seq = sequence_of(&graph, "root").expect("sequence");
         assert_eq!(seq.leaves, ["done", "review", "next"]);
-        assert_eq!(head(&graph, &seq), Some("next".to_string()));
+        assert_eq!(
+            head(&graph, &seq, &Snoozes::default()),
+            Some("next".to_string())
+        );
     }
 
     #[test]
@@ -953,7 +984,10 @@ mod tests {
             })
             .build();
         let seq = sequence_of(&graph, "root").expect("sequence");
-        assert_eq!(head(&graph, &seq), Some("mine".to_string()));
+        assert_eq!(
+            head(&graph, &seq, &Snoozes::default()),
+            Some("mine".to_string())
+        );
     }
 
     #[test]
@@ -963,7 +997,10 @@ mod tests {
             .node("A", "KFF-1", |n| n.mine().creator("me"))
             .build();
         let seq = sequence_of(&graph, "A").expect("sequence");
-        assert_eq!(head(&graph, &seq), Some("A".to_string()));
+        assert_eq!(
+            head(&graph, &seq, &Snoozes::default()),
+            Some("A".to_string())
+        );
     }
 
     #[test]
@@ -973,8 +1010,8 @@ mod tests {
             .node("A", "KFF-1", |n| n.mine().creator("other"))
             .build();
         let seq = sequence_of(&graph, "A").expect("sequence");
-        assert_eq!(head(&graph, &seq), None);
-        assert!(is_idle(&graph, &seq));
+        assert_eq!(head(&graph, &seq, &Snoozes::default()), None);
+        assert!(is_idle(&graph, &seq, &Snoozes::default()));
     }
 
     #[test]
@@ -987,7 +1024,7 @@ mod tests {
             .blocker("blocker", "leaf")
             .build();
         let seq = sequence_of(&graph, "root").expect("sequence");
-        assert_eq!(head(&graph, &seq), None);
+        assert_eq!(head(&graph, &seq, &Snoozes::default()), None);
     }
 
     #[test]
@@ -1001,7 +1038,7 @@ mod tests {
             .blocker("blocker", "mid")
             .build();
         let seq = sequence_of(&graph, "root").expect("sequence");
-        assert_eq!(head(&graph, &seq), None);
+        assert_eq!(head(&graph, &seq, &Snoozes::default()), None);
     }
 
     #[test]
@@ -1014,7 +1051,10 @@ mod tests {
             .blocker("blocker", "leaf")
             .build();
         let seq = sequence_of(&graph, "root").expect("sequence");
-        assert_eq!(head(&graph, &seq), Some("leaf".to_string()));
+        assert_eq!(
+            head(&graph, &seq, &Snoozes::default()),
+            Some("leaf".to_string())
+        );
     }
 
     #[test]
@@ -1026,7 +1066,7 @@ mod tests {
             .blocker("not-cached", "leaf")
             .build();
         let seq = sequence_of(&graph, "root").expect("sequence");
-        assert_eq!(head(&graph, &seq), None);
+        assert_eq!(head(&graph, &seq, &Snoozes::default()), None);
     }
 
     #[test]
@@ -1092,14 +1132,14 @@ mod tests {
             .build();
         let seq = sequence_of(&graph, "root").expect("sequence");
         assert_eq!(
-            heads_in_order(&graph, &seq, &HashSet::new()),
+            heads_in_order(&graph, &seq, &HashSet::new(), &Snoozes::default()),
             ["a".to_string(), "b".to_string()]
         );
         assert_eq!(
-            heads_in_order(&graph, &seq, &set(&["a", "root"])),
+            heads_in_order(&graph, &seq, &set(&["a", "root"]), &Snoozes::default()),
             ["b".to_string()]
         );
-        assert!(heads_in_order(&graph, &seq, &set(&["a", "b"])).is_empty());
+        assert!(heads_in_order(&graph, &seq, &set(&["a", "b"]), &Snoozes::default()).is_empty());
     }
 
     #[test]
@@ -1124,7 +1164,7 @@ mod tests {
             .blocker("blocker", "b")
             .build();
         let seq = sequence_of(&graph, "root").expect("sequence");
-        assert!(heads_in_order(&graph, &seq, &HashSet::new()).is_empty());
+        assert!(heads_in_order(&graph, &seq, &HashSet::new(), &Snoozes::default()).is_empty());
     }
 
     #[test]
@@ -1153,7 +1193,10 @@ mod tests {
         worked.insert("a".to_string(), 2.0);
         worked.insert("KFF-3".to_string(), 19.5);
         // 6 (a) + 5 (b floor at 25 %) + 2 (c default) = 13.
-        assert_eq!(remaining_hours(&graph, &seq, &estimates, &worked), 13.0);
+        assert_eq!(
+            remaining_hours(&graph, &seq, &estimates, &worked, &Snoozes::default()),
+            13.0
+        );
     }
 
     #[test]
@@ -1170,7 +1213,8 @@ mod tests {
                 &graph,
                 &seq,
                 &HashMap::new(),
-                &HashMap::from([("KFF-2".to_string(), 5.0)])
+                &HashMap::from([("KFF-2".to_string(), 5.0)]),
+                &Snoozes::default()
             ),
             // a: max(2 - 5, 0.5, 0.25) = 0.5; b: 2.0.
             2.5
@@ -1451,6 +1495,7 @@ mod tests {
             &estimates(&[("first", 4.0), ("carrier", 2.0)]),
             &estimates(&[("first", 4.0), ("carrier", 2.0)]),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         assert_eq!(sets.len(), 1);
         let promise = &sets[0];
@@ -1510,6 +1555,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         assert_eq!(sets.len(), 2, "one promise per date");
         assert_eq!(sets[0].claims, set(&["inner"]));
@@ -1559,6 +1605,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         assert_eq!(sets.len(), 2);
         assert_eq!(sets[0].claims, set(&["early", "blocker"]));
@@ -1606,6 +1653,7 @@ mod tests {
             &estimates(&[("a", 3.0), ("b", 5.0)]),
             &estimates(&[("a", 3.0), ("b", 5.0)]),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         assert_eq!(sets.len(), 1);
         assert_eq!(sets[0].claims, set(&["carrier", "a", "b"]));
@@ -1632,7 +1680,8 @@ mod tests {
                 &placed(),
                 &HashMap::new(),
                 &HashMap::new(),
-                &HashMap::new()
+                &HashMap::new(),
+                &Snoozes::default()
             )
             .is_empty(),
             "a soft deadline is not a promise"
@@ -1668,6 +1717,7 @@ mod tests {
             &estimates(&[("a", 3.0), ("b", 5.0)]),
             &estimates(&[("a", 3.0), ("b", 5.0)]),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         assert_eq!(sets[0].hours, 5.0);
         assert_eq!(sets[0].members, 1);
@@ -1682,7 +1732,8 @@ mod tests {
                 &HashSet::new(),
                 &HashMap::new(),
                 &HashMap::new(),
-                &HashMap::new()
+                &HashMap::new(),
+                &Snoozes::default()
             )
             .is_empty()
         );
@@ -1711,6 +1762,7 @@ mod tests {
             &estimates(&[("carrier", 2.0), ("blocker", 5.0)]),
             &estimates(&[("carrier", 2.0), ("blocker", 5.0)]),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         assert_eq!(sets.len(), 1);
         let heads: Vec<(&str, Option<&str>)> = sets[0]
@@ -1748,6 +1800,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         let heads: Vec<&str> = sets[0].heads.iter().map(|h| h.issue_id.as_str()).collect();
         assert_eq!(heads, ["blocker2", "blocker1", "carrier"]);
@@ -1777,6 +1830,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         let heads: Vec<&str> = sets[0].heads.iter().map(|h| h.issue_id.as_str()).collect();
         assert_eq!(heads, ["blocker", "carrier"]);
@@ -1806,6 +1860,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         let heads: Vec<&str> = sets[0].heads.iter().map(|h| h.issue_id.as_str()).collect();
         assert_eq!(heads, ["blocker", "carrier"]);
@@ -1848,6 +1903,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         assert_eq!(sets.len(), 1);
         let heads: Vec<&str> = sets[0].heads.iter().map(|h| h.issue_id.as_str()).collect();
@@ -1893,6 +1949,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         let heads: Vec<&str> = sets[0].heads.iter().map(|h| h.issue_id.as_str()).collect();
         assert_eq!(heads, ["mine"]);
@@ -1922,9 +1979,168 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         let heads: Vec<&str> = sets[0].heads.iter().map(|h| h.issue_id.as_str()).collect();
         assert_eq!(heads.len(), 2);
         assert!(heads.contains(&"carrier") && heads.contains(&"blocker"));
+    }
+
+    /// A snooze is a small set of `(issue id, end)` pairs; the end itself is
+    /// the app's business, the core only asks whether an id is in force.
+    fn snoozed(ids: &[&str]) -> Snoozes {
+        let end = Utc
+            .with_ymd_and_hms(2026, 10, 29, 8, 0, 0)
+            .single()
+            .expect("a valid instant");
+        Snoozes::new(ids.iter().map(|id| ((*id).to_string(), end)))
+    }
+
+    /// A snoozed leaf is not a head: the sequence advances to the next one,
+    /// and its hours do not count as remaining work (`docs/spec/03` §Snoozed
+    /// tickets).
+    #[test]
+    fn a_snoozed_leaf_is_skipped_and_leaves_the_remaining_work_alone() {
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("a", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .sub_issue_sort_order(1.0)
+            })
+            .node("b", "KFF-3", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .sub_issue_sort_order(2.0)
+            })
+            .build();
+        let seq = sequence_for_root(&graph, "root").expect("sequence");
+        let mut estimates = HashMap::new();
+        estimates.insert("a".to_string(), 4.0);
+        estimates.insert("b".to_string(), 2.0);
+        let snoozes = snoozed(&["a"]);
+
+        assert_eq!(
+            head(&graph, &seq, &snoozes),
+            Some("b".to_string()),
+            "the snoozed leaf is not proposed"
+        );
+        assert_eq!(
+            remaining_hours(&graph, &seq, &estimates, &HashMap::new(), &snoozes),
+            2.0,
+            "a snoozed leaf is not work today"
+        );
+        assert_eq!(
+            remaining_hours(
+                &graph,
+                &seq,
+                &estimates,
+                &HashMap::new(),
+                &Snoozes::default()
+            ),
+            6.0,
+            "without the snooze both leaves count"
+        );
+    }
+
+    /// A snoozed parent defers its whole subtree: its leaves are not heads and
+    /// not remaining work, while a sibling stays schedulable.
+    #[test]
+    fn a_snoozed_parent_defers_its_subtree() {
+        let graph = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("parent", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .sub_issue_sort_order(1.0)
+            })
+            .node("child", "KFF-3", |n| {
+                n.parent("parent").mine().creator("me")
+            })
+            .node("sibling", "KFF-4", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .sub_issue_sort_order(2.0)
+            })
+            .build();
+        let seq = sequence_for_root(&graph, "root").expect("sequence");
+        let mut estimates = HashMap::new();
+        estimates.insert("child".to_string(), 3.0);
+        estimates.insert("sibling".to_string(), 2.0);
+        let snoozes = snoozed(&["parent"]);
+
+        assert_eq!(head(&graph, &seq, &snoozes), Some("sibling".to_string()));
+        assert_eq!(
+            remaining_hours(&graph, &seq, &estimates, &HashMap::new(), &snoozes),
+            2.0
+        );
+        assert!(
+            !snoozes.covers(&graph, "sibling"),
+            "the sibling is not under the snoozed parent"
+        );
+    }
+
+    /// A snoozed hard carrier has no promise, and a snoozed blocker leaves
+    /// what it gates unservable (`docs/spec/03` §Snoozed tickets).
+    #[test]
+    fn snoozed_tickets_leave_hard_deadline_promises() {
+        let carrier = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("carrier", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .due_on(2026, 10, 30)
+                    .label("Hard Deadline")
+            })
+            .build();
+        assert!(
+            hard_deadline_sets(
+                &carrier,
+                &placed(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &snoozed(&["carrier"]),
+            )
+            .is_empty(),
+            "a snoozed carrier is not a promise"
+        );
+
+        let gated = GraphBuilder::new()
+            .me("me")
+            .node("root", "KFF-1", |n| n.mine().creator("me"))
+            .node("carrier", "KFF-2", |n| {
+                n.parent("root")
+                    .mine()
+                    .creator("me")
+                    .due_on(2026, 10, 30)
+                    .label("Hard Deadline")
+            })
+            .node("leaf", "KFF-3", |n| {
+                n.parent("carrier").mine().creator("me")
+            })
+            .node("blocker", "KFF-4", |n| n.mine().creator("me").started())
+            .blocker("blocker", "leaf")
+            .build();
+        assert!(
+            hard_deadline_sets(
+                &gated,
+                &placed(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &snoozed(&["blocker"]),
+            )
+            .is_empty(),
+            "the leaf is gated by a snoozed blocker: nothing can start"
+        );
     }
 }

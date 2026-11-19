@@ -13,6 +13,8 @@
 //!   dependency predicates derived from it (*Builder* for the test helper).
 //! - [`sequence`]: work sequences, heads, triage and deadlines
 //!   ([`WorkSequence`], [`Deadline`]).
+//! - [`snooze`]: the tickets deferred to the next morning ([`Snoozes`]), and
+//!   the subtree rule that makes a snoozed ticket not schedulable.
 //! - [`workhours`]: the working week ([`WorkSchedule`]) and the focus hours
 //!   available before a deadline.
 //! - [`schedule`]: the hierarchical surplus round robin scheduler; its
@@ -37,6 +39,7 @@ pub mod export;
 pub mod issue;
 pub mod schedule;
 pub mod sequence;
+pub mod snooze;
 pub mod workhours;
 pub mod worklog;
 
@@ -50,5 +53,6 @@ pub use schedule::{
     StrategyParams, StrategyPreset, Suggestion, apply_hard_deadlines,
 };
 pub use sequence::{Deadline, WorkSequence};
-pub use workhours::{WorkSchedule, available_focus_hours};
+pub use snooze::Snoozes;
+pub use workhours::{WorkSchedule, available_focus_hours, next_workday_start};
 pub use worklog::{Attribution, IntervalParams, WorkEvent, WorkInterval};

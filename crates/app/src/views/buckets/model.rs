@@ -14,6 +14,7 @@ use autosched_core::schedule::{
     FocusHours as _, HeadInfo, ScheduleFocusHours, StrategyParams, sequence_urgency,
 };
 use autosched_core::sequence::{self, Deadline, WorkSequence};
+use autosched_core::snooze::Snoozes;
 use autosched_core::workhours::WorkSchedule;
 use autosched_core::worklog::ManualWork;
 use autosched_db::position;
@@ -76,6 +77,9 @@ pub struct PlacedSequence {
     pub worked_hours: f64,
     /// Every member, depth first from the root (spec 03).
     pub members: Vec<SequenceMember>,
+    /// When the root's snooze ends, while it is snoozed (spec 03 §Snoozed
+    /// tickets): the tree row's tag.
+    pub snoozed_until: Option<DateTime<Utc>>,
 }
 
 impl PlacedSequence {
@@ -129,6 +133,9 @@ pub struct SequenceMember {
     pub is_head: bool,
     /// Done-ish: closed or in review (spec 03).
     pub is_done_ish: bool,
+    /// When the member's snooze ends, while it is snoozed (spec 03 §Snoozed
+    /// tickets).
+    pub snoozed_until: Option<DateTime<Utc>>,
 }
 
 /// One row of the tree, flattened for rendering.
@@ -186,6 +193,9 @@ pub struct BucketModel {
     /// What this machine declared it is working on now, for the row tags and
     /// the quick actions (spec 08 §Quick actions).
     working: Option<ManualWork>,
+    /// The tickets deferred to the next working morning (spec 03 §Snoozed
+    /// tickets).
+    snoozes: Snoozes,
     now: DateTime<Utc>,
     buckets: Vec<BucketRow>,
     placements: Vec<PlacementRow>,
@@ -208,6 +218,7 @@ impl BucketModel {
             facts: data.facts,
             states: data.states,
             working: data.working,
+            snoozes: data.snoozes,
             now: data.now,
             buckets: data.buckets,
             placements: data.placements,
@@ -685,7 +696,7 @@ impl BucketModel {
         if root.hidden_from_buckets(self.now) {
             return None;
         }
-        let head = sequence::head(&self.graph, &sequence);
+        let head = sequence::head(&self.graph, &sequence, &self.snoozes);
         let head = head
             .and_then(|issue_id| self.graph.node(&issue_id))
             .map(|node| HeadInfo {
@@ -721,12 +732,14 @@ impl BucketModel {
                     &sequence,
                     &self.estimates,
                     &self.worked,
+                    &self.snoozes,
                 ),
                 remaining_hours_p90: sequence::remaining_hours(
                     &self.graph,
                     &sequence,
                     &self.estimates_p90,
                     &self.worked,
+                    &self.snoozes,
                 ),
                 worked_hours: sequence
                     .members
@@ -735,6 +748,7 @@ impl BucketModel {
                     .map(|node| self.worked(&node.identifier))
                     .sum(),
                 members,
+                snoozed_until: self.snoozes.until(&root.id),
             },
         ))
     }
@@ -797,6 +811,7 @@ impl BucketModel {
             remaining_hours: sequence::leaf_remaining_hours(node, &self.estimates, &self.worked),
             is_head: head.is_some_and(|head| head.issue_id == node.id),
             is_done_ish: self.graph.is_done_ish(&node.id),
+            snoozed_until: self.snoozes.until(&node.id),
         })
     }
 
@@ -819,7 +834,8 @@ impl BucketModel {
         Some(
             QuickIssue::new(node, facts, self.graph.config())
                 .with_close(self.close_commands(issue_id))
-                .with_working(self.working.as_ref()),
+                .with_working(self.working.as_ref())
+                .with_snooze(&self.snoozes),
         )
     }
 
@@ -831,6 +847,12 @@ impl BucketModel {
     /// The instant this model was computed at (the clock the pages are given).
     pub fn now(&self) -> DateTime<Utc> {
         self.now
+    }
+
+    /// The time zone the working week is expressed in: the rows format a
+    /// snooze's end with it (spec 03 §Snoozed tickets).
+    pub fn tz(&self) -> chrono_tz::Tz {
+        self.schedule.tz
     }
 
     pub fn close_commands(&self, issue_id: &str) -> Option<CloseCommands> {

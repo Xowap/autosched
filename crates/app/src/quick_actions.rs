@@ -26,6 +26,7 @@ use std::rc::Rc;
 use anyhow::Context as _;
 use autosched_core::issue::{GraphConfig, IssueNode};
 use autosched_core::worklog::ManualWork;
+use autosched_core::{Snoozes, next_workday_start};
 use autosched_db::row::IssueRow;
 use autosched_db::{repo, settings};
 use autosched_linear::WorkflowState;
@@ -61,6 +62,9 @@ pub const HARD_DEADLINE_ID: &str = "quick-hard-deadline";
 /// Element id of the **Start working** / **Stop working** control.
 pub const WORKING_ID: &str = "quick-working";
 
+/// Element id of the **Snooze** / **Unsnooze** control.
+pub const SNOOZE_ID: &str = "quick-snooze";
+
 /// Element id of the **Copy identifier** control.
 pub const COPY_IDENTIFIER_ID: &str = "quick-copy-identifier";
 
@@ -75,6 +79,11 @@ pub fn working_tag_id(identifier: &str) -> ElementId {
     (ElementId::from("working-tag"), identifier.to_owned()).into()
 }
 
+/// Element id of the row tag that says a ticket is snoozed.
+pub fn snoozed_tag_id(identifier: &str) -> ElementId {
+    (ElementId::from("snoozed-tag"), identifier.to_owned()).into()
+}
+
 gpui_kit::actions!(
     autosched_quick_actions,
     [
@@ -82,6 +91,7 @@ gpui_kit::actions!(
         CopyStartPrompt,
         ToggleHardDeadline,
         ToggleWorking,
+        ToggleSnooze,
         MarkDone,
         MarkCanceled
     ]
@@ -94,6 +104,9 @@ pub enum QuickAction {
     HardDeadline,
     /// Start or stop the manual work marker (spec 05 §1).
     Working,
+    /// Snooze the ticket until the next working morning, or end its snooze
+    /// (spec 03 §Snoozed tickets).
+    Snooze,
     /// **Mark done** (spec 02 §Mutations).
     Done,
     /// **Mark canceled** (spec 02 §Mutations).
@@ -106,9 +119,10 @@ pub enum QuickAction {
 
 impl QuickAction {
     /// Every action, in the order the pages offer them.
-    pub const ALL: [QuickAction; 6] = [
+    pub const ALL: [QuickAction; 7] = [
         QuickAction::HardDeadline,
         QuickAction::Working,
+        QuickAction::Snooze,
         QuickAction::Done,
         QuickAction::Canceled,
         QuickAction::CopyIdentifier,
@@ -122,6 +136,7 @@ impl QuickAction {
         match self {
             QuickAction::HardDeadline => Box::new(ToggleHardDeadline),
             QuickAction::Working => Box::new(ToggleWorking),
+            QuickAction::Snooze => Box::new(ToggleSnooze),
             QuickAction::Done => Box::new(MarkDone),
             QuickAction::Canceled => Box::new(MarkCanceled),
             QuickAction::CopyIdentifier => Box::new(CopyIdentifier),
@@ -135,6 +150,7 @@ impl QuickAction {
         match self {
             QuickAction::HardDeadline => "h",
             QuickAction::Working => "s",
+            QuickAction::Snooze => "z",
             QuickAction::Done => "e",
             QuickAction::Canceled => "x",
             QuickAction::CopyIdentifier => "secondary-c",
@@ -225,6 +241,9 @@ pub struct QuickIssue {
     /// The work this machine declared on it and has not stopped, when there is
     /// one (spec 08 §Quick actions: the row tag and the status panel).
     pub working: Option<ManualWork>,
+    /// When its snooze ends, while it is snoozed (spec 03 §Snoozed tickets);
+    /// `None` when it is work today.
+    pub snoozed_until: Option<DateTime<Utc>>,
     /// **Mark done** / **Mark canceled** (spec 02 §Mutations); `None` when the
     /// sync never cached the ticket's team states, and the commands are not
     /// drawn then.
@@ -245,6 +264,7 @@ impl QuickIssue {
             due_date: node.due_date,
             hard_deadline: has_hard_deadline(node, config),
             working: None,
+            snoozed_until: None,
             close: None,
         }
     }
@@ -265,6 +285,7 @@ impl QuickIssue {
                 .iter()
                 .any(|label| config.is_hard_deadline_label(label)),
             working: None,
+            snoozed_until: None,
             close: None,
         }
     }
@@ -281,6 +302,18 @@ impl QuickIssue {
             .filter(|work| work.ticket == self.identifier)
             .cloned();
         self
+    }
+
+    /// The same issue, carrying the snooze that is in force on it (spec 03
+    /// §Snoozed tickets): the end the tag shows and the button ends.
+    pub fn with_snooze(mut self, snoozed: &Snoozes) -> Self {
+        self.snoozed_until = snoozed.until(&self.issue_id);
+        self
+    }
+
+    /// Whether the ticket is snoozed right now.
+    pub fn is_snoozed(&self) -> bool {
+        self.snoozed_until.is_some()
     }
 
     /// The state a **Mark done** / **Mark canceled** shortcut moves the ticket
@@ -334,6 +367,8 @@ pub enum QuickCommand {
     },
     /// Start or stop the manual work marker (spec 05 §1).
     Working,
+    /// Snooze until the next working morning, or end the snooze.
+    Snooze,
     /// **Mark done** / **Mark canceled** (spec 02 §Mutations).
     Close(CloseKind),
     /// Copy the identifier on the clipboard.
@@ -503,6 +538,7 @@ pub fn run<H: QuickHost>(
             write_hard_deadline::<H>(&services, &issue, due, window, cx);
         }
         QuickCommand::Working => set_working::<H>(&services, &issue, window, cx),
+        QuickCommand::Snooze => toggle_snooze::<H>(&services, &issue, window, cx),
         QuickCommand::Close(kind) => {
             let Some(commands) = issue.close.clone() else {
                 return;
@@ -573,6 +609,25 @@ fn controls<H: QuickHost>(
             shortcut_hint(working, QuickAction::Working),
             issue.working.is_some(),
             QuickCommand::Working,
+            view.clone(),
+        )
+        .into_any_element(),
+    );
+
+    // **Snooze** / **Unsnooze** (spec 03 §Snoozed tickets): the label says
+    // what the click will do, like Start / Stop working.
+    let snooze = if issue.is_snoozed() {
+        "Unsnooze"
+    } else {
+        "Snooze"
+    };
+    out.push(
+        action_button(
+            SNOOZE_ID,
+            snooze,
+            shortcut_hint(snooze, QuickAction::Snooze),
+            issue.is_snoozed(),
+            QuickCommand::Snooze,
             view.clone(),
         )
         .into_any_element(),
@@ -670,6 +725,11 @@ pub fn menu(menu: PopupMenu, issue: &QuickIssue) -> PopupMenu {
     } else {
         "Start working"
     };
+    let snooze = if issue.is_snoozed() {
+        "Unsnooze"
+    } else {
+        "Snooze until next morning"
+    };
 
     let mut menu = menu
         .item(
@@ -683,6 +743,12 @@ pub fn menu(menu: PopupMenu, issue: &QuickIssue) -> PopupMenu {
                 .icon(Icon::new(IconName::Play))
                 .checked(issue.working.is_some())
                 .action(QuickAction::Working.action()),
+        )
+        .item(
+            PopupMenuItem::new(snooze)
+                .icon(Icon::new(IconName::Moon))
+                .checked(issue.is_snoozed())
+                .action(QuickAction::Snooze.action()),
         )
         .separator();
 
@@ -738,6 +804,35 @@ pub fn working_tag(identifier: &str, started: DateTime<Utc>, now: DateTime<Utc>)
             working_tag_id(identifier),
             format!("working · {ago}"),
             format!("{identifier} is being worked on now, started {ago}"),
+        ))
+        .into_any_element()
+}
+
+/// The local time a snooze ends, e.g. `Thu 09:00` (spec 03 §Snoozed tickets).
+pub fn snooze_time(until: DateTime<Utc>, tz: chrono_tz::Tz) -> String {
+    until.with_timezone(&tz).format("%a %H:%M").to_string()
+}
+
+/// The row tag that says a ticket is snoozed until a working morning
+/// (spec 08 §Quick actions: "visible snoozed label").
+///
+/// `id` is the caller's: the same ticket's Triage row and details pane both
+/// carry the label, and a screen reader (and the UI tests) must be able to name
+/// which one it is.
+pub fn snoozed_tag(
+    id: impl Into<ElementId>,
+    identifier: &str,
+    until: DateTime<Utc>,
+    tz: chrono_tz::Tz,
+) -> AnyElement {
+    let time = snooze_time(until, tz);
+    Tag::info()
+        .outline()
+        .xsmall()
+        .child(crate::views::tag_text(
+            id,
+            format!("snoozed until {time}"),
+            format!("{identifier} is snoozed until {time}"),
         ))
         .into_any_element()
 }
@@ -920,6 +1015,169 @@ fn hard_deadline_message(identifier: &str, hard: bool, due: Option<NaiveDate>) -
         (false, _) => format!("{identifier}: hard deadline removed"),
     }
 }
+
+/// **Snooze** / **Unsnooze** (spec 03 §Snoozed tickets, spec 08 §Quick
+/// actions).
+///
+/// Snoozing defers the ticket until the next working morning of the settings'
+/// work hours; unsnoozing ends it now. The next morning is computed here, from
+/// the injected clock and the current settings, and written with the snooze so
+/// the end is the same for every page.
+fn toggle_snooze<T: 'static>(
+    services: &Services,
+    issue: &QuickIssue,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let previous = issue.snoozed_until;
+    let until = if previous.is_some() {
+        None
+    } else {
+        let schedule = match services.settings().work_schedule() {
+            Ok(schedule) => schedule,
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(format!(
+                        "Couldn't snooze {}: the working week in Settings is not usable. {error}",
+                        issue.identifier
+                    )),
+                    cx,
+                );
+                return;
+            }
+        };
+        match next_workday_start(services.now(), &schedule) {
+            Some(until) => Some(until),
+            None => {
+                window.push_notification(
+                    Notification::warning(
+                        "Set at least one working day in Settings › Work hours to snooze a ticket: a snooze ends on the next working morning.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+        }
+    };
+
+    write_snooze(
+        services,
+        &issue.issue_id,
+        &issue.identifier,
+        until,
+        previous,
+        window,
+        cx,
+    );
+}
+
+/// Write one snooze state and offer the other back (spec 08 §Quick actions:
+/// undoable).
+///
+/// `desired` is the end to write (`None` = no snooze). `undo` is the state the
+/// user came from; its **Undo** writes it back, and that write in turn offers
+/// the state it replaced, so mixed clicks cannot leave the wrong snooze behind.
+fn write_snooze<T: 'static>(
+    services: &Services,
+    issue_id: &str,
+    identifier: &str,
+    desired: Option<DateTime<Utc>>,
+    undo: Option<DateTime<Utc>>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let services = services.clone();
+    let database = services.database().clone();
+    let now = services.now();
+    let tz = crate::views::timezone(&services.settings());
+    let issue_id = issue_id.to_owned();
+    let identifier = identifier.to_owned();
+    let id = issue_id.clone();
+
+    let receiver = services.spawn(async move {
+        match desired {
+            Some(until) => {
+                repo::snoozes::snooze(&database, &id, until, now).await?;
+            }
+            None => {
+                repo::snoozes::unsnooze(&database, &id).await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let message = match desired {
+        Some(until) => format!("{identifier} snoozed until {}", snooze_time(until, tz)),
+        None => format!("{identifier}: snooze removed"),
+    };
+    let identifier_for_error = identifier.clone();
+    let toast = message.clone();
+
+    cx.spawn_in(window, async move |this, cx| {
+        let failure = match receiver.await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(format!("{error:#}")),
+            Err(_) => Some("the change task was cancelled".to_owned()),
+        };
+        if cx
+            .update(|window, cx| match &failure {
+                None => {
+                    services.notify(DataChanged::Snoozes);
+                    window.push_notification(Notification::success(toast.clone()), cx);
+                }
+                Some(error) => {
+                    tracing::error!(
+                        error,
+                        identifier = identifier_for_error,
+                        "a snooze write failed"
+                    );
+                    window.push_notification(
+                        Notification::error(format!(
+                            "Couldn't change the snooze of {identifier_for_error}. {error}"
+                        )),
+                        cx,
+                    );
+                }
+            })
+            .is_err()
+            || failure.is_some()
+        {
+            return;
+        }
+
+        let services = services.clone();
+        let view_id = issue_id.clone();
+        let undo_identifier = identifier.clone();
+        let undo_button = (ElementId::from("undo-snooze"), issue_id.clone()).into();
+        let key = (ElementId::from("snooze-undo"), issue_id.clone()).into();
+        let _ = cx.update(|window, cx| {
+            let _ = this.update(cx, |_, cx| {
+                offer_undo::<T, SnoozeUndo>(
+                    window,
+                    cx,
+                    key,
+                    message,
+                    undo_button,
+                    move |_, window, cx| {
+                        write_snooze(
+                            &services,
+                            &view_id,
+                            &undo_identifier,
+                            undo,
+                            desired,
+                            window,
+                            cx,
+                        )
+                    },
+                );
+            });
+        });
+    })
+    .detach();
+}
+
+/// Marker type of a pending snooze notification (`Notification::id1`).
+struct SnoozeUndo;
 
 /// **Start working** / **Stop working** (spec 05 §1, spec 08 §Quick actions).
 ///

@@ -64,6 +64,32 @@ in buckets, excluded from scheduling). Also expose
 `heads_in_order(seq, simulated_done: &HashSet<id>)` used by the scheduler to
 advance a sequence after it simulates finishing its head.
 
+## Snoozed tickets
+
+A **snooze** is a ticket the user deferred with the **Snooze** quick action
+(08 §Quick actions): a row in `snooze` (01) whose `until` is the next working
+morning — the next local `start` of the configured `WorkSchedule` strictly
+after the click (04 §Work hours, `workhours::next_workday_start`). While
+`until > now` the ticket is **snoozed** and:
+
+- it is not a head: `head` / `heads_in_order` skip a leaf whose issue **or any
+  ancestor** is snoozed, so a snoozed parent defers its whole subtree and a
+  snoozed leaf lets the sequence advance to the next one;
+- it is not remaining work (`remaining_hours`, and both the `run` and `p90`
+  figures);
+- it is not part of a hard-deadline promise: a snoozed carrier has no promise,
+  a snoozed promise leaf is not served nor counted, and a snoozed blocker
+  leaves what it gates unservable (it is deferred, not done — 04 §Hard
+  deadlines are guarantees).
+
+A snooze is **not** a close and not a review state: it does not move the ticket
+in Linear, it stays in Triage, it still blocks what it blocks, and nothing else
+about its sequence changes. When the end passes, the next load (any
+`DataChanged`) sees it as work again; the scheduler itself filters with its own
+`now`, so a stale page cannot schedule past a snooze. The app shows the label
+`Snoozed until <Day HH:MM>` on the ticket's rows and details (08), and the same
+control offers **Unsnooze**, which deletes the row.
+
 ## Triage set
 
 `triage(graph, placements, discards)` returns sequences whose root is:
@@ -78,8 +104,9 @@ root's placement if any, else the new root appears in triage carrying a
 
 ## Remaining work of a sequence (used by urgency)
 
-`remaining_hours(seq, estimates, worked)` = Σ over leaves that are mine and not
-done-ish of `max(estimate_hours − worked_hours, 0.25 × estimate_hours, 0.25)`;
+`remaining_hours(seq, estimates, worked)` = Σ over leaves that are mine, not
+done-ish and not snoozed of
+`max(estimate_hours − worked_hours, 0.25 × estimate_hours, 0.25)`;
 leaves without an estimate use `default_estimate_hours = 2.0`.
 
 The same sum with the estimate's `p90` instead of its mean gives
@@ -156,4 +183,7 @@ siblings requires only the carrier; a carrier parent requires its subtree; a
 sibling never inherits the hard date; a direct blocker, a transitive blocker, a
 blocker of an ancestor and a blocker in Triage are inherited (served before
 what they block); a blocker that is not mine is foreign (named, not served); a
-`blocks` cycle terminates.
+`blocks` cycle terminates. For snoozed tickets: a snoozed leaf is skipped while
+its sibling stays the head and its hours do not count; a snoozed parent defers
+its subtree; a snoozed carrier has no promise, and a snoozed blocker leaves what
+it gates unservable.

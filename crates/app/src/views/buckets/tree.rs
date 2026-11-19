@@ -467,7 +467,15 @@ fn sequence_content(
                 ))
             },
         )
-        .when(idle, |this| {
+        .when_some(sequence.snoozed_until, |this, until| {
+            this.child(crate::quick_actions::snoozed_tag(
+                crate::quick_actions::snoozed_tag_id(&sequence.identifier),
+                &sequence.identifier,
+                until,
+                model.tz(),
+            ))
+        })
+        .when(idle && sequence.snoozed_until.is_none(), |this| {
             this.child(Tag::new().outline().xsmall().child("idle"))
         })
         .into_any_element()

@@ -126,6 +126,30 @@ pub fn working_days_until(now: DateTime<Utc>, deadline: NaiveDate, schedule: &Wo
     u32::try_from(days).unwrap_or(u32::MAX)
 }
 
+/// The instant the next working morning starts, in the schedule's timezone:
+/// what a **Snooze** of `docs/spec/03` defers a ticket until.
+///
+/// The next local `start` that is strictly after `now` on one of
+/// [`WorkSchedule::days`]: during a working day that is the next working day's
+/// start, before it it is today's, and on a weekend it is the next working
+/// day's. `None` when no working day is configured, or when the next one is
+/// more than two weeks away (a week is the longest a weekly pattern can take).
+/// A day whose `start` falls in the spring-forward gap is skipped, exactly like
+/// [`available_focus_hours`] skips an empty window.
+pub fn next_workday_start(now: DateTime<Utc>, schedule: &WorkSchedule) -> Option<DateTime<Utc>> {
+    if schedule.days.is_empty() {
+        return None;
+    }
+    let today = now.with_timezone(&schedule.tz).date_naive();
+    today
+        .iter_days()
+        .take(14)
+        .filter(|day| schedule.is_workday(day.weekday()))
+        .filter_map(|day| local_datetime(&schedule.tz, day, schedule.start))
+        .find(|start| *start > now)
+        .map(|start| start.with_timezone(&Utc))
+}
+
 /// Resolves a local wall-clock time in `tz`, taking the earlier instant of an
 /// ambiguous (repeated) hour and `None` for a nonexistent one (DST gap).
 ///
@@ -444,6 +468,61 @@ mod tests {
         assert_eq!(
             working_days_until(instant, date(2026, 10, 30), &schedule),
             1
+        );
+    }
+
+    /// A snooze ends at the next working morning that is strictly after `now`
+    /// (`docs/spec/03` §Snoozed tickets).
+    #[test]
+    fn next_workday_start_is_the_next_working_morning() {
+        let schedule = office_hours();
+        let start = |rfc3339: &str| now(rfc3339);
+
+        // Wednesday 10:30 CET → Thursday 09:00 CET (08:00 UTC).
+        assert_eq!(
+            next_workday_start(start("2026-10-28T10:30:00+01:00"), &schedule),
+            Some(start("2026-10-29T08:00:00+00:00"))
+        );
+        // Before the window: today's start is still ahead.
+        assert_eq!(
+            next_workday_start(start("2026-10-28T07:00:00+01:00"), &schedule),
+            Some(start("2026-10-28T08:00:00+00:00"))
+        );
+        // Exactly at the start: the next one, not the instant it starts.
+        assert_eq!(
+            next_workday_start(start("2026-10-28T08:00:00+00:00"), &schedule),
+            Some(start("2026-10-29T08:00:00+00:00"))
+        );
+        // A Friday afternoon jumps the weekend to Monday.
+        assert_eq!(
+            next_workday_start(start("2026-10-30T17:00:00+01:00"), &schedule),
+            Some(start("2026-11-02T08:00:00+00:00"))
+        );
+        // A Saturday is not a working day either.
+        assert_eq!(
+            next_workday_start(start("2026-10-31T12:00:00+01:00"), &schedule),
+            Some(start("2026-11-02T08:00:00+00:00"))
+        );
+    }
+
+    #[test]
+    fn next_workday_start_needs_a_working_day() {
+        let mut schedule = office_hours();
+        schedule.days.clear();
+        assert_eq!(
+            next_workday_start(now("2026-10-28T10:30:00+01:00"), &schedule),
+            None
+        );
+
+        // A start inside the spring-forward gap is skipped that day.
+        let mut gap = office_hours();
+        gap.days = vec![Weekday::Sun, Weekday::Mon];
+        gap.start = at(2, 30);
+        assert_eq!(
+            next_workday_start(now("2026-03-29T00:00:00+01:00"), &gap),
+            // Sunday 2026-03-29 02:30 does not exist; Monday 02:30 CEST
+            // (00:30 UTC) is the next one.
+            Some(now("2026-03-30T00:30:00+00:00"))
         );
     }
 }

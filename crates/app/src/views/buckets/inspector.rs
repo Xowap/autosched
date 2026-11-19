@@ -19,7 +19,7 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, App, Context, ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
     prelude::FluentBuilder as _, rems,
 };
@@ -239,6 +239,17 @@ fn render_sequence(
                         &project,
                     ))
                 })
+                .when_some(sequence.snoozed_until, |this, until| {
+                    this.child(crate::quick_actions::snoozed_tag(
+                        (
+                            ElementId::from("inspector-snoozed"),
+                            sequence.identifier.clone(),
+                        ),
+                        &sequence.identifier,
+                        until,
+                        model.tz(),
+                    ))
+                })
                 .child(
                     h_flex()
                         .gap(rems(space::LABEL_GAP))
@@ -275,7 +286,7 @@ fn render_sequence(
         })
         .child(work_section(sequence, cx))
         .child(deadline_section(model, sequence, cx))
-        .child(members_section(sequence, cx));
+        .child(members_section(model, sequence, cx));
 
     let move_to_triage = Button::new(SEQ_TO_TRIAGE_ID)
         .label("Move to triage")
@@ -392,13 +403,18 @@ fn deadline_row(
 
 /// Every member of the sequence, with its state, estimate and worked hours
 /// (spec 08 §Work buckets inspector).
-fn members_section(sequence: &PlacedSequence, cx: &App) -> AnyElement {
+fn members_section(model: &BucketModel, sequence: &PlacedSequence, cx: &App) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .gap(rems(space::LABEL_GAP))
         .child(section_title("Members", cx))
-        .children(sequence.members.iter().map(|member| member_row(member, cx)))
+        .children(
+            sequence
+                .members
+                .iter()
+                .map(|member| member_row(member, model.tz(), cx)),
+        )
         .into_any_element()
 }
 
@@ -410,7 +426,7 @@ fn members_section(sequence: &PlacedSequence, cx: &App) -> AnyElement {
 /// leaves the title about eighty pixels in a pane this wide, which is where the
 /// titles become ellipses; here the title has the whole line and the figure
 /// lane still lines up down the list (Design Guides §Alignment details).
-fn member_row(member: &SequenceMember, cx: &App) -> AnyElement {
+fn member_row(member: &SequenceMember, tz: chrono_tz::Tz, cx: &App) -> AnyElement {
     let worked = match member.estimate_hours {
         Some(estimate) => format!(
             "est {} \u{b7} worked {}",
@@ -493,6 +509,17 @@ fn member_row(member: &SequenceMember, cx: &App) -> AnyElement {
                         .child(member.state_name.clone()),
                 )
                 .child(div().flex_1().min_w_0())
+                .when_some(member.snoozed_until, |this, until| {
+                    this.child(crate::quick_actions::snoozed_tag(
+                        (
+                            ElementId::from("inspector-member-snoozed"),
+                            member.identifier.clone(),
+                        ),
+                        &member.identifier,
+                        until,
+                        tz,
+                    ))
+                })
                 .when_some(member.account.clone(), |this, account| {
                     this.child(crate::views::account_tag(&account))
                 })

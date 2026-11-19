@@ -145,8 +145,22 @@ The **explanation panel** of the selected row gives the weight breakdown
 deadline math (available focus hours vs remaining), and **Open in Linear** /
 **Locate in buckets**. A **Working now** banner appears when an interval for a
 ticket ended less than 10 minutes ago. When nothing is schedulable the page says
-which of the three reasons applies: nothing is placed, everything placed is idle,
-or everything sits in a killed bucket.
+which reason applies: nothing is placed, everything placed is idle, everything
+sits in a killed bucket, or every ticket is snoozed until the next morning.
+
+## Snoozing a ticket
+
+**Snooze** (`z`, the moon item in the context menu, or the button in the
+details/inspector/explanation panel) defers the selected ticket until the next
+working morning of your **Work hours** — during the day that is tomorrow's
+start, before it it is today's, and from Friday night it is Monday's. While the
+snooze is in force the ticket is not suggested by Scheduling and is not counted
+as remaining work (nor inside a hard-deadline promise); its rows and details
+carry a `snoozed until <Day HH:MM>` tag. It is **not** closed: it stays in
+Triage (or its bucket), it still blocks what it blocks, and Linear is not
+touched. The same control says **Unsnooze** while it is in force, and both
+directions offer **Undo**. When the morning comes the ticket returns on its own
+with the next refresh of the page.
 
 ## Marking tickets done or canceled
 

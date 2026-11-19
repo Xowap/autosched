@@ -57,8 +57,9 @@ fn restore(identifier: &str) -> ElementId {
 fn triage_identifiers(services: &Services) -> Vec<String> {
     let settings = services.settings();
     let database = services.database().clone();
+    let now = services.now();
     let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &settings).await?;
+        let dataset = Dataset::load(&database, &settings, now).await?;
         let sequences = sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded);
         Ok::<Vec<String>, anyhow::Error>(
             sequences
@@ -1070,9 +1071,10 @@ fn placement_position(services: &Services, identifier: &str) -> Option<f64> {
 fn identifiers_root(services: &Services, identifier: &str) -> String {
     let settings = services.settings();
     let database = services.database().clone();
+    let now = services.now();
     let identifier = identifier.to_owned();
     let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &settings).await?;
+        let dataset = Dataset::load(&database, &settings, now).await?;
         Ok::<String, anyhow::Error>(
             dataset
                 .graph
@@ -1443,4 +1445,77 @@ fn drive_until_label(
         found
     });
     label
+}
+
+/// The end of the snooze stored for `issue_id`, if there is one.
+fn stored_snooze(services: &Services, issue_id: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let database = services.database().clone();
+    let issue_id = issue_id.to_owned();
+    let receiver = services.spawn(async move {
+        Ok::<_, anyhow::Error>(
+            repo::snoozes::list(&database)
+                .await?
+                .into_iter()
+                .find(|row| row.issue_id == issue_id)
+                .map(|row| row.until),
+        )
+    });
+    futures::executor::block_on(receiver)
+        .expect("the query task runs")
+        .expect("the snoozes are readable")
+}
+
+/// **Snooze** on a Triage ticket: a visible label until the next working
+/// morning, written to the database, and the same control takes it back
+/// (spec 03 §Snoozed tickets, spec 08 §Quick actions).
+#[gpui_kit::test]
+fn snoozing_a_triage_ticket_shows_its_label_until_the_next_morning(cx: &mut TestAppContext) {
+    let (handle, _app_view, services) = open_loaded(cx);
+    let identifier = "KFF-310";
+    let issue_id = identifiers_root(&services, identifier);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row(identifier), cx);
+        window.render_frame(cx);
+        window.press("z", cx);
+    })
+    .expect("window update");
+
+    let tag = autosched_app::quick_actions::snoozed_tag_id(identifier);
+    drive_until(cx, handle, |window, _| {
+        window
+            .try_find(tag.clone())
+            .is_some_and(|element| element.visible())
+    });
+
+    let now = services.now();
+    let until = wait_for_db(|| stored_snooze(&services, &issue_id), Option::is_some)
+        .expect("the snooze was written");
+    let schedule = services
+        .settings()
+        .work_schedule()
+        .expect("the working week");
+    assert_eq!(
+        until,
+        autosched_core::next_workday_start(now, &schedule).expect("a working morning"),
+        "the snooze ends on the next working morning"
+    );
+
+    // The same control unsnoozes it.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("z", cx);
+    })
+    .expect("window update");
+    drive_until(cx, handle, |window, _| {
+        window
+            .try_find(autosched_app::quick_actions::snoozed_tag_id(identifier))
+            .is_none()
+    });
+    assert_eq!(
+        wait_for_db(|| stored_snooze(&services, &issue_id), Option::is_none),
+        None,
+        "unsnoozing removes the row"
+    );
 }

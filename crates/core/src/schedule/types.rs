@@ -14,6 +14,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::issue::IssueGraph;
 use crate::sequence::{self, Deadline, DeadlineWork, WorkSequence};
+use crate::snooze::Snoozes;
 use crate::workhours::{WorkSchedule, available_focus_hours};
 
 /// A node of the hierarchical scheduling tree.
@@ -85,8 +86,9 @@ impl SeqInfo {
         estimates: &HashMap<String, f64>,
         estimates_p90: &HashMap<String, f64>,
         worked: &HashMap<String, f64>,
+        snoozed: &Snoozes,
     ) -> Option<SeqInfo> {
-        let heads: Vec<HeadInfo> = sequence::heads_in_order(graph, seq, &HashSet::new())
+        let heads: Vec<HeadInfo> = sequence::heads_in_order(graph, seq, &HashSet::new(), snoozed)
             .into_iter()
             .map(|issue_id| {
                 let node = graph
@@ -109,8 +111,14 @@ impl SeqInfo {
             priority: sequence::sequence_priority(graph, seq),
             deadlines: sequence::sequence_deadlines(graph, seq),
             deadline_work: Vec::new(),
-            remaining_hours: sequence::remaining_hours(graph, seq, estimates, worked),
-            remaining_hours_p90: sequence::remaining_hours(graph, seq, estimates_p90, worked),
+            remaining_hours: sequence::remaining_hours(graph, seq, estimates, worked, snoozed),
+            remaining_hours_p90: sequence::remaining_hours(
+                graph,
+                seq,
+                estimates_p90,
+                worked,
+                snoozed,
+            ),
             served_hours_decayed: 0.0,
             hard_set: None,
         })

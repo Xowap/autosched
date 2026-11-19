@@ -63,7 +63,8 @@ target/shots/<scenario>-<theme>.png
 
 Scenarios: `shell` (the window chrome of spec 12 §1: title bar, sidebar,
 page header with a destination hovered), `triage`, `triage-assign-open`,
-`triage-nested`, `buckets`, `buckets-drag-over`, `buckets-inspector-bucket`,
+`triage-nested`, `triage-snoozed`, `triage-working`, `buckets`,
+`buckets-drag-over`, `buckets-inspector-bucket`,
 `buckets-inspector-sequence`, `buckets-inspector-closed`, `schedule`, `schedule-picks`, `schedule-explain`,
 `schedule-tune`, `schedule-working-now`, `empty-triage`.
 Each scenario is a function `fn(&mut Window, &mut App, &Entity<AppView>)`

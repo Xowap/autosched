@@ -46,6 +46,7 @@ const TABLES: &[&str] = &[
     "model_artifact",
     "placement",
     "setting",
+    "snooze",
     "work_event",
     "work_interval",
 ];
@@ -227,6 +228,10 @@ async fn issue_columns_match_the_spec() {
     assert_eq!(
         column_names(&db, "discard").await,
         vec!["issue_id", "discarded_at", "reason"]
+    );
+    assert_eq!(
+        column_names(&db, "snooze").await,
+        vec!["issue_id", "until", "snoozed_at"]
     );
     assert_eq!(
         column_names(&db, "ingest_cursor").await,

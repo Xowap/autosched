@@ -47,7 +47,7 @@ use crate::data::{self, RowId};
 use crate::issue_state::CloseKind;
 use crate::quick_actions::{
     self, CopyIdentifier, CopyStartPrompt, MarkCanceled, MarkDone, QuickCommand, QuickHost,
-    QuickIssue, ToggleHardDeadline, ToggleWorking,
+    QuickIssue, ToggleHardDeadline, ToggleSnooze, ToggleWorking,
 };
 use crate::services::{DataChanged, Services};
 use crate::shell::panes::{self, Opening, Pane, Panes, Screen};
@@ -281,7 +281,9 @@ impl TriageView {
         let services = self.services.clone();
         let settings = services.settings();
         let database = services.database().clone();
-        let receiver = services.spawn(async move { Snapshot::load(&database, &settings).await });
+        let now = services.now();
+        let receiver =
+            services.spawn(async move { Snapshot::load(&database, &settings, now).await });
         let window = self.window;
         let fresh = self.data().is_none();
 
@@ -347,6 +349,7 @@ impl TriageView {
                     DataChanged::Issues
                         | DataChanged::Buckets
                         | DataChanged::Estimates
+                        | DataChanged::Snoozes
                         | DataChanged::Settings
                         // The row tag of the work in progress and the estimate
                         // of a ticket just worked on come from the intervals
@@ -790,6 +793,9 @@ impl Render for TriageView {
             }))
             .on_action(cx.listener(|this, _: &ToggleWorking, window, cx| {
                 quick_actions::run(this, QuickCommand::Working, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSnooze, window, cx| {
+                quick_actions::run(this, QuickCommand::Snooze, window, cx);
             }))
             .on_action(cx.listener(|this, _: &MarkDone, window, cx| {
                 quick_actions::run(this, QuickCommand::Close(CloseKind::Done), window, cx);

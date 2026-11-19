@@ -26,6 +26,7 @@ use autosched_core::schedule::{
     apply_hard_deadlines, schedule, served_hours_by_ticket, served_hours_decayed,
 };
 use autosched_core::sequence::{self, WorkSequence};
+use autosched_core::snooze::Snoozes;
 use autosched_core::workhours::WorkSchedule;
 use autosched_core::worklog::{
     Attribution, ManualWork, WorkInterval, worked_hours, worked_hours_between,
@@ -201,11 +202,18 @@ pub struct Dataset {
     /// What this machine declared it is working on with **Start working**
     /// (`docs/spec/08-ui.md` §Quick actions); `None` when nothing is.
     pub working: Option<ManualWork>,
+    /// The tickets snoozed until the next working morning (spec 03 §Snoozed
+    /// tickets), already filtered to the ones in force at the load's `now`.
+    pub snoozes: Snoozes,
 }
 
 impl Dataset {
     /// Load the whole dataset from the database and the configuration.
-    pub async fn load(db: &DatabaseConnection, settings: &Settings) -> Result<Self> {
+    pub async fn load(
+        db: &DatabaseConnection,
+        settings: &Settings,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
         let cache = load_cache(db, settings).await?;
         let (mean, _) = estimates(db).await?;
         Ok(Self {
@@ -215,6 +223,7 @@ impl Dataset {
             states: cache.states,
             working: crate::quick_actions::working_now(db, &settings.work_reports.machine_name)
                 .await?,
+            snoozes: active_snoozes(db, now).await?,
             estimates: mean,
             worked: worked(db).await?,
             placed: repo::placements::placed_issue_ids(db)
@@ -227,6 +236,17 @@ impl Dataset {
                 .collect(),
         })
     }
+}
+
+/// The snoozes in force at `now` (spec 03 §Snoozed tickets), ready for the
+/// core's predicates.
+pub async fn active_snoozes(db: &DatabaseConnection, now: DateTime<Utc>) -> Result<Snoozes> {
+    Ok(Snoozes::new(
+        repo::snoozes::active(db, now)
+            .await?
+            .into_iter()
+            .map(|row| (row.issue_id, row.until)),
+    ))
 }
 
 /// The estimated hours of every issue, keyed by issue id, at the estimate's
@@ -348,12 +368,17 @@ pub enum Unschedulable {
     /// Every placed sequence sits in a bucket that is killed (weight `0`) or
     /// below one.
     AllKilled,
-    /// Both kinds at once, with their counts.
-    IdleAndKilled {
+    /// Every placed sequence's work is snoozed until the next working morning
+    /// (spec 03 §Snoozed tickets).
+    AllSnoozed,
+    /// Several reasons at once, with their counts.
+    Mixed {
         /// Placed sequences without an actionable leaf.
         idle: usize,
         /// Placed sequences below a killed bucket.
         killed: usize,
+        /// Placed sequences whose only heads are snoozed.
+        snoozed: usize,
     },
 }
 
@@ -443,26 +468,35 @@ fn unschedulable_reason(data: &BucketData) -> Result<Unschedulable> {
         return Ok(Unschedulable::NothingPlaced);
     }
 
-    let (mut idle, mut killed) = (0usize, 0usize);
+    let (mut idle, mut killed, mut snoozed) = (0usize, 0usize, 0usize);
     for placement in &data.placements {
         if is_killed(&data.buckets, placement.bucket_id)? {
             killed += 1;
-        } else if has_actionable_head(&data.graph, &placement.issue_id) {
+        } else if has_actionable_head(&data.graph, &placement.issue_id, &data.snoozes) {
             bail!(
                 "the scheduling tree is empty but {} is schedulable",
                 placement.issue_id
             );
+        } else if has_actionable_head(&data.graph, &placement.issue_id, &Snoozes::default()) {
+            snoozed += 1;
         } else {
             idle += 1;
         }
     }
 
-    Ok(if killed == data.placements.len() {
+    let total = data.placements.len();
+    Ok(if killed == total {
         Unschedulable::AllKilled
-    } else if idle == data.placements.len() {
+    } else if idle == total {
         Unschedulable::AllIdle
+    } else if snoozed == total {
+        Unschedulable::AllSnoozed
     } else {
-        Unschedulable::IdleAndKilled { idle, killed }
+        Unschedulable::Mixed {
+            idle,
+            killed,
+            snoozed,
+        }
     })
 }
 
@@ -487,9 +521,9 @@ fn is_killed(buckets: &[BucketRow], bucket_id: Option<i32>) -> Result<bool> {
 
 /// Whether the sequence rooted at `root_id` has an actionable leaf the
 /// scheduler could suggest (spec 03).
-fn has_actionable_head(graph: &IssueGraph, root_id: &str) -> bool {
+fn has_actionable_head(graph: &IssueGraph, root_id: &str, snoozes: &Snoozes) -> bool {
     sequence::sequence_for_root(graph, root_id).is_some_and(|sequence| {
-        !sequence::heads_in_order(graph, &sequence, &HashSet::new()).is_empty()
+        !sequence::heads_in_order(graph, &sequence, &HashSet::new(), snoozes).is_empty()
     })
 }
 
@@ -803,6 +837,9 @@ pub struct BucketData {
     pub states: StateCatalog,
     /// What this machine declared it is working on (spec 08 §Quick actions).
     pub working: Option<ManualWork>,
+    /// The snoozes in force at [`BucketData::now`] (spec 03 §Snoozed
+    /// tickets).
+    pub snoozes: Snoozes,
     /// The instant the data was loaded at.
     pub now: DateTime<Utc>,
 }
@@ -835,6 +872,7 @@ impl BucketData {
             states: cache.states,
             working: crate::quick_actions::working_now(db, &settings.work_reports.machine_name)
                 .await?,
+            snoozes: active_snoozes(db, now).await?,
             estimates,
             estimates_p90,
             worked: worked_hours(&intervals, Attribution::Full),
@@ -862,7 +900,8 @@ impl BucketData {
                             &facts.team_key,
                             facts.state_id.as_deref(),
                         ))
-                        .with_working(self.working.as_ref()),
+                        .with_working(self.working.as_ref())
+                        .with_snooze(&self.snoozes),
                 ))
             })
             .collect()
@@ -892,6 +931,7 @@ impl BucketData {
             &self.estimates_p90,
             &self.worked,
             &served,
+            &self.snoozes,
         ))
     }
 }
@@ -905,6 +945,7 @@ struct Assembly<'a> {
     estimates_p90: &'a HashMap<String, f64>,
     worked: &'a HashMap<String, f64>,
     intervals: &'a [WorkInterval],
+    snoozes: &'a Snoozes,
     buckets: HashMap<i32, &'a BucketRow>,
     children: HashMap<Option<i32>, Vec<BucketChild>>,
 }
@@ -920,6 +961,7 @@ impl<'a> Assembly<'a> {
             estimates_p90: &data.estimates_p90,
             worked: &data.worked,
             intervals: &data.intervals,
+            snoozes: &data.snoozes,
             buckets: data
                 .buckets
                 .iter()
@@ -990,6 +1032,7 @@ impl Assembly<'_> {
             self.estimates,
             self.estimates_p90,
             self.worked,
+            self.snoozes,
         )?;
         // The hard-deadline promises are split out of this tree by
         // `apply_hard_deadlines` (spec 04 §Hard deadlines are guarantees).
@@ -1461,7 +1504,7 @@ mod tests {
     #[tokio::test]
     async fn the_dataset_maps_discards_and_placements() {
         let db = demo_db().await;
-        let dataset = Dataset::load(&db, &fresh_settings())
+        let dataset = Dataset::load(&db, &fresh_settings(), demo::now())
             .await
             .expect("dataset");
         assert_eq!(dataset.placed.len(), 9);
@@ -1583,6 +1626,86 @@ mod tests {
         assert_eq!(
             unschedulable_reason(&bucket_data(&db).await).expect("a reason"),
             Unschedulable::AllIdle
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snoozed_ticket_is_not_scheduled_until_its_morning() {
+        use autosched_core::next_workday_start;
+
+        let params = StrategyParams::default();
+        let (db, _, _) = demo_tree(&params).await;
+        let before = scheduling(&db, &fresh_settings(), &params, demo::now())
+            .await
+            .expect("the tab");
+        let head = before.suggestions[0].clone();
+
+        let schedule = fresh_settings().work_schedule().expect("the working week");
+        let until = next_workday_start(demo::now(), &schedule).expect("a working morning");
+        assert!(until > demo::now());
+        repo::snoozes::snooze(&db, &head.issue_id, until, demo::now())
+            .await
+            .expect("snooze");
+
+        let during = scheduling(&db, &fresh_settings(), &params, demo::now())
+            .await
+            .expect("the tab");
+        assert!(
+            during
+                .suggestions
+                .iter()
+                .all(|suggestion| suggestion.issue_id != head.issue_id),
+            "a snoozed ticket is not a candidate for scheduling"
+        );
+        assert_eq!(
+            during.quick[&head.issue_id].snoozed_until,
+            Some(until),
+            "the page knows the end its tag shows"
+        );
+
+        // The morning after: the snooze has ended, so the ticket is back.
+        let after = scheduling(
+            &db,
+            &fresh_settings(),
+            &params,
+            until + Duration::minutes(1),
+        )
+        .await
+        .expect("the tab");
+        assert!(
+            after
+                .suggestions
+                .iter()
+                .any(|suggestion| suggestion.issue_id == head.issue_id),
+            "the ticket returns when its snooze ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snoozed_sequence_is_the_reason_of_an_empty_schedule() {
+        let db = autosched_db::testing::memory_db().await;
+        demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
+
+        // One placement left, and its whole sequence snoozed.
+        let placements = repo::placements::list(&db).await.expect("placements");
+        let kept = placements
+            .first()
+            .expect("the demo has placements")
+            .issue_id
+            .clone();
+        for placement in &placements[1..] {
+            repo::placements::remove(&db, &placement.issue_id)
+                .await
+                .expect("remove");
+        }
+        let until = demo::now() + Duration::hours(18);
+        repo::snoozes::snooze(&db, &kept, until, demo::now())
+            .await
+            .expect("snooze");
+
+        assert_eq!(
+            unschedulable_reason(&bucket_data(&db).await).expect("a reason"),
+            Unschedulable::AllSnoozed
         );
     }
 

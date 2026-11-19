@@ -34,6 +34,7 @@ shipping.
 | **Work interval** | `[start, end]` during which a ticket was being worked on, derived from work reports. |
 | **Estimate** | Predicted total effort (hours) of an issue, produced by the estimation pipeline. Remaining = max(estimate − worked, floor). |
 | **Hard deadline** | Issue carrying the Linear label `Hard Deadline` (case-insensitive, configurable). Its `dueDate` is a strict constraint; other due dates are soft. |
+| **Snoozed** | A ticket the user deferred until the next working morning (03 §Snoozed tickets). It is not scheduled, not counted as remaining work and not part of a hard promise; it is not closed and still blocks what it blocks. |
 
 ## Architecture
 

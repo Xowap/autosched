@@ -19,5 +19,6 @@ pub mod log_entry;
 pub mod model_artifact;
 pub mod placement;
 pub mod setting;
+pub mod snooze;
 pub mod work_event;
 pub mod work_interval;

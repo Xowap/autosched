@@ -264,6 +264,7 @@ impl TriageView {
         let theme = cx.theme();
         let is_selected = selected == Some(row.root_id.as_str());
         let root_id = row.root_id.clone();
+        let tz = crate::views::timezone(&self.services.settings());
 
         v_flex()
             .id(row_id(&row.identifier))
@@ -361,6 +362,14 @@ impl TriageView {
                             &row.identifier,
                             work.started,
                             self.services.now(),
+                        ))
+                    })
+                    .when_some(row.quick.snoozed_until, |this, until| {
+                        this.child(crate::quick_actions::snoozed_tag(
+                            crate::quick_actions::snoozed_tag_id(&row.identifier),
+                            &row.identifier,
+                            until,
+                            tz,
                         ))
                     })
                     .when_some(row.due, |this, due| this.child(due_badge(due, cx)))

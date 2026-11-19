@@ -16,6 +16,7 @@ pub mod logs;
 pub mod placements;
 pub mod relations;
 pub mod settings;
+pub mod snoozes;
 pub mod tree;
 pub(crate) mod util;
 pub mod worklog;

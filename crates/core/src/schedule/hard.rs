@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use crate::issue::IssueGraph;
 use crate::schedule::types::{HardSeq, HeadInfo, SchedNode, SeqInfo};
 use crate::sequence::{self, Deadline, DeadlineWork, HardSet, WorkSequence};
+use crate::snooze::Snoozes;
 
 /// Rewrite `tree` so every hard-deadline promise is its own virtual sequence
 /// (spec 04 §Hard deadlines are guarantees).
@@ -37,10 +38,18 @@ pub fn apply_hard_deadlines(
     estimates_p90: &HashMap<String, f64>,
     worked: &HashMap<String, f64>,
     served: &HashMap<String, f64>,
+    snoozed: &Snoozes,
 ) -> SchedNode {
     let mut placed_roots: HashSet<String> = HashSet::new();
     collect_roots(&tree, &mut placed_roots);
-    let sets = sequence::hard_deadline_sets(graph, &placed_roots, estimates, estimates_p90, worked);
+    let sets = sequence::hard_deadline_sets(
+        graph,
+        &placed_roots,
+        estimates,
+        estimates_p90,
+        worked,
+        snoozed,
+    );
     if sets.is_empty() {
         return tree;
     }
@@ -55,6 +64,7 @@ pub fn apply_hard_deadlines(
         estimates_p90,
         worked,
         served,
+        snoozed,
         claimed,
         sets,
     };
@@ -69,6 +79,8 @@ struct Split<'a> {
     worked: &'a HashMap<String, f64>,
     /// Decayed served hours per ticket identifier (spec 04 §History).
     served: &'a HashMap<String, f64>,
+    /// The tickets deferred to the next morning (spec 03 §Snoozed tickets).
+    snoozed: &'a Snoozes,
     /// Every issue id claimed by a promise, removed from its regular sequence.
     claimed: HashSet<String>,
     /// The promises, in the deterministic order of [`sequence::hard_deadline_sets`].
@@ -240,6 +252,7 @@ fn regular_sequence(info: &SeqInfo, split: &Split) -> Option<SeqInfo> {
         split.estimates,
         split.estimates_p90,
         split.worked,
+        split.snoozed,
     )?;
     // The promise carries the history of the tickets it claims; the sequence
     // keeps the history of what stays with it.
@@ -300,6 +313,7 @@ mod tests {
     use crate::schedule::types::FixedFocusHours;
     use crate::schedule::{StrategyParams, schedule};
     use crate::sequence::{heads_in_order, remaining_hours, sequence_deadlines, sequence_priority};
+    use crate::snooze::Snoozes;
     use chrono::NaiveDate;
     use pretty_assertions::assert_eq;
 
@@ -322,30 +336,43 @@ mod tests {
         estimates: &HashMap<String, f64>,
     ) -> SchedNode {
         let seq = sequence::sequence_for_root(graph, root_id).expect("sequence");
-        let heads: Vec<HeadInfo> = heads_in_order(graph, &seq, &HashSet::new())
-            .into_iter()
-            .map(|issue_id| {
-                let node = graph.node(&issue_id).expect("head is cached");
-                HeadInfo {
-                    issue_id,
-                    identifier: node.identifier.clone(),
-                    title: node.title.clone(),
-                    remaining_hours: sequence::leaf_remaining_hours(
-                        node,
-                        estimates,
-                        &HashMap::new(),
-                    ),
-                }
-            })
-            .collect();
+        let heads: Vec<HeadInfo> =
+            heads_in_order(graph, &seq, &HashSet::new(), &Snoozes::default())
+                .into_iter()
+                .map(|issue_id| {
+                    let node = graph.node(&issue_id).expect("head is cached");
+                    HeadInfo {
+                        issue_id,
+                        identifier: node.identifier.clone(),
+                        title: node.title.clone(),
+                        remaining_hours: sequence::leaf_remaining_hours(
+                            node,
+                            estimates,
+                            &HashMap::new(),
+                        ),
+                    }
+                })
+                .collect();
         SchedNode::Sequence(SeqInfo {
             root_id: root_id.to_owned(),
             heads,
             priority: sequence_priority(graph, &seq),
             deadlines: sequence_deadlines(graph, &seq),
             deadline_work: Vec::new(),
-            remaining_hours: remaining_hours(graph, &seq, estimates, &HashMap::new()),
-            remaining_hours_p90: remaining_hours(graph, &seq, estimates, &HashMap::new()),
+            remaining_hours: remaining_hours(
+                graph,
+                &seq,
+                estimates,
+                &HashMap::new(),
+                &Snoozes::default(),
+            ),
+            remaining_hours_p90: remaining_hours(
+                graph,
+                &seq,
+                estimates,
+                &HashMap::new(),
+                &Snoozes::default(),
+            ),
             served_hours_decayed: 0.0,
             hard_set: None,
         })
@@ -440,6 +467,7 @@ mod tests {
             &est,
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         // 10 focus hours: the 2h promise fits, so it is on track and served
         // from its own place — before the sibling's sequence.
@@ -481,6 +509,7 @@ mod tests {
             &est,
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         // One focus hour: the 2h promise cannot fit 0.7.
         let out = schedule(
@@ -531,6 +560,7 @@ mod tests {
             &est,
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         // 4 focus hours left and 6h of work: it cannot fit and is served first.
         let out = schedule(
@@ -566,6 +596,7 @@ mod tests {
             &est,
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         // 2 focus hours: the 4h promise cannot fit and is served first.
         let out = schedule(
@@ -609,6 +640,7 @@ mod tests {
             &est,
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         let out = schedule(
             &split,
@@ -643,6 +675,7 @@ mod tests {
             &est,
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         let out = schedule(
             &split,
@@ -695,8 +728,15 @@ mod tests {
         );
         assert!(!ids(&plain).contains(&"KFF-3".to_owned()));
 
-        let split =
-            apply_hard_deadlines(&graph, placed, &est, &est, &HashMap::new(), &HashMap::new());
+        let split = apply_hard_deadlines(
+            &graph,
+            placed,
+            &est,
+            &est,
+            &HashMap::new(),
+            &HashMap::new(),
+            &Snoozes::default(),
+        );
         let out = schedule(
             &split,
             &params(),
@@ -722,6 +762,7 @@ mod tests {
             &est,
             &HashMap::new(),
             &HashMap::new(),
+            &Snoozes::default(),
         );
         assert_eq!(after, before);
     }

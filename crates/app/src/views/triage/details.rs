@@ -109,6 +109,7 @@ impl TriageView {
         let locate_identifier = row.identifier.clone();
         let locate = row.in_buckets;
         let menu_issue = row.quick.clone();
+        let tz = crate::views::timezone(&self.services.settings());
 
         v_flex()
             // The whole pane carries the quick actions: a right click anywhere
@@ -146,6 +147,17 @@ impl TriageView {
                                     .xsmall()
                                     .child(SharedString::from(row.team_key.clone())),
                             )
+                            .when_some(row.quick.snoozed_until, |this, until| {
+                                this.child(crate::quick_actions::snoozed_tag(
+                                    (
+                                        ElementId::from("triage-details-snoozed"),
+                                        row.identifier.clone(),
+                                    ),
+                                    &row.identifier,
+                                    until,
+                                    tz,
+                                ))
+                            })
                             .when_some(row.project_name.clone(), |this, project| {
                                 this.child(crate::views::project_tag(
                                     "triage-details-project",

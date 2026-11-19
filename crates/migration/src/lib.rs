@@ -11,6 +11,7 @@ mod m20261027_000003_one_position_space;
 mod m20261027_000004_multi_account;
 mod m20261027_000005_job_runs_and_logs;
 mod m20261028_000006_issue_state_id;
+mod m20261119_000007_snooze;
 
 /// All migrations of the Autosched database, in application order.
 pub struct Migrator;
@@ -25,6 +26,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261027_000004_multi_account::Migration),
             Box::new(m20261027_000005_job_runs_and_logs::Migration),
             Box::new(m20261028_000006_issue_state_id::Migration),
+            Box::new(m20261119_000007_snooze::Migration),
         ]
     }
 }
@@ -46,6 +48,7 @@ mod tests {
                 "m20261027_000004_multi_account",
                 "m20261027_000005_job_runs_and_logs",
                 "m20261028_000006_issue_state_id",
+                "m20261119_000007_snooze",
             ]
         );
     }

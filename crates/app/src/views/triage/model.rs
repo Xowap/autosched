@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context as _, Result, bail};
 use autosched_core::issue::{IssueGraph, StateType};
 use autosched_core::sequence::{self, WorkSequence};
+use autosched_core::snooze::Snoozes;
 use autosched_core::worklog::ManualWork;
 use autosched_db::repo;
 use autosched_db::row::{BucketRow, DiscardRow, IssueRow, PlacementRow};
@@ -200,7 +201,12 @@ impl TriageData {
         let quick: HashMap<&str, QuickIssue> = dataset
             .issues
             .iter()
-            .map(|row| (row.id.as_str(), QuickIssue::of_row(row, graph.config())))
+            .map(|row| {
+                (
+                    row.id.as_str(),
+                    QuickIssue::of_row(row, graph.config()).with_snooze(&dataset.snoozes),
+                )
+            })
             .collect();
 
         let rows = Rows {
@@ -212,6 +218,7 @@ impl TriageData {
             placed: &dataset.placed,
             states: &dataset.states,
             working: dataset.working.as_ref(),
+            snoozes: &dataset.snoozes,
         };
 
         let sequences = sequence::triage(graph, &dataset.placed, &dataset.discarded)
@@ -264,9 +271,13 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Load every row the tab needs.
-    pub async fn load(db: &DatabaseConnection, settings: &autosched_db::Settings) -> Result<Self> {
+    pub async fn load(
+        db: &DatabaseConnection,
+        settings: &autosched_db::Settings,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self> {
         Ok(Self {
-            dataset: Dataset::load(db, settings).await?,
+            dataset: Dataset::load(db, settings, now).await?,
             discards: repo::discards::list(db).await?,
             buckets: repo::buckets::list(db).await?,
             placements: repo::placements::list(db).await?,
@@ -340,6 +351,9 @@ struct Rows<'a> {
     quick: &'a HashMap<&'a str, QuickIssue>,
     /// What this machine is working on now, for the row tags.
     working: Option<&'a ManualWork>,
+    /// The tickets deferred to the next working morning (spec 03 §Snoozed
+    /// tickets).
+    snoozes: &'a Snoozes,
 }
 
 impl Rows<'_> {
@@ -353,7 +367,7 @@ impl Rows<'_> {
             .details
             .get(root.id.as_str())
             .with_context(|| format!("issue {} has no cached row", root.identifier))?;
-        let head = sequence::head(self.graph, seq);
+        let head = sequence::head(self.graph, seq, self.snoozes);
 
         Ok(Sequence {
             root_id: root.id.clone(),
@@ -382,7 +396,13 @@ impl Rows<'_> {
                 &detail.team_key,
                 detail.state_id.as_deref(),
             ),
-            estimate_hours: estimate_hours(self.graph, seq, self.estimates, self.worked),
+            estimate_hours: estimate_hours(
+                self.graph,
+                seq,
+                self.estimates,
+                self.worked,
+                self.snoozes,
+            ),
             members: members(self.graph, seq, head.as_deref())?,
             quick: self
                 .quick
@@ -424,15 +444,17 @@ fn estimate_hours(
     seq: &WorkSequence,
     estimates: &HashMap<String, f64>,
     worked: &HashMap<String, f64>,
+    snoozes: &Snoozes,
 ) -> Option<f64> {
     let estimated = seq
         .leaves
         .iter()
         .filter_map(|leaf_id| graph.node(leaf_id))
         .filter(|leaf| leaf.is_mine && !graph.is_done_ish(&leaf.id))
+        .filter(|leaf| !snoozes.covers(graph, &leaf.id))
         .any(|leaf| estimates.contains_key(&leaf.id) || estimates.contains_key(&leaf.identifier));
 
-    estimated.then(|| sequence::remaining_hours(graph, seq, estimates, worked))
+    estimated.then(|| sequence::remaining_hours(graph, seq, estimates, worked, snoozes))
 }
 
 /// Every member of `seq` with its depth under the root, in the sequence's own
@@ -571,7 +593,7 @@ mod tests {
     async fn demo_data() -> (DatabaseConnection, TriageData) {
         let db = autosched_db::testing::memory_db().await;
         demo::seed(&db, demo::DEFAULT_SEED).await.expect("seed");
-        let data = Snapshot::load(&db, &demo::settings())
+        let data = Snapshot::load(&db, &demo::settings(), demo::now())
             .await
             .expect("the demo dataset loads")
             .model()
@@ -599,7 +621,7 @@ mod tests {
     async fn the_rows_are_the_core_triage_set_in_order() {
         let (db, data) = demo_data().await;
 
-        let dataset = Dataset::load(&db, &demo::settings())
+        let dataset = Dataset::load(&db, &demo::settings(), demo::now())
             .await
             .expect("dataset");
         let expected: Vec<String> =
@@ -621,7 +643,7 @@ mod tests {
     async fn a_row_carries_the_figures_of_its_sequence() {
         let (db, _) = demo_data().await;
         // GAZ-100 is placed in the demo dataset; put it back in triage.
-        let mut dataset = Dataset::load(&db, &demo::settings())
+        let mut dataset = Dataset::load(&db, &demo::settings(), demo::now())
             .await
             .expect("dataset");
         dataset.placed.remove(&demo::issue_id("GAZ-100"));
@@ -670,7 +692,7 @@ mod tests {
     #[tokio::test]
     async fn a_hard_deadline_reaches_the_row() {
         let (db, _) = demo_data().await;
-        let mut dataset = Dataset::load(&db, &demo::settings())
+        let mut dataset = Dataset::load(&db, &demo::settings(), demo::now())
             .await
             .expect("dataset");
         dataset.placed.remove(&demo::issue_id("FAH-50"));
@@ -696,7 +718,7 @@ mod tests {
     #[tokio::test]
     async fn a_sequence_without_estimates_shows_no_figure() {
         let (db, _) = demo_data().await;
-        let mut dataset = Dataset::load(&db, &demo::settings())
+        let mut dataset = Dataset::load(&db, &demo::settings(), demo::now())
             .await
             .expect("dataset");
         dataset.placed.remove(&demo::issue_id("FAH-50"));
@@ -739,7 +761,7 @@ mod tests {
             .await
             .expect("place");
 
-        let data = Snapshot::load(&db, &demo::settings())
+        let data = Snapshot::load(&db, &demo::settings(), demo::now())
             .await
             .expect("the demo dataset loads")
             .model()

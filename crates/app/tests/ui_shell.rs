@@ -266,8 +266,9 @@ fn stored_page(services: &Services) -> Option<String> {
 fn triage_count(services: &Services) -> usize {
     let database = services.database().clone();
     let settings = services.settings();
+    let now = services.now();
     let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &settings).await?;
+        let dataset = Dataset::load(&database, &settings, now).await?;
         let sequences = sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded);
         Ok::<usize, anyhow::Error>(sequences.len())
     });
@@ -283,7 +284,7 @@ fn place_every_sequence(services: &Services) {
     let settings = services.settings();
     let now = services.now();
     let receiver = services.spawn(async move {
-        let dataset = Dataset::load(&database, &settings).await?;
+        let dataset = Dataset::load(&database, &settings, now).await?;
         for sequence in sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded) {
             repo::placements::append(&database, &sequence.root_id, None, now).await?;
         }

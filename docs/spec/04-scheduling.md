@@ -51,6 +51,11 @@ working days) comes in behind the `FocusHours` trait, whose production
 implementation `ScheduleFocusHours` adapts `now` + `WorkSchedule` to it, and
 whose test double is `FixedFocusHours`.
 
+A **snoozed** ticket is not an input: its leaves are not heads, its hours are
+not remaining work and a hard promise leaves it out (03 §Snoozed tickets). A
+sequence whose only work is snoozed does not appear in the tree, and the empty
+state says so (08) instead of claiming it is idle.
+
 The root of the tree is an implicit `Bucket { weight: 1 }` containing
 top-level buckets and root-level sequences, ordered by `position`.
 
@@ -353,6 +358,9 @@ parameters "Custom" like the exponents do.
   counted in the owning bucket's share.
 - Soft deadlines are never promoted: a missed one carries the "at risk"
   sentence.
+- A snoozed ticket is not a suggestion (its sequence advances or leaves the
+  tree), and a tree whose only work is snoozed has the `AllSnoozed` empty
+  state, not `AllIdle` (03 §Snoozed tickets).
 - The fixture of the real case (REMY-454 in `Internal(30) › Cybersec
   Crisis(10)`, hard deadline Friday, 0.86h mean / 2.9h p90, next to the
   100-weighted Niji Merger bucket, now Wednesday 10:30, 09:00–18:00 Mon–Fri

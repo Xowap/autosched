@@ -158,6 +158,18 @@ row_dto! {
 }
 
 row_dto! {
+    /// A ticket deferred to the next working morning (`snooze` table).
+    entity::snooze::Entity => SnoozeRow {
+        /// The snoozed issue (a ticket, not necessarily a sequence root).
+        issue_id: String,
+        /// When the snooze ends (the next working day's start).
+        until: DateTimeUtc,
+        /// When it was set.
+        snoozed_at: DateTimeUtc,
+    }
+}
+
+row_dto! {
     /// An extracted text aspect of an issue (`estimate_aspect` table).
     entity::estimate_aspect::Entity => EstimateAspectRow {
         issue_id: String,

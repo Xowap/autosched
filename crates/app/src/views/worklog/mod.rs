@@ -401,9 +401,10 @@ impl WorklogView {
         let database = self.services.database().clone();
         let settings = self.services.settings();
         let home = self.services.home().to_path_buf();
-        let receiver = self
-            .services
-            .spawn(async move { WorklogData::load(&database, &settings, &home, &request).await });
+        let now = self.services.now();
+        let receiver = self.services.spawn(async move {
+            WorklogData::load(&database, &settings, &home, &request, now).await
+        });
         cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
@@ -441,7 +442,10 @@ impl WorklogView {
         let mut changes = self.services.subscribe();
         cx.spawn(async move |this, cx| {
             while let Ok(change) = changes.recv().await {
-                if !matches!(change, DataChanged::Work | DataChanged::Settings) {
+                if !matches!(
+                    change,
+                    DataChanged::Work | DataChanged::Snoozes | DataChanged::Settings
+                ) {
                     continue;
                 }
                 if this.update(cx, |view, cx| view.reload(cx)).is_err() {
@@ -545,6 +549,11 @@ impl Render for WorklogView {
             .on_action(
                 cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
                     quick_actions::run(this, QuickCommand::Working, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleSnooze, window, cx| {
+                    quick_actions::run(this, QuickCommand::Snooze, window, cx);
                 }),
             )
             .on_action(
@@ -1311,6 +1320,17 @@ impl WorklogView {
                                 .child(SharedString::from(title)),
                         )
                     })
+                    .when_some(
+                        quick.as_ref().and_then(|quick| quick.snoozed_until),
+                        |this, until| {
+                            this.child(crate::quick_actions::snoozed_tag(
+                                (ElementId::from("worklog-snoozed"), detail.ticket.clone()),
+                                &detail.ticket,
+                                until,
+                                tz,
+                            ))
+                        },
+                    )
                     .child(
                         div()
                             .w_full()

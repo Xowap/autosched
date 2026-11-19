@@ -675,6 +675,7 @@ impl ScheduleView {
                         | DataChanged::Buckets
                         | DataChanged::Work
                         | DataChanged::Estimates
+                        | DataChanged::Snoozes
                         // A saved settings section changes the working week
                         // (spec 12 §2: applied live).
                         | DataChanged::Settings
@@ -1083,10 +1084,18 @@ impl ScheduleView {
             Unschedulable::AllKilled => {
                 "Every placed sequence sits in a killed bucket (weight 0). Raise the weight of a bucket to bring its work back into the schedule.".to_owned()
             }
-            Unschedulable::IdleAndKilled { idle, killed } => format!(
-                "{} idle and {} in killed buckets (weight 0).",
+            Unschedulable::AllSnoozed => {
+                "Every placed sequence is snoozed until the next working morning. Its tickets come back to the schedule on their own when the snooze ends.".to_owned()
+            }
+            Unschedulable::Mixed {
+                idle,
+                killed,
+                snoozed,
+            } => format!(
+                "{} idle, {} in killed buckets (weight 0) and {} snoozed until the next working morning.",
                 sequences(idle),
                 sequences(killed),
+                sequences(snoozed),
             ),
         };
 
@@ -1230,6 +1239,11 @@ impl Render for ScheduleView {
             .on_action(
                 cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
                     quick_actions::run(this, QuickCommand::Working, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleSnooze, window, cx| {
+                    quick_actions::run(this, QuickCommand::Snooze, window, cx);
                 }),
             )
             .on_action(

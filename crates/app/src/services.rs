@@ -40,6 +40,8 @@ pub enum DataChanged {
     Work,
     /// Estimates and model artifacts.
     Estimates,
+    /// Snoozed tickets (spec 03 §Snoozed tickets).
+    Snoozes,
     /// Replication (WAL shipping) state.
     Replication,
     /// The last Linear sync attempt and its result.

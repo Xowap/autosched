@@ -1279,6 +1279,7 @@ fn reloads_on(kind: DataChanged) -> bool {
             | DataChanged::Issues
             | DataChanged::Work
             | DataChanged::Estimates
+            | DataChanged::Snoozes
             // A saved settings section changes the working week the inspector
             // reports (spec 12 §2: applied live).
             | DataChanged::Settings
@@ -1411,6 +1412,11 @@ impl Render for BucketsView {
             .on_action(
                 cx.listener(|this, _: &quick_actions::ToggleWorking, window, cx| {
                     quick_actions::run(this, quick_actions::QuickCommand::Working, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &quick_actions::ToggleSnooze, window, cx| {
+                    quick_actions::run(this, quick_actions::QuickCommand::Snooze, window, cx);
                 }),
             )
             .on_action(

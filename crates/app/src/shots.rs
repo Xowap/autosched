@@ -131,6 +131,18 @@ pub fn scenarios() -> &'static [Scenario] {
                 window.click(row_id(NESTED_TRIAGE), cx);
             },
         },
+        // A snoozed ticket (spec 03 §Snoozed tickets): the row and details pane
+        // carry the label until the next working morning, and the quick action
+        // offers **Unsnooze**.
+        Scenario {
+            name: "triage-snoozed",
+            page: Page::Triage,
+            setup: Some(snoozed_triage),
+            ready: Some(triage_loaded),
+            drive: |window, cx, _| {
+                window.click(row_id(WORKING_TRIAGE), cx);
+            },
+        },
         // The work in progress of spec 08 §Quick actions: the manual marker of
         // a ticket makes its row carry the tag, its details pane offer **Stop
         // working**, and the status panel say what is being worked on now.
@@ -1206,7 +1218,7 @@ fn place_every_sequence(services: &Services) -> Undo {
     let settings = services.settings();
     let now = services.now();
     blocking(services, async move {
-        let dataset = Dataset::load(&db, &settings).await?;
+        let dataset = Dataset::load(&db, &settings, now).await?;
         for sequence in sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded) {
             repo::placements::append(&db, &sequence.root_id, None, now).await?;
         }
@@ -1358,6 +1370,34 @@ fn work_just_ended(services: &Services) -> Undo {
 /// details pane, so the shot shows the row tag, the toggle and the panel row.
 const WORKING_TRIAGE: &str = "KFF-310";
 
+/// Snooze [`WORKING_TRIAGE`] until the next working morning, so the shot shows
+/// the label and the **Unsnooze** control (spec 03 §Snoozed tickets).
+fn snoozed_triage(services: &Services) -> Undo {
+    let db = services.database().clone();
+    let now = services.now();
+    let schedule = services
+        .settings()
+        .work_schedule()
+        .expect("the demo settings have a working week");
+    let until = autosched_core::next_workday_start(now, &schedule)
+        .expect("the demo working week has a morning");
+    let issue = demo::issue_id(WORKING_TRIAGE);
+    blocking(services, async move {
+        repo::snoozes::snooze(&db, &issue, until, now).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("the shot cannot stage the snooze");
+
+    Box::new(move |services: &Services| {
+        let db = services.database().clone();
+        blocking(services, async move {
+            repo::snoozes::unsnooze(&db, &demo::issue_id(WORKING_TRIAGE)).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("the shot cannot remove the snooze");
+    })
+}
+
 /// Stage the work in progress of spec 08 §Quick actions: a manual marker
 /// twelve minutes old on [`WORKING_TRIAGE`], exactly what **Start working**
 /// writes (spec 05 §1).
@@ -1418,7 +1458,7 @@ fn two_accounts(services: &Services) -> Undo {
         // The rows of both pages: the triage list and the tree of the placed
         // sequences. Half of them change workspace, so the tag reads as "one of
         // two accounts" rather than as a property of every row.
-        let dataset = Dataset::load(&db, &settings).await?;
+        let dataset = Dataset::load(&db, &settings, now).await?;
         let mut roots: Vec<String> =
             sequence::triage(&dataset.graph, &dataset.placed, &dataset.discarded)
                 .iter()

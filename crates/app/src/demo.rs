@@ -1765,7 +1765,7 @@ mod tests {
             "LOG-40 is done"
         );
         assert_eq!(
-            sequence::head(&graph, &primagaz).map(|id| graph
+            sequence::head(&graph, &primagaz, &autosched_core::Snoozes::default()).map(|id| graph
                 .node(&id)
                 .expect("head")
                 .identifier
@@ -1776,7 +1776,7 @@ mod tests {
 
         let food = sequence::sequence_for_root(&graph, &issue_id("FAH-50")).expect("sequence");
         assert_eq!(
-            sequence::head(&graph, &food).map(|id| graph
+            sequence::head(&graph, &food, &autosched_core::Snoozes::default()).map(|id| graph
                 .node(&id)
                 .expect("head")
                 .identifier
@@ -1793,7 +1793,7 @@ mod tests {
 
         let logistics = sequence::sequence_for_root(&graph, &issue_id("LOG-20")).expect("sequence");
         assert_eq!(
-            sequence::head(&graph, &logistics).map(|id| graph
+            sequence::head(&graph, &logistics, &autosched_core::Snoozes::default()).map(|id| graph
                 .node(&id)
                 .expect("head")
                 .identifier
@@ -1803,7 +1803,11 @@ mod tests {
 
         // A sequence whose only leaf is done is idle (newsletter).
         let newsletter = sequence::sequence_for_root(&graph, &issue_id("REMY-20")).expect("seq");
-        assert!(sequence::is_idle(&graph, &newsletter));
+        assert!(sequence::is_idle(
+            &graph,
+            &newsletter,
+            &autosched_core::Snoozes::default()
+        ));
 
         // Depth of the nested sequences, as spec 09 asks for. The canceled
         // spike of KFF-300 is ignored entirely (spec 03).

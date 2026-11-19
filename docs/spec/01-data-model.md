@@ -62,6 +62,14 @@ implicit root".
 `issue_id` text PK, `discarded_at`, `reason` text null. Discarded sequences
 leave triage; an "Undo / Show discarded" affordance can restore them.
 
+### `snooze`
+`issue_id` text PK (a ticket, not necessarily a sequence root), `until` text
+RFC3339 UTC (the next working morning), `snoozed_at` text. A snooze in force
+(`until > now`) removes the ticket and its subtree from scheduling and badges
+its rows; it does not close the ticket and never writes to Linear. One row per
+ticket: snoozing again moves `until`; **Unsnooze** deletes the row. Expired rows
+are kept but inactive (spec 03 §Snoozed tickets).
+
 ### `work_event` — raw work reports (append-only, idempotent)
 | column | notes |
 | --- | --- |
