@@ -10,6 +10,10 @@
 //! * [`ingest_local`] walks a work-report tree, reads the bytes past each
 //!   file's cursor and inserts the events (Repository pattern over
 //!   `work_event`).
+//! * [`ingest_s3`] reads the live events of every machine that uploads them to
+//!   the backup bucket (spec 05 §5): the machines are discovered by a delimiter
+//!   listing, and each machine's cursor is the timestamp of the newest key
+//!   ingested.
 //! * [`ingest_remote`] does the same on another machine through the
 //!   [`Shell`] port — [`SshShell`] in production, [`LocalShell`] for this
 //!   machine, a fake in tests.
@@ -28,6 +32,9 @@
 //! * [`plugin`] carries the OpenCode plugin this build installs (spec 05 §3):
 //!   its files, the directory it goes to, the installer, and the heartbeat the
 //!   loaded plugin writes — the two files that tell "installed" from "loaded".
+//! * [`write_upload_credentials`] writes the plugin's S3 upload credentials on
+//!   a machine over the shell's **stdin** (spec 05 §3a), reported only under a
+//!   redacted label so the secret never reaches a failure, a log or Activity.
 //!
 //! Everything the crate touches — the database, the filesystem root, the shells
 //! and the clock — is passed in by the caller (the composition root); nothing

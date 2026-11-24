@@ -1007,7 +1007,7 @@ struct MachinesFixture {
 }
 
 impl MachinesFixture {
-    fn new(settings: Settings) -> Self {
+    fn new(mut settings: Settings) -> Self {
         let runtime = runtime::start().expect("a tokio runtime");
         let database = runtime.block_on(autosched_db::testing::memory_db());
         let clock = Arc::new(FixedClock::new(fixed_now()));
@@ -1021,11 +1021,24 @@ impl MachinesFixture {
             )),
         ));
         let machines = clients.machines();
+        // Install plugin writes the upload credentials of spec 05 §3a, so the
+        // fixture is configured like a user who set the bucket and the key.
+        settings.backup.bucket = "autosched-test".to_owned();
         let secrets = Arc::new(MemorySecrets::new());
-        futures::executor::block_on(
-            secrets.set(autosched_db::settings::secret::OPENROUTER, "test-key"),
-        )
-        .expect("the in-memory store accepts a secret");
+        for (name, value) in [
+            (autosched_db::settings::secret::OPENROUTER, "test-key"),
+            (
+                autosched_db::settings::secret::WORK_REPORTS_UPLOAD_ACCESS_KEY,
+                "upload-key-id",
+            ),
+            (
+                autosched_db::settings::secret::WORK_REPORTS_UPLOAD_SECRET_KEY,
+                "upload-secret-key",
+            ),
+        ] {
+            futures::executor::block_on(secrets.set(name, value))
+                .expect("the in-memory store accepts a secret");
+        }
         let services = autosched_app::testing::services_with_clients(
             runtime,
             database.clone(),

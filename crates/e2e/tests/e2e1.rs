@@ -69,9 +69,10 @@ const REMOTE: &str = "remote1";
 /// shipped to (spec 05 §1, §3a).
 const PREFIX: &str = "e2e1";
 
-/// How often the plugin uploads a chunk in the scenario (spec 05 §3a): low, so
-/// the events are on S3 as soon as a run ends.
-const FLUSH_SECONDS: u64 = 1;
+/// How often the plugin uploads a chunk in the scenario (spec 05 §3a): a
+/// fraction of a second, so a short `opencode run` flushes its chunk before the
+/// process exits.
+const FLUSH_SECONDS: f64 = 1.0;
 
 #[test]
 fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
@@ -177,14 +178,22 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     local.run("Implement GAZ-120, the SEPA payment gateway")?;
 
     // The two machines really uploaded their own reports to the bucket
-    // (spec 05 §3a): the live objects are what the app will read.
-    let local_events = wait_machine_events(&seaweed, PREFIX, MACHINE, JOB)?;
-    let remote_events = wait_machine_events(&seaweed, PREFIX, REMOTE, JOB)?;
+    // (spec 05 §3a): the live objects are what the app will read. The plugin
+    // uploads on a timer and on cleanup, so a run's object may land a moment
+    // after it returned — wait for the tickets, not for the first object.
+    let uploads = Duration::from_secs(30);
+    let local_events = seaweed.wait_live_events_until(PREFIX, MACHINE, uploads, |events| {
+        let named = |ticket: &str| events.iter().any(|event| event["ticket"] == ticket);
+        named("KFF-310") && named(GAZ_120)
+    })?;
+    let remote_events = seaweed.wait_live_events_until(PREFIX, REMOTE, uploads, |events| {
+        events.iter().any(|event| event["ticket"] == KFF_300)
+    })?;
     assert!(
         local_events
             .iter()
             .any(|event| event["ticket"] == "KFF-310"),
-        "the local run uploaded no KFF-310 marker"
+        "the local run uploaded no KFF-310 marker: {local_events:#?}"
     );
     assert!(
         local_events.iter().any(|event| event["ticket"] == GAZ_120),
@@ -532,67 +541,6 @@ fn first_timestamp(events: &[serde_json::Value]) -> Result<DateTime<Utc>> {
         .min()
         .context("the plugin wrote no event with a timestamp")?;
     Ok(DateTime::parse_from_rfc3339(text)?.with_timezone(&Utc))
-}
-
-/// Every event a machine uploaded under the backup prefix, read from the
-/// bucket (spec 05 §1, §3a).
-fn machine_events(
-    seaweed: &Seaweed,
-    prefix: &str,
-    machine: &str,
-) -> Result<Vec<serde_json::Value>> {
-    use futures::TryStreamExt as _;
-    use object_store::path::Path as ObjectPath;
-    use object_store::{ObjectStore as _, ObjectStoreExt as _};
-
-    let store = object_store::aws::AmazonS3Builder::new()
-        .with_endpoint(seaweed.endpoint())
-        .with_region("us-east-1")
-        .with_bucket_name(seaweed.bucket())
-        .with_virtual_hosted_style_request(false)
-        .with_allow_http(true)
-        .with_access_key_id(seaweed.access_key())
-        .with_secret_access_key(seaweed.secret_key())
-        .build()
-        .context("building the S3 client of the scenario bucket")?;
-
-    let runtime = tokio::runtime::Runtime::new().context("a tokio runtime for the bucket read")?;
-    runtime.block_on(async {
-        let live = ObjectPath::from(format!("{prefix}/work-reports/{machine}/live"));
-        let objects: Vec<object_store::ObjectMeta> = store.list(Some(&live)).try_collect().await?;
-        let mut events = Vec::new();
-        for object in objects {
-            let bytes = store.get(&object.location).await?.bytes().await?;
-            let text = String::from_utf8_lossy(&bytes);
-            for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                events.push(serde_json::from_str(line)?);
-            }
-        }
-        Ok::<_, anyhow::Error>(events)
-    })
-}
-
-/// Wait until a machine has uploaded at least one live event (spec 05 §3a: a
-/// chunk is uploaded when it is sealed, and the cleanup seals the last one
-/// when OpenCode stops). The run has ended by the time this is called, so the
-/// wait only covers the final `PUT`.
-fn wait_machine_events(
-    seaweed: &Seaweed,
-    prefix: &str,
-    machine: &str,
-    timeout: Duration,
-) -> Result<Vec<serde_json::Value>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let events = machine_events(seaweed, prefix, machine)?;
-        if !events.is_empty() {
-            return Ok(events);
-        }
-        if Instant::now() >= deadline {
-            bail!("{machine} uploaded no live event to the bucket within {timeout:?}");
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
 }
 
 /// The scenario's time zone and day boundary, as the app reads them.

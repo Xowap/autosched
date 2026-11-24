@@ -51,8 +51,10 @@ pub struct UploadOptions {
     pub access_key_id: String,
     /// Upload key secret.
     pub secret_access_key: String,
-    /// `flushSeconds` plugin option (spec 05 §3a): the e2e sets it low.
-    pub flush_seconds: u64,
+    /// `flushSeconds` plugin option (spec 05 §3a): the e2e sets it low — a
+    /// fraction of a second, so a short `opencode run` still flushes its chunk
+    /// before the process exits.
+    pub flush_seconds: f64,
 }
 
 /// One machine's OpenCode: its home, its repository, its plugin options.

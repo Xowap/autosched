@@ -15,6 +15,7 @@ autosched-app.workspace = true
 autosched-db.workspace = true
 chrono.workspace = true
 futures.workspace = true
+object_store.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,7 +26,8 @@ x11rb.workspace = true
 
 # The **real** clients: `tests/fixtures.rs` drives each fake with the client
 # that talks to it in production (`docs/spec/10-e2e.md`), and one scenario
-# checks the S3 gateway through `object_store` itself.
+# checks the S3 gateway through `object_store` itself (the plugin's live-event
+# uploads of spec 05 §3a are read back from the bucket).
 [dev-dependencies]
 autosched-core.workspace = true
 autosched-estimate.workspace = true
@@ -33,5 +35,4 @@ autosched-everhour.workspace = true
 autosched-linear.workspace = true
 autosched-worklog.workspace = true
 chrono-tz.workspace = true
-object_store.workspace = true
 reqwest.workspace = true

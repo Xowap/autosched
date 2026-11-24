@@ -85,6 +85,79 @@ impl Seaweed {
         &self.bucket
     }
 
+    /// Every event a machine uploaded under `prefix`, read back from the bucket
+    /// (spec 05 §1, §3a): the live objects the plugin's uploader wrote, as the
+    /// JSONL contract of the plugin.
+    pub fn live_events(&self, prefix: &str, machine: &str) -> Result<Vec<serde_json::Value>> {
+        use futures::TryStreamExt as _;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStore as _, ObjectStoreExt as _};
+
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_endpoint(&self.endpoint)
+            .with_region("us-east-1")
+            .with_bucket_name(&self.bucket)
+            .with_virtual_hosted_style_request(false)
+            .with_allow_http(true)
+            .with_access_key_id(&self.access_key)
+            .with_secret_access_key(&self.secret_key)
+            .build()
+            .context("building the S3 client of the scenario bucket")?;
+
+        let runtime =
+            tokio::runtime::Runtime::new().context("a tokio runtime for the bucket read")?;
+        runtime.block_on(async {
+            let live = ObjectPath::from(format!("{prefix}/work-reports/{machine}/live"));
+            let objects: Vec<object_store::ObjectMeta> =
+                store.list(Some(&live)).try_collect().await?;
+            let mut events = Vec::new();
+            for object in objects {
+                let bytes = store.get(&object.location).await?.bytes().await?;
+                let text = String::from_utf8_lossy(&bytes);
+                for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                    events.push(serde_json::from_str(line)?);
+                }
+            }
+            Ok::<_, anyhow::Error>(events)
+        })
+    }
+
+    /// Wait until `machine` has uploaded at least one live event under `prefix`
+    /// (spec 05 §3a: a chunk is uploaded when it is sealed, and the plugin's
+    /// cleanup seals the last one when OpenCode stops).
+    pub fn wait_live_events(
+        &self,
+        prefix: &str,
+        machine: &str,
+        timeout: Duration,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.wait_live_events_until(prefix, machine, timeout, |events| !events.is_empty())
+    }
+
+    /// Wait until `accept` holds for the live events of `machine`, or `timeout`
+    /// elapses — the events read when it did.
+    ///
+    /// The plugin uploads on a timer and on cleanup, so the object of a run may
+    /// land a moment after `opencode run` returned: a caller that needs a
+    /// particular ticket in the bucket waits for it, and the assertions that
+    /// follow say what was missing when it never arrives.
+    pub fn wait_live_events_until(
+        &self,
+        prefix: &str,
+        machine: &str,
+        timeout: Duration,
+        accept: impl Fn(&[serde_json::Value]) -> bool,
+    ) -> Result<Vec<serde_json::Value>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let events = self.live_events(prefix, machine)?;
+            if accept(&events) || Instant::now() >= deadline {
+                return Ok(events);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     /// The access key id, as `Settings › Backup` stores it.
     pub fn access_key(&self) -> &str {
         &self.access_key
