@@ -476,6 +476,32 @@ impl JobDeps {
             failed += summary.failures.len();
         }
 
+        // The live events on S3 (spec 05 §5): when Settings › Backup is
+        // configured, every machine that uploads is read there without a remote
+        // entry. Without a backup the S3 part is skipped, and the summary says
+        // so rather than implying it read something.
+        let mut s3_machines = 0;
+        let mut s3_events = 0;
+        let s3_skipped = match self.s3_store().await? {
+            Some(store) => {
+                let summary = autosched_worklog::ingest_s3(
+                    database,
+                    store.as_ref(),
+                    &settings.backup.prefix,
+                    now,
+                )
+                .await
+                .context("ingesting the live work reports on S3")?;
+                s3_machines = summary.machines;
+                s3_events = summary.events;
+                invalid += summary.invalid;
+                machines += summary.machines;
+                events += summary.events;
+                false
+            }
+            None => true,
+        };
+
         let named = self
             .fetch_marked_tickets(tuning.min_confidence, now)
             .await?;
@@ -487,6 +513,9 @@ impl JobDeps {
             (0, 0) => "no work reports to ingest yet".to_owned(),
             _ => format!("ingested {events} events from {machines} machines"),
         };
+        if s3_skipped {
+            text.push_str("; S3 live events not read (Settings › Backup is not configured)");
+        }
         if failed > 0 {
             text.push_str(&format!(", {failed} remote failed"));
         }
@@ -502,7 +531,88 @@ impl JobDeps {
             .fact("machines", serde_json::json!(machines))
             .fact("invalid", serde_json::json!(invalid))
             .fact("remote_failures", serde_json::json!(failed))
+            .fact("s3_skipped", serde_json::json!(s3_skipped))
+            .fact("s3_machines", serde_json::json!(s3_machines))
+            .fact("s3_events", serde_json::json!(s3_events))
             .fact("intervals", serde_json::json!(intervals.intervals)))
+    }
+
+    /// The backup's S3 store, when Settings › Backup is configured for the live
+    /// events: an endpoint and a bucket, and both backup credentials in the
+    /// keyring (spec 05 §5: "uses the backup's object_store client and
+    /// credentials").
+    ///
+    /// `None` is "not configured": the S3 part of the run is skipped and the
+    /// summary says so. A keyring that cannot be read is not silent — it is
+    /// logged and reads as not configured, like the backup job's own spec.
+    async fn s3_store(&self) -> Result<Option<Arc<dyn object_store::ObjectStore>>> {
+        let settings = self.settings.current();
+        let backup = &settings.backup;
+        if backup.endpoint.trim().is_empty() || backup.bucket.trim().is_empty() {
+            return Ok(None);
+        }
+        let access = self.secrets.get(secret::BACKUP_ACCESS_KEY).await;
+        let secret_key = self.secrets.get(secret::BACKUP_SECRET_KEY).await;
+        match (access, secret_key) {
+            (Ok(Some(access)), Ok(Some(secret_key))) => Ok(Some(self.clients.object_store(
+                backup,
+                &access,
+                &secret_key,
+            )?)),
+            (Ok(_), Ok(_)) => Ok(None),
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!(%error, "cannot read the backup credentials of the live work reports");
+                Ok(None)
+            }
+        }
+    }
+
+    /// The upload key of the plugin's credentials file (spec 05 §3a): the
+    /// backup's endpoint, region, bucket and prefix, plus the work-report
+    /// upload key. Every missing value is named, because the installer refuses
+    /// rather than installing a plugin that can upload nothing.
+    async fn upload_credentials(&self) -> Result<autosched_worklog::UploadCredentials> {
+        let settings = self.settings.current();
+        let backup = &settings.backup;
+        if backup.endpoint.trim().is_empty() {
+            bail!(
+                "Settings › Backup has no endpoint: the plugin uploads its live events to that \
+                 bucket, so set the backup endpoint and bucket first"
+            );
+        }
+        if backup.bucket.trim().is_empty() {
+            bail!("Settings › Backup has no bucket: name the bucket the plugin uploads to first");
+        }
+        let access = self
+            .secrets
+            .get(secret::WORK_REPORTS_UPLOAD_ACCESS_KEY)
+            .await
+            .context("reading the work-report upload access key")?
+            .ok_or_else(|| {
+                anyhow!(
+                    "Settings › Work reports has no upload access key: paste the bucket's \
+                     limited-access key id there first"
+                )
+            })?;
+        let secret_key = self
+            .secrets
+            .get(secret::WORK_REPORTS_UPLOAD_SECRET_KEY)
+            .await
+            .context("reading the work-report upload secret key")?
+            .ok_or_else(|| {
+                anyhow!(
+                    "Settings › Work reports has no upload secret key: paste the bucket's \
+                     limited-access secret there first"
+                )
+            })?;
+        Ok(autosched_worklog::UploadCredentials {
+            endpoint: backup.endpoint.clone(),
+            region: backup.region.clone(),
+            bucket: backup.bucket.clone(),
+            prefix: backup.prefix.clone(),
+            access_key_id: access,
+            secret_access_key: secret_key,
+        })
     }
 
     /// Install the OpenCode plugin this build carries on one machine
@@ -512,6 +622,12 @@ impl JobDeps {
     /// so this works from any working directory; the machine's own shell puts
     /// them in place, so this machine and a remote one take the same path.
     async fn install_plugin(&self, machine: &Machine) -> Result<Report> {
+        // The upload credentials are resolved *before* anything is written: an
+        // install that cannot be followed by the credentials of §3a is refused
+        // whole, naming what is missing, rather than leaving a plugin that can
+        // upload nothing (spec 05 §3a).
+        let credentials = self.upload_credentials().await?;
+
         let source = autosched_worklog::PluginSource::bundled();
         let shell = self.clients.machine(machine);
         let report = autosched_worklog::install_plugin(
@@ -522,6 +638,16 @@ impl JobDeps {
         )
         .await
         .with_context(|| format!("installing the work-report plugin on {}", machine.label()))?;
+
+        // The credentials file the plugin uploads with (spec 05 §3a): written
+        // through the shell's stdin, reported only under its redacted label.
+        autosched_worklog::write_upload_credentials(
+            shell.as_ref(),
+            &machine.upload_credentials_path(&self.config_dir),
+            &credentials,
+        )
+        .await
+        .with_context(|| format!("writing the upload credentials on {}", machine.label()))?;
 
         let mut text = format!(
             "installed work-report plugin {} on {}",

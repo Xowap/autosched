@@ -528,6 +528,9 @@ pub struct SettingsWindow {
     pub(super) keyring_keys: HashSet<String>,
     /// What a field refused to parse, by field.
     pub(super) parse_errors: HashMap<Field, String>,
+    /// What a remote machine's `ssh args` refused to parse, by machine index
+    /// (spec 05 §5: POSIX shell words).
+    pub(super) remote_errors: HashMap<usize, String>,
     /// What the settings model rejected, by field path.
     pub(super) validation_errors: HashMap<String, String>,
     /// What each Save or Test last reported.
@@ -587,6 +590,7 @@ impl SettingsWindow {
             typed_secrets: HashMap::new(),
             keyring_keys: HashSet::new(),
             parse_errors: HashMap::new(),
+            remote_errors: HashMap::new(),
             validation_errors: HashMap::new(),
             status: HashMap::new(),
             keyring: Ok(()),
@@ -854,7 +858,10 @@ impl SettingsWindow {
                 ("name", machine.name.clone()),
                 ("ssh", machine.ssh.clone()),
                 ("path", machine.path.clone()),
-                ("ssh_args", machine.ssh_args.join(" ")),
+                (
+                    "ssh_args",
+                    autosched_worklog::format_ssh_args(&machine.ssh_args),
+                ),
             ] {
                 let input = cx.new(|cx| InputState::new(window, cx).default_value(value.clone()));
                 self._subscriptions.push(cx.subscribe_in(
@@ -984,14 +991,29 @@ impl SettingsWindow {
         text: &str,
         cx: &mut Context<Self>,
     ) {
+        if part == "ssh_args" {
+            // The field is POSIX shell words (spec 05 §5): a value whose
+            // quoting does not close is a field error, not a silently split
+            // list.
+            match autosched_worklog::parse_ssh_args(text) {
+                Ok(args) => {
+                    if let Some(machine) = self.draft.work_reports.remote.get_mut(index) {
+                        machine.ssh_args = args;
+                    }
+                    self.remote_errors.remove(&index);
+                }
+                Err(message) => {
+                    self.remote_errors.insert(index, message);
+                }
+            }
+            cx.notify();
+            return;
+        }
         if let Some(machine) = self.draft.work_reports.remote.get_mut(index) {
             match part {
                 "name" => machine.name = text.trim().to_owned(),
                 "ssh" => machine.ssh = text.trim().to_owned(),
                 "path" => machine.path = text.trim().to_owned(),
-                "ssh_args" => {
-                    machine.ssh_args = text.split_whitespace().map(str::to_owned).collect();
-                }
                 _ => {}
             }
         }
@@ -1023,6 +1045,14 @@ impl SettingsWindow {
                     .insert(field.path().to_owned(), message.clone());
                 failed = true;
             }
+        }
+        // A remote machine's `ssh args` that did not parse is a field error of
+        // that row (spec 05 §5), so the section is not saved with the quoting
+        // half-taken.
+        if stored_section == autosched_db::settings::Section::WorkReports
+            && !self.remote_errors.is_empty()
+        {
+            failed = true;
         }
         if failed {
             self.status.insert(

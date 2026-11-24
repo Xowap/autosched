@@ -34,9 +34,10 @@ use autosched_db::settings::RemoteMachine;
 use autosched_e2e::fake::everhour::FakeEverhour;
 use autosched_e2e::fake::linear::FakeLinear;
 use autosched_e2e::fake::llm::FakeLlm;
-use autosched_e2e::opencode::OpenCode;
+use autosched_e2e::opencode::{OpenCode, UploadOptions};
 use autosched_e2e::prereq;
 use autosched_e2e::scenario::Scenario;
+use autosched_e2e::seaweed::Seaweed;
 use autosched_e2e::sshd::Sshd;
 use chrono::{DateTime, Datelike as _, Duration as ChronoDuration, NaiveDate, Utc};
 
@@ -64,6 +65,14 @@ const MACHINE: &str = "zbook";
 /// The remote machine's name (the other `TempHome` of the scenario).
 const REMOTE: &str = "remote1";
 
+/// The backup prefix the work reports live under, in the same bucket the WAL is
+/// shipped to (spec 05 §1, §3a).
+const PREFIX: &str = "e2e1";
+
+/// How often the plugin uploads a chunk in the scenario (spec 05 §3a): low, so
+/// the events are on S3 as soon as a run ends.
+const FLUSH_SECONDS: u64 = 1;
+
 #[test]
 fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     prereq::require(&prereq::display_and_accessibility())?;
@@ -78,6 +87,18 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
 
     let mut scenario = Scenario::new("e2e1")?;
     let sshd = Sshd::start(scenario.dir())?;
+    // The **real** S3 gateway the plugin uploads to and the app reads the live
+    // events from (spec 05 §3a, §5; spec 10: S3 is never faked).
+    let seaweed = Seaweed::start(scenario.dir(), "e2e1")?;
+    let upload = UploadOptions {
+        endpoint: seaweed.endpoint().to_owned(),
+        region: "us-east-1".to_owned(),
+        bucket: seaweed.bucket().to_owned(),
+        prefix: PREFIX.to_owned(),
+        access_key_id: seaweed.access_key().to_owned(),
+        secret_access_key: seaweed.secret_key().to_owned(),
+        flush_seconds: FLUSH_SECONDS,
+    };
     // The local machine's reports go where the app reads them
     // (`$XDG_DATA_HOME/autosched/work-reports/<machine>`); the remote machine's
     // are any directory the ssh login can read.
@@ -93,19 +114,21 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
         .join("work-reports")
         .join(REMOTE);
 
-    let local = OpenCode::new(
+    let local = OpenCode::with_upload(
         scenario.dir(),
         "local",
         MACHINE,
         &local_reports,
         &llm.base_url(),
+        &upload,
     )?;
-    let remote = OpenCode::new(
+    let remote = OpenCode::with_upload(
         scenario.dir(),
         "remote",
         REMOTE,
         &remote_reports,
         &llm.base_url(),
+        &upload,
     )?;
 
     // ------------------------------------------------------- step 1 (settings)
@@ -125,6 +148,15 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
             ssh_args: sshd.ssh_args(),
         }),
     )?;
+    // Settings › Backups points at the gateway, and Settings › Work reports
+    // holds the upload key the plugin writes to each machine (spec 05 §3a).
+    scenario.use_backup(
+        scenario.db_path(),
+        &seaweed.backup_settings(PREFIX),
+        seaweed.access_key(),
+        seaweed.secret_key(),
+    )?;
+    scenario.use_work_report_upload(seaweed.access_key(), seaweed.secret_key())?;
 
     // The Everhour side of step 6: `KFF-310` is a Linear task of the first
     // account (`li:<issue id>`, spec 11 §2) and `KFF-300` is one of the second,
@@ -144,22 +176,23 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
     llm.push_shell_call("git switch -c feature/gaz-120-sepa");
     local.run("Implement GAZ-120, the SEPA payment gateway")?;
 
-    // The two machines really wrote their own reports.
-    let local_events = local.events()?;
-    let remote_events = remote.events()?;
+    // The two machines really uploaded their own reports to the bucket
+    // (spec 05 §3a): the live objects are what the app will read.
+    let local_events = wait_machine_events(&seaweed, PREFIX, MACHINE, JOB)?;
+    let remote_events = wait_machine_events(&seaweed, PREFIX, REMOTE, JOB)?;
     assert!(
         local_events
             .iter()
             .any(|event| event["ticket"] == "KFF-310"),
-        "the local run captured no KFF-310 marker"
+        "the local run uploaded no KFF-310 marker"
     );
     assert!(
         local_events.iter().any(|event| event["ticket"] == GAZ_120),
-        "the local run captured no {GAZ_120} marker"
+        "the local run uploaded no {GAZ_120} marker"
     );
     assert!(
         remote_events.iter().any(|event| event["ticket"] == KFF_300),
-        "the remote run captured no KFF-300 marker"
+        "the remote run uploaded no KFF-300 marker"
     );
     assert!(
         remote_events.iter().all(|event| event["machine"] == REMOTE),
@@ -499,6 +532,67 @@ fn first_timestamp(events: &[serde_json::Value]) -> Result<DateTime<Utc>> {
         .min()
         .context("the plugin wrote no event with a timestamp")?;
     Ok(DateTime::parse_from_rfc3339(text)?.with_timezone(&Utc))
+}
+
+/// Every event a machine uploaded under the backup prefix, read from the
+/// bucket (spec 05 §1, §3a).
+fn machine_events(
+    seaweed: &Seaweed,
+    prefix: &str,
+    machine: &str,
+) -> Result<Vec<serde_json::Value>> {
+    use futures::TryStreamExt as _;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{ObjectStore as _, ObjectStoreExt as _};
+
+    let store = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(seaweed.endpoint())
+        .with_region("us-east-1")
+        .with_bucket_name(seaweed.bucket())
+        .with_virtual_hosted_style_request(false)
+        .with_allow_http(true)
+        .with_access_key_id(seaweed.access_key())
+        .with_secret_access_key(seaweed.secret_key())
+        .build()
+        .context("building the S3 client of the scenario bucket")?;
+
+    let runtime = tokio::runtime::Runtime::new().context("a tokio runtime for the bucket read")?;
+    runtime.block_on(async {
+        let live = ObjectPath::from(format!("{prefix}/work-reports/{machine}/live"));
+        let objects: Vec<object_store::ObjectMeta> = store.list(Some(&live)).try_collect().await?;
+        let mut events = Vec::new();
+        for object in objects {
+            let bytes = store.get(&object.location).await?.bytes().await?;
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                events.push(serde_json::from_str(line)?);
+            }
+        }
+        Ok::<_, anyhow::Error>(events)
+    })
+}
+
+/// Wait until a machine has uploaded at least one live event (spec 05 §3a: a
+/// chunk is uploaded when it is sealed, and the cleanup seals the last one
+/// when OpenCode stops). The run has ended by the time this is called, so the
+/// wait only covers the final `PUT`.
+fn wait_machine_events(
+    seaweed: &Seaweed,
+    prefix: &str,
+    machine: &str,
+    timeout: Duration,
+) -> Result<Vec<serde_json::Value>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let events = machine_events(seaweed, prefix, machine)?;
+        if !events.is_empty() {
+            return Ok(events);
+        }
+        if Instant::now() >= deadline {
+            bail!("{machine} uploaded no live event to the bucket within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// The scenario's time zone and day boundary, as the app reads them.

@@ -219,6 +219,21 @@ impl Scenario {
         Ok(())
     }
 
+    /// Store the plugin's **upload key** in the test keyring (spec 05 §3a): the
+    /// credential `Settings › Work reports` saves and the installer writes on
+    /// each machine, so the plugin can upload its live events.
+    pub fn use_work_report_upload(
+        &self,
+        access_key_id: &str,
+        secret_access_key: &str,
+    ) -> Result<()> {
+        self.keyring
+            .set(secret::WORK_REPORTS_UPLOAD_ACCESS_KEY, access_key_id)?;
+        self.keyring
+            .set(secret::WORK_REPORTS_UPLOAD_SECRET_KEY, secret_access_key)?;
+        Ok(())
+    }
+
     /// Create a Linear account named `name` pointing at `base_url` with
     /// `api_key` in the test keyring, on a database that was not seeded — how
     /// `docs/spec/10-e2e.md` §E2E-1 step 1 starts ("the app on an empty DB",

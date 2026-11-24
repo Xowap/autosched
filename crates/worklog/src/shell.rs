@@ -133,8 +133,33 @@ impl CommandOutput {
 pub trait Shell: Send + Sync {
     /// Run `command` through the machine's login shell and return its output.
     ///
-    /// `Err` only when the command could not be run at all.
+    /// `Err` only when the command could not be run at all. `command` is the
+    /// script the machine's `sh -s` reads on its **stdin** (spec 05 §5: no
+    /// command — and so no secret in one — ever appears in a process's argv).
     fn run(&self, command: &str) -> ShellFuture<'_>;
+
+    /// Run `command` like [`Shell::run`], but report any failure under `label`
+    /// instead of the command's own text.
+    ///
+    /// The one command that carries a secret — the write of the plugin's upload
+    /// credentials (spec 05 §3a) — is reported as `write upload credentials` in
+    /// failures, logs and Activity, never as its text: the argument is the one
+    /// that reaches `sh` on stdin and is never printed. The default rewrites
+    /// the [`RemoteFailure::command`] of a failure; an implementation may
+    /// override it, but must not leak the command either.
+    fn run_labelled(&self, command: &str, label: &str) -> ShellFuture<'_> {
+        let command = command.to_owned();
+        let label = label.to_owned();
+        Box::pin(async move {
+            match self.run(&command).await {
+                Ok(output) => Ok(output),
+                Err(mut failure) => {
+                    failure.command = label;
+                    Err(failure)
+                }
+            }
+        })
+    }
 }
 
 /// The [`Shell`] of another machine: the system `ssh` binary.
@@ -216,12 +241,13 @@ impl Shell for SshShell {
     }
 }
 
-/// The [`Shell`] of this machine: `sh -c <command>`.
+/// The [`Shell`] of this machine: `sh -s` with the command on stdin.
 ///
 /// The local machine is not a special case of the work-report side (spec 05
 /// §1: reports are written on every machine, this one included), so the plugin
 /// installer and the history backfill drive it through the same port as a
-/// remote one.
+/// remote one — and, like [`SshShell`], it sends the command on **stdin**: no
+/// command (and no secret in one) ever appears in a process's argv (spec 05 §5).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalShell;
 
@@ -231,24 +257,45 @@ impl LocalShell {
         Self
     }
 
-    /// The argument vector of one `sh` invocation.
-    pub fn args(command: &str) -> Vec<String> {
-        vec!["-c".to_owned(), command.to_owned()]
+    /// The argument vector of one `sh` invocation: `sh -s`, which reads the
+    /// command from stdin and takes no word from the command line.
+    pub fn args() -> Vec<String> {
+        vec!["-s".to_owned()]
     }
 }
 
 impl Shell for LocalShell {
     fn run(&self, command: &str) -> ShellFuture<'_> {
-        let args = Self::args(command);
         let command = command.to_owned();
         Box::pin(async move {
-            let output = tokio::process::Command::new("sh")
-                .args(&args)
-                .output()
+            use tokio::io::AsyncWriteExt as _;
+            let failure = |what: &str, source: std::io::Error| {
+                RemoteFailure::new(command.clone(), format!("{what}: {source}"))
+            };
+            let mut child = tokio::process::Command::new("sh")
+                .arg("-s")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|source| failure("could not run sh", source))?;
+            let mut stdin = child.stdin.take().expect("stdin is piped just above");
+            // The same brace group as [`SshShell`]: read whole before it runs,
+            // with its own stdin closed, so a command of it that reads stdin
+            // cannot swallow the rest of the script.
+            let script = format!("{{\n{command}\n}} </dev/null\n");
+            let written = stdin.write_all(script.as_bytes()).await;
+            drop(stdin);
+            let output = child
+                .wait_with_output()
                 .await
-                .map_err(|source| {
-                    RemoteFailure::new(command.clone(), format!("could not run sh: {source}"))
-                })?;
+                .map_err(|source| failure("could not run sh", source))?;
+            if let Err(source) = written
+                && output.status.success()
+            {
+                return Err(failure("could not send the command to sh", source));
+            }
             Ok(exit(output))
         })
     }
@@ -287,6 +334,27 @@ pub(crate) fn shell_path(path: &str) -> String {
             None => quote(path),
         },
     }
+}
+
+/// Parse a remote entry's `ssh_args` field as POSIX shell words (spec 05 §5).
+///
+/// `ssh_args` are arguments of the `ssh` binary, so a machine reachable only
+/// through Incus is an ordinary entry — its `-o 'ProxyCommand=incus exec …'`
+/// is one word, not a word per space. The field the user edits is text, so it
+/// is parsed the way a shell would: quoting and escaping are honoured, and a
+/// value whose quoting does not close is refused (the field error the UI
+/// shows).
+pub fn parse_ssh_args(text: &str) -> std::result::Result<Vec<String>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    shell_words::split(text).map_err(|error| format!("the ssh arguments do not parse: {error}"))
+}
+
+/// Render `args` as the POSIX shell words the field shows and the user edits,
+/// the inverse of [`parse_ssh_args`].
+pub fn format_ssh_args(args: &[String]) -> String {
+    shell_words::join(args)
 }
 
 #[cfg(test)]
@@ -411,9 +479,71 @@ mod tests {
     }
 
     #[test]
-    fn the_local_shell_reports_a_command_that_cannot_be_started() {
-        // `sh -c` always starts; the shape of an unusable binary is checked on
-        // the ssh side by the integration test of `tests/ingest_ssh.rs`.
-        assert_eq!(LocalShell::args("true"), vec!["-c", "true"]);
+    fn the_local_shell_sends_its_command_on_stdin_never_on_argv() {
+        // No word of the command is on the command line: argv is `sh -s` and
+        // nothing else (spec 05 §5).
+        assert_eq!(LocalShell::args(), vec!["-s"]);
+    }
+
+    #[test]
+    fn the_local_shell_reads_a_multiline_script_from_stdin() {
+        let shell = LocalShell::new();
+        let runtime = runtime();
+        // A command that spans lines and reads stdin: the brace group closes
+        // its own stdin, so the `read` sees EOF and cannot swallow the rest.
+        let output = runtime
+            .block_on(shell.run("x=1\ny=2\nprintf '%s' \"$((x + y))\""))
+            .expect("sh runs");
+        assert_eq!(output.stdout, b"3");
+        assert!(output.success());
+    }
+
+    #[test]
+    fn a_labelled_failure_reports_the_label_and_not_the_command() {
+        // A shell that fails echoing its own command: `run_labelled` is what
+        // keeps a secret out of the failure (spec 05 §3a).
+        struct LeakyShell;
+        impl Shell for LeakyShell {
+            fn run(&self, command: &str) -> ShellFuture<'_> {
+                let command = command.to_owned();
+                Box::pin(async move { Err(RemoteFailure::new(command, "boom")) })
+            }
+        }
+        let runtime = runtime();
+        let failure = runtime
+            .block_on(LeakyShell.run_labelled("secret-key-42", "write upload credentials"))
+            .expect_err("the shell failed");
+        assert_eq!(failure.command, "write upload credentials");
+        assert!(!failure.to_string().contains("secret-key-42"), "{failure}");
+    }
+
+    #[test]
+    fn ssh_args_round_trip_as_shell_words() {
+        let text = "-o 'ProxyCommand=incus exec chulak:opencode --project opencode -- nc 127.0.0.1 22' -o HostKeyAlias=opencode.chulak";
+        let args = parse_ssh_args(text).expect("valid quoting");
+        assert_eq!(
+            args,
+            vec![
+                "-o".to_owned(),
+                "ProxyCommand=incus exec chulak:opencode --project opencode -- nc 127.0.0.1 22"
+                    .to_owned(),
+                "-o".to_owned(),
+                "HostKeyAlias=opencode.chulak".to_owned(),
+            ]
+        );
+        // The displayed form is the shell words again: parsing it back yields
+        // exactly the same four arguments (the quoting is canonicalised, so a
+        // word that needs none may gain a pair).
+        assert_eq!(parse_ssh_args(&format_ssh_args(&args)).unwrap(), args);
+        assert_eq!(
+            format_ssh_args(&args),
+            "-o 'ProxyCommand=incus exec chulak:opencode --project opencode -- nc 127.0.0.1 22' -o 'HostKeyAlias=opencode.chulak'"
+        );
+
+        assert_eq!(parse_ssh_args("   ").unwrap(), Vec::<String>::new());
+        assert_eq!(format_ssh_args(&[]), "");
+
+        let error = parse_ssh_args("'unclosed").expect_err("the quoting does not close");
+        assert!(error.contains("do not parse"), "{error}");
     }
 }

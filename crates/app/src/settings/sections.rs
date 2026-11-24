@@ -1043,7 +1043,7 @@ impl SettingsWindow {
                         index,
                         "ssh_args",
                         "ssh args",
-                        "Extra arguments, e.g. -p 2222",
+                        "Extra ssh arguments as shell words, e.g. -p 2222",
                         cx,
                     )),
             )
@@ -1148,6 +1148,17 @@ impl SettingsWindow {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground),
             )
+            .when(part == "ssh_args", |this| {
+                match self.remote_errors.get(&index) {
+                    Some(error) => this.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(error.clone()),
+                    ),
+                    None => this,
+                }
+            })
             .into_any_element()
     }
 
@@ -1246,16 +1257,17 @@ fn plugin_state_text(state: Option<&PluginState>, machine: &str, now: DateTime<U
     };
     let heartbeat = &loaded.heartbeat;
     let seen = ago(heartbeat.last_seen, now);
+    let upload = upload_suffix(heartbeat.upload.as_ref(), now);
     // The OpenCode that loaded it is gone: nothing captures until it runs
     // again, and the next one loads whatever version is on disk — so the row
     // says that and not "restart".
     if !loaded.running {
         return format!(
-            "OpenCode is not running — loaded {seen} · v{}",
+            "OpenCode is not running — loaded {seen} · v{}{upload}",
             heartbeat.version
         );
     }
-    match heartbeat.version == *installed {
+    let base = match heartbeat.version == *installed {
         true => format!("loaded {seen} · v{installed}"),
         // The version on disk is not the one OpenCode loaded: it was installed
         // under a running OpenCode, which keeps running the old files.
@@ -1263,6 +1275,24 @@ fn plugin_state_text(state: Option<&PluginState>, machine: &str, now: DateTime<U
             "installed v{installed}, OpenCode runs v{} — restart OpenCode",
             heartbeat.version
         ),
+    };
+    format!("{base}{upload}")
+}
+
+/// What the heartbeat's `upload` block adds to the plugin row (spec 05 §3a):
+/// `· uploaded <ago>` when the last upload succeeded, `· uploads failing:
+/// <error> (<n> waiting)` when it failed. A plugin that writes no block appends
+/// nothing (it is older than 0.2.0).
+fn upload_suffix(upload: Option<&autosched_worklog::UploadStatus>, now: DateTime<Utc>) -> String {
+    let Some(upload) = upload else {
+        return String::new();
+    };
+    if let Some(error) = &upload.last_error {
+        return format!(" · uploads failing: {error} ({} waiting)", upload.pending);
+    }
+    match upload.last_ok {
+        Some(at) => format!(" · uploaded {}", ago(at, now)),
+        None => String::new(),
     }
 }
 
@@ -1429,5 +1459,64 @@ fn status_id_of(key: StatusKey) -> ElementId {
             format!("remote.{index}"),
         )
             .into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use autosched_worklog::{Heartbeat, LoadedPlugin, PluginStatus, UploadStatus};
+
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn loaded(upload: Option<UploadStatus>) -> PluginState {
+        PluginState::Reported(PluginStatus {
+            version: Some("0.2.0".to_owned()),
+            loaded: Some(LoadedPlugin {
+                heartbeat: Heartbeat {
+                    version: "0.2.0".to_owned(),
+                    loaded_at: at("2026-10-28T08:51:00Z"),
+                    last_seen: at("2026-10-28T09:12:03Z"),
+                    pid: 1,
+                    upload,
+                },
+                running: true,
+            }),
+        })
+    }
+
+    #[test]
+    fn the_plugin_row_appends_what_the_upload_block_says() {
+        let now = at("2026-10-28T09:13:00Z");
+
+        let state = loaded(Some(UploadStatus {
+            last_ok: Some(at("2026-10-28T09:12:00Z")),
+            last_error: None,
+            pending: 0,
+        }));
+        let text = plugin_state_text(Some(&state), "zbook", now);
+        assert!(text.contains("uploaded 1 min ago"), "{text}");
+
+        let state = loaded(Some(UploadStatus {
+            last_ok: Some(at("2026-10-28T09:10:00Z")),
+            last_error: Some("403 Forbidden".to_owned()),
+            pending: 3,
+        }));
+        let text = plugin_state_text(Some(&state), "zbook", now);
+        assert!(
+            text.contains("uploads failing: 403 Forbidden (3 waiting)"),
+            "{text}"
+        );
+
+        // A plugin older than 0.2.0 writes no block: nothing is appended.
+        let text = plugin_state_text(Some(&loaded(None)), "zbook", now);
+        assert!(!text.contains("upload"), "{text}");
     }
 }

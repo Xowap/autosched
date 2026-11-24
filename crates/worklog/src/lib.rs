@@ -46,7 +46,9 @@ mod plugin;
 mod reimport;
 mod remote;
 mod report;
+mod s3;
 mod shell;
+mod upload;
 
 pub use backfill::{
     BackfillCommand, BackfillRun, backfill_command, backfill_command_line, backfill_script,
@@ -59,8 +61,8 @@ pub use manual::{ManualEvent, event_path};
 pub use plugin::{
     HEARTBEAT_FILE, Heartbeat, InstallReport, LoadedPlugin, NO_HEARTBEAT_MARKER, NO_PLUGIN_MARKER,
     PLUGIN_DIR_NAME, PLUGIN_GONE_MARKER, PluginSource, PluginStatus, REMOTE_PLUGIN_BACKUP_ROOT,
-    REMOTE_PLUGIN_DIR, install_plugin, installed_plugin_version, plugin_backup_root, plugin_dir,
-    plugin_running, read_heartbeat, read_plugin,
+    REMOTE_PLUGIN_DIR, UploadStatus, install_plugin, installed_plugin_version, plugin_backup_root,
+    plugin_dir, plugin_running, read_heartbeat, read_plugin,
 };
 pub use reimport::{ReplaceSummary, forget_reports};
 pub use remote::{
@@ -68,4 +70,13 @@ pub use remote::{
     remote_source, tail_command,
 };
 pub use report::report;
-pub use shell::{CommandOutput, LocalShell, RemoteFailure, Shell, ShellFuture, SshShell};
+pub use s3::{S3_SOURCE_PREFIX, S3IngestSummary, ingest_s3, s3_source};
+pub use shell::{
+    CommandOutput, LocalShell, RemoteFailure, Shell, ShellFuture, SshShell, format_ssh_args,
+    parse_ssh_args,
+};
+pub use upload::{
+    REMOTE_UPLOAD_CREDENTIALS_PATH, UPLOAD_CREDENTIALS_DIR, UPLOAD_CREDENTIALS_FILE,
+    UploadCredentials, WRITE_CREDENTIALS_LABEL, upload_credentials_path, upload_credentials_script,
+    write_upload_credentials,
+};

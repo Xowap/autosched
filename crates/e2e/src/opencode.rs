@@ -35,6 +35,26 @@ const PROVIDER_KEY: &str = "FAKE_LLM_KEY";
 const PROVIDER_ID: &str = "fake";
 const MODEL_ID: &str = "model";
 
+/// What the plugin uploads its live events with (spec 05 §3a), as the fixture
+/// writes it: the bucket's credentials and the flush interval.
+#[derive(Clone, Debug)]
+pub struct UploadOptions {
+    /// S3 endpoint.
+    pub endpoint: String,
+    /// S3 region.
+    pub region: String,
+    /// Bucket.
+    pub bucket: String,
+    /// Object key prefix (the backup's).
+    pub prefix: String,
+    /// Upload key id.
+    pub access_key_id: String,
+    /// Upload key secret.
+    pub secret_access_key: String,
+    /// `flushSeconds` plugin option (spec 05 §3a): the e2e sets it low.
+    pub flush_seconds: u64,
+}
+
 /// One machine's OpenCode: its home, its repository, its plugin options.
 pub struct OpenCode {
     dir: PathBuf,
@@ -59,6 +79,31 @@ impl OpenCode {
         reports: &Path,
         llm_base_url: &str,
     ) -> Result<Self> {
+        Self::new_with(parent, name, machine, reports, llm_base_url, None)
+    }
+
+    /// The same machine, with the plugin's **upload credentials** written into
+    /// its home and `flushSeconds` set low (spec 05 §3a): the live events then
+    /// go to `upload`'s bucket, which is what E2E-1 reads.
+    pub fn with_upload(
+        parent: &Path,
+        name: &str,
+        machine: &str,
+        reports: &Path,
+        llm_base_url: &str,
+        upload: &UploadOptions,
+    ) -> Result<Self> {
+        Self::new_with(parent, name, machine, reports, llm_base_url, Some(upload))
+    }
+
+    fn new_with(
+        parent: &Path,
+        name: &str,
+        machine: &str,
+        reports: &Path,
+        llm_base_url: &str,
+        upload: Option<&UploadOptions>,
+    ) -> Result<Self> {
         let dir = parent.join(format!("opencode-{name}"));
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let home = TempHome::create(&dir)?;
@@ -68,7 +113,10 @@ impl OpenCode {
             .with_context(|| format!("creating {}", reports.display()))?;
 
         let plugin = install_plugin(&home)?;
-        write_config(&home, machine, reports, llm_base_url, &plugin)?;
+        if let Some(upload) = upload {
+            write_upload_credentials(&home, upload)?;
+        }
+        write_config(&home, machine, reports, llm_base_url, &plugin, upload)?;
 
         Ok(Self {
             dir,
@@ -317,14 +365,26 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Write the OpenCode configuration of one machine: the fake provider, the
-/// plugin with its options (`machine`, `dir`) and the fake model.
+/// plugin with its options (`machine`, `dir`, and — with an upload key — the
+/// `credentials` path and a low `flushSeconds`, spec 05 §3a) and the fake
+/// model.
 fn write_config(
     home: &TempHome,
     machine: &str,
     reports: &Path,
     llm_base_url: &str,
     plugin: &Path,
+    upload: Option<&UploadOptions>,
 ) -> Result<()> {
+    let mut options = serde_json::json!({
+        "machine": machine,
+        "dir": reports.display().to_string(),
+    });
+    if let Some(upload) = upload {
+        let credentials = home.config_home().join("autosched/work-report-upload.json");
+        options["credentials"] = serde_json::json!(credentials.display().to_string());
+        options["flushSeconds"] = serde_json::json!(upload.flush_seconds);
+    }
     let config = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
         "model": format!("{PROVIDER_ID}/{MODEL_ID}"),
@@ -345,10 +405,7 @@ fn write_config(
         },
         "plugins": [ {
             "package": plugin.display().to_string(),
-            "options": {
-                "machine": machine,
-                "dir": reports.display().to_string(),
-            },
+            "options": options,
         } ],
     });
     let dir = home.config_home().join("opencode");
@@ -356,6 +413,34 @@ fn write_config(
     let path = dir.join("opencode.json");
     std::fs::write(&path, serde_json::to_string_pretty(&config)?)
         .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Write the plugin's upload credentials into `home` (spec 05 §3a), at the
+/// plugin's documented default path and with the modes it enforces: `0600` in a
+/// `0700` directory.
+fn write_upload_credentials(home: &TempHome, upload: &UploadOptions) -> Result<()> {
+    let dir = home.config_home().join("autosched");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let credentials = serde_json::json!({
+        "endpoint": upload.endpoint,
+        "region": upload.region,
+        "bucket": upload.bucket,
+        "prefix": upload.prefix,
+        "access_key_id": upload.access_key_id,
+        "secret_access_key": upload.secret_access_key,
+    });
+    let path = dir.join("work-report-upload.json");
+    std::fs::write(&path, serde_json::to_vec(&credentials)?)
+        .with_context(|| format!("writing {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting the mode of {}", dir.display()))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting the mode of {}", path.display()))?;
+    }
     Ok(())
 }
 
