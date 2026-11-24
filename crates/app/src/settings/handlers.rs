@@ -808,6 +808,7 @@ impl SettingsWindow {
             path: "~/.local/share/autosched/work-reports".to_owned(),
             ..Default::default()
         });
+        self.remote_errors.clear();
         self.rebuild_inputs(window, cx);
         cx.notify();
     }
@@ -822,6 +823,9 @@ impl SettingsWindow {
         if index < self.draft.work_reports.remote.len() {
             self.draft.work_reports.remote.remove(index);
         }
+        // The indexes of the rows below shifted: what an old row refused to
+        // parse is not an error of the row that took its place.
+        self.remote_errors.clear();
         self.rebuild_inputs(window, cx);
         cx.notify();
     }

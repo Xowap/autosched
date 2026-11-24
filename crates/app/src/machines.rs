@@ -84,6 +84,18 @@ impl Machine {
             Machine::Remote(remote) => remote.path.clone(),
         }
     }
+
+    /// The file the plugin's upload credentials go into on this machine
+    /// (spec 05 §3a): `~/.config/autosched/work-report-upload.json` on a
+    /// remote, the local config directory on this one.
+    pub fn upload_credentials_path(&self, config_dir: &Path) -> String {
+        match self {
+            Machine::Local => autosched_worklog::upload_credentials_path(config_dir)
+                .display()
+                .to_string(),
+            Machine::Remote(_) => autosched_worklog::REMOTE_UPLOAD_CREDENTIALS_PATH.to_owned(),
+        }
+    }
 }
 
 /// The shell of `machine`: this one through `sh`, a remote one through `ssh`.
@@ -280,6 +292,29 @@ mod fake {
                 return Ok(CommandOutput::ok_text(Vec::new()));
             }
             if command.starts_with("mkdir -p ") {
+                return Ok(CommandOutput::ok_text(Vec::new()));
+            }
+            // The upload credentials the installer writes (spec 05 §3a): one
+            // multi-line script, `umask 077`, a temporary file and a `mv`. The
+            // machine records the JSON at the final path, so a test sees what
+            // was written.
+            if command.starts_with("umask 077") {
+                let printf = command
+                    .lines()
+                    .find(|line| line.starts_with("printf %s "))
+                    .ok_or("the credentials script has no printf")?;
+                let (payload, _) = quoted(printf.trim_start_matches("printf %s "))
+                    .ok_or("the credentials payload is not quoted")?;
+                let mv = command
+                    .lines()
+                    .find(|line| line.starts_with("mv "))
+                    .ok_or("the credentials script has no mv")?;
+                // `mv <source> <destination>`: the destination is the second
+                // word (the source is the temporary file the machine does not
+                // model).
+                let (_, rest) = word(mv.trim_start_matches("mv ")).ok_or("the mv has no source")?;
+                let (target, _) = word(&rest).ok_or("the mv has no destination")?;
+                self.write(&target, payload.as_bytes());
                 return Ok(CommandOutput::ok_text(Vec::new()));
             }
             // The liveness probe of `plugin_running` (spec 05 §3): a machine

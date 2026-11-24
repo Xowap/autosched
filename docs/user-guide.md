@@ -197,18 +197,22 @@ The time the pipeline detected, so you can trust it or question it.
 ### How work is detected
 
 Every machine running OpenCode with the work-report plugin (Settings › Work
-reports › *Install plugin*) writes one JSONL file per day: one event per user
-prompt and per assistant message, plus a **marker** whenever a message starts
-work on a ticket. The plugin also writes a small heartbeat (`plugin.json` in
-that machine's reports directory) when OpenCode loads it, and refreshes it while
-events flow: the *Plugin* row of Settings › Work reports reads it, so the row
-says *loaded 2 min ago · v0.1.0* only when the machine really captures,
-*OpenCode is not running — loaded 3 d ago · v0.1.0* when nothing is capturing
-right now, and
-*installed, not loaded by OpenCode yet — restart OpenCode on that machine* when
-it does not. **OpenCode discovers plugins when it starts**: installing the
-plugin under a long-running `opencode serve` changes nothing until that
-OpenCode is restarted. Markers come from:
+reports › *Install plugin*) captures one event per user prompt and per assistant
+message, plus a **marker** whenever a message starts work on a ticket. The live
+events are uploaded to the **backup bucket** (Settings › Backup) as one object
+per minute of activity — so a machine that reaches no ssh still reports — while
+*Import history* keeps its rebuilt files on the machine's own disk. The plugin
+also writes a small heartbeat (`plugin.json` in that machine's reports
+directory) when OpenCode loads it, and refreshes it while events flow: the
+*Plugin* row of Settings › Work reports reads it, so the row says *loaded 2 min
+ago · v0.1.0* only when the machine really captures, *OpenCode is not running —
+loaded 3 d ago · v0.1.0* when nothing is capturing right now, and *installed, not
+loaded by OpenCode yet — restart OpenCode on that machine* when it does not; it
+also appends *· uploaded 20 s ago* or *· uploads failing: 403 Forbidden (3
+waiting)* from the heartbeat, so the row says whether the uploads are working.
+**OpenCode discovers plugins when it starts**: installing the plugin under a
+long-running `opencode serve` changes nothing until that OpenCode is restarted.
+Markers come from:
 
 - a Linear **read** tool call (`get`/`list`/`search`) naming at most two tickets;
 - a skill like `model-w-feature` with a ticket in your text;
@@ -228,6 +232,38 @@ rebuilds the reports from OpenCode's own database and re-reads them — so a
 re-import replaces what an older version of the detector recorded for those
 sessions. The ingestion job runs every 2 minutes and reads new report lines
 incrementally.
+
+### Uploading: the upload key and the backup bucket
+
+The plugin does not write its live events on the machine: it uploads one object
+per minute of activity to the **backup bucket** (Settings › Backup), under
+`<prefix>/work-reports/<machine>/live/`. The app reads them from there — no ssh
+entry is needed for a machine's live events. Two things are needed:
+
+- **Settings › Backup** — endpoint, region and bucket (the same bucket the
+  database is backed up to).
+- **Settings › Work reports › Upload access key / Upload secret key** — the key
+  the plugin uploads with. It is **not** the backup key: the credentials file
+  sits on machines where AI agents run shell commands as your user, so it must
+  be revocable on its own. *Install plugin* writes it to each machine as
+  `~/.config/autosched/work-report-upload.json` (`0600` in a `0700` directory)
+  and refuses to install — naming what is missing — when the bucket or either
+  key is absent.
+
+On a DigitalOcean Space, create a **limited-access Spaces key** scoped to that
+bucket (Spaces cannot scope a key to a prefix) and paste its key id and secret
+into *Upload access key* / *Upload secret key*, and the full-access key into
+Settings › Backup. **Turn on bucket versioning** (Spaces: bucket *Settings* ▸
+*Versioning*): since the key cannot be scoped to the `work-reports/` prefix, a
+leaked upload key could write over backups — versioning is what keeps the old
+versions recoverable. Keeping the two keys separate means you can delete the
+upload key on its own without touching the backup key.
+
+A machine reachable only through **Incus** is an ordinary remote entry: its
+*ssh args* are POSIX shell words, so quote the `ProxyCommand` as one word —
+`-o 'ProxyCommand=incus exec chulak:opencode --project opencode -- nc
+127.0.0.1 22' -o HostKeyAlias=opencode.chulak -o
+StrictHostKeyChecking=accept-new` — with `ssh` set to `remy@opencode`.
 
 ### What does not count
 
@@ -335,7 +371,9 @@ Common cases:
   Estimation. The chat model can be changed the same way.
 - **The keyring** — API keys are stored in the OS keyring (Secret Service) as
   items labelled `Autosched: <name>` (`linear/1`, `everhour/1`,
-  `openrouter/api_key`, `backup/access_key`, `backup/secret_key`); the Settings
+  `openrouter/api_key`, `backup/access_key`, `backup/secret_key`,
+  `work_reports/upload_access_key`, `work_reports/upload_secret_key`); the
+  Settings
   window shows a warning band with the cause when the Secret Service is not
   reachable or locked, and no key can be read or written until it answers again.
   Keys never reach the database, the logs or a backup.

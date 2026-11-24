@@ -54,6 +54,10 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// Talking to the backup bucket (spec 05 §5: the live events on S3).
+    #[error("the S3 bucket: {0}")]
+    ObjectStore(#[from] object_store::Error),
+
     /// The `position` of an `ingest_cursor` row is not the JSON map of file
     /// offsets this crate writes. Cursors are never guessed at: an unreadable
     /// cursor is a bug or a foreign writer, not something to reset silently.

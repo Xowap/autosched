@@ -366,19 +366,31 @@ fn opencode_captures_a_real_run_into_work_reports() -> Result<()> {
     prereq::require(&prereq::conversations())?;
     let llm = FakeLlm::start()?;
     let dir = prereq::artifacts_root().join("fixtures-opencode");
+    // The **real** S3 gateway the plugin uploads its live events to
+    // (spec 05 §3a: there is no live file on disk any more).
+    let seaweed = Seaweed::start(&dir, "fixtures-opencode")?;
+    let upload = autosched_e2e::opencode::UploadOptions {
+        endpoint: seaweed.endpoint().to_owned(),
+        region: "us-east-1".to_owned(),
+        bucket: seaweed.bucket().to_owned(),
+        prefix: "fixtures".to_owned(),
+        access_key_id: seaweed.access_key().to_owned(),
+        secret_access_key: seaweed.secret_key().to_owned(),
+        flush_seconds: 1.0,
+    };
     // The model answers the run with a tool call, exactly like E2E-1: the real
     // opencode executes it in its repository, and the real plugin turns the
     // conversation into work-report events.
     llm.push_shell_call("git switch -c feature/kff-129-seminal");
 
-    let machine = autosched_e2e::opencode::OpenCode::new(
+    let machine = autosched_e2e::opencode::OpenCode::with_upload(
         &dir,
         "local",
         "demo-machine",
         &dir.join("reports"),
         &llm.base_url(),
+        &upload,
     )?;
-    let before = machine.events()?.len();
     machine.run("Implement KFF-129, the seminal onboarding flow")?;
 
     // The tool call really ran: the branch is the repository's.
@@ -396,11 +408,14 @@ fn opencode_captures_a_real_run_into_work_reports() -> Result<()> {
         String::from_utf8_lossy(&branches.stdout)
     );
 
-    // The plugin wrote the JSONL contract of spec 05 §1 under the machine
-    // directory the fixture configured, with a marker for the prompt and one
-    // for the branch the tool call created.
-    let events = machine.events()?;
-    assert!(events.len() > before, "the run wrote no work-report event");
+    // The plugin uploaded the JSONL contract of spec 05 §1 to the bucket, with
+    // a marker for the prompt and one for the branch the tool call created.
+    let events = seaweed.wait_live_events(
+        "fixtures",
+        "demo-machine",
+        std::time::Duration::from_secs(60),
+    )?;
+    assert!(!events.is_empty(), "the run uploaded no work-report event");
     assert!(
         events.iter().any(|event| event["kind"] == "activity"
             && event["role"] == "user"

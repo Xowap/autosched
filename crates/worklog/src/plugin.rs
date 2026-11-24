@@ -289,6 +289,26 @@ pub struct Heartbeat {
     pub last_seen: DateTime<Utc>,
     /// The process id of that OpenCode.
     pub pid: i64,
+    /// What the plugin's S3 uploads are doing (spec 05 §3a), when it writes the
+    /// block: a plugin older than 0.2.0 has none, and a missing block appends
+    /// nothing to the row.
+    #[serde(default)]
+    pub upload: Option<UploadStatus>,
+}
+
+/// The `upload` block of a heartbeat (spec 05 §3a): the last successful upload,
+/// the last failure, and how many chunks wait in the outbox.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct UploadStatus {
+    /// When the plugin last uploaded a chunk, or `None` when it never has.
+    #[serde(default)]
+    pub last_ok: Option<DateTime<Utc>>,
+    /// What the last upload failed with, or `None` when the last one succeeded.
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Chunks waiting in the outbox.
+    #[serde(default)]
+    pub pending: u64,
 }
 
 /// Name of the heartbeat inside a machine's work-report directory (spec 05 §1).
@@ -887,6 +907,35 @@ mod tests {
         let error = PluginSource::new(vec![("package.json".to_owned(), b"{oops".to_vec())])
             .expect_err("a package.json parses");
         assert!(error.to_string().contains("invalid"), "{error}");
+    }
+
+    #[test]
+    fn a_heartbeat_may_carry_an_upload_block() {
+        // Plugin >= 0.2.0 (spec 05 §3a): the row reads `last_ok`, `last_error`
+        // and `pending` from it. `last_error` is null on success.
+        let json = "{\"version\":\"0.2.0\",\"loaded_at\":\"2026-10-28T08:51:00Z\",\
+                    \"last_seen\":\"2026-10-28T09:12:03Z\",\"pid\":42,\
+                    \"upload\":{\"last_ok\":\"2026-10-28T09:12:00Z\",\"last_error\":null,\"pending\":2}}";
+        let heartbeat: Heartbeat = serde_json::from_str(json).expect("it parses");
+        let upload = heartbeat.upload.expect("the block is there");
+        assert_eq!(upload.pending, 2);
+        assert!(upload.last_ok.is_some());
+        assert_eq!(upload.last_error, None);
+
+        let failing = "{\"version\":\"0.2.0\",\"loaded_at\":\"2026-10-28T08:51:00Z\",\
+                       \"last_seen\":\"2026-10-28T09:12:03Z\",\"pid\":42,\
+                       \"upload\":{\"last_ok\":null,\"last_error\":\"403 Forbidden\",\"pending\":5}}";
+        let heartbeat: Heartbeat = serde_json::from_str(failing).expect("it parses");
+        let upload = heartbeat.upload.expect("the block is there");
+        assert_eq!(upload.last_error.as_deref(), Some("403 Forbidden"));
+        assert_eq!(upload.pending, 5);
+
+        // An older plugin writes none: it parses with no block and nothing is
+        // appended to the row.
+        let old = "{\"version\":\"0.1.0\",\"loaded_at\":\"2026-10-28T08:51:00Z\",\
+                   \"last_seen\":\"2026-10-28T09:12:03Z\",\"pid\":42}";
+        let heartbeat: Heartbeat = serde_json::from_str(old).expect("it parses");
+        assert_eq!(heartbeat.upload, None);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use autosched_db::settings::{Settings, secret};
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use futures::TryStreamExt as _;
 use object_store::ObjectStore as _;
+use object_store::ObjectStoreExt as _;
 use sea_orm::{ConnectionTrait as _, DatabaseConnection};
 use tokio::sync::{broadcast, watch};
 use wiremock::matchers::{method, path};
@@ -606,8 +607,12 @@ async fn sync_now_runs_the_accounts_and_the_work_reports() {
     assert_eq!(reports.status, repo::jobs::OK, "{reports:?}");
     assert_eq!(
         reports.summary().as_deref(),
-        Some("no work reports to ingest yet"),
-        "this machine has written no report yet (spec 05 §1)"
+        Some(
+            "no work reports to ingest yet; S3 live events not read (Settings › Backup is \
+             not configured)"
+        ),
+        "this machine has written no report yet (spec 05 §1), and no backup is \
+         configured to read live events from (spec 05 §5)"
     );
 
     let runs = harness.runs().await;
@@ -1284,6 +1289,15 @@ impl JobClients for ReplicatorClients {
             Duration::from_millis(20),
         )))
     }
+
+    fn object_store(
+        &self,
+        _backup: &autosched_db::settings::Backup,
+        _access_key: &str,
+        _secret_key: &str,
+    ) -> anyhow::Result<Arc<dyn object_store::ObjectStore>> {
+        Ok(Arc::clone(&self.store) as Arc<dyn object_store::ObjectStore>)
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1443,6 +1457,11 @@ fn remote_machine(name: &str) -> autosched_db::settings::RemoteMachine {
 
 /// A harness whose work-report actions run on fake machines the test can read,
 /// with no Linear account (nothing here needs one).
+///
+/// Backup endpoint and bucket are set and the plugin's **upload key** is in the
+/// secret store, so **Install plugin** can follow the install with the
+/// credentials file of spec 05 §3a (the backup *credentials* stay absent: the
+/// S3 ingestion is then skipped, which a test asserts through the summary).
 async fn machines_harness(
     machine: &str,
     remotes: Vec<autosched_db::settings::RemoteMachine>,
@@ -1451,13 +1470,24 @@ async fn machines_harness(
     let (db, mut settings) = database().await;
     settings.work_reports.machine_name = machine.to_owned();
     settings.work_reports.remote = remotes;
+    settings.backup.bucket = "autosched-test".to_owned();
     let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
     let clients = Arc::new(FakeJobClients::new(
         format!("{}/graphql", server.uri()),
         no_backup(clock),
     ));
     let machines = clients.machines();
-    let harness = Harness::start(db, None, settings, clients, Arc::new(MemorySecrets::new()));
+    let secrets = Arc::new(MemorySecrets::with([
+        (
+            secret::WORK_REPORTS_UPLOAD_ACCESS_KEY.to_owned(),
+            "upload-key-id".to_owned(),
+        ),
+        (
+            secret::WORK_REPORTS_UPLOAD_SECRET_KEY.to_owned(),
+            "upload-secret-key".to_owned(),
+        ),
+    ]));
+    let harness = Harness::start(db, None, settings, clients, secrets);
     (harness, machines)
 }
 
@@ -1516,6 +1546,26 @@ async fn the_plugin_install_reaches_the_machine_it_was_asked_for() {
             .any(|command| command.starts_with("printf %s ")),
         "{commands:?}"
     );
+    // The upload credentials file of spec 05 §3a went with it, carrying the
+    // Backup settings and the upload key — and only through the shell's stdin.
+    let credentials = shell
+        .read("/home/fake/.config/autosched/work-report-upload.json")
+        .expect("the upload credentials were written on that machine");
+    let credentials: serde_json::Value =
+        serde_json::from_slice(&credentials).expect("the credentials are JSON");
+    assert_eq!(credentials["bucket"], "autosched-test");
+    assert_eq!(credentials["access_key_id"], "upload-key-id");
+    assert_eq!(credentials["secret_access_key"], "upload-secret-key");
+    assert_eq!(
+        credentials["region"], "ams3",
+        "the backup's region goes with the rest"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.starts_with("umask 077")),
+        "the credentials were written by the documented script: {commands:?}"
+    );
     assert!(
         machines.shell(&local).commands().is_empty(),
         "only the machine the user asked for is touched"
@@ -1527,6 +1577,133 @@ async fn the_plugin_install_reaches_the_machine_it_was_asked_for() {
         .await;
     assert_eq!(run.status, repo::jobs::OK);
     assert_eq!(run.trigger, "manual");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installing_without_the_upload_key_is_refused() {
+    let server = fake_linear(None).await;
+    let (db, mut settings) = database().await;
+    settings.work_reports.machine_name = "refuse-key".to_owned();
+    settings.backup.bucket = "autosched-test".to_owned();
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let clients = Arc::new(FakeJobClients::new(
+        format!("{}/graphql", server.uri()),
+        no_backup(clock),
+    ));
+    let machines = clients.machines();
+    let mut harness = Harness::start(db, None, settings, clients, Arc::new(MemorySecrets::new()));
+
+    let laptop = crate::machines::Machine::Remote(remote_machine("laptop"));
+    harness.runner.install_plugin(laptop.clone());
+    let event = harness
+        .wait_event("the install was refused", |event| {
+            event.job() == JobId::PluginInstall
+        })
+        .await;
+    let Outcome::Failed { message, .. } = event.outcome() else {
+        panic!("an install without an upload key must be refused: {event:?}");
+    };
+    assert!(message.contains("upload access key"), "{message}");
+
+    // The plugin did not land: an install that cannot be followed by the
+    // credentials of §3a is refused whole.
+    let package = format!(
+        "{}/.config/opencode/plugins/autosched-work-report/package.json",
+        crate::machines::FAKE_HOME
+    );
+    assert!(
+        machines.shell(&laptop).read(&package).is_none(),
+        "the plugin landed without its upload credentials"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installing_without_a_bucket_is_refused() {
+    let server = fake_linear(None).await;
+    let (db, settings) = database().await;
+    // The bucket is empty (the default); the upload key is there, so the
+    // refusal is about Backup, not the key.
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let clients = Arc::new(FakeJobClients::new(
+        format!("{}/graphql", server.uri()),
+        no_backup(clock),
+    ));
+    let secrets = Arc::new(MemorySecrets::with([
+        (
+            secret::WORK_REPORTS_UPLOAD_ACCESS_KEY.to_owned(),
+            "upload-key-id".to_owned(),
+        ),
+        (
+            secret::WORK_REPORTS_UPLOAD_SECRET_KEY.to_owned(),
+            "upload-secret-key".to_owned(),
+        ),
+    ]));
+    let mut harness = Harness::start(db, None, settings, clients, secrets);
+
+    harness
+        .runner
+        .install_plugin(crate::machines::Machine::Remote(remote_machine("laptop")));
+    let event = harness
+        .wait_event("the install was refused", |event| {
+            event.job() == JobId::PluginInstall
+        })
+        .await;
+    let Outcome::Failed { message, .. } = event.outcome() else {
+        panic!("an install without a bucket must be refused: {event:?}");
+    };
+    assert!(message.contains("Backup"), "{message}");
+    assert!(message.contains("bucket"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_work_reports_job_reads_the_live_events_on_s3() {
+    let server = fake_linear(None).await;
+    let (db, mut settings) = database().await;
+    settings.work_reports.machine_name = "s3-local".to_owned();
+    settings.backup.bucket = "autosched-test".to_owned();
+
+    // A machine's live object, under the backup prefix (spec 05 §1, §3a).
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let key = object_store::path::Path::from(
+        "autosched/work-reports/zbook/live/20261027T090000.000Z-1-1.jsonl",
+    );
+    let line = "{\"v\":1,\"id\":\"s3a\",\"kind\":\"activity\",\
+                \"ts\":\"2026-10-27T09:00:00Z\",\"machine\":\"zbook\",\
+                \"session_id\":\"ses_s3\",\"role\":\"user\",\"message_id\":\"m1\"}\n";
+    store
+        .put(&key, line.as_bytes().to_vec().into())
+        .await
+        .expect("the object is staged");
+
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
+    let clients = Arc::new(
+        FakeJobClients::new(format!("{}/graphql", server.uri()), no_backup(clock))
+            .with_object_store(store),
+    );
+    // The backup credentials are what s3_store() needs (spec 05 §5).
+    let secrets = Arc::new(MemorySecrets::with([
+        (secret::BACKUP_ACCESS_KEY.to_owned(), "bk".to_owned()),
+        (secret::BACKUP_SECRET_KEY.to_owned(), "bks".to_owned()),
+    ]));
+    let harness = Harness::start(db, None, settings, clients, secrets);
+
+    harness.runner.run_now(JobId::WorkReports);
+    let run = harness
+        .wait_run("work-reports", "finished", |run| !run.is_running())
+        .await;
+    assert_eq!(run.status, repo::jobs::OK, "{run:?}");
+    let summary = run.summary().unwrap_or_default();
+    assert!(summary.contains("ingested 1 events"), "{summary}");
+    assert!(
+        !summary.contains("S3 live events not read"),
+        "S3 is configured here: {summary}"
+    );
+
+    let stored = repo::worklog::events(&harness.database)
+        .await
+        .expect("the events are readable");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].machine, "zbook");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

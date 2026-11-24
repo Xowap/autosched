@@ -78,6 +78,15 @@ pub trait JobClients: Send + Sync + 'static {
     /// The WAL shipper of one backup configuration (spec 07).
     fn backup(&self, spec: &BackupSpecRef<'_>) -> Result<Arc<dyn Backup>>;
 
+    /// The S3 object store of a configured backup (spec 05 §5): the same
+    /// client the shipper uses, read here for the machines' live events.
+    fn object_store(
+        &self,
+        backup: &autosched_db::settings::Backup,
+        access_key: &str,
+        secret_key: &str,
+    ) -> Result<Arc<dyn object_store::ObjectStore>>;
+
     /// The Everhour client of one account (spec 11 §2, spec 13). The Export to
     /// Everhour preview and the export job post through it.
     fn everhour(&self, base_url: &str, api_key: &str) -> Result<Arc<dyn ExportApi>>;
@@ -169,6 +178,15 @@ impl JobClients for LiveJobClients {
             Duration::from_secs(1),
         )))
     }
+
+    fn object_store(
+        &self,
+        backup: &autosched_db::settings::Backup,
+        access_key: &str,
+        secret_key: &str,
+    ) -> Result<Arc<dyn object_store::ObjectStore>> {
+        Ok(Arc::new(clients::s3(backup, access_key, secret_key)?))
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -192,6 +210,7 @@ pub struct FakeJobClients {
     backup: Arc<dyn Backup>,
     everhour: Arc<dyn ExportApi>,
     machines: Arc<crate::machines::FakeMachines>,
+    objects: Arc<dyn object_store::ObjectStore>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -209,6 +228,7 @@ impl FakeJobClients {
             backup,
             everhour: Arc::new(autosched_everhour::FakeEverhour::new()),
             machines: Arc::new(crate::machines::FakeMachines::new()),
+            objects: Arc::new(object_store::memory::InMemory::new()),
         }
     }
 
@@ -216,6 +236,13 @@ impl FakeJobClients {
     /// see the state it staged.
     pub fn with_machines(mut self, machines: Arc<crate::machines::FakeMachines>) -> Self {
         self.machines = machines;
+        self
+    }
+
+    /// The S3 store the work-report ingestion reads its live events from: a
+    /// test stages objects there (spec 05 §5).
+    pub fn with_object_store(mut self, objects: Arc<dyn object_store::ObjectStore>) -> Self {
+        self.objects = objects;
         self
     }
 
@@ -236,6 +263,7 @@ impl FakeJobClients {
             backup,
             everhour: Arc::new(autosched_everhour::FakeEverhour::new()),
             machines: Arc::new(crate::machines::FakeMachines::new()),
+            objects: Arc::new(object_store::memory::InMemory::new()),
         }
     }
 
@@ -307,6 +335,15 @@ impl JobClients for FakeJobClients {
 
     fn backup(&self, _request: &BackupSpecRef<'_>) -> Result<Arc<dyn Backup>> {
         Ok(Arc::clone(&self.backup))
+    }
+
+    fn object_store(
+        &self,
+        _backup: &autosched_db::settings::Backup,
+        _access_key: &str,
+        _secret_key: &str,
+    ) -> Result<Arc<dyn object_store::ObjectStore>> {
+        Ok(Arc::clone(&self.objects))
     }
 
     fn machine(&self, machine: &Machine) -> Arc<dyn Shell> {

@@ -31,6 +31,9 @@ tokio = { version = "1.54", features = ["full"] }
 futures = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 object_store = { version = "0.14", features = ["aws"] }
+# POSIX shell word parsing/formatting: the remote machines' `ssh_args` are shell
+# words (spec 05 §5), so an Incus `ProxyCommand=…` value round-trips intact.
+shell-words = "1"
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: the default parser is best-effort and loses the last unit
 # in the last place (a stored `median_ape` of 0.19443393996487937 comes back as
