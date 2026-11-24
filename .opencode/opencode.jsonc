@@ -5,6 +5,8 @@
   "permissions": [
     { "action": "edit", "resource": ".reference/**", "effect": "deny" },
     { "action": "shell", "resource": "git push*", "effect": "deny" },
+    // The chulak IaC repo (Xowap/chulak) may be pushed; Autosched itself never is.
+    { "action": "shell", "resource": "git -C /tmp/opencode/chulak push*", "effect": "allow" },
     { "action": "shell", "resource": "git reset --hard*", "effect": "deny" },
     { "action": "shell", "resource": "git rebase*", "effect": "deny" },
     { "action": "edit", "resource": "~/.local/share/opencode/**", "effect": "deny" }
