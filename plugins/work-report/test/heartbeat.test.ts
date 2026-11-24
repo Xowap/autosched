@@ -46,6 +46,7 @@ describe("HeartbeatWriter", () => {
       loaded_at: "2026-10-28T08:51:00.000Z",
       last_seen: "2026-10-28T08:51:00.000Z",
       pid: 4242,
+      upload: { last_ok: null, last_error: null, pending: 0 },
     });
     // The write is atomic: the pid-private temporary file is gone.
     expect(readdirSync(dir)).toEqual([HEARTBEAT_FILE]);
@@ -74,6 +75,7 @@ describe("HeartbeatWriter", () => {
       loaded_at: "2026-10-28T08:51:00.000Z",
       last_seen: "2026-10-28T08:53:00.000Z",
       pid: 4242,
+      upload: { last_ok: null, last_error: null, pending: 0 },
     });
 
     // A second process (OpenCode restarted) starts its own loaded_at.
@@ -87,6 +89,31 @@ describe("HeartbeatWriter", () => {
     const dir = makeDir();
     writer(dir).touch(T0 + 5_000);
     expect(heartbeats(dir)?.last_seen).toBe("2026-10-28T08:51:05.000Z");
+  });
+
+  test("records upload status at once, without waiting for the last_seen throttle (spec 05 §3a)", () => {
+    const dir = makeDir();
+    const heartbeat = writer(dir);
+    heartbeat.loaded(T0);
+
+    // Within the refresh interval: a status change still writes immediately.
+    heartbeat.upload({ last_ok: null, last_error: "uploads are failing", pending: 3 });
+    expect(heartbeats(dir)).toEqual({
+      version: "0.1.0",
+      loaded_at: "2026-10-28T08:51:00.000Z",
+      last_seen: "2026-10-28T08:51:00.000Z",
+      pid: 4242,
+      upload: { last_ok: null, last_error: "uploads are failing", pending: 3 },
+    });
+
+    // Recovery is written as promptly as the failure.
+    heartbeat.upload({ last_ok: "2026-10-28T08:51:00.000Z", last_error: null, pending: 0 });
+    expect(heartbeats(dir)?.upload).toEqual({
+      last_ok: "2026-10-28T08:51:00.000Z",
+      last_error: null,
+      pending: 0,
+    });
+    expect(readdirSync(dir)).toEqual([HEARTBEAT_FILE]);
   });
 
   test("reports a write that cannot happen instead of throwing", () => {

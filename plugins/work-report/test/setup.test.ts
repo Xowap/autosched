@@ -2,9 +2,15 @@
  * Plugin wiring tests (spec 05 §3 and review R2): the real `setup()` is driven
  * with a fake OpenCode context — hook registration, subscribed event types,
  * malformed hook payloads and the cleanup path.
+ *
+ * The live path now uploads to S3 (spec 05 §3a), so the events of a test live in
+ * the plugin's **outbox**: with no credentials file the uploader refuses to
+ * upload and the sealed chunks stay there, which is exactly the buffer these
+ * tests read. `XDG_STATE_HOME` / `XDG_CONFIG_HOME` point at temp directories so
+ * nothing touches the developer's real state or config.
  */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Plugin } from "@opencode/plugin";
@@ -12,11 +18,42 @@ import { HEARTBEAT_FILE, type Heartbeat } from "../src/heartbeat.ts";
 import { setup, readPromptEvent } from "../src/index.ts";
 import { WATCHED_EVENTS } from "../src/service.ts";
 import { cleanupDir, readJsonlFiles, tempDir } from "./helpers.ts";
+import type { WorkEvent } from "../src/types.ts";
 
 const dirs: string[] = [];
+const ENV_KEYS = ["XDG_STATE_HOME", "XDG_CONFIG_HOME"] as const;
+const savedEnv: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+  const state = tempDir("autosched-state-");
+  const config = tempDir("autosched-config-");
+  dirs.push(state, config);
+  process.env.XDG_STATE_HOME = state;
+  process.env.XDG_CONFIG_HOME = config;
+});
+
 afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
   for (const dir of dirs.splice(0)) cleanupDir(dir);
 });
+
+/** The outbox of the machine under test (`$XDG_STATE_HOME/…/<machine>`). */
+function outbox(machine: string): string {
+  return join(process.env.XDG_STATE_HOME!, "autosched", "work-report-outbox", machine);
+}
+
+/** Sealed chunks of the outbox; `[]` while it has not been created yet. */
+function outboxEvents(machine: string): WorkEvent[] {
+  try {
+    return readJsonlFiles(outbox(machine)).flatMap((entry) => entry.events);
+  } catch {
+    return [];
+  }
+}
 
 interface FakeCalls {
   hookName?: string;
@@ -89,6 +126,7 @@ describe("setup()", () => {
     expect(heartbeat.pid).toBe(process.pid);
     expect(Date.parse(heartbeat.loaded_at)).toBeGreaterThan(0);
     expect(heartbeat.last_seen).toBe(heartbeat.loaded_at);
+    expect(heartbeat.upload).toEqual({ last_ok: null, last_error: null, pending: 0 });
     await cleanup();
   });
 
@@ -134,11 +172,11 @@ describe("setup()", () => {
     });
 
     expect(logs.filter((line) => line.includes("[autosched]")).length).toBe(6);
-    expect(readJsonlFiles(dir)).toEqual([]);
     await cleanup();
+    expect(outboxEvents("zbook")).toEqual([]);
   });
 
-  test("a well-formed prompt is captured with the configured directory", async () => {
+  test("a well-formed prompt is sealed into the outbox at cleanup", async () => {
     const dir = tempDir("autosched-setup-");
     dirs.push(dir);
     const { ctx, calls } = fakeContext({ dir, machine: "zbook" });
@@ -150,12 +188,20 @@ describe("setup()", () => {
       prompt: { text: "Implement FAH-84", skills: [{ id: "model-w-feature" }] },
     });
     await settle();
+    // Nothing is uploaded before a flush: the chunk is still in memory.
+    expect(outboxEvents("zbook")).toEqual([]);
 
-    const events = readJsonlFiles(dir).flatMap((entry) => entry.events);
+    // The credentials file of the isolated config dir does not exist, so the
+    // final upload is refused — and reported exactly once (spec 05 §3a).
+    const { logs } = await captureErrors(async () => {
+      await cleanup();
+    });
+    expect(logs.filter((line) => line.includes("[autosched]")).length).toBe(1);
+
+    const events = outboxEvents("zbook");
     expect(events.map((event) => event.kind)).toEqual(["activity", "marker"]);
     expect(events[0]).toMatchObject({ session_id: "ses_1", machine: "zbook", directory: "/repo", role: "user" });
     expect(events[1]).toMatchObject({ kind: "marker", ticket: "FAH-84", source: "user_intent" });
-    await cleanup();
   });
 });
 

@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
-import type { ActivityEvent, EndEvent, EventKind, EventStream, Marker, MarkerEvent, WorkEvent, WorkEventBase } from "./types.ts";
+import type { ActivityEvent, EndEvent, EventKind, Marker, MarkerEvent, WorkEvent, WorkEventBase } from "./types.ts";
 import { KIND_ACTIVITY, KIND_END, KIND_MARKER } from "./types.ts";
 
 export const EVENT_VERSION = 1 as const;
@@ -45,14 +45,27 @@ export function formatTs(ms: number): string {
   return new Date(ms).toISOString();
 }
 
+/**
+ * `20261020T091203.120Z`: the fixed-width UTC timestamp of an S3 object name
+ * (spec 05 §3a). Lexicographic order is chronological order, which is what the
+ * ingestion cursor of §5 relies on.
+ */
+export function compactUtc(ms: number): string {
+  return new Date(ms).toISOString().replace(/[-:]/g, "");
+}
+
 /** UTC day (`YYYY-MM-DD`) an event belongs to; one file per day. */
 export function dayOf(ts: string | number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
-/** Absolute path of the JSONL file for an event: `<dir>/<stream>/<day>.jsonl`. */
-export function eventPath(dir: string, stream: EventStream, ts: string | number): string {
-  return join(dir, stream, `${dayOf(ts)}.jsonl`);
+/**
+ * Absolute path of the backfill JSONL file for an event:
+ * `<machine dir>/backfill/<day>.jsonl` (spec 05 §1). The live plugin uploads to
+ * S3 instead and never writes files.
+ */
+export function backfillPath(dir: string, ts: string | number): string {
+  return join(dir, "backfill", `${dayOf(ts)}.jsonl`);
 }
 
 export function defaultMachine(): string {
@@ -68,6 +81,19 @@ export function defaultMachineDir(machine: string): string {
     ? process.env.XDG_DATA_HOME.trim()
     : join(homedir(), ".local", "share");
   return join(base, "autosched", "work-reports", machine);
+}
+
+/**
+ * `$XDG_STATE_HOME/autosched/work-report-outbox/<machine>` (default
+ * `~/.local/state/autosched/work-report-outbox/<machine>`), spec 05 §3a: the
+ * sealed chunks waiting for an upload. Outside the report tree, so ingestion
+ * never reads it.
+ */
+export function defaultOutboxDir(machine: string): string {
+  const base = process.env.XDG_STATE_HOME?.trim()
+    ? process.env.XDG_STATE_HOME.trim()
+    : join(homedir(), ".local", "state");
+  return join(base, "autosched", "work-report-outbox", machine);
 }
 
 export interface EventContext {

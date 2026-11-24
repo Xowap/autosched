@@ -14,6 +14,10 @@
  * atomic — a pid-private temporary file, then `renameSync` — so the app can
  * never read half a record, and a failure is reported through `onError` and
  * swallowed like every other write of the capture path.
+ *
+ * Since spec 05 §3a it also carries the **upload status** of the live events
+ * (last success, last failure, chunks still in the outbox), written at once when
+ * it changes — the refresh throttle applies to `last_seen` only.
  */
 
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
@@ -25,6 +29,20 @@ export const HEARTBEAT_FILE = "plugin.json";
 /** How often the heartbeat is refreshed while events flow (spec 05 §3). */
 export const HEARTBEAT_INTERVAL_MS = 2 * 60 * 1000;
 
+/**
+ * Upload progress of the live events (spec 05 §3a): the app appends
+ * `· uploaded <ago>` or `· uploads failing: <error> (<n> waiting)` to the plugin
+ * row from it.
+ */
+export interface UploadStatus {
+  /** ISO time of the last successful `PUT`, `null` until one succeeded. */
+  last_ok: string | null;
+  /** Last upload failure (never a secret), `null` while uploads succeed. */
+  last_error: string | null;
+  /** Chunks still in the outbox. */
+  pending: number;
+}
+
 /** What `plugin.json` holds (spec 05 §3). */
 export interface Heartbeat {
   /** Version of the plugin this OpenCode process loaded. */
@@ -35,6 +53,8 @@ export interface Heartbeat {
   last_seen: string;
   /** Process id of the OpenCode process that loaded it. */
   pid: number;
+  /** Upload progress (spec 05 §3a). */
+  upload: UploadStatus;
 }
 
 /** The sink the capture service refreshes (injectable for tests). */
@@ -43,8 +63,14 @@ export interface HeartbeatSink {
   touch(ts?: number): void;
 }
 
+/** The sink the uploader reports to (spec 05 §3a, injectable for tests). */
+export interface UploadStatusSink {
+  /** Record upload progress; written at once, never throttled (never throws). */
+  upload(status: UploadStatus): void;
+}
+
 export interface HeartbeatOptions {
-  /** Machine directory: the parent of `live/` and `backfill/`, and of the file. */
+  /** Machine directory holding `plugin.json` (the parent of `backfill/`). */
   dir: string;
   /** Version of the plugin being loaded (`package.json`). */
   version: string;
@@ -55,7 +81,7 @@ export interface HeartbeatOptions {
   onError?: (error: unknown) => void;
 }
 
-export class HeartbeatWriter implements HeartbeatSink {
+export class HeartbeatWriter implements HeartbeatSink, UploadStatusSink {
   readonly dir: string;
   readonly file: string;
   private readonly version: string;
@@ -67,6 +93,8 @@ export class HeartbeatWriter implements HeartbeatSink {
   private loadedAt: number;
   /** When the file was last written; `undefined` until the first one. */
   private lastWrite?: number;
+  /** Upload progress reported by the uploader (spec 05 §3a). */
+  private uploadStatus: UploadStatus = { last_ok: null, last_error: null, pending: 0 };
 
   constructor(options: HeartbeatOptions) {
     this.dir = options.dir;
@@ -91,12 +119,24 @@ export class HeartbeatWriter implements HeartbeatSink {
     this.write(ts);
   }
 
+  /**
+   * Record upload progress (spec 05 §3a). Written at once: the 2-minute throttle
+   * applies to `last_seen` only, so the app sees a change between succeeding and
+   * failing immediately. This also refreshes `last_seen` — a plugin uploading is
+   * a live plugin.
+   */
+  upload(status: UploadStatus): void {
+    this.uploadStatus = { ...status };
+    this.write(this.now());
+  }
+
   private write(ts: number): void {
     const record: Heartbeat = {
       version: this.version,
       loaded_at: new Date(this.loadedAt).toISOString(),
       last_seen: new Date(ts).toISOString(),
       pid: this.pid,
+      upload: this.uploadStatus,
     };
     const temporary = `${this.file}.${this.pid}.tmp`;
     try {
