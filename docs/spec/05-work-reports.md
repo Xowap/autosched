@@ -184,7 +184,7 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   the line to add).
   The installer also writes the **upload credentials** of §3a on that machine
   and refuses to install (saying what is missing) when Settings › Backup has no
-  endpoint/bucket or Settings › Work reports has no upload key.
+  endpoint/bucket or no backup key in the keyring.
   OpenCode configurations managed by IaC (the chulak `opencode` container
   templates `~/.config/opencode/opencode.json` on every run) are never edited:
   the plugin is found by directory discovery.
@@ -223,13 +223,13 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
     environment (every tool call of every agent would inherit it), never in
     argv, never logged, never in SQLite (the database is backed up to the same
     bucket);
-  - the key is the **upload key** of Settings › Work reports (keyring items
-    `work_reports/upload_access_key`, `work_reports/upload_secret_key`), not the
-    backup key: the file sits on machines where AI agents run arbitrary shell
-    commands as the same user, so it must be revocable on its own. The user
-    guide recommends a DigitalOcean *limited-access* Spaces key on this bucket
-    only and bucket versioning (Spaces cannot scope a key to a prefix, so
-    versioning is what keeps a leaked upload key from destroying backups);
+  - the key is the **backup key** of Settings › Backup (keyring items
+    `backup/access_key`, `backup/secret_key`): there is no separate setting.
+    The file sits on machines where AI agents run arbitrary shell commands as
+    the same user, so the user guide recommends a DigitalOcean
+    *limited-access* Spaces key scoped to this bucket only (not a Full Access
+    key) and bucket versioning, which is what keeps a leaked key from
+    destroying backups;
   - the app's installer writes it through the machine's `Shell` **stdin**
     (`umask 077`, temporary file, `chmod 600`, `mv`), never through argv; the
     command that carries it is reported under a redacted label (`write upload
