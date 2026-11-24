@@ -14,8 +14,9 @@
  * resulting events are written to `<out>/backfill/<YYYY-MM-DD>.jsonl`
  * (regenerated from scratch: the backfill is idempotent).
  *
- * `<out>` is the *machine directory* — the parent of `live/` and `backfill/` —
- * and defaults to `$XDG_DATA_HOME/autosched/work-reports/<machine>`. This is the
+ * `<out>` is the *machine directory* — the parent of `backfill/` (and of the
+ * legacy `live/` tree an older plugin wrote) — and defaults to
+ * `$XDG_DATA_HOME/autosched/work-reports/<machine>`. This is the
  * composition root of the backfill: it resolves the environment (home directory,
  * host name) and the CLI arguments, then injects them.
  */
@@ -42,7 +43,7 @@ import type { DetectorOptions, WorkEvent } from "./types.ts";
 export interface BackfillOptions {
   /** Path of the live OpenCode database. */
   dbPath: string;
-  /** Machine directory (parent of `live/` and `backfill/`). */
+  /** Machine directory (parent of `backfill/`). */
   outDir: string;
   machine: string;
   detector: DetectorOptions;
@@ -87,7 +88,7 @@ export function runBackfill(options: BackfillOptions): BackfillSummary {
     const source = detectSource(db);
     if (source === "none") throw new Error(`no OpenCode sessions found in ${options.dbPath}`);
 
-    const writer = new JsonlWriter({ dir: options.outDir, stream: "backfill" });
+    const writer = new JsonlWriter({ dir: options.outDir });
     writer.reset();
     const files = new Set<string>();
     const markersBySource: Record<string, number> = {};
@@ -167,7 +168,7 @@ export function runBackfill(options: BackfillOptions): BackfillSummary {
     return {
       db: options.dbPath,
       source,
-      out: writer.streamDir(),
+      out: writer.backfillDir(),
       sessions: sessionsRead,
       totalSessions: allSessions.length,
       messages,

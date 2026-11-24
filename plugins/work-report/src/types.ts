@@ -118,9 +118,6 @@ export const KIND_END = "end";
 
 export type EventKind = typeof KIND_ACTIVITY | typeof KIND_MARKER | typeof KIND_END;
 
-/** Live events are written to `live/`, backfill events to `backfill/`. */
-export type EventStream = "live" | "backfill";
-
 /** Fields every event carries; `id` is `sha1(session_id|message_id|kind|ticket|role)`. */
 export interface WorkEventBase {
   /** Contract version. */

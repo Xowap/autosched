@@ -7,11 +7,11 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
+  backfillPath,
   dayOf,
   defaultMachineDir,
   EVENT_VERSION,
   eventId,
-  eventPath,
   formatTs,
   makeActivity,
   makeEnd,
@@ -72,10 +72,9 @@ describe("timestamps and paths", () => {
     expect(dayOf(Date.parse("2026-10-21T00:00:00.000Z"))).toBe("2026-10-21");
   });
 
-  test("eventPath lays out live and backfill files per day", () => {
+  test("backfillPath lays out one file per UTC day", () => {
     const ts = Date.parse("2026-10-20T09:12:03.120Z");
-    expect(eventPath("/data/wr/zbook", "live", ts)).toBe("/data/wr/zbook/live/2026-10-20.jsonl");
-    expect(eventPath("/data/wr/zbook", "backfill", ts)).toBe("/data/wr/zbook/backfill/2026-10-20.jsonl");
+    expect(backfillPath("/data/wr/zbook", ts)).toBe("/data/wr/zbook/backfill/2026-10-20.jsonl");
   });
 
   test("defaultMachineDir honours XDG_DATA_HOME", () => {
