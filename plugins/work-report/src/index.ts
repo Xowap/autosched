@@ -2,35 +2,48 @@
  * Autosched work-report plugin (OpenCode V2 server part).
  *
  * Captures user prompts, assistant messages, tool calls and skill activations
- * into the JSONL work-report contract of spec 05 §1, so `autosched worklog`
- * can tell when a Linear ticket was actually worked on.
+ * into the JSONL work-report contract of spec 05 §1, and uploads them to S3
+ * (spec 05 §3a), so `autosched worklog` can tell when a Linear ticket was
+ * actually worked on.
  *
  * Design constraints from the spec:
  *  - never mutate the prompt (the hook is read-only for us);
  *  - never throw out of a hook — catch, `console.error` with the `[autosched]`
  *    prefix, continue;
- *  - no network calls on the capture path.
+ *  - no network calls on the capture path (events are buffered and uploaded by
+ *    `Uploader` on its timer).
  *
  * It also writes the heartbeat the app reads to tell "the plugin is installed"
  * from "OpenCode actually loaded it" (spec 05 §3, `src/heartbeat.ts`).
  *
  * This module is the composition root for the live path: it resolves the OpenCode
- * options, the host name and the data directory (the only place `process.env`
- * and `os.hostname()` are read) and injects them into `WorkReportService`.
+ * options, the host name, the data/state/config directories (the only place
+ * `process.env` and `os.hostname()` are read) and injects them — with the S3
+ * `ObjectPut`, the clock and the flush timer — into `Uploader` and
+ * `WorkReportService`.
  */
 
 import { readFileSync } from "node:fs";
 import { Plugin } from "@opencode/plugin";
-import { defaultMachine, defaultMachineDir } from "./events.ts";
+import { defaultCredentialsPath, loadCredentials } from "./credentials.ts";
+import { defaultMachine, defaultMachineDir, defaultOutboxDir } from "./events.ts";
 import { HeartbeatWriter } from "./heartbeat.ts";
+import { s3ObjectPut } from "./s3.ts";
+import { intervalScheduler, Uploader } from "./uploader.ts";
 import { WorkReportService, WATCHED_EVENTS } from "./service.ts";
 import type { DetectorOptions } from "./types.ts";
 
 const PLUGIN_ID = "autosched.work-report";
 
-interface PluginConfig {
+/** Flush interval when the option is absent (spec 05 §3a). */
+export const DEFAULT_FLUSH_SECONDS = 60;
+
+export interface PluginConfig {
   machine: string;
   dir: string;
+  outboxDir: string;
+  credentials: string;
+  flushSeconds: number;
   detector: DetectorOptions;
 }
 
@@ -45,6 +58,10 @@ function asStringArray(value: unknown): string[] | undefined {
   return strings.length > 0 ? strings.map((item) => item.trim()) : undefined;
 }
 
+function asPositiveNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 /** Options from `plugins: [{ package: …, options: {…} }]` (spec 05 §3). */
 export function readOptions(options: Readonly<Record<string, unknown>> | undefined): PluginConfig {
   const source = options ?? {};
@@ -56,7 +73,14 @@ export function readOptions(options: Readonly<Record<string, unknown>> | undefin
   if (teamKeys) detector.teamKeys = teamKeys;
   const featureSkills = asStringArray(source.featureSkills);
   if (featureSkills) detector.featureSkills = featureSkills;
-  return { machine, dir: asString(source.dir) ?? defaultMachineDir(machine), detector };
+  return {
+    machine,
+    dir: asString(source.dir) ?? defaultMachineDir(machine),
+    outboxDir: defaultOutboxDir(machine),
+    credentials: asString(source.credentials) ?? defaultCredentialsPath(),
+    flushSeconds: asPositiveNumber(source.flushSeconds) ?? DEFAULT_FLUSH_SECONDS,
+    detector,
+  };
 }
 
 /** Skill ids selected on a prompt (`PromptInput.SkillAttachment.id`). */
@@ -134,13 +158,28 @@ export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   const heartbeat = version ? new HeartbeatWriter({ dir: config.dir, version }) : undefined;
   heartbeat?.loaded();
 
+  // Live events are buffered and uploaded to S3 by the uploader (spec 05 §3a);
+  // the capture service below only hands it events. The uploader's `start`
+  // uploads what a previous run left in the outbox, without blocking plugin load.
+  const uploader = new Uploader({
+    outboxDir: config.outboxDir,
+    machine: config.machine,
+    readCredentials: () => loadCredentials(config.credentials),
+    objectPut: s3ObjectPut(),
+    heartbeat,
+    now: () => Date.now(),
+    schedule: intervalScheduler,
+    flushMs: config.flushSeconds * 1000,
+  });
+  void uploader.start();
+
   const service = new WorkReportService({
-    dir: config.dir,
     machine: config.machine,
     detector: config.detector,
     heartbeat,
     now: () => Date.now(),
     fallbackDirectory: ctx.location?.directory ?? "",
+    writer: uploader,
     resolveSession: async (sessionID) => {
       const info = await ctx.session.get({ sessionID: sessionID as never });
       // A session we did not see created: we know its location and title, but
@@ -186,6 +225,7 @@ export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   return async () => {
     controller.abort();
     service.close();
+    await uploader.close();
     await registration.dispose();
   };
 }

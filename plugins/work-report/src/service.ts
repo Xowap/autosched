@@ -2,15 +2,16 @@
  * Live capture service (spec 05 §3).
  *
  * Turns OpenCode V2 hook/event traffic into work-report JSONL events. All state
- * is in-memory and the class is IO-free apart from the injected `JsonlWriter`,
- * which makes the whole live path unit-testable with a fake event stream.
+ * is in-memory and the class is IO-free: it hands every event to an injected
+ * {@link EventSink} — the live `Uploader` (spec 05 §3a), buffering into memory,
+ * or a memory sink in tests.
  *
  * Capture policy:
  *  - one `activity` per user prompt and one per assistant message id (first seen);
  *  - assistant tool calls are buffered per assistant message and evaluated when
  *    the step ends (or when the buffer goes stale), so a ticket matched by
  *    several tool calls yields exactly one marker;
- *  - markers are emitted into `live/<YYYY-MM-DD>.jsonl`;
+ *  - markers are emitted into the sink, which batches and uploads them;
  *  - session titles arrive late (`session.created` / `session.renamed`, spec 05
  *    §2 R5/R6): every user prompt is remembered, and when a title shows up the
  *    prompts of that session are re-evaluated — the extra markers are written
@@ -27,7 +28,7 @@ import type { EventContext } from "./events.ts";
 import type { HeartbeatSink } from "./heartbeat.ts";
 import type { DetectorOptions, MessageInput, WorkEvent } from "./types.ts";
 import { KIND_MARKER } from "./types.ts";
-import { JsonlWriter, type EventSink } from "./writer.ts";
+import type { EventSink } from "./writer.ts";
 
 /** Structural view of the events we consume (keeps `@opencode/client` out of our imports). */
 export interface ServiceEvent {
@@ -58,14 +59,13 @@ export interface SessionInfo {
 }
 
 export interface ServiceOptions {
-  /** Machine directory: the parent of `live/` and `backfill/`. */
-  dir: string;
   machine: string;
   detector?: DetectorOptions;
   /** Directory used when a session's own location is unknown (usually the plugin's location). */
   fallbackDirectory?: string;
   now?: () => number;
-  writer?: EventSink;
+  /** Where events go: the live `Uploader` (spec 05 §3a) or a test sink. */
+  writer: EventSink;
   /**
    * The heartbeat to refresh while events flow (spec 05 §3): the app reads it
    * to tell an installed plugin from one OpenCode really loaded.
@@ -155,7 +155,7 @@ export class WorkReportService {
     this.resolveSession = options.resolveSession;
     this.onError = options.onError ?? ((error) => console.error("[autosched] work-report plugin error", error));
     this.heartbeat = options.heartbeat;
-    this.writer = options.writer ?? new JsonlWriter({ dir: options.dir, stream: "live", onError: this.onError });
+    this.writer = options.writer;
   }
 
   /** `ctx.session.hook("prompt", …)` — capture a user prompt, never mutate it. */

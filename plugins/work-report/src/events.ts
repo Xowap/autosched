@@ -45,6 +45,15 @@ export function formatTs(ms: number): string {
   return new Date(ms).toISOString();
 }
 
+/**
+ * `20261020T091203.120Z`: the fixed-width UTC timestamp of an S3 object name
+ * (spec 05 §3a). Lexicographic order is chronological order, which is what the
+ * ingestion cursor of §5 relies on.
+ */
+export function compactUtc(ms: number): string {
+  return new Date(ms).toISOString().replace(/[-:]/g, "");
+}
+
 /** UTC day (`YYYY-MM-DD`) an event belongs to; one file per day. */
 export function dayOf(ts: string | number): string {
   return new Date(ts).toISOString().slice(0, 10);
@@ -68,6 +77,19 @@ export function defaultMachineDir(machine: string): string {
     ? process.env.XDG_DATA_HOME.trim()
     : join(homedir(), ".local", "share");
   return join(base, "autosched", "work-reports", machine);
+}
+
+/**
+ * `$XDG_STATE_HOME/autosched/work-report-outbox/<machine>` (default
+ * `~/.local/state/autosched/work-report-outbox/<machine>`), spec 05 §3a: the
+ * sealed chunks waiting for an upload. Outside the report tree, so ingestion
+ * never reads it.
+ */
+export function defaultOutboxDir(machine: string): string {
+  const base = process.env.XDG_STATE_HOME?.trim()
+    ? process.env.XDG_STATE_HOME.trim()
+    : join(homedir(), ".local", "state");
+  return join(base, "autosched", "work-report-outbox", machine);
 }
 
 export interface EventContext {

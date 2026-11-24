@@ -9,7 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
+import type { UploadStatus } from "../src/heartbeat.ts";
+import type { ObjectPut, PutTarget } from "../src/uploader.ts";
 import type { WorkEvent } from "../src/types.ts";
+import type { EventSink } from "../src/writer.ts";
 
 const schemaUrl = new URL("../schema/work-event.schema.json", import.meta.url);
 export const workEventSchema = JSON.parse(readFileSync(schemaUrl, "utf8")) as object;
@@ -215,4 +218,40 @@ export function readJsonlFiles(dir: string): { file: string; events: WorkEvent[]
   };
   walk(dir);
   return out;
+}
+
+/** A test `EventSink` recording every event the service emits, in order. */
+export class MemorySink implements EventSink {
+  readonly events: WorkEvent[] = [];
+
+  append(event: WorkEvent): boolean {
+    this.events.push(event);
+    return true;
+  }
+}
+
+/** A test `ObjectPut` recording every PUT; `fail` makes every attempt throw. */
+export class FakeObjectPut implements ObjectPut {
+  readonly puts: PutTarget[] = [];
+  /** When set, each `put` records the attempt and then rejects with this. */
+  fail?: Error;
+
+  async put(target: PutTarget): Promise<void> {
+    this.puts.push(target);
+    if (this.fail) throw this.fail;
+  }
+}
+
+/** A test heartbeat recording both the `last_seen` refreshes and upload status. */
+export class RecordingHeartbeat {
+  readonly touched: (number | undefined)[] = [];
+  readonly statuses: UploadStatus[] = [];
+
+  touch(ts?: number): void {
+    this.touched.push(ts);
+  }
+
+  upload(status: UploadStatus): void {
+    this.statuses.push(status);
+  }
 }

@@ -4,20 +4,25 @@ Captures **when** a Linear ticket was actually worked on from OpenCode
 conversations, as JSONL events that the Autosched app ingests (Work reports job). TypeScript,
 runs on [bun], targets the **OpenCode V2** plugin API.
 
-Spec: `docs/spec/05-work-reports.md` §1–§4.
+Live events are **uploaded to the S3 bucket used for backups** (one object per
+minute of activity); the history backfill stays on the machine's disk. Spec:
+`docs/spec/05-work-reports.md` §1–§4.
 
 ```
 src/index.ts        OpenCode V2 server plugin (live capture; composition root)
 src/service.ts      live capture state machine (hook/event → events), testable without OpenCode
+src/uploader.ts     batches events into the outbox and PUTs them to S3 (spec §3a)
+src/credentials.ts  upload credentials file loader (mode/owner checks, §3a)
+src/s3.ts           the production `ObjectPut`: Bun's built-in S3 client (§3a)
 src/detector.ts     pure marker detection, shared by the plugin and the backfill
 src/tickets.ts      ticket pattern, deny list, team-key filter, Linear URLs, evidence excerpts
 src/tool-signals.ts assistant-side signals: `linear_tool` (reads only), `git_branch`, `commit`
 src/user-text.ts    user-text rules R1–R7, suppressions S1–S4, `skill`
 src/backfill.ts     history backfill orchestration + CLI (read-only copy of the OpenCode DB)
 src/opencode-db.ts  V2 (`session_v2`/`session_message`) + legacy (`session`/`message`/`part`) readers
-src/events.ts       event ids, timestamps, file layout, serialisation
-src/writer.ts       synchronous JSONL appender
-src/heartbeat.ts    `plugin.json`: proof that OpenCode loaded the plugin
+src/events.ts       event ids, timestamps, S3 object names, serialisation
+src/writer.ts       synchronous JSONL appender (the **backfill** only)
+src/heartbeat.ts    `plugin.json`: proof that OpenCode loaded the plugin, plus upload status
 schema/work-event.schema.json  the on-disk contract (validated by TS and Rust tests)
 ```
 
@@ -28,7 +33,11 @@ or on any of the configured remote machines (`docs/spec/05-work-reports.md` §3)
 it copies this plugin's runtime files (`package.json`, `bun.lock`, `src/**`) to
 `~/.config/opencode/plugins/autosched-work-report/` and runs `bun install`
 there, keeping the installation it replaces under
-`~/.local/share/autosched/plugin-backups/`.
+`~/.local/share/autosched/plugin-backups/`. It also writes the **upload
+credentials** of §3a on that machine (through the shell's stdin, `umask 077`, a
+temporary `0600` file and a `mv`, never through argv), and refuses to install
+while Settings › Backup has no endpoint/bucket or Settings › Work reports has no
+upload key.
 
 Manually, OpenCode auto-discovers **immediate plugin package directories** under
 `.opencode/plugins/` in a project and, globally, under the config directory
@@ -51,14 +60,74 @@ Plugin options (`plugins: [{ "package": "…", "options": { … } }]`):
 | option | default | meaning |
 | --- | --- | --- |
 | `machine` | `os.hostname()` | machine name written into every event |
-| `dir` | `$XDG_DATA_HOME/autosched/work-reports/<machine>` | machine directory (parent of `live/` and `backfill/`) |
+| `dir` | `$XDG_DATA_HOME/autosched/work-reports/<machine>` | machine directory (heartbeat + backfill files) |
 | `threshold` | `0.6` | minimum marker confidence (user mentions are always emitted) |
 | `teamKeys` | *(unset)* | if set, only these Linear team keys are accepted |
 | `featureSkills` | `["model-w-feature"]` | skills that count as "feature implementation" for the `skill` signal |
+| `credentials` | `$XDG_CONFIG_HOME/autosched/work-report-upload.json` | upload credentials file (§3a) |
+| `flushSeconds` | `60` | how often the buffered chunk is sealed and uploaded (§3a) |
 
-Events are appended to `live/<YYYY-MM-DD>.jsonl` with `fs.appendFileSync`
-(nothing is buffered across days, no network, < 5 ms per event). Hooks never
-throw: any failure is logged as `[autosched] …` and capture continues.
+Events are buffered in memory and uploaded once a minute (option
+`flushSeconds`); the capture path itself never touches the network, adds < 5 ms
+per event, and hooks never throw — any failure is logged as `[autosched] …` and
+capture continues.
+
+## Upload to S3 (spec 05 §3a)
+
+* **Batching.** Every `flushSeconds` a non-empty chunk is written atomically into
+  the **outbox** `$XDG_STATE_HOME/autosched/work-report-outbox/<machine>/`
+  (default `~/.local/state/…`, directory `0700`, files `0600`), then the outbox is
+  uploaded oldest first, one `PUT` per chunk. A chunk is deleted only after its
+  `PUT` succeeded, so a crash, a machine offline for days or a bad credential
+  loses nothing. Nothing is uploaded when nothing happened. Plugin cleanup seals
+  the last chunk and tries one final upload; a plugin that starts uploads
+  whatever the outbox still holds.
+* **Object names.** `<prefix>/work-reports/<machine>/live/<UTC
+  YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`, with the timestamp taken when the
+  upload **starts**, not when the chunk was sealed, and `n` a per-process counter
+  that counts attempts. The keys of one machine therefore grow with that
+  machine's clock even when a backlog is flushed late (which is what the app's
+  ingestion cursor relies on); a `PUT` that failed after the store kept the
+  object is retried under a new name, which is harmless — ingestion dedupes event
+  ids.
+* **Client.** `Bun.S3Client` (OpenCode runs plugins in Bun, so no dependency),
+  path-style requests (`virtualHostedStyle: false`), behind the injected
+  `ObjectPut` port (`src/s3.ts` in production, a fake in tests).
+
+### Credentials
+
+One file per machine, `$XDG_CONFIG_HOME/autosched/work-report-upload.json`
+(default `~/.config/autosched/`, plugin option `credentials`):
+
+```json
+{
+  "endpoint": "https://fra1.digitaloceanspaces.com",
+  "region": "fra1",
+  "bucket": "autosched-backup",
+  "prefix": "backups/autosched",
+  "access_key_id": "DO00EXAMPLEKEY",
+  "secret_access_key": "…"
+}
+```
+
+The file is read like `ssh` reads a private key: it must be **the user's, mode
+`0600` in a `0700` directory**, and the plugin refuses a file any other user can
+read — without uploading anything, while the events stay in the outbox. It is
+re-read at **every flush**, so fixing a permission or a typo needs no restart,
+and a refusal is logged once (`[autosched] …`); secret values never appear in a
+log, an error message or the heartbeat.
+
+The key is the **upload key** of Settings › Work reports (keyring items
+`work_reports/upload_access_key`, `work_reports/upload_secret_key`), **not** the
+backup key: the file sits on machines where AI agents run arbitrary shell
+commands as the same user, so it must be revocable on its own. The user guide
+recommends a DigitalOcean **limited-access** Spaces key scoped to this bucket
+only, plus **bucket versioning** (Spaces cannot scope a key to a prefix, so
+versioning is what keeps a leaked upload key from destroying backups). The
+credentials are never put in `opencode.json` (shared, often generated by IaC),
+never in the environment (every tool call of every agent would inherit them),
+never in argv, never in a log, and never in SQLite (the database is backed up to
+the same bucket).
 
 ## Heartbeat
 
@@ -69,8 +138,9 @@ installed and captures nothing. The plugin therefore writes
 `$XDG_DATA_HOME/autosched/work-reports/<machine>`):
 
 ```json
-{"version":"0.1.0","loaded_at":"2026-10-28T08:51:00.000Z",
- "last_seen":"2026-10-28T09:12:03.120Z","pid":12345}
+{"version":"0.2.0","loaded_at":"2026-10-28T08:51:00.000Z",
+ "last_seen":"2026-10-28T09:12:03.120Z","pid":12345,
+ "upload":{"last_ok":"2026-10-28T09:11:02.000Z","last_error":null,"pending":0}}
 ```
 
 * `version` is this plugin's own `package.json` version, `pid` the OpenCode
@@ -79,6 +149,10 @@ installed and captures nothing. The plugin therefore writes
   *capturing*;
 * `last_seen` is refreshed while events flow, at most once every 2 minutes
   (a busy session does not rewrite it per event);
+* `upload` is the upload progress (§3a): `last_ok` the instant of the last
+  successful `PUT`, `last_error` the last failure (never a secret), `pending` the
+  chunks still in the outbox. A change between succeeding and failing is written
+  **at once** — the 2-minute throttle applies to `last_seen` only;
 * the write is atomic (a pid-private temporary file, then a rename), so the app
   never reads half a record, and a failure is an `[autosched]` log line — never
   a thrown hook.
@@ -88,9 +162,10 @@ not loaded by OpenCode yet — restart OpenCode on `<machine>`* / *loaded
 `<ago>` · v`<version>`* / *OpenCode is not running — loaded `<ago>` ·
 v`<version>`* (the process the heartbeat names is gone: nothing captures until
 an OpenCode runs there again) / a version mismatch, which means the installed
-files are newer than the ones OpenCode is running. Ingestion ignores it: report
-files are `*.jsonl` only. `test/heartbeat.test.ts` covers the write, the refresh
-throttle and the failure path.
+files are newer than the ones OpenCode is running; and it appends `· uploaded
+<ago>` or `· uploads failing: <error> (<n> waiting)` from `upload`. Ingestion
+ignores the heartbeat: it reads `*.jsonl` only. `test/heartbeat.test.ts` covers
+the write, the refresh throttle and the failure path.
 
 ## Backfill
 
@@ -116,8 +191,12 @@ bun run src/backfill.ts [--db ~/.local/share/opencode/opencode.db] [--out <dir>]
 ## Event contract
 
 `schema/work-event.schema.json` (JSON Schema 2020-12) is the normative shape.
-One JSON object per line, `\n` terminated, in
-`$XDG_DATA_HOME/autosched/work-reports/<machine>/{live,backfill}/<YYYY-MM-DD>.jsonl`:
+One JSON object per line, `\n` terminated. Live capture puts one object per
+minute at `<prefix>/work-reports/<machine>/live/<UTC…>.jsonl` in the backup
+bucket; the backfill writes
+`$XDG_DATA_HOME/autosched/work-reports/<machine>/backfill/<YYYY-MM-DD>.jsonl`.
+(`live/<YYYY-MM-DD>.jsonl` files written by plugin versions before 0.2.0 are
+still ingested, never written again.)
 
 ```jsonc
 { "v": 1, "id": "<sha1>", "kind": "activity" | "marker" | "end",
@@ -170,10 +249,10 @@ the top-level cases and ≥ 95 % / 60 % on the subagent cases).
 Session context (R3/R5/R6/R7) comes in as three extra `MessageInput` fields:
 `firstInSession`, `sessionTitle`, `subagent`. The live plugin learns titles from
 `session.created` / `session.renamed` and applies a late title retroactively —
-remembered prompts are re-evaluated and the extra markers are written with the
+remembered prompts are re-evaluated and the extra markers are captured with the
 **original message `ts`**, hence the same deterministic id. When such a marker
-improves one already written for that id (a `user_mention` upgraded to a
-`user_intent`), the better line is written too and ingestion keeps the
+improves one already captured for that id (a `user_mention` upgraded to a
+`user_intent`), the better line is captured too and ingestion keeps the
 highest-confidence version of an id (spec 05 §5). The backfill has the
 title up front (`session_v2.title`) and knows the first user message (`seq`) and
 whether the session is a subagent session (`parent_id`).
@@ -189,12 +268,17 @@ or a cursor pasted into a conversation, research §13), and, when configured, th
 
 ```bash
 bun install
-bun test          # detector table, event contract, live capture, backfill
+bun test          # detector table, event contract, capture, upload, backfill
 bun run typecheck # tsc --noEmit
 ```
 
 `test/helpers.ts` validates every emitted event against
 `schema/work-event.schema.json` with `ajv` (2020-12), so the TypeScript side
 cannot drift from the contract the Rust ingestion relies on.
+
+`test/s3.integration.test.ts` starts a throwaway SeaweedFS gateway with Docker,
+uploads the outbox through the real `Bun.S3Client` and reads the object back
+(the container is always removed by name); it is skipped with a printed reason
+when Docker is unavailable.
 
 [bun]: https://bun.sh

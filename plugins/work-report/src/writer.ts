@@ -1,10 +1,13 @@
 /**
  * JSONL writer for the work-report contract (spec 05 §1).
  *
- * Synchronous append (`appendFileSync`) on purpose: the live plugin must add
- * < 5 ms per event, must never interleave half-written lines when several
- * events land in the same tick, and must be able to swallow errors without
- * rejecting a hook promise.
+ * The **backfill** writes `backfill/<YYYY-MM-DD>.jsonl` with it; the live plugin
+ * uploads to S3 instead (`src/uploader.ts`, spec 05 §3a) and no longer writes
+ * `live/` files.
+ *
+ * Synchronous append (`appendFileSync`) on purpose: the backfill must never
+ * interleave half-written lines when several events land in the same tick, and
+ * must be able to swallow errors without rejecting.
  */
 
 import { appendFileSync, mkdirSync, rmSync } from "node:fs";
@@ -13,16 +16,19 @@ import { eventPath, serializeEvent } from "./events.ts";
 import type { EventStream, WorkEvent } from "./types.ts";
 
 export interface JsonlWriterOptions {
-  /** Machine directory: the parent of `live/` and `backfill/`. */
+  /** Out directory of the stream (`<machine dir>/backfill` for the backfill). */
   dir: string;
   stream: EventStream;
   /** Called with any IO error instead of throwing. */
   onError?: (error: unknown) => void;
 }
 
-/** Minimal sink the service/backfill write to (injectable for tests). */
+/**
+ * Minimal sink the live service writes to (injectable for tests: a memory sink,
+ * or the live `Uploader`).
+ */
 export interface EventSink {
-  readonly dir: string;
+  /** Buffer/append one event; returns `false` when it was dropped. */
   append(event: WorkEvent): boolean;
 }
 
