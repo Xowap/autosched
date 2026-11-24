@@ -5,16 +5,27 @@
 //! (the only fake a scenario is allowed for inference), and the **real**
 //! work-report plugin of `plugins/work-report` installed into that home.
 //!
-//! What a run produces is therefore what a user's machine produces: the plugin
-//! writes its JSONL under the home's `XDG_DATA_HOME` (or under the `dir` the
-//! scenario gave it), and the ingestion of `autosched-worklog` reads it — the
-//! E2E-1 path of conversations → work reports → Work log.
+//! Each machine is a **long-lived `opencode serve`** — what a user's machine
+//! really runs (spec 05 §3: the heartbeat pid is the `opencode serve` the
+//! interface talks to, not the client in front of it) — and its conversations
+//! are `opencode run --server …` clients talking to it, one process per
+//! [`OpenCode::run`]. That is not only faithful: the server outlives a run, so
+//! the plugin's uploader really flushes on its timer, where a one-shot
+//! `opencode run --standalone` can exit between sealing its last chunk and
+//! completing the `PUT` (spec 05 §3a: a stopping plugin seals, the *next* start
+//! uploads what the outbox still holds).
 //!
-//! Nothing here reaches the network beyond `FakeLlm`, and nothing touches the
-//! user's OpenCode configuration, database or state: `HOME`, `XDG_CONFIG_HOME`,
-//! `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` all point inside the
-//! fixture's own directory.
+//! What a run produces is therefore what a user's machine produces: the plugin
+//! uploads its JSONL to S3 under the home's `XDG_STATE_HOME` outbox and the
+//! `dir`/prefix the scenario gave it, and the ingestion of `autosched-worklog`
+//! reads it — the E2E-1 path of conversations → work reports → Work log.
+//!
+//! Nothing here reaches the network beyond `FakeLlm` and the scenario's S3
+//! gateway, and nothing touches the user's OpenCode configuration, database or
+//! state: `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and
+//! `XDG_CACHE_HOME` all point inside the fixture's own directory.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,8 +35,11 @@ use anyhow::{Context as _, Result, bail};
 use crate::home::TempHome;
 use crate::prereq;
 
-/// How long one `opencode run` may take before the fixture kills it.
+/// How long one `opencode run` client may take before the fixture kills it.
 const RUN_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// How long a machine's `opencode serve` may take to start and load the plugin.
+const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The environment variable the fake provider reads its (meaningless) API key
 /// from: `providers.<id>.env` of the OpenCode configuration.
@@ -51,19 +65,47 @@ pub struct UploadOptions {
     pub access_key_id: String,
     /// Upload key secret.
     pub secret_access_key: String,
-    /// `flushSeconds` plugin option (spec 05 §3a): the e2e sets it low — a
-    /// fraction of a second, so a short `opencode run` still flushes its chunk
-    /// before the process exits.
+    /// `flushSeconds` plugin option (spec 05 §3a): the e2e sets it low (one
+    /// second), so a machine's chunk reaches the bucket within a second or two
+    /// of the conversation instead of a minute.
     pub flush_seconds: f64,
 }
 
-/// One machine's OpenCode: its home, its repository, its plugin options.
+/// One machine's OpenCode: its long-lived server, its home, its repository and
+/// its plugin options.
+///
+/// The server is started by the first [`OpenCode::run`] and stopped when the
+/// fixture is dropped, so a scenario pays for it only when it really talks to
+/// OpenCode.
 pub struct OpenCode {
     dir: PathBuf,
     home: TempHome,
     repo: PathBuf,
     reports: PathBuf,
     runs: std::cell::Cell<u32>,
+    /// The password this machine's server and its clients share
+    /// (`OPENCODE_PASSWORD`): the server refuses a client without it.
+    password: String,
+    /// The long-lived `opencode serve`, once a run needed it.
+    server: RefCell<Option<Server>>,
+}
+
+/// The `opencode serve` of one machine: the process that loads the plugin and
+/// uploads its live events (spec 05 §3, §3a).
+struct Server {
+    child: Child,
+    url: String,
+}
+
+impl Drop for OpenCode {
+    fn drop(&mut self) {
+        // A leaked server would keep the plugin's timer running for the rest of
+        // the suite; the name is this fixture's own process, never the user's.
+        if let Some(mut server) = self.server.borrow_mut().take() {
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+        }
+    }
 }
 
 impl OpenCode {
@@ -126,6 +168,8 @@ impl OpenCode {
             repo,
             reports: reports.to_path_buf(),
             runs: std::cell::Cell::new(0),
+            password: machine_password(),
+            server: RefCell::new(None),
         })
     }
 
@@ -160,15 +204,16 @@ impl OpenCode {
         Ok(events)
     }
 
-    /// Run `prompt` through the real binary, in its repository, and wait for
-    /// it to finish. The transcript (stdout) and the diagnostics (stderr, where
-    /// the plugin's `console.error` lines land) are kept beside the fixture.
+    /// Run `prompt` through the real client against this machine's server, in
+    /// its repository, and wait for the client to finish. The transcript
+    /// (stdout) and the diagnostics (stderr) are kept beside the fixture.
     ///
     /// A run that fails is a failure of the scenario: the exit status and the
     /// tail of the log are part of the error.
     pub fn run(&self, prompt: &str) -> Result<()> {
         let index = self.runs.get() + 1;
         self.runs.set(index);
+        let url = self.server()?;
         let out_path = self.dir.join(format!("run-{index}.out"));
         let err_path = self.dir.join(format!("run-{index}.err"));
         let out = std::fs::File::create(&out_path)
@@ -178,27 +223,14 @@ impl OpenCode {
 
         let mut command = Command::new("opencode");
         command
-            .args(["run", "--standalone", "--auto", "--format", "json"])
+            .args(["run", "--server", &url, "--auto", "--format", "json"])
             .arg(prompt)
             .current_dir(&self.repo)
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err))
-            .env(
-                "PATH",
-                std::env::var("PATH").context("the harness has no PATH")?,
-            )
-            .env(PROVIDER_KEY, "fake-key");
-        for (name, value) in self.home.env() {
-            command.env(name, value);
-        }
-        // OpenCode keeps state and cache beside the configuration; both stay
-        // inside the fixture's home rather than in the user's.
-        let base = self.home.path().join(".local");
-        command
-            .env("XDG_STATE_HOME", base.join("state").display().to_string())
-            .env("XDG_CACHE_HOME", base.join("cache").display().to_string());
+            .stderr(Stdio::from(err));
+        self.apply_env(&mut command)?;
 
         let mut child = command
             .spawn()
@@ -216,8 +248,185 @@ impl OpenCode {
                 tail(&err_path)?.unwrap_or_default()
             );
         }
+        // The first client connection is what makes the server load the plugin
+        // (spec 05 §3): a machine whose plugin never loaded is a failure here,
+        // naming the server log, not a scenario that silently captures nothing.
+        self.ensure_loaded()?;
         Ok(())
     }
+
+    /// The URL of this machine's server, starting it on the first run and
+    /// waiting until it listens.
+    ///
+    /// The server loads the plugin when its first client opens the machine's
+    /// location, not before it listens (spec 05 §3): the fixture therefore
+    /// waits for the socket here, and for the plugin after the first
+    /// [`OpenCode::run`] ([`OpenCode::ensure_loaded`]).
+    fn server(&self) -> Result<String> {
+        if let Some(server) = self.server.borrow().as_ref() {
+            return Ok(server.url.clone());
+        }
+        let port = free_port()?;
+        let url = format!("http://127.0.0.1:{port}");
+        let out_path = self.dir.join("serve.out");
+        let err_path = self.dir.join("serve.err");
+        let out = std::fs::File::create(&out_path)
+            .with_context(|| format!("creating {}", out_path.display()))?;
+        let err = std::fs::File::create(&err_path)
+            .with_context(|| format!("creating {}", err_path.display()))?;
+        let mut command = Command::new("opencode");
+        command
+            .args([
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+            ])
+            .current_dir(&self.repo)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err));
+        self.apply_env(&mut command)?;
+        let mut child = command
+            .spawn()
+            .context("spawning the real opencode serve (is it on PATH?)")?;
+        // A server that never listens is killed before the error propagates:
+        // nothing may outlive the fixture, and `Drop` has not taken it yet.
+        if let Err(error) = wait_for_server(port, &err_path, &mut child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        self.server.replace(Some(Server {
+            child,
+            url: url.clone(),
+        }));
+        Ok(url)
+    }
+
+    /// Wait until the server loaded the plugin: the machine's heartbeat
+    /// (spec 05 §3) then names the server's pid.
+    ///
+    /// The V2 server opens the machine's location — and loads its plugins —
+    /// when its first client connects, so this is checked after the first run,
+    /// not at startup. A server that dies meanwhile is a failure naming its
+    /// log, never a silent timeout.
+    fn ensure_loaded(&self) -> Result<()> {
+        let pid = self
+            .server
+            .borrow()
+            .as_ref()
+            .context("the server is not started")?
+            .child
+            .id();
+        let err_path = self.dir.join("serve.err");
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            if heartbeat_pid(&self.reports) == Some(pid) {
+                return Ok(());
+            }
+            if let Some(server) = self.server.borrow_mut().as_mut()
+                && let Some(status) = server
+                    .child
+                    .try_wait()
+                    .context("waiting for opencode serve")?
+            {
+                bail!(
+                    "opencode serve ({pid}) exited before it loaded the plugin ({status}): {}",
+                    tail(&err_path)?.unwrap_or_default()
+                );
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "opencode serve ({pid}) loaded no work-report plugin within {READY_TIMEOUT:?} (see {})",
+                    err_path.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The environment of this machine's OpenCode processes: its own home and
+    /// XDG directories (the plugin's outbox and cache stay inside the fixture,
+    /// never the user's), the provider key of the fake, and nothing else.
+    fn apply_env(&self, command: &mut Command) -> Result<()> {
+        command.env(
+            "PATH",
+            std::env::var("PATH").context("the harness has no PATH")?,
+        );
+        command.env(PROVIDER_KEY, "fake-key");
+        // The server and its clients share a password; without one the server
+        // generates its own and the client is rejected.
+        command.env("OPENCODE_PASSWORD", &self.password);
+        for (name, value) in self.home.env() {
+            command.env(name, value);
+        }
+        // OpenCode keeps state and cache beside the configuration; both stay
+        // inside the fixture's home rather than in the user's.
+        let base = self.home.path().join(".local");
+        command
+            .env("XDG_STATE_HOME", base.join("state").display().to_string())
+            .env("XDG_CACHE_HOME", base.join("cache").display().to_string());
+        Ok(())
+    }
+}
+
+/// A free `127.0.0.1` port for one machine's server.
+fn free_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("reserving a port for opencode serve")?;
+    let port = listener
+        .local_addr()
+        .context("reading the port reserved for opencode serve")?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+/// A throwaway password for one machine's private server (`OPENCODE_PASSWORD`):
+/// unique per fixture, so two machines of a scenario never share one.
+fn machine_password() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("autosched-e2e-{:x}-{}", nanos, std::process::id())
+}
+
+/// Wait until the server answers on `port`. A server that exits first is a
+/// failure naming its log, never a silent timeout.
+fn wait_for_server(port: u16, err_path: &Path, child: &mut Child) -> Result<()> {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().context("waiting for opencode serve")? {
+            bail!(
+                "opencode serve exited before it listened ({status}): {}",
+                tail(err_path)?.unwrap_or_default()
+            );
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "opencode serve did not listen on 127.0.0.1:{port} within {READY_TIMEOUT:?}; its log is {}",
+                err_path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The pid the machine's heartbeat names, or `None` when it is missing or
+/// unreadable.
+fn heartbeat_pid(reports: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(reports.join("plugin.json")).ok()?;
+    let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+    record["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
 }
 
 /// The last lines of a file, for an error message.

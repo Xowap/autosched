@@ -116,6 +116,25 @@ describe("HeartbeatWriter", () => {
     expect(readdirSync(dir)).toEqual([HEARTBEAT_FILE]);
   });
 
+  test("keeps the latest upload block across a last_seen refresh (spec 05 §3a)", () => {
+    const dir = makeDir();
+    const heartbeat = writer(dir);
+    heartbeat.loaded(T0);
+    heartbeat.upload({ last_ok: "2026-10-28T08:51:30.000Z", last_error: null, pending: 2 });
+
+    // An event then flows and the refresh throttle has passed: the new record
+    // moves `last_seen` and still carries what the uploader last reported — the
+    // heartbeat can never lose the upload block to a `loaded`/`touch` write.
+    heartbeat.touch(T0 + HEARTBEAT_INTERVAL_MS);
+    expect(heartbeats(dir)).toEqual({
+      version: "0.1.0",
+      loaded_at: "2026-10-28T08:51:00.000Z",
+      last_seen: "2026-10-28T08:53:00.000Z",
+      pid: 4242,
+      upload: { last_ok: "2026-10-28T08:51:30.000Z", last_error: null, pending: 2 },
+    });
+  });
+
   test("reports a write that cannot happen instead of throwing", () => {
     const dir = makeDir();
     // A file where the machine directory should be: `mkdirSync` fails, and the
