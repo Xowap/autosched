@@ -266,6 +266,7 @@ impl LocalShell {
 
 impl Shell for LocalShell {
     fn run(&self, command: &str) -> ShellFuture<'_> {
+        let args = Self::args();
         let command = command.to_owned();
         Box::pin(async move {
             use tokio::io::AsyncWriteExt as _;
@@ -273,7 +274,7 @@ impl Shell for LocalShell {
                 RemoteFailure::new(command.clone(), format!("{what}: {source}"))
             };
             let mut child = tokio::process::Command::new("sh")
-                .arg("-s")
+                .args(&args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

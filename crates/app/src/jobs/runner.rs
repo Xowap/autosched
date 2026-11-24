@@ -21,7 +21,7 @@
 //! the timer, the job clients — is injected by the composition root; there is
 //! no global state and no environment read here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -455,14 +455,18 @@ impl JobDeps {
         // still an error, and comes back from `ingest_local`.
         let mut events = 0;
         let mut invalid = 0;
-        let mut machines = 0;
+        // The machines that report, **by name**: one machine whose live events
+        // are on S3 and whose tree is also read here or over ssh is one machine,
+        // not two (spec 05 §5, and spec 12 §2: a machine's name is the same
+        // `<machine>` in every place).
+        let mut machines: BTreeSet<String> = BTreeSet::new();
         if root.is_dir() {
             let local = autosched_worklog::ingest_local(database, &root, now)
                 .await
                 .with_context(|| format!("ingesting {}", root.display()))?;
             events = local.events;
             invalid = local.invalid;
-            machines = 1;
+            machines.insert(machine);
         }
         let mut failed = 0;
         for remote in &settings.work_reports.remote {
@@ -472,7 +476,7 @@ impl JobDeps {
                 .with_context(|| format!("ingesting {} over ssh", remote.name))?;
             events += summary.events;
             invalid += summary.invalid;
-            machines += 1;
+            machines.insert(remote.name.clone());
             failed += summary.failures.len();
         }
 
@@ -492,15 +496,16 @@ impl JobDeps {
                 )
                 .await
                 .context("ingesting the live work reports on S3")?;
-                s3_machines = summary.machines;
+                s3_machines = summary.machines.len();
                 s3_events = summary.events;
                 invalid += summary.invalid;
-                machines += summary.machines;
+                machines.extend(summary.machines);
                 events += summary.events;
                 false
             }
             None => true,
         };
+        let machines = machines.len();
 
         let named = self
             .fetch_marked_tickets(tuning.min_confidence, now)

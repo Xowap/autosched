@@ -21,7 +21,7 @@ use autosched_app::services::Services;
 use autosched_app::settings::window::{
     AccountKind, AccountRef, BACKUP_NOW_ID, CALL_PLAN_ID, DEMO_NOTE_ID, FORM_ID, IMPORT_HISTORY_ID,
     INSTALL_PLUGIN_ID, LAST_IMPORT_ID, OPEN_DATA_FOLDER_ID, PLUGIN_STATE_ID, RESTORE_ID, Status,
-    StatusKey, TRAIN_ON_HISTORY_ID, install_plugin_id, plugin_state_id,
+    StatusKey, TRAIN_ON_HISTORY_ID, install_plugin_id, plugin_state_id, remote_error_id,
 };
 use autosched_app::settings::{SETTINGS_WINDOW_ID, SettingsSection, SettingsWindow};
 use autosched_app::testing::{open_app, wait_for_ui};
@@ -228,11 +228,20 @@ fn linear_account(fixture: &Fixture, id: i32) -> autosched_db::row::LinearAccoun
     })
 }
 
-/// The stored JSON of one settings section, if any.
+/// The stored JSON of one settings section of the fixture's database, if any.
 fn stored_section(fixture: &Fixture, section: SettingsSection) -> Option<serde_json::Value> {
+    stored_section_of(&fixture.services, &fixture.database, section)
+}
+
+/// The stored JSON of one settings section of a database, if any.
+fn stored_section_of(
+    services: &Services,
+    database: &DatabaseConnection,
+    section: SettingsSection,
+) -> Option<serde_json::Value> {
     let key = section.stored().expect("a stored section").key();
-    let database = fixture.database.clone();
-    run(&fixture.services, async move {
+    let database = database.clone();
+    run(services, async move {
         repo::settings::get_raw(&database, key)
             .await
             .expect("the setting loads")
@@ -1266,6 +1275,82 @@ async fn the_work_reports_section_reports_the_plugin_of_every_machine(cx: &mut T
     });
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].status, "ok");
+}
+
+/// A remote machine's `ssh args` field is POSIX shell words (spec 05 §5): a
+/// value whose quoting does not close is refused under the row and never
+/// reaches the database, and the documented Incus `ProxyCommand` round-trips
+/// through the field as the arguments `ssh` reads.
+#[gpui_kit::test]
+async fn a_remote_machines_ssh_args_are_posix_shell_words(cx: &mut TestAppContext) {
+    let fixture = MachinesFixture::new(settings_with_remote());
+    let (handle, view) = open_settings_at(
+        cx,
+        &fixture.services,
+        SettingsSection::WorkReports,
+        (1100., 1400.),
+    );
+    loaded(cx, handle, &view);
+
+    let ssh_args: ElementId = (
+        ElementId::from("settings-remote-field"),
+        "0.ssh_args".to_owned(),
+    )
+        .into();
+
+    // An unclosed quote: the row says what the field refused and the section is
+    // not saved (a half-taken word list is not what the user typed).
+    type_into(cx, handle, ssh_args.clone(), "-o 'ProxyCommand=incus exec");
+    click(cx, handle, SettingsSection::WorkReports.save_id());
+    wait_until(cx, |cx| {
+        matches!(
+            status(cx, &view, StatusKey::Section(SettingsSection::WorkReports)),
+            Some(Status::Failed(_))
+        ) && label_of(cx, handle, remote_error_id(0)).contains("do not parse")
+    });
+    assert_eq!(
+        stored_section_of(
+            &fixture.services,
+            &fixture.database,
+            SettingsSection::WorkReports
+        ),
+        None,
+        "a value the field cannot parse never reaches the database"
+    );
+
+    // The documented value: the `ProxyCommand` is one shell word, the `ssh`
+    // arguments are the words the field stores.
+    type_into(
+        cx,
+        handle,
+        ssh_args,
+        "-o 'ProxyCommand=incus exec chulak:opencode --project opencode -- nc 127.0.0.1 22' \
+         -o HostKeyAlias=opencode.chulak -o StrictHostKeyChecking=accept-new",
+    );
+    click(cx, handle, SettingsSection::WorkReports.save_id());
+    wait_until(cx, |cx| {
+        matches!(
+            status(cx, &view, StatusKey::Section(SettingsSection::WorkReports)),
+            Some(Status::Done(_))
+        )
+    });
+    let stored = stored_section_of(
+        &fixture.services,
+        &fixture.database,
+        SettingsSection::WorkReports,
+    )
+    .expect("the section saved");
+    assert_eq!(
+        stored["remote"][0]["ssh_args"],
+        serde_json::json!([
+            "-o",
+            "ProxyCommand=incus exec chulak:opencode --project opencode -- nc 127.0.0.1 22",
+            "-o",
+            "HostKeyAlias=opencode.chulak",
+            "-o",
+            "StrictHostKeyChecking=accept-new"
+        ])
+    );
 }
 
 /// The four states the plugin row has to tell apart (spec 05 §3): nothing

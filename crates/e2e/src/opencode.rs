@@ -188,22 +188,6 @@ impl OpenCode {
         serde_json::from_str(&text).with_context(|| format!("{}: {text:?}", path.display()))
     }
 
-    /// Every line the plugin wrote, as the JSONL contract of spec 05 §1.
-    pub fn events(&self) -> Result<Vec<serde_json::Value>> {
-        let mut events = Vec::new();
-        for file in jsonl_files(&self.reports)? {
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("reading {}", file.display()))?;
-            for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                events.push(
-                    serde_json::from_str(line)
-                        .with_context(|| format!("{}: {line:?}", file.display()))?,
-                );
-            }
-        }
-        Ok(events)
-    }
-
     /// Run `prompt` through the real client against this machine's server, in
     /// its repository, and wait for the client to finish. The transcript
     /// (stdout) and the diagnostics (stderr) are kept beside the fixture.
@@ -439,31 +423,6 @@ fn tail(path: &Path) -> Result<Option<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
-}
-
-/// The `*.jsonl` files under `root`, oldest first.
-fn jsonl_files(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in
-            std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
-        {
-            let path = entry
-                .with_context(|| format!("reading {}", dir.display()))?
-                .path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension == "jsonl")
-            {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
 }
 
 /// A temporary git repository with one commit, so `git switch -c <branch>`

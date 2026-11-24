@@ -35,29 +35,31 @@ use crate::jsonl;
 
 /// Prefix of the `ingest_cursor.source` of a machine's S3 live events
 /// (spec 01: `s3:<machine>`).
-pub const S3_SOURCE_PREFIX: &str = "s3:";
+const S3_SOURCE_PREFIX: &str = "s3:";
 
 /// The directory the work reports live under in the bucket, under the backup
 /// prefix (spec 05 §1).
-pub const WORK_REPORTS_DIR: &str = "work-reports";
+const WORK_REPORTS_DIR: &str = "work-reports";
 
 /// The live-event directory of one machine (spec 05 §1).
-pub const LIVE_DIR: &str = "live";
+const LIVE_DIR: &str = "live";
 
 /// How far back of the cursor a run lists, to cover two OpenCode processes of
 /// one machine and in-flight `PUT`s (spec 05 §5: the 10-minute overlap).
-pub const OVERLAP_MINUTES: i64 = 10;
+const OVERLAP_MINUTES: i64 = 10;
 
 /// The `ingest_cursor.source` of one machine's live events (spec 01).
-pub fn s3_source(machine: &str) -> String {
+fn s3_source(machine: &str) -> String {
     format!("{S3_SOURCE_PREFIX}{machine}")
 }
 
 /// What one S3 live-event ingestion run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct S3IngestSummary {
-    /// Machines that had at least one new object.
-    pub machines: usize,
+    /// Names of the machines that had at least one new object, sorted: a caller
+    /// counts them across the other report sources without counting one machine
+    /// twice (spec 05 §5).
+    pub machines: Vec<String>,
     /// Objects read.
     pub objects: usize,
     /// Bytes read.
@@ -102,7 +104,7 @@ pub async fn ingest_s3(
             continue;
         }
         objects.sort_by(|a, b| a.location.cmp(&b.location));
-        summary.machines += 1;
+        summary.machines.push(machine);
 
         let mut newest = cursor;
         for object in objects {
@@ -333,7 +335,7 @@ mod tests {
         let summary = ingest_s3(&database, &store, "autosched", now)
             .await
             .unwrap();
-        assert_eq!(summary.machines, 2);
+        assert_eq!(summary.machines, ["carter", "zbook"], "sorted by name");
         assert_eq!(summary.objects, 2);
         assert_eq!(summary.events, 3, "all three events are new");
         assert_eq!(summary.invalid, 0);

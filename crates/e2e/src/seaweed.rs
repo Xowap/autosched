@@ -93,16 +93,14 @@ impl Seaweed {
         use object_store::path::Path as ObjectPath;
         use object_store::{ObjectStore as _, ObjectStoreExt as _};
 
-        let store = object_store::aws::AmazonS3Builder::new()
-            .with_endpoint(&self.endpoint)
-            .with_region("us-east-1")
-            .with_bucket_name(&self.bucket)
-            .with_virtual_hosted_style_request(false)
-            .with_allow_http(true)
-            .with_access_key_id(&self.access_key)
-            .with_secret_access_key(&self.secret_key)
-            .build()
-            .context("building the S3 client of the scenario bucket")?;
+        // The same client construction the app uses (`clients::s3`), so the
+        // gateway is read exactly as the app would read it.
+        let store = autosched_app::clients::s3(
+            &self.backup_settings(prefix),
+            &self.access_key,
+            &self.secret_key,
+        )
+        .context("building the S3 client of the scenario bucket")?;
 
         let runtime =
             tokio::runtime::Runtime::new().context("a tokio runtime for the bucket read")?;

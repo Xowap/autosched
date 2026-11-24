@@ -77,13 +77,12 @@ pub use remote::{
     remote_source, tail_command,
 };
 pub use report::report;
-pub use s3::{S3_SOURCE_PREFIX, S3IngestSummary, ingest_s3, s3_source};
+pub use s3::{S3IngestSummary, ingest_s3};
 pub use shell::{
     CommandOutput, LocalShell, RemoteFailure, Shell, ShellFuture, SshShell, format_ssh_args,
     parse_ssh_args,
 };
 pub use upload::{
-    REMOTE_UPLOAD_CREDENTIALS_PATH, UPLOAD_CREDENTIALS_DIR, UPLOAD_CREDENTIALS_FILE,
-    UploadCredentials, WRITE_CREDENTIALS_LABEL, upload_credentials_path, upload_credentials_script,
+    REMOTE_UPLOAD_CREDENTIALS_PATH, UploadCredentials, upload_credentials_path,
     write_upload_credentials,
 };

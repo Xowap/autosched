@@ -20,18 +20,18 @@ use crate::error::{Error, Result};
 use crate::shell::{Shell, quote, shell_path};
 
 /// Name of the credentials file inside its directory (spec 05 §3a).
-pub const UPLOAD_CREDENTIALS_FILE: &str = "work-report-upload.json";
+const UPLOAD_CREDENTIALS_FILE: &str = "work-report-upload.json";
 
 /// The credentials file of a remote machine (spec 05 §3a): `~` is expanded by
 /// that machine's own shell, the only one that knows its home.
 pub const REMOTE_UPLOAD_CREDENTIALS_PATH: &str = "~/.config/autosched/work-report-upload.json";
 
 /// The directory of [`UPLOAD_CREDENTIALS_FILE`] inside a config directory.
-pub const UPLOAD_CREDENTIALS_DIR: &str = "autosched";
+const UPLOAD_CREDENTIALS_DIR: &str = "autosched";
 
 /// The redacted label a failed credentials write is reported under
 /// (spec 05 §3a): the command carries a secret, so its text is never shown.
-pub const WRITE_CREDENTIALS_LABEL: &str = "write upload credentials";
+const WRITE_CREDENTIALS_LABEL: &str = "write upload credentials";
 
 /// What the plugin uploads its live events with (spec 05 §3a): the backup's
 /// endpoint, region, bucket and prefix, and the upload key.
@@ -79,7 +79,7 @@ pub fn upload_credentials_path(config_dir: &std::path::Path) -> std::path::PathB
 /// `path` is a shell path: a leading `~` is expanded by the machine's own
 /// shell. `payload` is the JSON object, single-quoted so nothing in it is
 /// expanded or split.
-pub fn upload_credentials_script(path: &str, payload: &str) -> String {
+fn upload_credentials_script(path: &str, payload: &str) -> String {
     let parent = path
         .rsplit_once('/')
         .map(|(parent, _)| parent)

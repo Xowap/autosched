@@ -43,7 +43,7 @@ use crate::settings::window::{
     OPEN_DATA_FOLDER_ID, PLUGIN_STATE_ID, PluginState, Plugins, RESTORE_ID, SETTINGS_WINDOW_ID,
     SettingsWindow, Status, StatusKey, TRAIN_ON_HISTORY_ID, account_button_id, account_card_id,
     account_input_id, account_key, add_id, install_plugin_id, one_line, plugin_state_id,
-    remote_key, remove_remote_id, test_id, test_remote_id,
+    remote_error_id, remote_key, remove_remote_id, test_id, test_remote_id,
 };
 use crate::shell::{ago, space};
 
@@ -1152,6 +1152,9 @@ impl SettingsWindow {
                 match self.remote_errors.get(&index) {
                     Some(error) => this.child(
                         div()
+                            .id(remote_error_id(index))
+                            .test_support()
+                            .aria_label(SharedString::from(error.clone()))
                             .text_sm()
                             .text_color(cx.theme().danger)
                             .child(error.clone()),

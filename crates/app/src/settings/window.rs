@@ -189,6 +189,12 @@ pub fn plugin_state_id(index: usize) -> ElementId {
     (ElementId::from("settings-plugin-state"), index.to_string()).into()
 }
 
+/// Element id of the message shown under remote machine `index`'s `ssh args`
+/// field when the value does not parse as POSIX shell words (spec 05 §5).
+pub fn remote_error_id(index: usize) -> ElementId {
+    (ElementId::from("settings-remote-error"), index.to_string()).into()
+}
+
 /// Element id of the **Train on history** button of the Estimation section
 /// (spec 06 §7).
 pub const TRAIN_ON_HISTORY_ID: &str = "settings-train-on-history";
