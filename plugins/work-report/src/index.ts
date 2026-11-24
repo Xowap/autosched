@@ -36,7 +36,7 @@ import type { DetectorOptions } from "./types.ts";
 const PLUGIN_ID = "autosched.work-report";
 
 /** Flush interval when the option is absent (spec 05 §3a). */
-export const DEFAULT_FLUSH_SECONDS = 60;
+const DEFAULT_FLUSH_SECONDS = 60;
 
 export interface PluginConfig {
   machine: string;

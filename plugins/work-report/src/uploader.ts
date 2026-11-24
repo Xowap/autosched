@@ -32,10 +32,10 @@ import type { EventSink } from "./writer.ts";
 export const DEFAULT_FLUSH_MS = 60_000;
 
 /** The outbox directory mode (spec 05 §3a). */
-export const OUTBOX_DIR_MODE = 0o700;
+const OUTBOX_DIR_MODE = 0o700;
 
 /** The outbox file mode (spec 05 §3a). */
-export const OUTBOX_FILE_MODE = 0o600;
+const OUTBOX_FILE_MODE = 0o600;
 
 /** One upload: the object key, its body, and the credentials to use. */
 export interface PutTarget {
@@ -93,7 +93,7 @@ export function objectKey(prefix: string, machine: string, pid: number, n: numbe
 }
 
 export class Uploader implements EventSink {
-  readonly outboxDir: string;
+  private readonly outboxDir: string;
   private readonly machine: string;
   private readonly readCredentials: () => CredentialsResult;
   private readonly objectPut: ObjectPut;

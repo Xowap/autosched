@@ -118,13 +118,6 @@ export const KIND_END = "end";
 
 export type EventKind = typeof KIND_ACTIVITY | typeof KIND_MARKER | typeof KIND_END;
 
-/**
- * Live events are uploaded to S3 (spec 05 §3a); the history backfill writes
- * `backfill/`. `live/` is kept for the legacy `live/<date>.jsonl` files that
- * plugin versions before 0.2.0 wrote, which ingestion still reads.
- */
-export type EventStream = "live" | "backfill";
-
 /** Fields every event carries; `id` is `sha1(session_id|message_id|kind|ticket|role)`. */
 export interface WorkEventBase {
   /** Contract version. */
