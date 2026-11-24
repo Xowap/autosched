@@ -233,31 +233,27 @@ re-import replaces what an older version of the detector recorded for those
 sessions. The ingestion job runs every 2 minutes and reads new report lines
 incrementally.
 
-### Uploading: the upload key and the backup bucket
+### Uploading: the backup bucket and the backup key
 
 The plugin does not write its live events on the machine: it uploads one object
 per minute of activity to the **backup bucket** (Settings › Backup), under
 `<prefix>/work-reports/<machine>/live/`. The app reads them from there — no ssh
-entry is needed for a machine's live events. Two things are needed:
+entry is needed for a machine's live events. One configuration is needed:
 
 - **Settings › Backup** — endpoint, region and bucket (the same bucket the
-  database is backed up to).
-- **Settings › Work reports › Upload access key / Upload secret key** — the key
-  the plugin uploads with. It is **not** the backup key: the credentials file
-  sits on machines where AI agents run shell commands as your user, so it must
-  be revocable on its own. *Install plugin* writes it to each machine as
-  `~/.config/autosched/work-report-upload.json` (`0600` in a `0700` directory)
-  and refuses to install — naming what is missing — when the bucket or either
-  key is absent.
+  database is backed up to), and the **access key / secret key**. The plugin
+  uploads with that same key: there is no separate upload key. *Install plugin*
+  writes it to each machine as `~/.config/autosched/work-report-upload.json`
+  (`0600` in a `0700` directory) and refuses to install — naming what is missing
+  in Settings › Backup — when the endpoint, the bucket or the key is absent.
 
 On a DigitalOcean Space, create a **limited-access Spaces key** scoped to that
-bucket (Spaces cannot scope a key to a prefix) and paste its key id and secret
-into *Upload access key* / *Upload secret key*, and the full-access key into
-Settings › Backup. **Turn on bucket versioning** (Spaces: bucket *Settings* ▸
-*Versioning*): since the key cannot be scoped to the `work-reports/` prefix, a
-leaked upload key could write over backups — versioning is what keeps the old
-versions recoverable. Keeping the two keys separate means you can delete the
-upload key on its own without touching the backup key.
+bucket (Spaces cannot scope a key to a prefix) and paste it into Settings ›
+Backup › *Access key* / *Secret key* — not a Full Access key. **Turn on bucket
+versioning** (Spaces: bucket *Settings* ▸ *Versioning*): since the key cannot be
+scoped to the `work-reports/` prefix, a key leaked from a machine where AI
+agents run shell commands as your user could write over backups, and versioning
+is what keeps the old versions recoverable.
 
 A machine reachable only through **Incus** is an ordinary remote entry: its
 *ssh args* are POSIX shell words, so quote the `ProxyCommand` as one word —
@@ -371,8 +367,7 @@ Common cases:
   Estimation. The chat model can be changed the same way.
 - **The keyring** — API keys are stored in the OS keyring (Secret Service) as
   items labelled `Autosched: <name>` (`linear/1`, `everhour/1`,
-  `openrouter/api_key`, `backup/access_key`, `backup/secret_key`,
-  `work_reports/upload_access_key`, `work_reports/upload_secret_key`); the
+  `openrouter/api_key`, `backup/access_key`, `backup/secret_key`); the
   Settings
   window shows a warning band with the cause when the Secret Service is not
   reachable or locked, and no key can be read or written until it answers again.

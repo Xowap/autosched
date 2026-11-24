@@ -535,8 +535,8 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Write the OpenCode configuration of one machine: the fake provider, the
-/// plugin with its options (`machine`, `dir`, and — with an upload key — the
-/// `credentials` path and a low `flushSeconds`, spec 05 §3a) and the fake
+/// plugin with its options (`machine`, `dir`, and — with upload credentials —
+/// the `credentials` path and a low `flushSeconds`, spec 05 §3a) and the fake
 /// model.
 fn write_config(
     home: &TempHome,

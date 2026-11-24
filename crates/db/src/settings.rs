@@ -113,16 +113,11 @@ impl Section {
 pub mod secret {
     /// OpenRouter API key (estimation).
     pub const OPENROUTER: &str = "openrouter/api_key";
-    /// S3 access key id (backup).
+    /// S3 access key id (backup). The plugin on each machine uploads its live
+    /// events with the same key (spec 05 §3a): there is no separate upload key.
     pub const BACKUP_ACCESS_KEY: &str = "backup/access_key";
     /// S3 secret access key (backup).
     pub const BACKUP_SECRET_KEY: &str = "backup/secret_key";
-    /// S3 access key id of the work-report **upload key** (spec 05 §3a): the
-    /// credential the plugin on each machine uploads live events with. It is a
-    /// key of its own, not the backup key, so it can be revoked on its own.
-    pub const WORK_REPORTS_UPLOAD_ACCESS_KEY: &str = "work_reports/upload_access_key";
-    /// S3 secret access key of the work-report upload key (spec 05 §3a).
-    pub const WORK_REPORTS_UPLOAD_SECRET_KEY: &str = "work_reports/upload_secret_key";
 
     /// API key of a Linear account (spec 13).
     pub fn linear(account_id: i32) -> String {
@@ -996,14 +991,6 @@ mod tests {
         assert_eq!(secret::linear(7), "linear/7");
         assert_eq!(secret::everhour(3), "everhour/3");
         assert_eq!(secret::OPENROUTER, "openrouter/api_key");
-        assert_eq!(
-            secret::WORK_REPORTS_UPLOAD_ACCESS_KEY,
-            "work_reports/upload_access_key"
-        );
-        assert_eq!(
-            secret::WORK_REPORTS_UPLOAD_SECRET_KEY,
-            "work_reports/upload_secret_key"
-        );
     }
 
     #[test]

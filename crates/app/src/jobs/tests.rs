@@ -1458,10 +1458,9 @@ fn remote_machine(name: &str) -> autosched_db::settings::RemoteMachine {
 /// A harness whose work-report actions run on fake machines the test can read,
 /// with no Linear account (nothing here needs one).
 ///
-/// Backup endpoint and bucket are set and the plugin's **upload key** is in the
+/// Backup endpoint and bucket are set and both **backup keys** are in the
 /// secret store, so **Install plugin** can follow the install with the
-/// credentials file of spec 05 §3a (the backup *credentials* stay absent: the
-/// S3 ingestion is then skipped, which a test asserts through the summary).
+/// credentials file of spec 05 §3a — the plugin uploads with the backup key.
 async fn machines_harness(
     machine: &str,
     remotes: Vec<autosched_db::settings::RemoteMachine>,
@@ -1479,12 +1478,12 @@ async fn machines_harness(
     let machines = clients.machines();
     let secrets = Arc::new(MemorySecrets::with([
         (
-            secret::WORK_REPORTS_UPLOAD_ACCESS_KEY.to_owned(),
-            "upload-key-id".to_owned(),
+            secret::BACKUP_ACCESS_KEY.to_owned(),
+            "backup-key-id".to_owned(),
         ),
         (
-            secret::WORK_REPORTS_UPLOAD_SECRET_KEY.to_owned(),
-            "upload-secret-key".to_owned(),
+            secret::BACKUP_SECRET_KEY.to_owned(),
+            "backup-secret-key".to_owned(),
         ),
     ]));
     let harness = Harness::start(db, None, settings, clients, secrets);
@@ -1546,16 +1545,16 @@ async fn the_plugin_install_reaches_the_machine_it_was_asked_for() {
             .any(|command| command.starts_with("printf %s ")),
         "{commands:?}"
     );
-    // The upload credentials file of spec 05 §3a went with it, carrying the
-    // Backup settings and the upload key — and only through the shell's stdin.
+    // The credentials file of spec 05 §3a went with it, carrying the Backup
+    // settings and the backup key — and only through the shell's stdin.
     let credentials = shell
         .read("/home/fake/.config/autosched/work-report-upload.json")
         .expect("the upload credentials were written on that machine");
     let credentials: serde_json::Value =
         serde_json::from_slice(&credentials).expect("the credentials are JSON");
     assert_eq!(credentials["bucket"], "autosched-test");
-    assert_eq!(credentials["access_key_id"], "upload-key-id");
-    assert_eq!(credentials["secret_access_key"], "upload-secret-key");
+    assert_eq!(credentials["access_key_id"], "backup-key-id");
+    assert_eq!(credentials["secret_access_key"], "backup-secret-key");
     assert_eq!(
         credentials["region"], "ams3",
         "the backup's region goes with the rest"
@@ -1580,7 +1579,7 @@ async fn the_plugin_install_reaches_the_machine_it_was_asked_for() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn installing_without_the_upload_key_is_refused() {
+async fn installing_without_the_backup_key_is_refused() {
     let server = fake_linear(None).await;
     let (db, mut settings) = database().await;
     settings.work_reports.machine_name = "refuse-key".to_owned();
@@ -1601,9 +1600,10 @@ async fn installing_without_the_upload_key_is_refused() {
         })
         .await;
     let Outcome::Failed { message, .. } = event.outcome() else {
-        panic!("an install without an upload key must be refused: {event:?}");
+        panic!("an install without a backup key must be refused: {event:?}");
     };
-    assert!(message.contains("upload access key"), "{message}");
+    assert!(message.contains("Settings › Backup"), "{message}");
+    assert!(message.contains("access key"), "{message}");
 
     // The plugin did not land: an install that cannot be followed by the
     // credentials of §3a is refused whole.
@@ -1621,7 +1621,7 @@ async fn installing_without_the_upload_key_is_refused() {
 async fn installing_without_a_bucket_is_refused() {
     let server = fake_linear(None).await;
     let (db, settings) = database().await;
-    // The bucket is empty (the default); the upload key is there, so the
+    // The bucket is empty (the default); the backup key is there, so the
     // refusal is about Backup, not the key.
     let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now()));
     let clients = Arc::new(FakeJobClients::new(
@@ -1630,12 +1630,12 @@ async fn installing_without_a_bucket_is_refused() {
     ));
     let secrets = Arc::new(MemorySecrets::with([
         (
-            secret::WORK_REPORTS_UPLOAD_ACCESS_KEY.to_owned(),
-            "upload-key-id".to_owned(),
+            secret::BACKUP_ACCESS_KEY.to_owned(),
+            "backup-key-id".to_owned(),
         ),
         (
-            secret::WORK_REPORTS_UPLOAD_SECRET_KEY.to_owned(),
-            "upload-secret-key".to_owned(),
+            secret::BACKUP_SECRET_KEY.to_owned(),
+            "backup-secret-key".to_owned(),
         ),
     ]));
     let mut harness = Harness::start(db, None, settings, clients, secrets);
