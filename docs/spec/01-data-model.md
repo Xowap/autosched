@@ -91,8 +91,8 @@ Index on (`session_id`, `ts`), on `ticket`.
 (delete + insert in one transaction).
 
 ### `ingest_cursor`
-`source` text PK (e.g. `local`, `remote:laptop`, `file:<path>`), `position`
-text (opaque: byte offset per file JSON), `updated_at`.
+`source` text PK (e.g. `local`, `remote:laptop`, `file:<path>`, `s3:<machine>`), `position`
+text (opaque: byte offset per file JSON; for `s3:` the newest ingested key's timestamp), `updated_at`.
 
 ### `estimate_aspect`
 `issue_id`, `aspect` (see 06), `text`, `content_hash` (hash of the issue

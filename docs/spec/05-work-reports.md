@@ -9,10 +9,15 @@ KFF-129: worked on from [2026-10-20 09:12, 2026-10-20 11:40], [2026-10-21 14:03,
 
 ## 1. Event format (JSONL, shared contract)
 
-One JSON object per line, UTF-8, `\n` terminated. Files live under
+One JSON object per line, UTF-8, `\n` terminated. **Live events go to S3**
+(§3a): one object per minute of activity, under the bucket and prefix of the
+backup (spec 07):
+`<backup prefix>/work-reports/<machine>/live/<YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`.
+The history **backfill** stays on the machine's disk, under
 `$XDG_DATA_HOME/autosched/work-reports/<machine>/` (default
-`~/.local/share/autosched/work-reports/<machine>/`):
-live events in `live/<YYYY-MM-DD>.jsonl`, backfill in `backfill/<YYYY-MM-DD>.jsonl`.
+`~/.local/share/autosched/work-reports/<machine>/`), in
+`backfill/<YYYY-MM-DD>.jsonl`. `live/<YYYY-MM-DD>.jsonl` files written there by
+plugin versions before 0.2.0 are still ingested, never written again.
 `<machine>` = `os.hostname()` unless overridden by plugin option `machine`.
 
 The same machine directory holds the plugin's **heartbeat** `plugin.json` (§3),
@@ -133,9 +138,10 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
     `session.created` (to learn `parentID`), `session.archived` /
     `session.deleted` (→ `end`);
   - one `activity` per user prompt and one per assistant message id (first time seen).
-- Writing: append lines with `fs.appendFile` to today's file (create dirs).
-  Never throw out of hooks: catch, log via `console.error` with the
-  `[autosched]` prefix, continue. Must add < 5 ms per event (no network).
+- Writing: events are buffered in memory and uploaded to S3 once a minute
+  (§3a); the capture path itself never touches the network. Never throw out
+  of hooks: catch, log via `console.error` with the `[autosched]` prefix,
+  continue. Must add < 5 ms per event.
 - **Heartbeat** (`plugin.json` in the machine directory, §1): written the moment
   OpenCode loads the plugin and refreshed while events flow, at most once every
   2 minutes. `{version, loaded_at, last_seen, pid}` — `version` from the
@@ -166,7 +172,9 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   exactly when no such process is left for the user who wrote the heartbeat).
   The success line of **Install plugin** repeats the restart, because installing
   alone never loads anything into a running OpenCode.
-- Options: `machine`, `dir`, `threshold`, `teamKeys`, `featureSkills`.
+- Options: `machine`, `dir`, `threshold`, `teamKeys`, `featureSkills`,
+  `credentials` (path of the upload credentials, §3a), `flushSeconds`
+  (default 60; the e2e harness sets it low).
 - Install: Settings › Work reports › **Install plugin** (local, and per remote) copies the plugin to
   `~/.config/opencode/plugins/autosched-work-report/` (and runs `bun install`
   there) on the local or remote machine. Verify against the V2 docs whether a
@@ -174,6 +182,63 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   path to the `plugins` array of `~/.config/opencode/opencode.json` preserving
   all other content (JSONC-aware: if the file has comments, refuse and print
   the line to add).
+  The installer also writes the **upload credentials** of §3a on that machine
+  and refuses to install (saying what is missing) when Settings › Backup has no
+  endpoint/bucket or Settings › Work reports has no upload key.
+  OpenCode configurations managed by IaC (the chulak `opencode` container
+  templates `~/.config/opencode/opencode.json` on every run) are never edited:
+  the plugin is found by directory discovery.
+
+## 3a. Upload to S3 (plugin ≥ 0.2.0)
+
+- **Batching.** Events are appended to an in-memory chunk. Every
+  `flushSeconds` (60) a non-empty chunk is sealed into the **outbox**
+  `$XDG_STATE_HOME/autosched/work-report-outbox/<machine>/` (default
+  `~/.local/state/…`; dir `0700`, file `0600`, written atomically) and the
+  outbox is uploaded, oldest first, one `PUT` per chunk; a chunk is deleted
+  from the outbox only after its `PUT` succeeded. Nothing is uploaded when
+  nothing happened. The cleanup of the plugin (OpenCode stopping) seals the
+  chunk; a plugin that starts uploads what the outbox still holds (a crash, a
+  machine offline for days loses nothing). The outbox is outside the report
+  tree: ingestion never reads it.
+- **Object names** are taken when the upload *starts*, not when the chunk was
+  sealed: `<prefix>/work-reports/<machine>/live/<UTC YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`
+  (`n` a per-process counter). Keys of one machine therefore grow with that
+  machine's clock even when a backlog is uploaded late, which is what the
+  ingestion cursor of §5 relies on. A `PUT` that failed after the store kept
+  the object is uploaded again under a new name: harmless, ingestion dedupes
+  event ids.
+- **Client.** `Bun.S3Client` (OpenCode runs plugins in Bun: no dependency),
+  path-style requests, behind an injected `ObjectPut` port (fake in tests).
+- **Credentials** live in one file per machine,
+  `$XDG_CONFIG_HOME/autosched/work-report-upload.json` (default
+  `~/.config/autosched/`, plugin option `credentials` overrides the path):
+  `{ "endpoint", "region", "bucket", "prefix", "access_key_id", "secret_access_key" }`.
+  Rules, all enforced:
+  - the file is the user's, mode `0600` in a `0700` directory; the plugin
+    refuses a file any other user can read (like `ssh` with a private key) and
+    says so — events stay in the outbox until it is fixed. It is re-read at
+    every flush, so fixing it needs no restart;
+  - never in `opencode.json` (shared, often generated by IaC), never in the
+    environment (every tool call of every agent would inherit it), never in
+    argv, never logged, never in SQLite (the database is backed up to the same
+    bucket);
+  - the key is the **upload key** of Settings › Work reports (keyring items
+    `work_reports/upload_access_key`, `work_reports/upload_secret_key`), not the
+    backup key: the file sits on machines where AI agents run arbitrary shell
+    commands as the same user, so it must be revocable on its own. The user
+    guide recommends a DigitalOcean *limited-access* Spaces key on this bucket
+    only and bucket versioning (Spaces cannot scope a key to a prefix, so
+    versioning is what keeps a leaked upload key from destroying backups);
+  - the app's installer writes it through the machine's `Shell` **stdin**
+    (`umask 077`, temporary file, `chmod 600`, `mv`), never through argv; the
+    command that carries it is reported under a redacted label (`write upload
+    credentials`), never as its text, in failures, logs and Activity.
+- **Status.** The heartbeat (§3) gains
+  `"upload": { "last_ok": <iso> | null, "last_error": <string> | null, "pending": <chunks in the outbox> }`;
+  a change between succeeding and failing is written at once (the 2-minute
+  throttle applies to `last_seen` only). The plugin row of Settings › Work
+  reports appends `· uploaded <ago>` or `· uploads failing: <error> (<n> waiting)`.
 
 ## 4. History backfill (`plugins/work-report/src/backfill.ts`, run with `bun`)
 
@@ -218,6 +283,16 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   tickets the confident markers name that are not cached (spec 02 §5, ≤ 20
   aliases per query; unknown identifiers remembered 7 days per account). A
   marker is "not cached" only when no enabled account has the ticket.
+- **S3 (live events, every machine)**: when Settings › Backup is configured,
+  list `<prefix>/work-reports/` (delimiter `/`) to discover the machines — no
+  remote entry is needed for a machine's live events, so a machine reachable
+  by no shell still reports. Per machine, the cursor `ingest_cursor["s3:<machine>"]`
+  is the timestamp of the newest key ingested; a run lists
+  `…/<machine>/live/` *after* the key of `cursor − 10 min` and reads every
+  object listed (objects are immutable: whole-object `GET`). The 10-minute
+  overlap covers two OpenCode processes of one machine and in-flight `PUT`s;
+  re-read events are deduped by id and are not counted as ingested. Uses the
+  backup's `object_store` client and credentials (read access).
 - Local: walk `work-reports/**.jsonl`; for each file keep a byte-offset cursor in
   `ingest_cursor` (`position` JSON `{ "<relpath>": offset }`); read only
   complete lines past the offset. Backfill files that are rewritten (size
@@ -232,6 +307,12 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   nothing ("no work reports there yet"), like this machine's; an unreachable
   machine (another network, asleep) is a logged, non-fatal failure and its
   cursors make the next reachable run catch up.
+- `LocalShell` sends its command on stdin too (`sh -s`), like `SshShell`: no
+  command (and no secret in one) ever appears in a process's argv.
+- **Machines behind a jump.** A remote entry's `ssh_args` are POSIX shell
+  words (the Settings field parses and shows them with quoting), so a machine
+  reachable only through Incus is an ordinary entry, e.g. `ssh = remy@opencode`,
+  `ssh_args = -o 'ProxyCommand=incus exec chulak:opencode --project opencode -- nc 127.0.0.1 22' -o HostKeyAlias=opencode.chulak -o StrictHostKeyChecking=accept-new`.
 - Remote (per configured remote machine): use the system `ssh` binary with
   `-o BatchMode=yes -o ConnectTimeout=10`:
   1. `ssh <host> "cd <path> && find . -name '*.jsonl' -printf '%P\t%s\t%T@\n'"`
