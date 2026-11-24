@@ -1,9 +1,9 @@
 //! The plugin's S3 upload credentials file (spec 05 §3a).
 //!
 //! The live plugin of plugin ≥ 0.2.0 uploads its events to the **backup**
-//! bucket with a key of its own, the *upload key* of Settings › Work reports
-//! (`work_reports/upload_access_key`, `…/upload_secret_key`). The installer
-//! writes that key on each machine as
+//! bucket with the **backup key** of Settings › Backup
+//! (`backup/access_key`, `…/secret_key`) — there is no separate upload key.
+//! The installer writes that key on each machine as
 //! `~/.config/autosched/work-report-upload.json` (mode `0600` in a `0700`
 //! directory) — through the machine's [`Shell`] **stdin**, never through argv,
 //! so no secret ever appears in a process's command line, in a failure, in a
@@ -34,7 +34,7 @@ const UPLOAD_CREDENTIALS_DIR: &str = "autosched";
 const WRITE_CREDENTIALS_LABEL: &str = "write upload credentials";
 
 /// What the plugin uploads its live events with (spec 05 §3a): the backup's
-/// endpoint, region, bucket and prefix, and the upload key.
+/// endpoint, region, bucket and prefix, and the backup key.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct UploadCredentials {
     /// S3 endpoint (e.g. `https://ams3.digitaloceanspaces.com`).
@@ -45,9 +45,9 @@ pub struct UploadCredentials {
     pub bucket: String,
     /// Object key prefix (the backup's).
     pub prefix: String,
-    /// The upload key's access key id.
+    /// The backup key's access key id.
     pub access_key_id: String,
-    /// The upload key's secret access key (never printed).
+    /// The backup key's secret access key (never printed).
     pub secret_access_key: String,
 }
 
@@ -133,8 +133,8 @@ mod tests {
             region: "ams3".to_owned(),
             bucket: "autosched-backup".to_owned(),
             prefix: "remy's autosched".to_owned(),
-            access_key_id: "DO00UPLOADKEYID".to_owned(),
-            secret_access_key: "s3cr3t-upload-key".to_owned(),
+            access_key_id: "DO00BACKUPKEYID".to_owned(),
+            secret_access_key: "s3cr3t-backup-key".to_owned(),
         }
     }
 
@@ -214,7 +214,7 @@ mod tests {
             "the secret leaked into the failure: {shown}"
         );
         assert!(
-            !shown.contains("DO00UPLOADKEYID"),
+            !shown.contains("DO00BACKUPKEYID"),
             "the access key leaked into the failure: {shown}"
         );
         assert!(shown.contains(WRITE_CREDENTIALS_LABEL), "{shown}");
@@ -247,14 +247,14 @@ mod tests {
         .await
         .expect_err("the machine is gone");
         let shown = format!("{error:#}");
-        assert!(!shown.contains("s3cr3t-upload-key"), "{shown}");
+        assert!(!shown.contains("s3cr3t-backup-key"), "{shown}");
         assert!(shown.contains(WRITE_CREDENTIALS_LABEL), "{shown}");
     }
 
     #[test]
     fn the_credentials_never_print_the_secret() {
         let printed = format!("{:?}", credentials());
-        assert!(!printed.contains("s3cr3t-upload-key"), "{printed}");
+        assert!(!printed.contains("s3cr3t-backup-key"), "{printed}");
         assert!(printed.contains("autosched-backup"), "{printed}");
     }
 }

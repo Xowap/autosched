@@ -542,6 +542,23 @@ impl JobDeps {
             .fact("intervals", serde_json::json!(intervals.intervals)))
     }
 
+    /// The backup credentials in the keyring (spec 05 §3a, §5): the key the
+    /// database is backed up with is the key the plugin uploads its live events
+    /// with, so the live-event store and the plugin's credentials file read it
+    /// from here once.
+    ///
+    /// `Ok(None)` is "one of the two is not set"; a keyring that cannot be read
+    /// is an error the caller reports its own way.
+    async fn backup_key_pair(&self) -> Result<Option<(String, String)>> {
+        let access = self.secrets.get(secret::BACKUP_ACCESS_KEY).await;
+        let secret_key = self.secrets.get(secret::BACKUP_SECRET_KEY).await;
+        match (access, secret_key) {
+            (Ok(Some(access)), Ok(Some(secret_key))) => Ok(Some((access, secret_key))),
+            (Ok(_), Ok(_)) => Ok(None),
+            (Err(error), _) | (_, Err(error)) => Err(error.into()),
+        }
+    }
+
     /// The backup's S3 store, when Settings › Backup is configured for the live
     /// events: an endpoint and a bucket, and both backup credentials in the
     /// keyring (spec 05 §5: "uses the backup's object_store client and
@@ -556,26 +573,24 @@ impl JobDeps {
         if backup.endpoint.trim().is_empty() || backup.bucket.trim().is_empty() {
             return Ok(None);
         }
-        let access = self.secrets.get(secret::BACKUP_ACCESS_KEY).await;
-        let secret_key = self.secrets.get(secret::BACKUP_SECRET_KEY).await;
-        match (access, secret_key) {
-            (Ok(Some(access)), Ok(Some(secret_key))) => Ok(Some(self.clients.object_store(
+        match self.backup_key_pair().await {
+            Ok(Some((access, secret_key))) => Ok(Some(self.clients.object_store(
                 backup,
                 &access,
                 &secret_key,
             )?)),
-            (Ok(_), Ok(_)) => Ok(None),
-            (Err(error), _) | (_, Err(error)) => {
+            Ok(None) => Ok(None),
+            Err(error) => {
                 tracing::warn!(%error, "cannot read the backup credentials of the live work reports");
                 Ok(None)
             }
         }
     }
 
-    /// The upload key of the plugin's credentials file (spec 05 §3a): the
-    /// backup's endpoint, region, bucket and prefix, plus the work-report
-    /// upload key. Every missing value is named, because the installer refuses
-    /// rather than installing a plugin that can upload nothing.
+    /// The credentials of the plugin's credentials file (spec 05 §3a): the
+    /// backup's endpoint, region, bucket and prefix, and the backup key. Every
+    /// missing value is named, because the installer refuses rather than
+    /// installing a plugin that can upload nothing.
     async fn upload_credentials(&self) -> Result<autosched_worklog::UploadCredentials> {
         let settings = self.settings.current();
         let backup = &settings.backup;
@@ -588,35 +603,23 @@ impl JobDeps {
         if backup.bucket.trim().is_empty() {
             bail!("Settings › Backup has no bucket: name the bucket the plugin uploads to first");
         }
-        let access = self
-            .secrets
-            .get(secret::WORK_REPORTS_UPLOAD_ACCESS_KEY)
+        let Some((access_key_id, secret_access_key)) = self
+            .backup_key_pair()
             .await
-            .context("reading the work-report upload access key")?
-            .ok_or_else(|| {
-                anyhow!(
-                    "Settings › Work reports has no upload access key: paste the bucket's \
-                     limited-access key id there first"
-                )
-            })?;
-        let secret_key = self
-            .secrets
-            .get(secret::WORK_REPORTS_UPLOAD_SECRET_KEY)
-            .await
-            .context("reading the work-report upload secret key")?
-            .ok_or_else(|| {
-                anyhow!(
-                    "Settings › Work reports has no upload secret key: paste the bucket's \
-                     limited-access secret there first"
-                )
-            })?;
+            .context("reading the backup key")?
+        else {
+            bail!(
+                "Settings › Backup has no access key or secret key: the plugin uploads with the \
+                 backup key, so paste the bucket's key id and secret there first"
+            );
+        };
         Ok(autosched_worklog::UploadCredentials {
             endpoint: backup.endpoint.clone(),
             region: backup.region.clone(),
             bucket: backup.bucket.clone(),
             prefix: backup.prefix.clone(),
-            access_key_id: access,
-            secret_access_key: secret_key,
+            access_key_id,
+            secret_access_key,
         })
     }
 

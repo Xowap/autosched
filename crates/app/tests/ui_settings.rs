@@ -1030,19 +1030,19 @@ impl MachinesFixture {
             )),
         ));
         let machines = clients.machines();
-        // Install plugin writes the upload credentials of spec 05 §3a, so the
-        // fixture is configured like a user who set the bucket and the key.
+        // Install plugin writes the credentials of spec 05 §3a, so the fixture
+        // is configured like a user who set the bucket and the backup key.
         settings.backup.bucket = "autosched-test".to_owned();
         let secrets = Arc::new(MemorySecrets::new());
         for (name, value) in [
             (autosched_db::settings::secret::OPENROUTER, "test-key"),
             (
-                autosched_db::settings::secret::WORK_REPORTS_UPLOAD_ACCESS_KEY,
-                "upload-key-id",
+                autosched_db::settings::secret::BACKUP_ACCESS_KEY,
+                "backup-key-id",
             ),
             (
-                autosched_db::settings::secret::WORK_REPORTS_UPLOAD_SECRET_KEY,
-                "upload-secret-key",
+                autosched_db::settings::secret::BACKUP_SECRET_KEY,
+                "backup-secret-key",
             ),
         ] {
             futures::executor::block_on(secrets.set(name, value))

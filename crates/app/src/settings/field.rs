@@ -71,10 +71,6 @@ pub enum Field {
     TrailingPadMinutes,
     /// `work_reports.exclude_directories`.
     ExcludeDirectories,
-    /// The plugin upload key's access key id (keyring; spec 05 §3a).
-    UploadAccessKey,
-    /// The plugin upload key's secret access key (keyring; spec 05 §3a).
-    UploadSecretKey,
     /// `backup.enabled`.
     BackupEnabled,
     /// `backup.endpoint`.
@@ -114,9 +110,7 @@ impl Field {
             Field::MachineName
             | Field::IdleGapMinutes
             | Field::TrailingPadMinutes
-            | Field::ExcludeDirectories
-            | Field::UploadAccessKey
-            | Field::UploadSecretKey => Section::WorkReports,
+            | Field::ExcludeDirectories => Section::WorkReports,
             Field::BackupEnabled
             | Field::BackupEndpoint
             | Field::BackupRegion
@@ -137,7 +131,7 @@ impl Field {
     }
 
     /// Every field, in section order.
-    pub const ALL: [Field; 27] = [
+    pub const ALL: [Field; 25] = [
         Field::Timezone,
         Field::HardDeadlineLabel,
         Field::ReviewStateNames,
@@ -155,8 +149,6 @@ impl Field {
         Field::IdleGapMinutes,
         Field::TrailingPadMinutes,
         Field::ExcludeDirectories,
-        Field::UploadAccessKey,
-        Field::UploadSecretKey,
         Field::BackupEnabled,
         Field::BackupEndpoint,
         Field::BackupRegion,
@@ -188,8 +180,6 @@ impl Field {
             Field::IdleGapMinutes => "work_reports.idle_gap_minutes",
             Field::TrailingPadMinutes => "work_reports.trailing_pad_minutes",
             Field::ExcludeDirectories => "work_reports.exclude_directories",
-            Field::UploadAccessKey => "work_reports.upload_access_key",
-            Field::UploadSecretKey => "work_reports.upload_secret_key",
             Field::BackupEnabled => "backup.enabled",
             Field::BackupEndpoint => "backup.endpoint",
             Field::BackupRegion => "backup.region",
@@ -221,8 +211,6 @@ impl Field {
             Field::IdleGapMinutes => "Idle gap (minutes)",
             Field::TrailingPadMinutes => "Trailing pad (minutes)",
             Field::ExcludeDirectories => "Excluded directories",
-            Field::UploadAccessKey => "Upload access key",
-            Field::UploadSecretKey => "Upload secret key",
             Field::BackupEnabled => "Back up to S3",
             Field::BackupEndpoint => "Endpoint",
             Field::BackupRegion => "Region",
@@ -245,8 +233,8 @@ impl Field {
             }
             Field::MeetingFraction => Some("Share of the working window lost to meetings, 0 to 1"),
             Field::MachineName => Some("Work reports of this machine live in `<name>/`"),
-            Field::UploadAccessKey => {
-                Some("The bucket's key id; a limited-access Spaces key is recommended")
+            Field::BackupAccessKey => {
+                Some("A limited-access Spaces key scoped to this bucket is recommended")
             }
             Field::BackupPrefix => Some("Object key prefix in the bucket"),
             Field::EverhourDayBoundary => Some("Local time the working day starts at"),
@@ -266,11 +254,9 @@ impl Field {
             Field::ReviewStateNames | Field::WorkDays | Field::ExcludeDirectories => {
                 FieldKind::List
             }
-            Field::OpenRouterKey
-            | Field::BackupAccessKey
-            | Field::BackupSecretKey
-            | Field::UploadAccessKey
-            | Field::UploadSecretKey => FieldKind::Secret,
+            Field::OpenRouterKey | Field::BackupAccessKey | Field::BackupSecretKey => {
+                FieldKind::Secret
+            }
             _ => FieldKind::Text,
         }
     }
@@ -281,8 +267,6 @@ impl Field {
             Field::OpenRouterKey => Some(secret::OPENROUTER),
             Field::BackupAccessKey => Some(secret::BACKUP_ACCESS_KEY),
             Field::BackupSecretKey => Some(secret::BACKUP_SECRET_KEY),
-            Field::UploadAccessKey => Some(secret::WORK_REPORTS_UPLOAD_ACCESS_KEY),
-            Field::UploadSecretKey => Some(secret::WORK_REPORTS_UPLOAD_SECRET_KEY),
             _ => None,
         }
     }
@@ -320,11 +304,7 @@ impl Field {
             Field::BackupBucket => settings.backup.bucket.clone(),
             Field::BackupPrefix => settings.backup.prefix.clone(),
             Field::EverhourDayBoundary => settings.everhour.day_boundary.clone(),
-            Field::OpenRouterKey
-            | Field::BackupAccessKey
-            | Field::BackupSecretKey
-            | Field::UploadAccessKey
-            | Field::UploadSecretKey => String::new(),
+            Field::OpenRouterKey | Field::BackupAccessKey | Field::BackupSecretKey => String::new(),
         }
     }
 
@@ -378,11 +358,7 @@ impl Field {
             Field::EverhourDayBoundary => settings.everhour.day_boundary = text.trim().to_owned(),
             // Secrets have no place in the settings model: they live in the
             // keyring (the window keeps the typed text until Save).
-            Field::OpenRouterKey
-            | Field::BackupAccessKey
-            | Field::BackupSecretKey
-            | Field::UploadAccessKey
-            | Field::UploadSecretKey => {}
+            Field::OpenRouterKey | Field::BackupAccessKey | Field::BackupSecretKey => {}
         }
         Ok(())
     }

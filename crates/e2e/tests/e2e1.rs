@@ -149,15 +149,14 @@ fn conversations_become_a_work_log_and_everhour_time() -> Result<()> {
             ssh_args: sshd.ssh_args(),
         }),
     )?;
-    // Settings › Backups points at the gateway, and Settings › Work reports
-    // holds the upload key the plugin writes to each machine (spec 05 §3a).
+    // Settings › Backup points at the gateway: the plugin uploads its live
+    // events with that key too (spec 05 §3a).
     scenario.use_backup(
         scenario.db_path(),
         &seaweed.backup_settings(PREFIX),
         seaweed.access_key(),
         seaweed.secret_key(),
     )?;
-    scenario.use_work_report_upload(seaweed.access_key(), seaweed.secret_key())?;
 
     // The Everhour side of step 6: `KFF-310` is a Linear task of the first
     // account (`li:<issue id>`, spec 11 §2) and `KFF-300` is one of the second,
