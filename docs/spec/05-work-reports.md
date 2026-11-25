@@ -12,7 +12,8 @@ KFF-129: worked on from [2026-10-20 09:12, 2026-10-20 11:40], [2026-10-21 14:03,
 One JSON object per line, UTF-8, `\n` terminated. **Live events go to S3**
 (§3a): one object per minute of activity, under the bucket and prefix of the
 backup (spec 07):
-`<backup prefix>/work-reports/<machine>/live/<YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`.
+`<backup prefix>/work-reports/<machine>/live/<YYYY>/<MM>/<DD>/<HH>/<YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`
+(one folder per UTC hour: at most ~60 objects per folder per process).
 The history **backfill** stays on the machine's disk, under
 `$XDG_DATA_HOME/autosched/work-reports/<machine>/` (default
 `~/.local/share/autosched/work-reports/<machine>/`), in
@@ -202,7 +203,9 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   machine offline for days loses nothing). The outbox is outside the report
   tree: ingestion never reads it.
 - **Object names** are taken when the upload *starts*, not when the chunk was
-  sealed: `<prefix>/work-reports/<machine>/live/<UTC YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`
+  sealed: `<prefix>/work-reports/<machine>/live/<YYYY>/<MM>/<DD>/<HH>/<UTC YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`
+  (the date folders are those of the same UTC timestamp, zero-padded, so the
+  full keys sort in time order exactly like the file names)
   (`n` a per-process counter). Keys of one machine therefore grow with that
   machine's clock even when a backlog is uploaded late, which is what the
   ingestion cursor of §5 relies on. A `PUT` that failed after the store kept
@@ -288,8 +291,8 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   remote entry is needed for a machine's live events, so a machine reachable
   by no shell still reports. Per machine, the cursor `ingest_cursor["s3:<machine>"]`
   is the timestamp of the newest key ingested; a run lists
-  `…/<machine>/live/` *after* the key of `cursor − 10 min` and reads every
-  object listed (objects are immutable: whole-object `GET`). The 10-minute
+  `…/<machine>/live/` recursively *after* the full key (date folders
+  included) of `cursor − 10 min` and reads every object listed (objects are immutable: whole-object `GET`). The 10-minute
   overlap covers two OpenCode processes of one machine and in-flight `PUT`s;
   re-read events are deduped by id and are not counted as ingested. Uses the
   backup's `object_store` client and credentials (read access).
