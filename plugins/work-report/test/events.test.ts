@@ -13,6 +13,7 @@ import {
   EVENT_VERSION,
   eventId,
   formatTs,
+  hourFolders,
   makeActivity,
   makeEnd,
   makeMarker,
@@ -70,6 +71,13 @@ describe("timestamps and paths", () => {
   test("dayOf uses the UTC day", () => {
     expect(dayOf(Date.parse("2026-10-20T23:59:59.999Z"))).toBe("2026-10-20");
     expect(dayOf(Date.parse("2026-10-21T00:00:00.000Z"))).toBe("2026-10-21");
+  });
+
+  test("hourFolders lays out zero-padded UTC hour folders", () => {
+    expect(hourFolders(Date.parse("2026-01-05T04:05:06.007Z"))).toBe("2026/01/05/04");
+    expect(hourFolders(Date.parse("2026-01-05T04:59:59.999Z"))).toBe("2026/01/05/04");
+    expect(hourFolders(Date.parse("2026-01-05T05:00:00.000Z"))).toBe("2026/01/05/05");
+    expect(hourFolders(Date.parse("2025-12-31T23:00:00.000Z"))).toBe("2025/12/31/23");
   });
 
   test("backfillPath lays out one file per UTC day", () => {

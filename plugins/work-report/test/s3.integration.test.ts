@@ -181,7 +181,9 @@ describe("S3 upload (integration)", () => {
         expect(keys).toHaveLength(1);
         const key = keys[0]!;
         expect(key).toMatch(
-          new RegExp(`^${prefix}/work-reports/zbook/live/\\d{8}T\\d{6}\\.\\d{3}Z-${process.pid}-\\d+\\.jsonl$`),
+          new RegExp(
+            `^${prefix}/work-reports/zbook/live/\\d{4}/\\d{2}/\\d{2}/\\d{2}/\\d{8}T\\d{6}\\.\\d{3}Z-${process.pid}-\\d+\\.jsonl$`,
+          ),
         );
 
         const body = await client.file(key).text();

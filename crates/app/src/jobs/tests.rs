@@ -1665,7 +1665,7 @@ async fn the_work_reports_job_reads_the_live_events_on_s3() {
     // A machine's live object, under the backup prefix (spec 05 §1, §3a).
     let store = Arc::new(object_store::memory::InMemory::new());
     let key = object_store::path::Path::from(
-        "autosched/work-reports/zbook/live/20261027T090000.000Z-1-1.jsonl",
+        "autosched/work-reports/zbook/live/2026/10/27/09/20261027T090000.000Z-1-1.jsonl",
     );
     let line = "{\"v\":1,\"id\":\"s3a\",\"kind\":\"activity\",\
                 \"ts\":\"2026-10-27T09:00:00Z\",\"machine\":\"zbook\",\

@@ -221,17 +221,48 @@ describe("Uploader (spec 05 §3a)", () => {
     expect(keys).toEqual([...keys].sort());
     for (const key of keys) {
       expect(key).toMatch(
-        /^backups\/autosched\/work-reports\/zbook\/live\/\d{8}T\d{6}\.\d{3}Z-4242-\d+\.jsonl$/,
+        /^backups\/autosched\/work-reports\/zbook\/live\/\d{4}\/\d{2}\/\d{2}\/\d{2}\/\d{8}T\d{6}\.\d{3}Z-4242-\d+\.jsonl$/,
       );
-      expect(key.startsWith(`backups/autosched/work-reports/zbook/live/${compactUtc(attempt)}-`)).toBe(true);
+      expect(key.startsWith(`backups/autosched/work-reports/zbook/live/2026/10/20/09/${compactUtc(attempt)}-`)).toBe(
+        true,
+      );
     }
   });
 
   test("objectKey joins an empty prefix without a leading slash", () => {
-    expect(objectKey("", "zbook", 7, 1, T0)).toBe("work-reports/zbook/live/20261020T091203.120Z-7-1.jsonl");
-    expect(objectKey("/backups/", "zbook", 7, 1, T0)).toBe(
-      "backups/work-reports/zbook/live/20261020T091203.120Z-7-1.jsonl",
+    expect(objectKey("", "zbook", 7, 1, T0)).toBe(
+      "work-reports/zbook/live/2026/10/20/09/20261020T091203.120Z-7-1.jsonl",
     );
+    expect(objectKey("/backups/", "zbook", 7, 1, T0)).toBe(
+      "backups/work-reports/zbook/live/2026/10/20/09/20261020T091203.120Z-7-1.jsonl",
+    );
+  });
+
+  test("the folders carry the same instant as the stamp, zero-padded", () => {
+    expect(objectKey("backups", "zbook", 1, 0, Date.parse("2026-01-05T04:05:06.007Z"))).toBe(
+      "backups/work-reports/zbook/live/2026/01/05/04/20260105T040506.007Z-1-0.jsonl",
+    );
+  });
+
+  test("full keys sort in time order across hour, day, month and year boundaries", () => {
+    const instants = [
+      "2025-12-31T23:59:59.999Z",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:59:59.999Z",
+      "2026-01-01T01:00:00.000Z",
+      "2026-01-09T09:00:00.000Z",
+      "2026-01-10T09:00:00.000Z",
+      "2026-02-01T00:00:00.000Z",
+      "2026-10-20T09:12:03.120Z",
+      "2026-10-20T10:00:00.000Z",
+      "2026-10-21T00:00:00.000Z",
+    ].map(Date.parse);
+    const keys = instants.map((ms, index) => objectKey("backups", "zbook", 1, index, ms));
+
+    expect(keys).toEqual([...keys].sort());
+    expect(keys[0]).toBe("backups/work-reports/zbook/live/2025/12/31/23/20251231T235959.999Z-1-0.jsonl");
+    expect(keys[1]).toBe("backups/work-reports/zbook/live/2026/01/01/00/20260101T000000.000Z-1-1.jsonl");
+    expect(keys.at(-1)).toBe("backups/work-reports/zbook/live/2026/10/21/00/20261021T000000.000Z-1-9.jsonl");
   });
 
   test("seals with the outbox modes (dir 0700, file 0600) and survives a restart", async () => {

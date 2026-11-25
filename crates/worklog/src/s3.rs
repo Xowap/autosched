@@ -8,15 +8,18 @@
 //! the objects under `<prefix>/work-reports/<machine>/live/` that its cursor
 //! did not cover.
 //!
-//! Object keys are `<UTC YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`, taken when
-//! the upload *starts* (spec 05 §3a): keys of one machine therefore grow with
-//! that machine's clock even when a backlog is uploaded late, and lexicographic
-//! order is time order. The per-machine cursor `ingest_cursor["s3:<machine>"]`
-//! is the timestamp of the newest key ingested; a run lists the objects **after**
-//! the key of `cursor − 10 min`, an overlap that covers two OpenCode processes
-//! of one machine and in-flight `PUT`s. Objects are immutable, so they are read
-//! whole (`GET`) and re-read events are deduped by id — and never counted as
-//! ingested.
+//! Object keys are `<YYYY>/<MM>/<DD>/<HH>/<UTC YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`,
+//! the folders being the zero-padded UTC hour of the object's stamp, taken when
+//! the upload *starts* (spec 05 §1, §3a): keys of one machine therefore grow
+//! with that machine's clock even when a backlog is uploaded late, and
+//! lexicographic order is time order. The per-machine cursor
+//! `ingest_cursor["s3:<machine>"]` is the timestamp of the newest key ingested;
+//! a run lists the objects **after** the key head (folders and stamp) of
+//! `cursor − 10 min`, an overlap that covers two OpenCode processes of one
+//! machine and in-flight `PUT`s. Objects are immutable, so they are read whole
+//! (`GET`) and re-read events are deduped by id — and never counted as
+//! ingested. The listing recurses under `<machine>/live/`, so the hour folders
+//! do not change which objects a run sees.
 //!
 //! The store is a [`object_store::ObjectStore`] injected by the caller: the
 //! app builds the backup's `AmazonS3`, tests use `InMemory`. Nothing here reads
@@ -161,9 +164,11 @@ async fn discover_machines(store: &dyn ObjectStore, work_reports: &str) -> Resul
 /// The `*.jsonl` objects of `live` after the cursor's key (spec 05 §5).
 ///
 /// With no cursor, everything under `live/`. With one, `list_with_offset`
-/// takes the exclusive offset of the key of `cursor − 10 min`: the overlap
-/// window is listed again (its events are deduped) and every newer object —
-/// including a backlog uploaded late under a fresh key — is new.
+/// takes the exclusive offset of the head (hour folders and stamp) of
+/// `cursor − 10 min`: `list_with_offset` is recursive and lexicographic, so the
+/// overlap window is listed again (its events are deduped) and every newer
+/// object — including one of a later hour, day, month or year folder, and a
+/// backlog uploaded late under a fresh key — is new.
 async fn list_after(
     store: &dyn ObjectStore,
     live: &str,
@@ -176,7 +181,7 @@ async fn list_after(
             let marker = ObjectPath::from(format!(
                 "{}/{}-0-0",
                 live,
-                key_stamp(cursor - Duration::minutes(OVERLAP_MINUTES))
+                live_key_head(cursor - Duration::minutes(OVERLAP_MINUTES))
             ));
             store
                 .list_with_offset(Some(&live), &marker)
@@ -227,17 +232,22 @@ async fn save_cursor(
     Ok(())
 }
 
-/// The UTC `YYYYMMDDTHHMMSS.mmmZ` stamp the plugin puts at the head of an
-/// object key (spec 05 §1).
-fn key_stamp(instant: DateTime<Utc>) -> String {
+/// The `<YYYY>/<MM>/<DD>/<HH>/<YYYYMMDDTHHMMSS.mmmZ>` head of a live object key
+/// (spec 05 §1, §3a): the zero-padded UTC hour folders and the stamp of one
+/// instant, so full keys sort in time order — the property the ingestion cursor
+/// of §5 relies on. This is the one place the key layout is spelled out.
+fn live_key_head(instant: DateTime<Utc>) -> String {
     format!(
-        "{}.{:03}Z",
+        "{}/{}.{:03}Z",
+        instant.format("%Y/%m/%d/%H"),
         instant.format("%Y%m%dT%H%M%S"),
         instant.timestamp_subsec_millis()
     )
 }
 
-/// The instant of an object key, from its `<stamp>-<pid>-<n>.jsonl` filename.
+/// The instant of an object key, from the `<stamp>-<pid>-<n>.jsonl` filename of
+/// its last path segment (spec 05 §1). The folders before it are not parsed:
+/// the stamp alone is what the cursor is made of.
 fn key_timestamp(key: &str) -> Option<DateTime<Utc>> {
     let name = key.rsplit('/').next()?;
     let stamp = name.split('-').next()?.strip_suffix('Z')?;
@@ -283,8 +293,13 @@ mod tests {
             .expect("put succeeds");
     }
 
-    fn live_key(machine: &str, stamp: &str, pid: u32, n: u32) -> String {
-        format!("autosched/work-reports/{machine}/live/{stamp}-{pid}-{n}.jsonl")
+    /// The key of an object the plugin would write for `machine` at `at`
+    /// (spec 05 §1): the hour folders and the stamp of one instant.
+    fn live_key(machine: &str, at: &str, pid: u32, n: u32) -> String {
+        format!(
+            "autosched/work-reports/{machine}/live/{}-{pid}-{n}.jsonl",
+            live_key_head(t(at))
+        )
     }
 
     async fn db() -> DatabaseConnection {
@@ -318,7 +333,7 @@ mod tests {
         let database = db().await;
         put(
             &store,
-            &live_key("zbook", "20261124T101500.000Z", 11, 1),
+            &live_key("zbook", "2026-11-24T10:15:00Z", 11, 1),
             &format!(
                 "{}{}",
                 activity("a", "zbook", "2026-11-24T10:15:00Z"),
@@ -327,7 +342,7 @@ mod tests {
         );
         put(
             &store,
-            &live_key("carter", "20261124T101600.000Z", 22, 1),
+            &live_key("carter", "2026-11-24T10:16:00Z", 22, 1),
             &activity("b", "carter", "2026-11-24T10:16:00Z"),
         );
 
@@ -368,7 +383,7 @@ mod tests {
         let database = db().await;
         put(
             &store,
-            &live_key("zbook", "20261124T101500.000Z", 11, 1),
+            &live_key("zbook", "2026-11-24T10:15:00Z", 11, 1),
             &marker("a", "zbook", "2026-11-24T10:15:00Z", "KFF-129"),
         );
 
@@ -389,7 +404,7 @@ mod tests {
         // A newer object, uploaded after the cursor, is new.
         put(
             &store,
-            &live_key("zbook", "20261124T101900.000Z", 11, 2),
+            &live_key("zbook", "2026-11-24T10:19:00Z", 11, 2),
             &marker("b", "zbook", "2026-11-24T10:19:00Z", "KFF-130"),
         );
         let third = ingest_s3(&database, &store, "autosched", now + Duration::minutes(5))
@@ -412,7 +427,7 @@ mod tests {
         // The first run seals the cursor.
         put(
             &store,
-            &live_key("zbook", "20261124T101500.000Z", 11, 1),
+            &live_key("zbook", "2026-11-24T10:15:00Z", 11, 1),
             &marker("a", "zbook", "2026-11-24T10:15:00Z", "KFF-129"),
         );
         let now = t("2026-11-24T10:20:00Z");
@@ -424,7 +439,7 @@ mod tests {
         // time (spec 05 §3a), so it is newer than the cursor and is read.
         put(
             &store,
-            &live_key("zbook", "20261124T102500.000Z", 11, 9),
+            &live_key("zbook", "2026-11-24T10:25:00Z", 11, 9),
             &marker("late", "zbook", "2026-11-24T08:00:00Z", "KFF-5"),
         );
         let summary = ingest_s3(&database, &store, "autosched", t("2026-11-24T10:30:00Z"))
@@ -442,12 +457,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_overlap_window_spans_an_hour_boundary() {
+        let store = InMemory::new();
+        let database = db().await;
+        // 09:55 is in the 09 folder, 10:05 in the 10 one.
+        put(
+            &store,
+            &live_key("zbook", "2026-10-20T09:55:00Z", 11, 1),
+            &marker("h9", "zbook", "2026-10-20T09:55:00Z", "KFF-1"),
+        );
+        put(
+            &store,
+            &live_key("zbook", "2026-10-20T10:05:00Z", 11, 2),
+            &marker("h10", "zbook", "2026-10-20T10:05:00Z", "KFF-2"),
+        );
+
+        let first = ingest_s3(&database, &store, "autosched", t("2026-10-20T10:10:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(first.events, 2);
+        assert_eq!(
+            autosched_db::repo::cursors::get(&database, "s3:zbook")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2026-10-20T10:05:00.000Z")
+        );
+
+        // A new object of the next hour: the cursor is 10:05, so the overlap
+        // (10 minutes back) starts at 09:55 — across the boundary.
+        put(
+            &store,
+            &live_key("zbook", "2026-10-20T10:10:00Z", 11, 3),
+            &marker("h10b", "zbook", "2026-10-20T10:10:00Z", "KFF-3"),
+        );
+        let second = ingest_s3(&database, &store, "autosched", t("2026-10-20T10:12:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.objects, 3,
+            "the whole window, across the hour folder"
+        );
+        assert_eq!(second.events, 1, "the two re-read events are not counted");
+        assert_eq!(
+            autosched_db::repo::cursors::get(&database, "s3:zbook")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2026-10-20T10:10:00.000Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_overlap_window_spans_midnight_and_a_new_year() {
+        let store = InMemory::new();
+        let database = db().await;
+        put(
+            &store,
+            &live_key("zbook", "2026-12-31T23:58:00Z", 11, 1),
+            &marker("old", "zbook", "2026-12-31T23:58:00Z", "KFF-1"),
+        );
+        ingest_s3(&database, &store, "autosched", t("2027-01-01T00:00:30Z"))
+            .await
+            .unwrap();
+
+        // A new object of the new year; the cursor is 23:58, so the overlap
+        // reaches back into the old year's folder.
+        put(
+            &store,
+            &live_key("zbook", "2027-01-01T00:02:00Z", 11, 2),
+            &marker("new", "zbook", "2027-01-01T00:02:00Z", "KFF-2"),
+        );
+        let second = ingest_s3(&database, &store, "autosched", t("2027-01-01T00:05:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(second.objects, 2, "the previous year's folder is re-listed");
+        assert_eq!(second.events, 1, "only the new event is ingested");
+        assert_eq!(
+            autosched_db::repo::cursors::get(&database, "s3:zbook")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2027-01-01T00:02:00.000Z"),
+            "the cursor crosses the year boundary"
+        );
+    }
+
+    #[tokio::test]
     async fn an_invalid_line_is_counted_and_skipped() {
         let store = InMemory::new();
         let database = db().await;
         put(
             &store,
-            &live_key("zbook", "20261124T101500.000Z", 11, 1),
+            &live_key("zbook", "2026-11-24T10:15:00Z", 11, 1),
             &format!(
                 "{}not json\n{}",
                 marker("a", "zbook", "2026-11-24T10:15:00Z", "KFF-129"),
@@ -472,7 +574,7 @@ mod tests {
         put(&store, "autosched/work-reports/zbook/plugin.json", "{}\n");
         put(
             &store,
-            &live_key("zbook", "20261124T101500.000Z", 11, 1),
+            &live_key("zbook", "2026-11-24T10:15:00Z", 11, 1),
             &activity("a", "zbook", "2026-11-24T10:15:00Z"),
         );
 
@@ -491,9 +593,24 @@ mod tests {
     }
 
     #[test]
+    fn a_key_head_lays_out_the_folders_and_the_stamp_of_one_instant() {
+        assert_eq!(
+            live_key_head(t("2026-01-05T04:05:06.007Z")),
+            "2026/01/05/04/20260105T040506.007Z",
+            "folders are zero-padded and share the stamp's instant"
+        );
+        assert_eq!(
+            live_key_head(t("2025-12-31T23:59:59.999Z")),
+            "2025/12/31/23/20251231T235959.999Z"
+        );
+    }
+
+    #[test]
     fn a_key_carries_its_upload_instant() {
         assert_eq!(
-            key_timestamp("autosched/work-reports/zbook/live/20261124T101500.123Z-42-7.jsonl"),
+            key_timestamp(
+                "autosched/work-reports/zbook/live/2026/11/24/10/20261124T101500.123Z-42-7.jsonl"
+            ),
             Some(t("2026-11-24T10:15:00.123Z"))
         );
         assert_eq!(key_timestamp("nonsense"), None);
