@@ -1002,7 +1002,8 @@ impl SettingsWindow {
             .children((0..count).map(|index| self.render_remote_machine(index, cx)))
     }
 
-    /// One remote machine: where it is, how to reach it, and its Test button.
+    /// One remote machine: where it is, how to reach it, its actions (Test,
+    /// Install plugin, Remove) and its plugin state.
     fn render_remote_machine(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         if self.draft.work_reports.remote.get(index).is_none() {
             return div().into_any_element();
@@ -1062,6 +1063,21 @@ impl SettingsWindow {
                             )),
                     )
                     .child(
+                        Button::new(install_plugin_id(index))
+                            .outline()
+                            .label("Install plugin")
+                            .disabled(
+                                self.working(StatusKey::Section(SettingsSection::WorkReports)),
+                            )
+                            .on_click(cx.listener(move |view: &mut SettingsWindow, _, _, cx| {
+                                if let Some(machine) =
+                                    view.draft.work_reports.remote.get(index).cloned()
+                                {
+                                    view.install_plugin(&Machine::Remote(machine), cx);
+                                }
+                            })),
+                    )
+                    .child(
                         Button::new(remove_remote_id(index))
                             .ghost()
                             .label("Remove")
@@ -1077,8 +1093,9 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// What remote machine `index` holds as a plugin, and the button that
-    /// installs it there (spec 05 §3).
+    /// What remote machine `index` holds as a plugin (spec 05 §3); its
+    /// **Install plugin** button sits with the card's other actions, so a long
+    /// state wraps instead of pushing the button out of the card.
     fn render_remote_plugin(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let Some(remote) = self.draft.work_reports.remote.get(index) else {
             return div().into_any_element();
@@ -1089,28 +1106,13 @@ impl SettingsWindow {
             self.services.now(),
         );
         let line = format!("Plugin: {state}");
-        h_flex()
+        div()
             .id(plugin_state_id(index))
             .test_support()
             .aria_label(SharedString::from(line.clone()))
-            .justify_between()
-            .items_center()
-            .gap(rems(space::BLOCK_GAP))
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(Label::new(line))
-            .child(
-                Button::new(install_plugin_id(index))
-                    .outline()
-                    .small()
-                    .label("Install plugin")
-                    .disabled(self.working(StatusKey::Section(SettingsSection::WorkReports)))
-                    .on_click(cx.listener(move |view: &mut SettingsWindow, _, _, cx| {
-                        if let Some(machine) = view.draft.work_reports.remote.get(index).cloned() {
-                            view.install_plugin(&Machine::Remote(machine), cx);
-                        }
-                    })),
-            )
+            .child(line)
             .into_any_element()
     }
 

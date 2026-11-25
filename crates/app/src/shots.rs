@@ -519,10 +519,11 @@ pub fn settings_scenarios() -> &'static [SettingsScenario] {
             name: "settings-work-reports",
             section: SettingsSection::WorkReports,
             drive: |window, cx, _| {
-                // The remote table is the end of a long section: the shot is
-                // rendered at the smallest window too, where the form scrolls.
-                settings_scroll(window, cx, px(-320.));
+                // The remote table is the end of a long section: scroll to the
+                // bottom, where a remote card shows its actions and plugin state.
                 window.click(crate::settings::window::ADD_REMOTE_ID, cx);
+                window.render_frame(cx);
+                settings_scroll(window, cx, px(-2000.));
             },
         },
         SettingsScenario {
