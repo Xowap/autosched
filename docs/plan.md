@@ -156,7 +156,7 @@ Spec 05 §3 install, §3a, §5 (normative), 12 §2, 01 `ingest_cursor`, 10 E2E-1
 ### T41 — The plugin uploads with the backup key (user, 2026-11-24) — status: done — deps T40
 User: "for the access key … do it automatically, I don't need separate settings for this". Spec 05 §3 install + §3a credentials, 12 §2 (normative). Delete the upload key: the `work_reports/upload_*` keyring names, the two Settings › Work reports fields, their tests/shots; the installer writes the backup key (`backup/access_key`, `backup/secret_key`) into the machine's credentials file and refuses naming Settings › Backup when it is missing. E2E fixture/scenario configure only Settings › Backup. User guide, plugin README and `docs/opencode.md`-style wording: one key, recommend limited-access Spaces key on this bucket + versioning. Net diff must shrink the code.
 
-### T42 — Hourly folders for live objects (user, 2026-11-25) — status: todo — deps T41
+### T42 — Hourly folders for live objects (user, 2026-11-25) — status: done — deps T41
 User: "the folder structure is super flat… you can't have thousands of files in a folder even on S3". Spec 05 §1, §3a object names, §5 S3 cursor (normative): `live/<YYYY>/<MM>/<DD>/<HH>/<stamp>-<pid>-<n>.jsonl`. Plugin key builder + tests; app ingestion: offset key built with the same folders, stamp parsed from the file name (last path segment), recursive listing; tests with keys across an hour and a day boundary in the 10-min overlap. No compatibility code for flat keys (nothing was ever uploaded in production). README / user guide wording.
 
 ### T19 — Settings in SQLite + keyring + Settings window — status: done — deps T10
