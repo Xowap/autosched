@@ -23,7 +23,7 @@
 import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CredentialsResult, UploadCredentials } from "./credentials.ts";
-import { compactUtc, serializeEvent } from "./events.ts";
+import { compactUtc, hourFolders, serializeEvent } from "./events.ts";
 import type { UploadStatus, UploadStatusSink } from "./heartbeat.ts";
 import type { WorkEvent } from "./types.ts";
 import type { EventSink } from "./writer.ts";
@@ -84,12 +84,17 @@ export interface UploaderOptions {
 
 /**
  * The object key of one attempt (spec 05 §3a):
- * `<prefix>/work-reports/<machine>/live/<UTC YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`.
+ * `<prefix>/work-reports/<machine>/live/<YYYY>/<MM>/<DD>/<HH>/<UTC
+ * YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`. The folders are the UTC hour of the
+ * same instant as the stamp (zero-padded), so full keys sort in time order and
+ * one folder holds a bounded number of objects.
  */
 export function objectKey(prefix: string, machine: string, pid: number, n: number, at: number): string {
   const name = `${compactUtc(at)}-${pid}-${n}.jsonl`;
   const cleanPrefix = prefix.trim().replace(/^\/+|\/+$/g, "");
-  return [cleanPrefix, "work-reports", machine, "live", name].filter((part) => part.length > 0).join("/");
+  return [cleanPrefix, "work-reports", machine, "live", hourFolders(at), name]
+    .filter((part) => part.length > 0)
+    .join("/");
 }
 
 export class Uploader implements EventSink {

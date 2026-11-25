@@ -54,6 +54,15 @@ export function compactUtc(ms: number): string {
   return new Date(ms).toISOString().replace(/[-:]/g, "");
 }
 
+/**
+ * `YYYY/MM/DD/HH`: the zero-padded UTC folders of a live object key (spec 05
+ * §3a). They are those of the same instant as the object's stamp, so full keys
+ * sort in time order — no folder ever needs thousands of files.
+ */
+export function hourFolders(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 13).replace(/-/g, "/").replace("T", "/");
+}
+
 /** UTC day (`YYYY-MM-DD`) an event belongs to; one file per day. */
 export function dayOf(ts: string | number): string {
   return new Date(ts).toISOString().slice(0, 10);

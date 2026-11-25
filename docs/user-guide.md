@@ -237,8 +237,9 @@ incrementally.
 
 The plugin does not write its live events on the machine: it uploads one object
 per minute of activity to the **backup bucket** (Settings › Backup), under
-`<prefix>/work-reports/<machine>/live/`. The app reads them from there — no ssh
-entry is needed for a machine's live events. One configuration is needed:
+`<prefix>/work-reports/<machine>/live/` (one folder per UTC hour). The app reads
+them from there — no ssh entry is needed for a machine's live events. One
+configuration is needed:
 
 - **Settings › Backup** — endpoint, region and bucket (the same bucket the
   database is backed up to), and the **access key / secret key**. The plugin

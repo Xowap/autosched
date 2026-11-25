@@ -81,10 +81,12 @@ capture continues.
   loses nothing. Nothing is uploaded when nothing happened. Plugin cleanup seals
   the last chunk and tries one final upload; a plugin that starts uploads
   whatever the outbox still holds.
-* **Object names.** `<prefix>/work-reports/<machine>/live/<UTC
+* **Object names.** `<prefix>/work-reports/<machine>/live/<YYYY>/<MM>/<DD>/<HH>/<UTC
   YYYYMMDDTHHMMSS.mmmZ>-<pid>-<n>.jsonl`, with the timestamp taken when the
   upload **starts**, not when the chunk was sealed, and `n` a per-process counter
-  that counts attempts. The keys of one machine therefore grow with that
+  that counts attempts. The folders are the zero-padded UTC hour of that same
+  instant, so a folder holds at most ~60 objects per process and the full keys
+  still sort in time order. The keys of one machine therefore grow with that
   machine's clock even when a backlog is flushed late (which is what the app's
   ingestion cursor relies on); a `PUT` that failed after the store kept the
   object is retried under a new name, which is harmless — ingestion dedupes event
@@ -192,8 +194,8 @@ bun run src/backfill.ts [--db ~/.local/share/opencode/opencode.db] [--out <dir>]
 
 `schema/work-event.schema.json` (JSON Schema 2020-12) is the normative shape.
 One JSON object per line, `\n` terminated. Live capture puts one object per
-minute at `<prefix>/work-reports/<machine>/live/<UTC…>.jsonl` in the backup
-bucket; the backfill writes
+minute at `<prefix>/work-reports/<machine>/live/<YYYY>/<MM>/<DD>/<HH>/<UTC…>.jsonl`
+in the backup bucket; the backfill writes
 `$XDG_DATA_HOME/autosched/work-reports/<machine>/backfill/<YYYY-MM-DD>.jsonl`.
 (`live/<YYYY-MM-DD>.jsonl` files written by plugin versions before 0.2.0 are
 still ingested, never written again.)
