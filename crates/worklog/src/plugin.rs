@@ -256,6 +256,8 @@ async fn backup_config(
         config = shell_path(config),
     );
     run(shell, &command).await?;
+    // The config may hold the user's tokens: its backup is private too.
+    run(shell, &format!("chmod 600 {}", shell_path(&backup))).await?;
     Ok(Some(backup))
 }
 
@@ -272,8 +274,11 @@ async fn write_config(shell: &dyn Shell, path: &str, text: &str) -> Result<()> {
     run(shell, &format!("mkdir -p {}", shell_path(parent))).await?;
     let temp = format!("{path}.autosched-tmp");
     const LABEL: &str = "write the OpenCode config";
+    // The config may hold the user's MCP tokens: the temporary file is private
+    // before it replaces the old one, so the new config is never more readable
+    // than the data in it (spec 05 §3).
     let command = format!(
-        "printf %s {text} > {temp}",
+        "printf %s {text} > {temp} && chmod 600 {temp}",
         text = quote(text),
         temp = shell_path(&temp),
     );

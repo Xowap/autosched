@@ -375,6 +375,9 @@ mod fake {
                 self.remove_prefix(&path);
                 return Ok(CommandOutput::ok_text(Vec::new()));
             }
+            if command.starts_with("chmod 600 ") {
+                return Ok(CommandOutput::ok_text(Vec::new()));
+            }
             if let Some(rest) = command.strip_prefix("cat ") {
                 let (path, _) = word(rest).ok_or("the cat argument is empty")?;
                 return Ok(match self.read(&path) {
