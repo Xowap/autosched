@@ -204,7 +204,8 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
     second one. The file must be plain JSON; a file with comments or trailing
     commas is refused with the exact entry to paste by hand, so nothing is
     rewritten to guess. The config is backed up once, before the first edit, to
-    `<data dir>/autosched/plugin-backups/`.
+    `<data dir>/autosched/plugin-backups/`; the new file and its backup are
+    written `0600`, because the file may hold the user's tokens.
   - The directory the old installer copied (`~/.config/opencode/plugins/
     autosched-work-report`) is backed up there too and **removed**: OpenCode
     auto-discovers package directories, and keeping it would load the plugin
