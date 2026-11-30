@@ -193,6 +193,11 @@ The time the pipeline detected, so you can trust it or question it.
 - **Ignored signals** are collapsed under a header with the count; open it to see
   one line per signal and why it was not work. That is where a mis-detection is
   explained.
+- **Copy Markdown report** (page header, when the range has work) puts the page on
+  the clipboard as Markdown: the range totals, then one section per day, oldest
+  first, with a table of its tickets — identifier, title, full team name, project,
+  labels and the time attributed to each. A fact the cache does not hold shows as
+  `—`.
 
 ### How work is detected
 

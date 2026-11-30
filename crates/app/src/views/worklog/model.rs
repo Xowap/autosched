@@ -20,9 +20,10 @@ use anyhow::{Context as _, Result, bail};
 use autosched_core::day::{self, DayBoundary};
 use autosched_core::worklog::{
     IntervalParams, IntervalTuning, MarkerReport, MarkerSource, MarkerVerdict, WorkEvent,
-    WorkInterval, marker_report, merge_by_ticket, merge_ranges, wall_clock,
+    WorkInterval, format_minutes, marker_report, merge_by_ticket, merge_ranges, wall_clock,
 };
 use autosched_db::repo;
+use autosched_db::row::IssueRow;
 use autosched_db::settings::Settings;
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
@@ -58,6 +59,10 @@ impl WorklogRequest {
 pub struct WorklogData {
     /// The local time zone the times are shown in.
     pub tz: Tz,
+    /// The first day of the range the page covers.
+    pub from: NaiveDate,
+    /// The last day of the range, included.
+    pub to: NaiveDate,
     /// The days that carry work or an ignored signal, newest first.
     pub days: Vec<WorklogDay>,
     /// One entry per ISO week of the range, newest first: every week the range
@@ -135,6 +140,13 @@ pub struct WorklogTicket {
     pub ticket: String,
     /// Its title, when the cache knows the issue.
     pub title: Option<String>,
+    /// The full name of its Linear team (`Knowledge Factory`), when the sync
+    /// cached the team. `None` for a team no sync has seen.
+    pub team: Option<String>,
+    /// The Linear project the ticket belongs to, when it has one.
+    pub project: Option<String>,
+    /// The label names the cache holds for the ticket, in Linear's order.
+    pub labels: Vec<String>,
     /// Hours attributed to the ticket in this day.
     pub hours: f64,
     /// The ticket's merged intervals inside the day's window, oldest first.
@@ -148,6 +160,43 @@ impl WorklogTicket {
             Some(title) => format!("{} · {title}", self.ticket),
             None => self.ticket.clone(),
         }
+    }
+}
+
+/// What the issue cache says about a ticket, read once for the page.
+///
+/// The title, the labels and the project come from the `issue` row; the full
+/// team name comes from the workflow states the sync cached for the team
+/// (`StateCatalog::team_name`), which is the only place it lives.
+#[derive(Clone, Debug, PartialEq)]
+struct TicketInfo {
+    title: String,
+    team: Option<String>,
+    project: Option<String>,
+    labels: Vec<String>,
+}
+
+impl TicketInfo {
+    /// The cache's facts about `row`.
+    ///
+    /// A `labels_json` that is not a JSON array of strings is a bug in the
+    /// cache, not a ticket without labels: the page does not guess.
+    fn of_row(row: &IssueRow, states: &StateCatalog) -> Result<Self> {
+        let labels: Vec<String> = serde_json::from_str(&row.labels_json).with_context(|| {
+            format!(
+                "issue {}: labels_json is not a JSON array of strings",
+                row.identifier
+            )
+        })?;
+        Ok(Self {
+            title: row.title.clone(),
+            team: row
+                .account_id
+                .and_then(|account_id| states.team_name(account_id, &row.team_key))
+                .map(str::to_owned),
+            project: row.project_name.clone(),
+            labels,
+        })
     }
 }
 
@@ -255,6 +304,17 @@ fn and_list(names: &[String]) -> String {
         [] => String::new(),
         [only] => only.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// One cell of the Markdown report's table: a value on one line, its pipes
+/// escaped so a title cannot break the row, and `—` when the cache holds
+/// nothing for it (no labels, no project, a ticket Linear never cached).
+fn markdown_cell(text: &str) -> String {
+    let flat = text.replace(['\n', '\r'], " ");
+    match flat.trim() {
+        "" => "—".to_owned(),
+        text => text.replace('|', "\\|"),
     }
 }
 
@@ -409,14 +469,18 @@ impl WorklogData {
         // ambiguous rather than judging them cached.
         let index = repo::issues::IdentifierIndex::load(db).await?;
         let known: HashSet<String> = index.known().map(str::to_owned).collect();
-        let titles: HashMap<String, String> = index
+        // The cached workflow states also carry each team's full name: the one
+        // fact of a ticket the `issue` row does not hold (`team_key` only).
+        let accounts = repo::accounts::linear(db).await?;
+        let states = StateCatalog::load(db, &accounts).await?;
+        let tickets: HashMap<String, TicketInfo> = index
             .resolved()
-            .map(|(identifier, issue)| (identifier.to_owned(), issue.title.clone()))
-            .collect();
+            .map(|(identifier, row)| Ok((identifier.to_owned(), TicketInfo::of_row(row, &states)?)))
+            .collect::<Result<_>>()?;
         let ambiguous = ambiguities(&index);
 
         let mut data = Self::build(
-            request, tz, boundary, tuning, known, titles, ambiguous, &intervals, &events,
+            request, tz, boundary, tuning, known, tickets, ambiguous, &intervals, &events,
         )?;
 
         // The quick actions of the tickets the page lists (`docs/spec/08-ui.md`
@@ -424,8 +488,6 @@ impl WorklogData {
         // other pages, on the rows the index resolved to exactly one issue —
         // the same rule that decides which markers are work at all.
         let config = crate::data::graph_config(db, settings).await?;
-        let accounts = repo::accounts::linear(db).await?;
-        let states = StateCatalog::load(db, &accounts).await?;
         let working =
             crate::quick_actions::working_now(db, &settings.work_reports.machine_name).await?;
         let snoozes = crate::data::active_snoozes(db, now).await?;
@@ -466,7 +528,7 @@ impl WorklogData {
         boundary: DayBoundary,
         tuning: IntervalTuning,
         known_tickets: HashSet<String>,
-        titles: HashMap<String, String>,
+        tickets: HashMap<String, TicketInfo>,
         ambiguous: HashMap<String, Vec<String>>,
         intervals: &[WorkInterval],
         events: &[WorkEvent],
@@ -513,7 +575,7 @@ impl WorklogData {
             if report.verdict == MarkerVerdict::Accepted
                 || !search.keeps(
                     &report.ticket,
-                    titles.get(&report.ticket).map(String::as_str),
+                    tickets.get(&report.ticket).map(|info| info.title.as_str()),
                 )
             {
                 continue;
@@ -552,10 +614,11 @@ impl WorklogData {
                 )
             })?;
 
-            let mut tickets: Vec<WorklogTicket> = Vec::new();
+            let mut rows: Vec<WorklogTicket> = Vec::new();
             let day_pieces = split.get(&date).map(Vec::as_slice).unwrap_or(&[]);
             for (ticket, ticket_intervals) in merge_by_ticket(day_pieces) {
-                let title = titles.get(&ticket).cloned();
+                let info = tickets.get(&ticket);
+                let title = info.map(|info| info.title.clone());
                 if !search.keeps(&ticket, title.as_deref()) {
                     continue;
                 }
@@ -564,16 +627,19 @@ impl WorklogData {
                     .iter()
                     .map(|(start, end)| hours_of(*end - *start))
                     .sum();
-                tickets.push(WorklogTicket {
+                rows.push(WorklogTicket {
                     ticket,
                     title,
+                    team: info.and_then(|info| info.team.clone()),
+                    project: info.and_then(|info| info.project.clone()),
+                    labels: info.map(|info| info.labels.clone()).unwrap_or_default(),
                     hours,
                     intervals,
                 });
             }
             // Most time first; ties broken by identifier, so the order is not
             // the map's own.
-            tickets.sort_by(|left, right| {
+            rows.sort_by(|left, right| {
                 right
                     .hours
                     .total_cmp(&left.hours)
@@ -585,7 +651,7 @@ impl WorklogData {
             // ignored marker is therefore readable in exactly one place, and
             // always the one a user can reach: a ticket with no work that day
             // has no detail to open.
-            let listed: BTreeSet<&str> = tickets.iter().map(|row| row.ticket.as_str()).collect();
+            let listed: BTreeSet<&str> = rows.iter().map(|row| row.ticket.as_str()).collect();
             let ignored: Vec<IgnoredSignal> = ignored_by_day
                 .remove(&date)
                 .unwrap_or_default()
@@ -593,15 +659,15 @@ impl WorklogData {
                 .filter(|signal| !listed.contains(signal.ticket.as_str()))
                 .collect();
 
-            if tickets.is_empty() && ignored.is_empty() {
+            if rows.is_empty() && ignored.is_empty() {
                 continue;
             }
-            let hours = tickets.iter().map(|ticket| ticket.hours).sum();
+            let hours = rows.iter().map(|ticket| ticket.hours).sum();
             // The wall clock is the union of the intervals of the tickets the
             // day lists, so it follows the same machine and search filters as
             // they do (spec 11 §1 steps 2 and 4).
             let wall_hours = hours_of(wall_clock(
-                &tickets
+                &rows
                     .iter()
                     .flat_map(|ticket| ticket.intervals.iter().copied())
                     .collect::<Vec<_>>(),
@@ -610,7 +676,7 @@ impl WorklogData {
                 date,
                 start,
                 end,
-                tickets,
+                tickets: rows,
                 ignored,
                 hours,
                 wall_hours,
@@ -633,6 +699,8 @@ impl WorklogData {
 
         Ok(Self {
             tz,
+            from: request.from,
+            to: request.to,
             days,
             weeks,
             machines,
@@ -654,6 +722,57 @@ impl WorklogData {
     /// there is nothing to write to.
     pub fn quick_issue(&self, ticket: &str) -> Option<&QuickIssue> {
         self.quick.get(ticket)
+    }
+
+    /// The page as a Markdown report (spec 14 §Copy Markdown report): the
+    /// range and its totals, then one section per day that carries work, with
+    /// the day's tickets in a table — identifier, title, the full team name,
+    /// the project, the labels and the time attributed to the ticket.
+    ///
+    /// The days run oldest first, the order a report is read in, while the page
+    /// itself lists the newest first. The table's times are the tickets' own
+    /// shares (Full attribution, spec 05 §6 step 6), so a day's rows add up to
+    /// its heading; when tickets ran in parallel, the wall clock — the time
+    /// that actually passed — is named beside it (spec 11 §1).
+    pub fn markdown(&self) -> String {
+        let mut out = format!(
+            "# Work log — {} – {}\n\n{} of wall clock over {} · {} attributed.\n",
+            self.from.format("%d %b %Y"),
+            self.to.format("%d %b %Y"),
+            format_minutes(minutes_of(self.wall_hours)),
+            crate::text::days_text(self.worked_days),
+            format_minutes(minutes_of(self.hours)),
+        );
+
+        let mut days: Vec<&WorklogDay> = self.days.iter().filter(|day| day.has_work()).collect();
+        days.sort_by_key(|day| day.date);
+        for day in days {
+            out.push_str(&format!(
+                "\n## {} — {}",
+                day.date.format("%A %d %B %Y"),
+                format_minutes(minutes_of(day.hours))
+            ));
+            if minutes_of(day.wall_hours) != minutes_of(day.hours) {
+                out.push_str(&format!(
+                    " ({} wall clock)",
+                    format_minutes(minutes_of(day.wall_hours))
+                ));
+            }
+            out.push_str("\n\n| Ticket | Title | Team | Project | Labels | Time |\n");
+            out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+            for ticket in &day.tickets {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} |\n",
+                    markdown_cell(&ticket.ticket),
+                    markdown_cell(ticket.title.as_deref().unwrap_or_default()),
+                    markdown_cell(ticket.team.as_deref().unwrap_or_default()),
+                    markdown_cell(ticket.project.as_deref().unwrap_or_default()),
+                    markdown_cell(&ticket.labels.join(", ")),
+                    format_minutes(minutes_of(ticket.hours)),
+                ));
+            }
+        }
+        out
     }
 
     /// The day of `date`, when the page lists one.
@@ -904,9 +1023,19 @@ mod tests {
         }
     }
 
-    fn titles(rows: &[(&str, &str)]) -> HashMap<String, String> {
+    fn infos(rows: &[(&str, &str)]) -> HashMap<String, TicketInfo> {
         rows.iter()
-            .map(|(identifier, title)| ((*identifier).to_owned(), (*title).to_owned()))
+            .map(|(identifier, title)| {
+                (
+                    (*identifier).to_owned(),
+                    TicketInfo {
+                        title: (*title).to_owned(),
+                        team: None,
+                        project: None,
+                        labels: Vec::new(),
+                    },
+                )
+            })
             .collect()
     }
 
@@ -921,7 +1050,7 @@ mod tests {
         request: &WorklogRequest,
         intervals: &[WorkInterval],
         events: &[WorkEvent],
-        titles: HashMap<String, String>,
+        tickets: HashMap<String, TicketInfo>,
         known: HashSet<String>,
     ) -> WorklogData {
         WorklogData::build(
@@ -930,7 +1059,7 @@ mod tests {
             DayBoundary::default(),
             tuning(),
             known,
-            titles,
+            tickets,
             HashMap::new(),
             intervals,
             events,
@@ -1075,7 +1204,7 @@ mod tests {
             &ask(date(2026, 10, 20), date(2026, 10, 21)),
             &intervals,
             &[],
-            titles(&[("KFF-1", "Seminal")]),
+            infos(&[("KFF-1", "Seminal")]),
             known(&["KFF-1"]),
         );
 
@@ -1115,7 +1244,7 @@ mod tests {
             &ask(date(2026, 10, 20), date(2026, 10, 20)),
             &intervals,
             &[],
-            titles(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
+            infos(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
             known(&["KFF-1", "FAH-2"]),
         );
 
@@ -1172,7 +1301,7 @@ mod tests {
             &ask(date(2026, 10, 20), date(2026, 10, 20)),
             &intervals,
             &[],
-            titles(&[("KFF-1", "Seminal")]),
+            infos(&[("KFF-1", "Seminal")]),
             known(&["KFF-1"]),
         );
         assert!((data.days[0].hours - 2.0).abs() < 1e-6);
@@ -1201,7 +1330,7 @@ mod tests {
             &request,
             &intervals,
             &[],
-            titles(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
+            infos(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
             known(&["KFF-1", "FAH-2"]),
         );
 
@@ -1232,7 +1361,7 @@ mod tests {
                 "2026-10-20T11:00:00Z",
             ),
         ];
-        let titles = titles(&[("KFF-1", "Seminal"), ("FAH-2", "Factures Primagaz")]);
+        let tickets = infos(&[("KFF-1", "Seminal"), ("FAH-2", "Factures Primagaz")]);
 
         let mut request = ask(date(2026, 10, 20), date(2026, 10, 20));
         request.search = "kff".to_owned();
@@ -1240,7 +1369,7 @@ mod tests {
             &request,
             &intervals,
             &[],
-            titles.clone(),
+            tickets.clone(),
             known(&["KFF-1", "FAH-2"]),
         );
         assert_eq!(data.days[0].tickets.len(), 1);
@@ -1252,11 +1381,85 @@ mod tests {
             &request,
             &intervals,
             &[],
-            titles,
+            tickets,
             known(&["KFF-1", "FAH-2"]),
         );
         assert_eq!(data.days[0].tickets.len(), 1);
         assert_eq!(data.days[0].tickets[0].ticket, "FAH-2");
+    }
+
+    #[test]
+    fn the_markdown_report_names_every_ticket_with_its_team_project_and_labels() {
+        let intervals = vec![
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-20T08:00:00Z",
+                "2026-10-20T10:00:00Z",
+            ),
+            interval(
+                "FAH-2",
+                "desktop",
+                "2026-10-20T09:00:00Z",
+                "2026-10-20T11:00:00Z",
+            ),
+            // A second day, so the report's chronological order is checked
+            // against the page's newest-first one.
+            interval(
+                "KFF-1",
+                "zbook",
+                "2026-10-21T07:00:00Z",
+                "2026-10-21T08:30:00Z",
+            ),
+        ];
+        let mut tickets = infos(&[("KFF-1", "Seminal | on-demand"), ("FAH-2", "Factures")]);
+        let seminal = tickets.get_mut("KFF-1").expect("the ticket");
+        seminal.team = Some("Knowledge Factory".to_owned());
+        seminal.project = Some("Kerfufoo".to_owned());
+        seminal.labels = vec!["backend".to_owned(), "Hard Deadline".to_owned()];
+
+        let data = build(
+            &ask(date(2026, 10, 20), date(2026, 10, 21)),
+            &intervals,
+            &[],
+            tickets,
+            known(&["KFF-1", "FAH-2"]),
+        );
+
+        let markdown = data.markdown();
+        assert!(
+            markdown.starts_with(
+                "# Work log — 20 Oct 2026 – 21 Oct 2026\n\n\
+                 4h30m of wall clock over 2 days · 5h30m attributed.\n"
+            ),
+            "{markdown}"
+        );
+        // The 20th first: the page lists the newest day first, a report reads
+        // the other way round (spec 14 §Copy Markdown report).
+        assert!(
+            markdown.find("## Tuesday 20 October 2026").unwrap()
+                < markdown.find("## Wednesday 21 October 2026").unwrap(),
+            "{markdown}"
+        );
+        // The tickets ran in parallel on the 20th: the day's heading says the
+        // clock beside the tickets' shares (spec 11 §1).
+        assert!(
+            markdown.contains("## Tuesday 20 October 2026 — 4h0m (3h0m wall clock)"),
+            "{markdown}"
+        );
+        // A title's pipe is escaped, and a ticket the cache has no team,
+        // project or labels for says so instead of inventing one.
+        assert!(
+            markdown.contains(
+                "| KFF-1 | Seminal \\| on-demand | Knowledge Factory | Kerfufoo \
+                 | backend, Hard Deadline | 2h0m |"
+            ),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("| FAH-2 | Factures | — | — | — | 2h0m |"),
+            "{markdown}"
+        );
     }
 
     #[test]
@@ -1427,7 +1630,7 @@ mod tests {
             &ask(date(2026, 10, 20), date(2026, 10, 20)),
             &intervals,
             &events,
-            titles(&[("KFF-1", "Seminal")]),
+            infos(&[("KFF-1", "Seminal")]),
             known(&["KFF-1"]),
         );
 
@@ -1496,7 +1699,7 @@ mod tests {
             DayBoundary::default(),
             tuning,
             known(&["KFF-1"]),
-            titles(&[("KFF-1", "Seminal")]),
+            infos(&[("KFF-1", "Seminal")]),
             HashMap::new(),
             &[],
             &events,
@@ -1572,7 +1775,7 @@ mod tests {
             &ask(date(2026, 10, 19), date(2026, 10, 26)),
             &intervals,
             &[],
-            titles(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
+            infos(&[("KFF-1", "Seminal"), ("FAH-2", "Factures")]),
             known(&["KFF-1", "FAH-2"]),
         );
 

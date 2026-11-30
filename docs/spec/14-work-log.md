@@ -36,6 +36,18 @@ trust (or question) the time attributed to tickets.
   with the count and a chevron in front of it, and one line per signal when
   opened (the reason and the excerpt, ellipsized, the whole text on hover).
   They explain the work, they are not it.
+- **Copy Markdown report** (id `worklog-copy-markdown`, in the page header,
+  drawn only when the range lists a day with work): puts the page on the
+  clipboard as Markdown. It carries the range and its totals (the wall clock
+  over N days, then the attributed sum), then one `## <weekday> <d> <Month>
+  <year> — <time>` section per day that carries work, oldest first, with a
+  table of that day's tickets: identifier, title, the **full team name** (from
+  the workflow states the sync cached; the `issue` row holds only `team_key`),
+  the Linear project, the labels, and the time attributed to the ticket. The
+  day heading is the sum of its rows; when tickets ran in parallel the day's
+  wall clock is named beside it. A fact the cache does not hold (no team, no
+  project, no labels, a ticket Linear never cached) is `—`, never invented. A
+  toast confirms the copy.
 - **Layout**: every line of the page is one line. The day list and the detail
   pane are separate `h_resizable` panes, each an `overflow_hidden` scroll area
   of its own, with `min_w_0` on the flex children that hold long text: a report

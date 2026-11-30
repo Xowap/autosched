@@ -25,9 +25,9 @@ use autosched_app::views::activity::ACTIVITY_VIEW_ID;
 use autosched_app::views::buckets::sequence_row_id;
 use autosched_app::views::range::RangePreset;
 use autosched_app::views::worklog::{
-    DAYS_ID, DETAIL_ID, EMPTY_ID, LOCATE_IN_BUCKETS_ID, RANGE_ID, RANGE_LABEL_ID, SEARCH_ID,
-    TOTAL_ID, WORKLOG_VIEW_ID, day_id, ignored_id, ignored_toggle_id, lane_id, ticket_id,
-    timeline_id, week_day_id, week_id,
+    COPY_MARKDOWN_ID, DAYS_ID, DETAIL_ID, EMPTY_ID, LOCATE_IN_BUCKETS_ID, RANGE_ID, RANGE_LABEL_ID,
+    SEARCH_ID, TOTAL_ID, WORKLOG_VIEW_ID, day_id, ignored_id, ignored_toggle_id, lane_id,
+    ticket_id, timeline_id, week_day_id, week_id,
 };
 use autosched_core::worklog::{
     EventKind, MarkerSource, Role, WORK_EVENT_VERSION, WorkEvent, WorkInterval,
@@ -383,6 +383,68 @@ fn the_sidebar_navigates_to_the_work_log(cx: &mut TestAppContext) {
         assert!(shows_after_frame(window, cx, ACTIVITY_VIEW_ID));
     })
     .expect("window update");
+}
+
+/// **Copy Markdown report** puts the page on the clipboard: each day, its
+/// tickets with their full team name, project, labels and attributed time, and
+/// the button exists only while there is work to report (spec 14 §Copy
+/// Markdown report).
+#[gpui_kit::test]
+fn the_copy_markdown_report_puts_the_page_on_the_clipboard(cx: &mut TestAppContext) {
+    let (handle, app_view) = open_worklog(cx);
+    let (date, ticket) = first_ticket(cx, &app_view);
+    assert!(
+        shows(cx, handle, COPY_MARKDOWN_ID),
+        "a range with work offers its report"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(COPY_MARKDOWN_ID, cx);
+        window.render_frame(cx);
+    })
+    .expect("window update");
+    let markdown = cx
+        .update(|cx| cx.read_from_clipboard())
+        .and_then(|item| item.text())
+        .expect("the report is on the clipboard");
+
+    assert!(
+        markdown.starts_with("# Work log — ")
+            && markdown.contains(" of wall clock over ")
+            && markdown.contains(" attributed."),
+        "the report names its range and both figures: {markdown:?}"
+    );
+    assert!(
+        markdown.contains("| Ticket | Title | Team | Project | Labels | Time |"),
+        "every ticket carries its team, project and labels: {markdown:?}"
+    );
+    assert!(
+        markdown.contains(&format!("## {} — ", date.format("%A %d %B %Y"))),
+        "the day of the ticket is a section: {markdown:?}"
+    );
+    let row = markdown
+        .lines()
+        .find(|line| line.starts_with(&format!("| {ticket} |")))
+        .unwrap_or_else(|| panic!("{ticket} has a row in the report: {markdown:?}"));
+    let team = ticket.split_once('-').expect("an identifier").0;
+    // The demo workspace's cached team name is its key.
+    assert!(row.contains(&format!("| {team} |")), "{row:?}");
+    assert!(row.contains('m'), "the row carries its time: {row:?}");
+
+    // A range without any report has nothing to copy: the control is not drawn
+    // (nothing appears in the UI unless it works).
+    cx.update_window(handle, |_, window, cx| {
+        window.click(RANGE_ID, cx);
+        window.click(("preset", 3usize), cx);
+    })
+    .expect("window update");
+    wait_for_ui(cx, handle, "the empty state", |window, _| {
+        window.try_find(EMPTY_ID).is_some()
+    });
+    assert!(
+        !shows(cx, handle, COPY_MARKDOWN_ID),
+        "a range with no work offers no report"
+    );
 }
 
 /// Whether `id` is drawn after a frame, in a `Window` closure.

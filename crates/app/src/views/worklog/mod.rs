@@ -22,6 +22,7 @@ use chrono_tz::Tz;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, ThemeStyled as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _, Toggle},
     collapsible::Collapsible,
     date_picker::DatePickerState,
@@ -29,15 +30,16 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::ContextMenuExt as _,
+    notification::Notification,
     spinner::Spinner,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px, rems,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, px, rems,
 };
 
 use crate::issue_state::CloseKind;
@@ -110,6 +112,9 @@ pub const RANGE_LABEL_ID: &str = "worklog-range-dates";
 
 /// Element id of the hours of the whole range, above the day list.
 pub const TOTAL_ID: &str = "worklog-total";
+
+/// Element id of the **Copy Markdown report** control (spec 14).
+pub const COPY_MARKDOWN_ID: &str = "worklog-copy-markdown";
 
 /// Element id of the row of one day (spec 14: `("worklog-day", date)`).
 pub fn day_id(date: NaiveDate) -> ElementId {
@@ -476,6 +481,16 @@ impl WorklogView {
         }
         cx.notify();
     }
+
+    /// Put the page's Markdown report on the clipboard (spec 14 §Copy Markdown
+    /// report) and confirm it.
+    fn copy_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(data) = self.data() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(data.markdown()));
+        window.push_notification(Notification::success("Copied the Markdown report"), cx);
+    }
 }
 
 impl Render for WorklogView {
@@ -613,16 +628,33 @@ impl WorklogView {
             self.request.to.format("%d %b %Y")
         );
         // The title names the page, the action band the range it covers: the
-        // totals are the strip above the day list, said once.
-        PageHeader::new(Page::Worklog).action(
-            div()
-                .id(RANGE_LABEL_ID)
-                .aria_label(SharedString::from(range.clone()))
-                .test_support()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(SharedString::from(range)),
-        )
+        // totals are the strip above the day list, said once. **Copy Markdown
+        // report** exists only when there is work to report (spec 14, nothing
+        // fake is drawn).
+        let work = self
+            .data()
+            .is_some_and(|data| data.days.iter().any(model::WorklogDay::has_work));
+        PageHeader::new(Page::Worklog)
+            .action(
+                div()
+                    .id(RANGE_LABEL_ID)
+                    .aria_label(SharedString::from(range.clone()))
+                    .test_support()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(range)),
+            )
+            .when(work, |header| {
+                header.action(
+                    Button::new(COPY_MARKDOWN_ID)
+                        .small()
+                        .label("Copy Markdown report")
+                        .icon(IconName::Copy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.copy_markdown(window, cx);
+                        })),
+                )
+            })
     }
 
     /// The filter band: the range, the machine and the ticket search.

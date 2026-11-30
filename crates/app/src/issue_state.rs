@@ -81,6 +81,8 @@ impl CloseKind {
 /// The workflow states the last sync cached, by Linear account and team key.
 pub struct StateCatalog {
     by_team: HashMap<(i32, String), Vec<WorkflowState>>,
+    /// The team's full name, as the same cached `TeamStates` carries it.
+    names: HashMap<(i32, String), String>,
 }
 
 impl StateCatalog {
@@ -91,12 +93,23 @@ impl StateCatalog {
         accounts: &[LinearAccountRow],
     ) -> anyhow::Result<Self> {
         let mut by_team = HashMap::new();
+        let mut names = HashMap::new();
         for account in accounts {
             for team in autosched_linear::team_states(db, account.id).await? {
+                names.insert((account.id, team.key.clone()), team.name);
                 by_team.insert((account.id, team.key), team.states);
             }
         }
-        Ok(Self { by_team })
+        Ok(Self { by_team, names })
+    }
+
+    /// The full name of `team_key` on `account_id`, when the sync cached the
+    /// team: `Knowledge Factory` for `KFF`. `None` for a team no sync has
+    /// seen, which has no name the app can claim.
+    pub fn team_name(&self, account_id: i32, team_key: &str) -> Option<&str> {
+        self.names
+            .get(&(account_id, team_key.to_owned()))
+            .map(String::as_str)
     }
 
     /// The state `state_id` is, when the cache holds it.
