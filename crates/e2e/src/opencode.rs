@@ -3,7 +3,8 @@
 //! The `OpenCode` fixture runs the **real** `opencode` binary, not a stub: a
 //! private [`TempHome`], a provider pointing at [`FakeLlm`](crate::fake::llm)
 //! (the only fake a scenario is allowed for inference), and the **real**
-//! work-report plugin of `plugins/work-report` installed into that home.
+//! work-report plugin of `plugins/work-report`, enabled in that home's config
+//! under the same `plugins` entry a user's machine has.
 //!
 //! Each machine is a **long-lived `opencode serve`** — what a user's machine
 //! really runs (spec 05 §3: the heartbeat pid is the `opencode serve` the
@@ -156,7 +157,7 @@ impl OpenCode {
         std::fs::create_dir_all(reports)
             .with_context(|| format!("creating {}", reports.display()))?;
 
-        let plugin = install_plugin(&home)?;
+        let plugin = plugin_source()?;
         if let Some(upload) = upload {
             write_upload_credentials(&home, upload)?;
         }
@@ -470,68 +471,19 @@ fn git_repo(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Install the real work-report plugin of `plugins/work-report` and return its
-/// directory.
+/// The real work-report plugin of `plugins/work-report`.
 ///
-/// `docs/spec/05-work-reports.md` §3 documents the install: the plugin
-/// directory is copied into the OpenCode config directory and its dependencies
-/// are installed there. T16 builds the UI for it; until then a scenario does
-/// what the README documents by hand — this is the same operation, run by the
-/// fixture, on the fixture's own home.
-fn install_plugin(home: &TempHome) -> Result<PathBuf> {
-    let source = prereq::repo_root().join("plugins/work-report");
-    let target = home
-        .config_home()
-        .join("opencode/plugins/autosched-work-report");
-    copy_tree(&source, &target)?;
-    let deps = target.join("node_modules/@opencode/plugin");
-    if !deps.is_dir() {
-        let out = Command::new("bun")
-            .args(["install"])
-            .current_dir(&target)
-            .output()
-            .context("running `bun install` for the work-report plugin")?;
-        if !out.status.success() {
-            bail!(
-                "`bun install` in {} failed ({}): {}",
-                target.display(),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        if !deps.is_dir() {
-            bail!(
-                "`bun install` in {} left no @opencode/plugin dependency",
-                target.display()
-            );
-        }
+/// `docs/spec/05-work-reports.md` §3 documents the install: the plugin is a
+/// package OpenCode loads from the `plugins` entry of its config. A scenario
+/// points that entry at the workspace's own directory — the same mechanism as
+/// the public Git package, without the network — so the fixture installs no
+/// copy and runs no package manager (the plugin has no runtime dependency).
+fn plugin_source() -> Result<PathBuf> {
+    let plugin = prereq::repo_root().join("plugins/work-report");
+    if !plugin.join("package.json").is_file() {
+        bail!("the work-report plugin is missing at {}", plugin.display());
     }
-    Ok(target)
-}
-
-/// Copy the directory `from` to `to` (the plugin sources and its manifest —
-/// `node_modules` is installed, not copied).
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    if !from.is_dir() {
-        bail!("the work-report plugin is missing at {}", from.display());
-    }
-    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
-        let entry = entry.with_context(|| format!("reading {}", from.display()))?;
-        let name = entry.file_name();
-        let source = entry.path();
-        let target = to.join(&name);
-        if source.is_dir() {
-            if name == "node_modules" {
-                continue;
-            }
-            copy_tree(&source, &target)?;
-        } else {
-            std::fs::copy(&source, &target)
-                .with_context(|| format!("copying {} to {}", source.display(), target.display()))?;
-        }
-    }
-    Ok(())
+    Ok(plugin)
 }
 
 /// Write the OpenCode configuration of one machine: the fake provider, the

@@ -29,9 +29,10 @@
 //! * [`report`] renders the `autosched worklog report` lines.
 //! * [`backfill_command`] builds the `bun run backfill.ts …` argument vector of
 //!   spec 05 §4 and [`run_backfill`] runs it on a machine.
-//! * [`plugin`] carries the OpenCode plugin this build installs (spec 05 §3):
-//!   its files, the directory it goes to, the installer, and the heartbeat the
-//!   loaded plugin writes — the two files that tell "installed" from "loaded".
+//! * [`plugin`] enables the OpenCode plugin on a machine (spec 05 §3): the
+//!   entry in its `opencode.json(c)` (edited by [`opencode_config`]), the
+//!   backfill sources this build carries, and the heartbeat the loaded plugin
+//!   writes — the two answers that tell "configured" from "loaded".
 //! * [`write_upload_credentials`] writes the plugin's S3 upload credentials on
 //!   a machine over the shell's **stdin** (spec 05 §3a), reported only under a
 //!   redacted label so the secret never reaches a failure, a log or Activity.
@@ -49,6 +50,7 @@ mod intervals;
 mod jsonl;
 mod local;
 mod manual;
+mod opencode_config;
 mod plugin;
 mod reimport;
 mod remote;
@@ -65,11 +67,13 @@ pub use error::{Error, Result};
 pub use intervals::{RecomputeSummary, recompute_intervals};
 pub use local::{IngestSummary, LOCAL_SOURCE, covered_sessions, ingest_local, work_reports_root};
 pub use manual::{ManualEvent, event_path};
+pub use opencode_config::{PLUGIN_PACKAGE, PluginOptions};
 pub use plugin::{
-    HEARTBEAT_FILE, Heartbeat, InstallReport, LoadedPlugin, NO_HEARTBEAT_MARKER, NO_PLUGIN_MARKER,
-    PLUGIN_DIR_NAME, PLUGIN_GONE_MARKER, PluginSource, PluginStatus, REMOTE_PLUGIN_BACKUP_ROOT,
-    REMOTE_PLUGIN_DIR, UploadStatus, install_plugin, installed_plugin_version, plugin_backup_root,
-    plugin_dir, plugin_running, read_heartbeat, read_plugin,
+    CONFIG_FILE, CONFIG_FILE_JSONC, HEARTBEAT_FILE, Heartbeat, InstallReport, LoadedPlugin,
+    NO_HEARTBEAT_MARKER, NO_PLUGIN_MARKER, PLUGIN_DIR_NAME, PLUGIN_GONE_MARKER, PluginSource,
+    PluginStatus, REMOTE_BACKFILL_ROOT, REMOTE_PLUGIN_BACKUP_ROOT, REMOTE_PLUGIN_DIR, UploadStatus,
+    backfill_root, configured_plugin, install_plugin, installed_plugin_version, plugin_backup_root,
+    plugin_dir, plugin_running, read_heartbeat, read_plugin, write_sources,
 };
 pub use reimport::{ReplaceSummary, forget_reports};
 pub use remote::{

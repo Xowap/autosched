@@ -125,8 +125,11 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
 
 ## 3. Live plugin (`plugins/work-report`, OpenCode **V2** plugin API)
 
-- Package with `package.json` (`"type": "module"`, export `.` → `src/index.ts`,
-  dependency `@opencode/plugin`). Uses `Plugin.define({ id: "autosched.work-report", setup })`.
+- Package with `package.json` (`"type": "module"`, export `.` → `src/index.ts`).
+  Exports the plugin object `{ id: "autosched.work-report", setup }` directly;
+  `@opencode/plugin` is imported for its types only (`Plugin.define` is an
+  identity function), so the plugin declares no runtime dependency and OpenCode
+  installs it without a package build.
   Read the V2 docs: https://opencode.ai/v2/docs/build/plugins/server/ and the
   installed type definitions in `node_modules/@opencode/plugin` /
   `@opencode/client` (`SessionToolCalled`, `SessionTextEnded`, …).
@@ -151,44 +154,74 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
   it). The write is atomic (a pid-private temporary file, then a rename) and can
   never throw: like every other write of the capture path, a failure is an
   `[autosched]` log line. It exists because an OpenCode process discovers
-  plugins when it **starts**: a plugin installed while a long-lived
+  plugins when it **starts**: a plugin enabled while a long-lived
   `opencode serve` is already running is never loaded by it, and without the
-  heartbeat the app can only see the `package.json` on disk and would report
-  "installed" for a machine that captures nothing.
+  heartbeat the app can only see the config entry and would report "configured"
+  for a machine that captures nothing.
 - **What the app says** (Settings › Work reports, spec 12 §2): the plugin row
-  reads both files of the machine and states which of these is true —
-  `not installed`; `installed, not loaded by OpenCode yet — restart OpenCode on
-  <machine> (a running `opencode serve` only discovers plugins when it starts)`;
-  `loaded <ago> · v<version>`; `OpenCode is not running — loaded <ago> ·
-  v<version>`; or, when the two versions differ, `installed v<installed>,
-  OpenCode runs v<loaded> — restart OpenCode` (a new version was installed under
-  a still-running OpenCode). `<ago>` is how long ago the plugin last reported
-  (`last_seen`, the only field that moves while OpenCode works): the row answers
-  *is it capturing?*, not *when was it installed*. The row says *not running*
-  when the process the heartbeat names is gone — and then it does not compare
-  the versions, because the next OpenCode to start loads whatever is installed.
-  Values are read on the local machine and over the same `Shell` port (POSIX
-  `sh`) as the remotes: the two files with the `cat … || printf %s <marker>`
-  probe of §5, the process with `kill -0 <pid>` (which sends nothing, and fails
-  exactly when no such process is left for the user who wrote the heartbeat).
-  The success line of **Install plugin** repeats the restart, because installing
-  alone never loads anything into a running OpenCode.
+  reads the machine's config entry and heartbeat and states which of these is
+  true — `not configured`; `configured, not loaded by OpenCode yet — restart
+  OpenCode on <machine> (a running `opencode serve` only discovers plugins when
+  it starts)`; `loaded <ago> · v<version>`; `OpenCode is not running — loaded
+  <ago> · v<version>`; or, when the old installer's directory is still there,
+  `installed the old way (v<version>) — press Install plugin to switch it to the
+  GitHub package`. `<ago>` is how long ago the plugin last reported (`last_seen`,
+  the only field that moves while OpenCode works): the row answers *is it
+  capturing?*, not *when was it installed*. The row says *not running* when the
+  process the heartbeat names is gone; the next OpenCode to start loads whatever
+  the config enables. Values are read on the local machine and over the same
+  `Shell` port (POSIX `sh`) as the remotes: the config and heartbeat with the
+  `cat … || printf %s <marker>` probe of §5, the process with `kill -0 <pid>`
+  (which sends nothing, and fails exactly when no such process is left for the
+  user who wrote the heartbeat). The success line of **Install plugin** repeats
+  the restart, because enabling alone never loads anything into a running
+  OpenCode.
 - Options: `machine`, `dir`, `threshold`, `teamKeys`, `featureSkills`,
   `credentials` (path of the upload credentials, §3a), `flushSeconds`
-  (default 60; the e2e harness sets it low).
-- Install: Settings › Work reports › **Install plugin** (local, and per remote) copies the plugin to
-  `~/.config/opencode/plugins/autosched-work-report/` (and runs `bun install`
-  there) on the local or remote machine. Verify against the V2 docs whether a
-  global plugins directory auto-loads; if not, the installer adds the absolute
-  path to the `plugins` array of `~/.config/opencode/opencode.json` preserving
-  all other content (JSONC-aware: if the file has comments, refuse and print
-  the line to add).
-  The installer also writes the **upload credentials** of §3a on that machine
-  and refuses to install (saying what is missing) when Settings › Backup has no
-  endpoint/bucket or no backup key in the keyring.
-  OpenCode configurations managed by IaC (the chulak `opencode` container
-  templates `~/.config/opencode/opencode.json` on every run) are never edited:
-  the plugin is found by directory discovery.
+  (default 60; the e2e harness sets it low). The installer writes `machine`,
+  `dir` and `credentials` explicitly, so a machine name or report directory the
+  user changed in Settings is what the plugin uses; a leading `~` (a remote
+  entry's path) is expanded by the plugin on the machine that owns it.
+- Install: Settings › Work reports › **Install plugin** (local, and per remote)
+  adds this entry to the `plugins` array of the machine's global
+  `~/.config/opencode/opencode.json` (or `opencode.jsonc` when that is the file
+  the machine has):
+
+  ```json
+  {
+    "package": "github:Xowap/autosched#main::path:plugins/work-report",
+    "options": { "machine": "…", "dir": "…", "credentials": "…" }
+  }
+  ```
+
+  The plugin lives in this repository's `plugins/work-report`, which is public
+  (`Xowap/autosched`); the `#main` ref makes OpenCode fetch it on start and
+  update it on start and every 24 hours. The application runs **no package
+  manager and no network**: OpenCode installs the package itself, so an install
+  is one small config write.
+  - The edit preserves every other byte of the user's file (their MCP servers,
+    models and tokens) and replaces *this* plugin's entry instead of appending a
+    second one. The file must be plain JSON; a file with comments or trailing
+    commas is refused with the exact entry to paste by hand, so nothing is
+    rewritten to guess. The config is backed up once, before the first edit, to
+    `<data dir>/autosched/plugin-backups/`.
+  - The directory the old installer copied (`~/.config/opencode/plugins/
+    autosched-work-report`) is backed up there too and **removed**: OpenCode
+    auto-discovers package directories, and keeping it would load the plugin
+    twice.
+  - A config managed by IaC (the chulak `opencode` container templates
+    `~/.config/opencode/opencode.json` on every run) is edited like any other;
+    the next regeneration removes the entry, and the plugin row then says
+    `not configured` — the truth about what OpenCode will read.
+  - The installer also writes the **upload credentials** of §3a on that machine
+    and refuses to install (saying what is missing) when Settings › Backup has
+    no endpoint/bucket or no backup key in the keyring.
+- **Backfill sources.** The history backfill of §4 is this build's own copy:
+  the installer writes `package.json` and `src/**` to
+  `<data dir>/autosched/backfill/<version>/` on the machine (local and remote),
+  outside any directory OpenCode discovers. It is not a package installation:
+  the backfill imports only its own files and Bun built-ins, so `bun run` needs
+  no `node_modules` and no registry.
 
 ## 3a. Upload to S3 (plugin ≥ 0.2.0)
 
@@ -245,7 +278,11 @@ feature/kff-129-seminal` shell call, `"see UTF-8 encoding"` (no marker),
 
 ## 4. History backfill (`plugins/work-report/src/backfill.ts`, run with `bun`)
 
-`bun run backfill.ts [--db ~/.local/share/opencode/opencode.db] [--out <dir>] [--since <iso>]`
+`bun run src/backfill.ts [--db ~/.local/share/opencode/opencode.db] [--out <dir>] [--since <iso>]`
+
+The script is run from the machine's own copy, which **Install plugin** writes to
+`<data dir>/autosched/backfill/<plugin version>/` (spec 05 §3): the same sources
+as `plugins/work-report/src`, no `node_modules`, no package manager.
 
 - Opens the OpenCode DB **read-only** (`bun:sqlite`, `?mode=ro`; first copy the
   `.db`, `-wal`, `-shm` to a temp dir to avoid interfering with the running

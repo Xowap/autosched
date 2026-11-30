@@ -28,31 +28,45 @@ schema/work-event.schema.json  the on-disk contract (validated by TS and Rust te
 
 ## Install
 
-**Settings › Work reports › Install plugin** does this for you, on this machine
-or on any of the configured remote machines (`docs/spec/05-work-reports.md` §3):
-it copies this plugin's runtime files (`package.json`, `bun.lock`, `src/**`) to
-`~/.config/opencode/plugins/autosched-work-report/` and runs `bun install`
-there, keeping the installation it replaces under
-`~/.local/share/autosched/plugin-backups/`. It also writes the **upload
-credentials** of §3a on that machine (through the shell's stdin, `umask 077`, a
-temporary `0600` file and a `mv`, never through argv), and refuses to install
-while Settings › Backup has no endpoint/bucket or no backup key.
+The plugin is public, in this repository at `plugins/work-report`. OpenCode
+installs and updates packages itself, so **Settings › Work reports › Install
+plugin** only adds this entry to the `plugins` array of the machine's global
+`~/.config/opencode/opencode.json` (or `opencode.jsonc`):
 
-Manually, OpenCode auto-discovers **immediate plugin package directories** under
-`.opencode/plugins/` in a project and, globally, under the config directory
-(verified against <https://opencode.ai/v2/docs/plugins>), so copying this
-directory and installing its dependencies is enough — but **OpenCode has to be
-restarted** afterwards: a running `opencode serve` only discovers plugins when it
-starts.
-
-```bash
-mkdir -p ~/.config/opencode/plugins
-cp -r plugins/work-report ~/.config/opencode/plugins/autosched-work-report
-cd ~/.config/opencode/plugins/autosched-work-report && bun install
+```json
+{
+  "plugins": [
+    {
+      "package": "github:Xowap/autosched#main::path:plugins/work-report",
+      "options": { "machine": "…", "dir": "…", "credentials": "…" }
+    }
+  ]
+}
 ```
 
-(Keeping it elsewhere works too: add the absolute directory to the `plugins`
-array of `~/.config/opencode/opencode.jsonc`.)
+The `#main` ref makes OpenCode fetch the plugin on start and update it on start
+and every 24 hours. The application runs no package manager and no network: it
+edits the config (preserving every other byte, and with a backup under
+`~/.local/share/autosched/plugin-backups/`), writes the **upload credentials**
+of §3a on that machine (through the shell's stdin, `umask 077`, a temporary
+`0600` file and a `mv`, never through argv), and refuses to install while
+Settings › Backup has no endpoint/bucket or no backup key. It also removes the
+directory an older Autosched copied the plugin into, so OpenCode does not load
+two copies.
+
+**OpenCode has to be restarted** afterwards: a running `opencode serve` only
+discovers plugins when it starts.
+
+Manually, add the entry above to `plugins` in your global
+`opencode.json(c)` (or point `package` at a local directory while developing;
+relative paths resolve from the config file). The plugin has no runtime
+dependency — `@opencode/plugin` is a type-only import — so nothing has to be
+installed next to it.
+
+The history backfill is a separate copy: **Install plugin** writes these
+sources to `~/.local/share/autosched/backfill/<version>/`, and *Import history*
+runs `bun run …/src/backfill.ts` there. It imports only its own files and Bun
+built-ins, so it needs no `node_modules` either.
 
 Plugin options (`plugins: [{ "package": "…", "options": { … } }]`):
 
@@ -65,6 +79,9 @@ Plugin options (`plugins: [{ "package": "…", "options": { … } }]`):
 | `featureSkills` | `["model-w-feature"]` | skills that count as "feature implementation" for the `skill` signal |
 | `credentials` | `$XDG_CONFIG_HOME/autosched/work-report-upload.json` | upload credentials file (§3a) |
 | `flushSeconds` | `60` | how often the buffered chunk is sealed and uploaded (§3a) |
+
+A leading `~` in `dir` or `credentials` is expanded on the machine that runs the
+plugin (a remote machine's Settings entry is a `~` path).
 
 Events are buffered in memory and uploaded once a minute (option
 `flushSeconds`); the capture path itself never touches the network, adds < 5 ms
@@ -159,12 +176,11 @@ installed and captures nothing. The plugin therefore writes
   never reads half a record, and a failure is an `[autosched]` log line — never
   a thrown hook.
 
-The Autosched app reads it to say, per machine: *not installed* / *installed,
+The Autosched app reads it to say, per machine: *not configured* / *configured,
 not loaded by OpenCode yet — restart OpenCode on `<machine>`* / *loaded
 `<ago>` · v`<version>`* / *OpenCode is not running — loaded `<ago>` ·
 v`<version>`* (the process the heartbeat names is gone: nothing captures until
-an OpenCode runs there again) / a version mismatch, which means the installed
-files are newer than the ones OpenCode is running; and it appends `· uploaded
+an OpenCode runs there again); and it appends `· uploaded
 <ago>` or `· uploads failing: <error> (<n> waiting)` from `upload`. Ingestion
 ignores the heartbeat: it reads `*.jsonl` only. `test/heartbeat.test.ts` covers
 the write, the refresh throttle and the failure path.

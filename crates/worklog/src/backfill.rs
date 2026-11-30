@@ -3,9 +3,11 @@
 //!
 //! Settings › Work reports › **Import history** runs
 //! `plugins/work-report/src/backfill.ts` with `bun` on this machine and through
-//! ssh on every configured remote, then ingests what it wrote. This module
-//! builds the argument vector, renders it as one shell command, runs it through
-//! the [`Shell`] port and reads back the summary the script prints.
+//! ssh on every configured remote, from the machine's own copy of the sources
+//! (`<data dir>/autosched/backfill/<version>/`, spec 05 §3), then ingests what
+//! it wrote. This module builds the argument vector, renders it as one shell
+//! command, runs it through the [`Shell`] port and reads back the summary the
+//! script prints.
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +16,7 @@ use chrono::{DateTime, Utc};
 use crate::error::{Error, Result};
 use crate::shell::{Shell, quote, shell_path};
 
-/// Path of the backfill script inside the installed plugin directory
+/// Path of the backfill script inside the machine's copy of the sources
 /// (spec 05 §4).
 const BACKFILL_SCRIPT: &str = "src/backfill.ts";
 
@@ -25,7 +27,7 @@ const TOP_TICKETS: &str = "top tickets:";
 /// (spec 05 §4 flags).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillCommand {
-    /// `<plugin dir>/src/backfill.ts` of the plugin installation to run.
+    /// `<backfill dir>/src/backfill.ts` of the sources to run.
     pub script: PathBuf,
     /// `--db <path>`: the OpenCode database to read.
     pub db_path: Option<PathBuf>,
@@ -77,9 +79,9 @@ pub fn backfill_command(command: &BackfillCommand) -> Vec<String> {
     argv
 }
 
-/// The script path of a plugin installation at `plugin_dir`.
-pub fn backfill_script(plugin_dir: &Path) -> PathBuf {
-    plugin_dir.join(BACKFILL_SCRIPT)
+/// The script path of the backfill sources at `dir`.
+pub fn backfill_script(dir: &Path) -> PathBuf {
+    dir.join(BACKFILL_SCRIPT)
 }
 
 /// One shell command that runs the backfill on a machine (spec 05 §4).
@@ -90,27 +92,26 @@ pub fn backfill_script(plugin_dir: &Path) -> PathBuf {
 /// owns it and nothing else in the command is.
 pub fn backfill_command_line(command: &BackfillCommand) -> String {
     let argv = backfill_command(command);
-    let mut args = argv.iter();
-    let mut line = format!(
-        "{} {}",
-        args.next().expect("the argv names the program"),
-        args.next().expect("the invocation names the subcommand"),
-    );
+    let mut args = argv.into_iter();
+    let program = args.next().expect("the argv names the program");
+    let subcommand = args.next().expect("the invocation names the subcommand");
+    let script = args.next().expect("the invocation names the script");
+    let mut line = format!("{program} {subcommand} {}", shell_path(&script));
     let mut expect_value = false;
     for arg in args {
         line.push(' ');
         if expect_value {
             expect_value = false;
-            line.push_str(&shell_path(arg));
+            line.push_str(&shell_path(&arg));
             continue;
         }
         if arg.starts_with("--") {
             expect_value = true;
             // The flag itself is a literal word the script parses.
-            line.push_str(arg);
+            line.push_str(&arg);
             continue;
         }
-        line.push_str(&quote(arg));
+        line.push_str(&quote(&arg));
     }
     line
 }
@@ -327,14 +328,24 @@ mod tests {
     }
 
     #[test]
-    fn script_path_is_the_installed_plugin() {
+    fn a_tilde_script_path_is_expanded_by_the_machine() {
+        // A remote machine's backfill copy lives under its own home, which only
+        // that machine's shell can expand (spec 05 §4).
+        let command =
+            BackfillCommand::new("~/.local/share/autosched/backfill/0.3.0/src/backfill.ts");
+        assert_eq!(
+            backfill_command_line(&command),
+            "bun run \"$HOME\"/'.local/share/autosched/backfill/0.3.0/src/backfill.ts'"
+        );
+    }
+
+    #[test]
+    fn the_script_is_inside_the_sources() {
         assert_eq!(
             backfill_script(Path::new(
-                "/home/remys/.config/opencode/plugins/autosched-work-report"
+                "/home/remys/.local/share/autosched/backfill/0.3.0"
             )),
-            PathBuf::from(
-                "/home/remys/.config/opencode/plugins/autosched-work-report/src/backfill.ts"
-            )
+            PathBuf::from("/home/remys/.local/share/autosched/backfill/0.3.0/src/backfill.ts")
         );
     }
 

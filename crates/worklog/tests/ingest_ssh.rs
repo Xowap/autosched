@@ -326,12 +326,14 @@ async fn ssh_reads_the_plugin_state_of_a_remote_machine() {
 
     let status = autosched_worklog::read_plugin(
         &shell,
+        root.join("config").to_str().expect("a UTF-8 path"),
         dir.to_str().expect("a UTF-8 path"),
         root.to_str().expect("a UTF-8 path"),
     )
     .await
     .expect("the plugin state read over ssh");
-    assert_eq!(status.version.as_deref(), Some("0.1.0"));
+    assert_eq!(status.configured, None);
+    assert_eq!(status.legacy.as_deref(), Some("0.1.0"));
     let loaded = status.loaded.expect("the machine loaded the plugin");
     assert_eq!(loaded.heartbeat.pid, i64::from(std::process::id()));
     assert!(loaded.running, "this test's process is right there");
@@ -344,6 +346,7 @@ async fn ssh_reads_the_plugin_state_of_a_remote_machine() {
     );
     let status = autosched_worklog::read_plugin(
         &shell,
+        root.join("config").to_str().expect("a UTF-8 path"),
         dir.to_str().expect("a UTF-8 path"),
         root.to_str().expect("a UTF-8 path"),
     )
@@ -354,17 +357,19 @@ async fn ssh_reads_the_plugin_state_of_a_remote_machine() {
         "a process that is gone is the one thing the probe can prove"
     );
 
-    // A machine with no OpenCode loaded and no plugin installed: two facts, in
+    // A machine with no OpenCode loaded and no plugin enabled: two facts, in
     // one read (spec 05 §3).
     let empty = root.join("nothing-here");
     let status = autosched_worklog::read_plugin(
         &SshShell::for_remote(&entry),
         empty.to_str().expect("a UTF-8 path"),
         empty.to_str().expect("a UTF-8 path"),
+        empty.to_str().expect("a UTF-8 path"),
     )
     .await
     .expect("the plugin state of a machine that holds nothing");
-    assert_eq!(status.version, None);
+    assert_eq!(status.configured, None);
+    assert_eq!(status.legacy, None);
     assert_eq!(status.loaded, None);
 }
 

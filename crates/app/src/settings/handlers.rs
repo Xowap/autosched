@@ -448,13 +448,13 @@ impl SettingsWindow {
     }
 
     /// Load what the Work reports section reports about the machines
-    /// (`docs/spec/05-work-reports.md` §3, §4): the plugin version each of them
-    /// holds, whether an OpenCode there really loaded it, and what the last
+    /// (`docs/spec/05-work-reports.md` §3, §4): what the plugin config of each
+    /// enables, whether an OpenCode there really loaded it, and what the last
     /// history import did.
     ///
-    /// This is a *read* of the machines: the rows say what is really installed
-    /// and really loaded, so "not installed" and "not loaded yet" are facts and
-    /// not placeholders.
+    /// This is a *read* of the machines: the rows say what is really configured
+    /// and really loaded, so "not configured" and "not loaded yet" are facts
+    /// and not placeholders.
     pub(super) fn reload_machines(&mut self, cx: &mut Context<Self>) {
         // A demo runs no command on a machine and draws no machine group: the
         // read would only report the refusal (spec 09 §Demo dataset).
@@ -480,10 +480,13 @@ impl SettingsWindow {
             let mut states = Vec::with_capacity(machines.len());
             for machine in &machines {
                 let shell = clients.machine(machine);
-                let dir = machine.plugin_dir(&config_dir);
+                let config = machine.config_dir(&config_dir);
+                let legacy = machine.plugin_dir(&config_dir);
                 let root = machine.reports_root(&data_dir, &machine_name);
                 states.push(
-                    match autosched_worklog::read_plugin(shell.as_ref(), &dir, &root).await {
+                    match autosched_worklog::read_plugin(shell.as_ref(), &config, &legacy, &root)
+                        .await
+                    {
                         Ok(plugin) => PluginState::Reported(plugin),
                         Err(error) => {
                             PluginState::Unreachable(one_line(&format!("{error:#}"), 200))

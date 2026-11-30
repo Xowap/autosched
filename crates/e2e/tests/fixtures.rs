@@ -438,7 +438,7 @@ fn opencode_captures_a_real_run_into_work_reports() -> Result<()> {
     // heartbeat the real binary left in the machine directory is the one the
     // crate that reads it understands, and it names the version OpenCode runs.
     // A machine that never loaded the plugin has no such file, which is what
-    // makes the Settings row say "installed, not loaded by OpenCode yet".
+    // makes the Settings row say "configured, not loaded by OpenCode yet".
     let heartbeat: autosched_worklog::Heartbeat = serde_json::from_value(machine.heartbeat()?)
         .context("the heartbeat the real plugin wrote is not the record we read")?;
     let package =

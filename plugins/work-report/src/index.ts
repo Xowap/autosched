@@ -24,7 +24,9 @@
  */
 
 import { readFileSync } from "node:fs";
-import { Plugin } from "@opencode/plugin";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { Plugin } from "@opencode/plugin";
 import { defaultCredentialsPath, loadCredentials } from "./credentials.ts";
 import { defaultMachine, defaultMachineDir, defaultOutboxDir } from "./events.ts";
 import { HeartbeatWriter } from "./heartbeat.ts";
@@ -62,6 +64,21 @@ function asPositiveNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+/**
+ * Expand a `~` path the way a shell would (spec 05 §3).
+ *
+ * The installer writes the report directory and the credentials path into
+ * `opencode.json` as they are configured, and a remote machine's entry is a
+ * `~` path (the application does not know that machine's home). This process
+ * runs on the machine, so it can resolve the home itself; `join` on a literal
+ * `~/…` would create a directory named `~`.
+ */
+export function expandHome(path: string): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+  return path;
+}
+
 /** Options from `plugins: [{ package: …, options: {…} }]` (spec 05 §3). */
 export function readOptions(options: Readonly<Record<string, unknown>> | undefined): PluginConfig {
   const source = options ?? {};
@@ -73,11 +90,13 @@ export function readOptions(options: Readonly<Record<string, unknown>> | undefin
   if (teamKeys) detector.teamKeys = teamKeys;
   const featureSkills = asStringArray(source.featureSkills);
   if (featureSkills) detector.featureSkills = featureSkills;
+  const dir = asString(source.dir);
+  const credentials = asString(source.credentials);
   return {
     machine,
-    dir: asString(source.dir) ?? defaultMachineDir(machine),
+    dir: dir ? expandHome(dir) : defaultMachineDir(machine),
     outboxDir: defaultOutboxDir(machine),
-    credentials: asString(source.credentials) ?? defaultCredentialsPath(),
+    credentials: credentials ? expandHome(credentials) : defaultCredentialsPath(),
     flushSeconds: asPositiveNumber(source.flushSeconds) ?? DEFAULT_FLUSH_SECONDS,
     detector,
   };
@@ -230,7 +249,13 @@ export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   };
 }
 
-export default Plugin.define({
+// `Plugin.define` is an identity function: OpenCode only needs the object.
+// Keeping the import type-only means the plugin has no runtime dependency, so
+// OpenCode can install it straight from Git without a package install of its
+// own (spec 05 §3).
+const plugin: Plugin.Plugin = {
   id: PLUGIN_ID,
   setup,
-});
+};
+
+export default plugin;

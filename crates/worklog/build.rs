@@ -1,23 +1,24 @@
-//! Embeds the OpenCode work-report plugin this build installs
-//! (`docs/spec/05-work-reports.md` §3).
+//! Embeds the OpenCode work-report sources this build needs
+//! (`docs/spec/05-work-reports.md` §3, §4).
 //!
-//! The installer (Settings › Work reports › **Install plugin**) copies the
-//! plugin onto a machine, so the application has to *carry* it: a shipped
-//! binary cannot read the workspace it was built in. This script turns the
-//! runtime files of `plugins/work-report` — its `package.json`, its lockfile
-//! and everything under `src/` — into the `BUNDLED_FILES` table
+//! The plugin itself is installed by OpenCode from its public Git package; the
+//! application only writes the **history backfill** sources (spec 05 §4) to the
+//! machine's data directory, so it has to carry them: a shipped binary cannot
+//! read the workspace it was built in. This script turns the runtime files of
+//! `plugins/work-report` — its `package.json` (for the version) and everything
+//! under `src/` — into the `BUNDLED_FILES` table
 //! [`autosched_worklog::PluginSource::bundled`] serves.
 //!
-//! The plugin's own tests (`test/`), its README, its JSON Schema and its
-//! `tsconfig.json` are not part of a machine's installation: nothing loads
-//! them at runtime.
+//! The plugin's own tests (`test/`), its README, its JSON Schema, its
+//! `tsconfig.json` and its lockfile are not part of what a machine needs: the
+//! backfill resolves its imports itself and runs no package manager.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The files every install carries beyond `src/`.
-const ROOT_FILES: [&str; 2] = ["package.json", "bun.lock"];
+/// The files every run carries beyond `src/`.
+const ROOT_FILES: [&str; 1] = ["package.json"];
 
 fn main() {
     let plugin = plugin_dir();

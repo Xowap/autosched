@@ -2,9 +2,9 @@
 //!
 //! The real app writes under the home directory it is given — its default
 //! database path, the work reports under `XDG_DATA_HOME`, anything a plugin
-//! installs (`docs/spec/05-work-reports.md`). A scenario therefore runs on a
+//! writes (`docs/spec/05-work-reports.md`). A scenario therefore runs on a
 //! temporary home of its own, never on the user's: `~` in the settings expands
-//! inside it, and the OpenCode plugin of spec 05 installs into it.
+//! inside it, and the OpenCode plugin of spec 05 is enabled in its config.
 
 use std::path::{Path, PathBuf};
 

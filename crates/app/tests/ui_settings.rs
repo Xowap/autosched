@@ -1077,33 +1077,40 @@ impl MachinesFixture {
         self.machines.shell(machine)
     }
 
-    /// The plugin directory and the report root of `machine` on the fake
-    /// machines: the two places the app asks about (spec 05 §3). A remote path
-    /// starts with `~`, which that machine's shell expands — here against
-    /// [`FAKE_HOME`], exactly as the fake shell resolves the app's commands.
-    fn paths(&self, machine: &Machine) -> (String, String) {
+    /// The OpenCode config directory, the old installer's plugin directory and
+    /// the report root of `machine` on the fake machines: the three places the
+    /// app asks about (spec 05 §3). A remote path starts with `~`, which that
+    /// machine's shell expands — here against [`FAKE_HOME`], exactly as the
+    /// fake shell resolves the app's commands.
+    fn paths(&self, machine: &Machine) -> (String, String, String) {
         let name = self.services.settings().work_reports.machine_name.clone();
         let resolve = |path: String| match path.strip_prefix("~/") {
             Some(rest) => format!("{FAKE_HOME}/{rest}"),
             None => path,
         };
         (
+            resolve(machine.config_dir(self.services.config_dir())),
             resolve(machine.plugin_dir(self.services.config_dir())),
             resolve(machine.reports_root(self.services.data_dir(), &name)),
         )
     }
 
-    /// Stage the plugin `installed` on `machine` and, when `loaded` is given,
-    /// the heartbeat of the OpenCode version that loaded it (`version`,
+    /// Enable the plugin on `machine` and, when `loaded` is given, stage the
+    /// heartbeat of the OpenCode version that loaded it (`version`,
     /// `last_seen`) — the way the plugin writes it, and whether that OpenCode
     /// still runs (spec 05 §3).
-    fn stage(&self, machine: &Machine, installed: &str, loaded: Option<Staged>) {
+    fn stage(&self, machine: &Machine, loaded: Option<Staged>) {
         let shell = self.shell(machine);
-        let (dir, root) = self.paths(machine);
+        let (config_dir, _, root) = self.paths(machine);
+        let config = serde_json::json!({
+            "plugins": [{
+                "package": autosched_worklog::PLUGIN_PACKAGE,
+                "options": { "machine": machine.label() },
+            }],
+        });
         shell.write(
-            &format!("{dir}/package.json"),
-            format!("{{\"name\":\"autosched-work-report\",\"version\":\"{installed}\"}}\n")
-                .as_bytes(),
+            &format!("{config_dir}/{}", autosched_worklog::CONFIG_FILE),
+            &serde_json::to_vec(&config).unwrap(),
         );
         let Some(loaded) = loaded else {
             return;
@@ -1121,6 +1128,17 @@ impl MachinesFixture {
         if loaded.running {
             shell.runs(PLUGIN_PID);
         }
+    }
+
+    /// Stage the plugin the old installer copied into OpenCode's
+    /// auto-discovered directory (spec 05 §3, the upgrade path).
+    fn stage_legacy(&self, machine: &Machine, version: &str) {
+        let (_, legacy, _) = self.paths(machine);
+        self.shell(machine).write(
+            &format!("{legacy}/package.json"),
+            format!("{{\"name\":\"autosched-work-report\",\"version\":\"{version}\"}}\n")
+                .as_bytes(),
+        );
     }
 }
 
@@ -1192,8 +1210,8 @@ async fn the_work_reports_section_reports_the_plugin_of_every_machine(cx: &mut T
 
     // Both machines are asked, and both say they hold nothing (spec 05 §3).
     wait_until(cx, |cx| {
-        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not installed")
-            && label_of(cx, handle, plugin_state_id(0)).contains("not installed")
+        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not configured")
+            && label_of(cx, handle, plugin_state_id(0)).contains("not configured")
     });
     assert!(
         label_of(cx, handle, PLUGIN_STATE_ID).starts_with("This machine (zbook)"),
@@ -1211,29 +1229,26 @@ async fn the_work_reports_section_reports_the_plugin_of_every_machine(cx: &mut T
     click(cx, handle, install_plugin_id(0));
     let laptop = fixture.remote(0);
     let shell = fixture.shell(&laptop);
-    wait_until(cx, |_| {
-        shell
-            .commands()
-            .iter()
-            .any(|command| command.ends_with("&& bun install"))
-    });
+    let config = format!("{}/.config/opencode/opencode.json", FAKE_HOME);
+    wait_until(cx, |_| shell.read(&config).is_some());
+    let written = shell.read(&config).expect("the config is on the machine");
+    let config: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    assert_eq!(
+        config["plugins"][0]["package"],
+        autosched_worklog::PLUGIN_PACKAGE,
+        "the config names the public package"
+    );
     let commands = shell.commands();
-    // A remote machine expands its own `~`: the command carries the plugin
-    // directory beside `$HOME` (spec 05 §3).
     assert!(
-        commands.iter().any(|command| {
-            command.contains("opencode/plugins/autosched-work-report")
-                && command.ends_with("&& bun install")
-        }),
-        "the dependencies are installed where the plugin went: {commands:?}"
+        commands
+            .iter()
+            .all(|command| !command.contains("bun install")),
+        "the application runs no package manager: {commands:?}"
     );
-    let dir = format!(
-        "{}/.config/opencode/plugins/autosched-work-report",
-        FAKE_HOME
-    );
+    let (_, legacy, _) = fixture.paths(&laptop);
     assert!(
-        shell.read(&format!("{dir}/package.json")).is_some(),
-        "the plugin is on the machine"
+        shell.read(&format!("{legacy}/package.json")).is_none(),
+        "no plugin directory is written any more"
     );
     assert!(
         fixture
@@ -1242,13 +1257,13 @@ async fn the_work_reports_section_reports_the_plugin_of_every_machine(cx: &mut T
             .iter()
             .all(|command| {
                 // Reading the machine is not touching it; writing it is.
-                !command.ends_with("&& bun install") && !command.starts_with("printf %s ")
+                command.starts_with("cat ") || command.starts_with("kill ")
             }),
         "only the machine the user asked for is written to"
     );
 
     // The section reports the run, and the machine's row follows what the
-    // machine now holds. A fresh install is *installed*, not *loaded*: whatever
+    // machine now holds. A fresh install is *configured*, not *loaded*: whatever
     // OpenCode runs on that machine keeps running without the plugin until it is
     // restarted, so the success line says exactly that (spec 05 §3).
     let key = StatusKey::Section(SettingsSection::WorkReports);
@@ -1354,12 +1369,12 @@ async fn a_remote_machines_ssh_args_are_posix_shell_words(cx: &mut TestAppContex
 }
 
 /// The four states the plugin row has to tell apart (spec 05 §3): nothing
-/// installed, installed but no OpenCode has loaded it, loaded, and loaded by an
-/// OpenCode that has since stopped.
+/// configured, configured but no OpenCode has loaded it, loaded, and loaded by
+/// an OpenCode that has since stopped.
 #[gpui_kit::test]
-async fn the_plugin_row_says_installed_but_not_loaded(cx: &mut TestAppContext) {
+async fn the_plugin_row_says_configured_but_not_loaded(cx: &mut TestAppContext) {
     let fixture = MachinesFixture::new(settings_with_remote());
-    fixture.stage(&fixture.local(), "0.2.0", None);
+    fixture.stage(&fixture.local(), None);
     let (handle, view) = open_settings_at(
         cx,
         &fixture.services,
@@ -1373,7 +1388,7 @@ async fn the_plugin_row_says_installed_but_not_loaded(cx: &mut TestAppContext) {
     });
     assert_eq!(
         label_of(cx, handle, PLUGIN_STATE_ID),
-        "This machine (zbook): installed, not loaded by OpenCode yet — restart OpenCode on \
+        "This machine (zbook): configured, not loaded by OpenCode yet — restart OpenCode on \
          zbook (a running `opencode serve` only discovers plugins when it starts)",
         "the row names the machine and what to do about it"
     );
@@ -1386,7 +1401,6 @@ async fn the_plugin_row_says_loaded_and_how_long_ago(cx: &mut TestAppContext) {
     // the heartbeat was refreshed three minutes earlier: the row ages it.
     fixture.stage(
         &fixture.local(),
-        "0.1.0",
         Some(running("0.1.0", "2026-10-27T08:57:00.000Z")),
     );
     let (handle, view) = open_settings_at(
@@ -1411,11 +1425,8 @@ async fn the_plugin_row_says_loaded_and_how_long_ago(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn the_plugin_row_says_when_opencode_is_not_running(cx: &mut TestAppContext) {
     let fixture = MachinesFixture::new(settings_with_remote());
-    // The installed version moved on while OpenCode was stopped: nothing to
-    // restart, so the row says the one thing that matters — it captures nothing.
     fixture.stage(
         &fixture.local(),
-        "0.2.0",
         Some(stopped("0.1.0", "2026-10-24T09:00:00.000Z")),
     );
     let (handle, view) = open_settings_at(
@@ -1435,15 +1446,13 @@ async fn the_plugin_row_says_when_opencode_is_not_running(cx: &mut TestAppContex
     );
 }
 
+/// The upgrade path: the old installer copied the plugin into OpenCode's
+/// auto-discovered directory. It still captures, so the row says what it is
+/// and what the button does about it (spec 05 §3).
 #[gpui_kit::test]
-async fn the_plugin_row_says_when_opencode_runs_another_version(cx: &mut TestAppContext) {
+async fn the_plugin_row_says_an_old_installation_needs_the_switch(cx: &mut TestAppContext) {
     let fixture = MachinesFixture::new(settings_with_remote());
-    // A remote machine: its heartbeat lives in the directory its entry names.
-    fixture.stage(
-        &fixture.remote(0),
-        "0.2.0",
-        Some(running("0.1.0", "2026-10-27T08:59:00.000Z")),
-    );
+    fixture.stage_legacy(&fixture.remote(0), "0.2.0");
     let (handle, view) = open_settings_at(
         cx,
         &fixture.services,
@@ -1453,16 +1462,17 @@ async fn the_plugin_row_says_when_opencode_runs_another_version(cx: &mut TestApp
     loaded(cx, handle, &view);
 
     wait_until(cx, |cx| {
-        label_of(cx, handle, plugin_state_id(0)).contains("OpenCode runs")
+        label_of(cx, handle, plugin_state_id(0)).contains("installed the old way")
     });
     assert_eq!(
         label_of(cx, handle, plugin_state_id(0)),
-        "Plugin: installed v0.2.0, OpenCode runs v0.1.0 — restart OpenCode"
+        "Plugin: installed the old way (v0.2.0) — press Install plugin to switch it to the \
+         GitHub package"
     );
     // This machine is untouched by that and holds nothing at all.
     assert_eq!(
         label_of(cx, handle, PLUGIN_STATE_ID),
-        "This machine (zbook): not installed"
+        "This machine (zbook): not configured"
     );
 }
 
@@ -1479,7 +1489,7 @@ async fn importing_the_history_runs_the_backfill_of_every_machine(cx: &mut TestA
     );
     loaded(cx, handle, &view);
     wait_until(cx, |cx| {
-        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not installed")
+        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not configured")
     });
 
     // The remote cannot be reached: the import still runs on this machine and
@@ -1501,13 +1511,16 @@ async fn importing_the_history_runs_the_backfill_of_every_machine(cx: &mut TestA
         .into_iter()
         .find(|command| command.starts_with("bun run "))
         .expect("the backfill ran");
+    let version = autosched_worklog::PluginSource::bundled()
+        .version()
+        .expect("the bundled plugin has a version");
     let dir = format!(
-        "{}/opencode/plugins/autosched-work-report",
-        fixture.services.config_dir().display()
+        "{}/autosched/backfill/{version}",
+        fixture.services.data_dir().display()
     );
     assert!(
         command.starts_with(&format!("bun run '{dir}/src/backfill.ts'")),
-        "the backfill runs from this machine's install: {command}"
+        "the backfill runs from this machine's copy: {command}"
     );
     assert!(
         command.contains("--machine 'zbook'"),
@@ -1531,7 +1544,7 @@ async fn importing_the_history_runs_the_backfill_of_every_machine(cx: &mut TestA
     assert!(last(cx).starts_with("Last import "), "{}", last(cx));
     assert!(remote(cx).contains("connect refused"), "{}", remote(cx));
     assert!(
-        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not installed"),
+        label_of(cx, handle, PLUGIN_STATE_ID).ends_with("not configured"),
         "the machine that answered keeps its answer"
     );
 }

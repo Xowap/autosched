@@ -1248,15 +1248,31 @@ fn plugin_state_text(state: Option<&PluginState>, machine: &str, now: DateTime<U
         Some(PluginState::Unreachable(error)) => return format!("cannot be read: {error}"),
         Some(PluginState::Reported(status)) => status,
     };
-    let Some(installed) = &status.version else {
-        return "not installed".to_owned();
-    };
-    // Installed, and no OpenCode has loaded it: the plugin landed while the
+    if status.configured.is_none() {
+        // The old installer copied the plugin into OpenCode's auto-discovered
+        // directory; it still captures until the config entry replaces it.
+        let Some(legacy) = &status.legacy else {
+            return "not configured".to_owned();
+        };
+        let mut text = format!(
+            "installed the old way (v{legacy}) — press Install plugin to switch it to the \
+             GitHub package"
+        );
+        if let Some(loaded) = &status.loaded {
+            text.push_str(&format!(
+                "; loaded {} · v{}",
+                ago(loaded.heartbeat.last_seen, now),
+                loaded.heartbeat.version
+            ));
+        }
+        return text;
+    }
+    // Configured, and no OpenCode has loaded it: the entry landed while the
     // running `opencode serve` had already discovered its plugins, which is the
-    // only time the two files disagree (spec 05 §3).
+    // only time the two answers disagree (spec 05 §3).
     let Some(loaded) = &status.loaded else {
         return format!(
-            "installed, not loaded by OpenCode yet — restart OpenCode on {machine} \
+            "configured, not loaded by OpenCode yet — restart OpenCode on {machine} \
              (a running `opencode serve` only discovers plugins when it starts)"
         );
     };
@@ -1264,24 +1280,14 @@ fn plugin_state_text(state: Option<&PluginState>, machine: &str, now: DateTime<U
     let seen = ago(heartbeat.last_seen, now);
     let upload = upload_suffix(heartbeat.upload.as_ref(), now);
     // The OpenCode that loaded it is gone: nothing captures until it runs
-    // again, and the next one loads whatever version is on disk — so the row
-    // says that and not "restart".
+    // again, so the row says that and not "restart".
     if !loaded.running {
         return format!(
             "OpenCode is not running — loaded {seen} · v{}{upload}",
             heartbeat.version
         );
     }
-    let base = match heartbeat.version == *installed {
-        true => format!("loaded {seen} · v{installed}"),
-        // The version on disk is not the one OpenCode loaded: it was installed
-        // under a running OpenCode, which keeps running the old files.
-        false => format!(
-            "installed v{installed}, OpenCode runs v{} — restart OpenCode",
-            heartbeat.version
-        ),
-    };
-    format!("{base}{upload}")
+    format!("loaded {seen} · v{}{upload}", heartbeat.version)
 }
 
 /// What the heartbeat's `upload` block adds to the plugin row (spec 05 §3a):
@@ -1483,7 +1489,8 @@ mod tests {
 
     fn loaded(upload: Option<UploadStatus>) -> PluginState {
         PluginState::Reported(PluginStatus {
-            version: Some("0.2.0".to_owned()),
+            configured: Some(autosched_worklog::PLUGIN_PACKAGE.to_owned()),
+            legacy: None,
             loaded: Some(LoadedPlugin {
                 heartbeat: Heartbeat {
                     version: "0.2.0".to_owned(),

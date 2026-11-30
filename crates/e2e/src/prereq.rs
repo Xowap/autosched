@@ -152,10 +152,6 @@ pub fn conversations() -> Vec<Need> {
             "opencode",
             "E2E-1 runs the real OpenCode with the real work-report plugin",
         ),
-        Need::program(
-            "bun",
-            "the work-report plugin is TypeScript; `bun install` fetches its dependency",
-        ),
         Need::program("git", "an OpenCode run works in a temporary git repository"),
         Need::program(
             "ssh",

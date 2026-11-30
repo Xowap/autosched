@@ -1,6 +1,6 @@
 {
   "name": "autosched-work-report",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -11,10 +11,8 @@
     "typecheck": "tsc --noEmit",
     "backfill": "bun run src/backfill.ts"
   },
-  "dependencies": {
-    "@opencode/plugin": "^2.2.0"
-  },
   "devDependencies": {
+    "@opencode/plugin": "^2.2.0",
     "@types/bun": "latest",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",

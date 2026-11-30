@@ -203,19 +203,23 @@ The time the pipeline detected, so you can trust it or question it.
 
 Every machine running OpenCode with the work-report plugin (Settings › Work
 reports › *Install plugin*) captures one event per user prompt and per assistant
-message, plus a **marker** whenever a message starts work on a ticket. The live
-events are uploaded to the **backup bucket** (Settings › Backup) as one object
-per minute of activity — so a machine that reaches no ssh still reports — while
-*Import history* keeps its rebuilt files on the machine's own disk. The plugin
-also writes a small heartbeat (`plugin.json` in that machine's reports
-directory) when OpenCode loads it, and refreshes it while events flow: the
-*Plugin* row of Settings › Work reports reads it, so the row says *loaded 2 min
-ago · v0.1.0* only when the machine really captures, *OpenCode is not running —
-loaded 3 d ago · v0.1.0* when nothing is capturing right now, and *installed, not
-loaded by OpenCode yet — restart OpenCode on that machine* when it does not; it
-also appends *· uploaded 20 s ago* or *· uploads failing: 403 Forbidden (3
-waiting)* from the heartbeat, so the row says whether the uploads are working.
-**OpenCode discovers plugins when it starts**: installing the plugin under a
+message, plus a **marker** whenever a message starts work on a ticket. The
+plugin is public (`github.com/Xowap/autosched`): *Install plugin* only enables
+it in the machine's `~/.config/opencode/opencode.json`, and OpenCode fetches and
+updates it from GitHub itself — no package install, no network wait in
+Autosched. The live events are uploaded to the **backup bucket**
+(Settings › Backup) as one object per minute of activity — so a machine that
+reaches no ssh still reports — while *Import history* keeps its rebuilt files on
+the machine's own disk. The plugin also writes a small heartbeat (`plugin.json`
+in that machine's reports directory) when OpenCode loads it, and refreshes it
+while events flow: the *Plugin* row of Settings › Work reports reads it, so the
+row says *loaded 2 min ago · v0.1.0* only when the machine really captures,
+*OpenCode is not running — loaded 3 d ago · v0.1.0* when nothing is capturing
+right now, and *configured, not loaded by OpenCode yet — restart OpenCode on
+that machine* when it does not; it also appends *· uploaded 20 s ago* or
+*· uploads failing: 403 Forbidden (3 waiting)* from the heartbeat, so the row
+says whether the uploads are working.
+**OpenCode discovers plugins when it starts**: enabling the plugin under a
 long-running `opencode serve` changes nothing until that OpenCode is restarted.
 Markers come from:
 
@@ -383,13 +387,14 @@ Common cases:
   machine), and check that the directories you work in are not in the excluded
   list. **Then restart OpenCode on that machine** (and check the *Plugin* row
   there): a running `opencode serve` keeps running without the plugin until it
-  is restarted, and the row says *installed, not loaded by OpenCode yet* while
+  is restarted, and the row says *configured, not loaded by OpenCode yet* while
   that is the case — the plugin also writes a heartbeat the moment it is loaded,
   so *loaded 2 min ago · v0.1.0* is the row's proof that capture is working,
   *OpenCode is not running — loaded 3 d ago · v0.1.0* says the process that
   loaded it is gone (nothing captures until an OpenCode runs there again), and
-  *installed v0.2.0, OpenCode runs v0.1.0* means a restart is needed to pick up a
-  newer plugin. The status panel's *Work reports* row and Activity name what
+  *installed the old way (v0.2.0) — press Install plugin to switch it to the
+  GitHub package* is the state of a machine that still has the copy an older
+  Autosched wrote. The status panel's *Work reports* row and Activity name what
   failed (`ssh: exit status 255` → check the ssh destination).
 - **Time is attributed to the wrong ticket, or to nothing** — the ticket's detail
   pane lists the markers that produced its intervals and, under *Ignored

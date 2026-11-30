@@ -31,6 +31,11 @@ pub enum Error {
     #[error("the work-report plugin: {0}")]
     Plugin(String),
 
+    /// The OpenCode configuration file cannot be read or edited (spec 05 §3):
+    /// it is not plain JSON, or what it holds is not a plugin list.
+    #[error("the OpenCode config: {0}")]
+    Config(String),
+
     /// The history backfill script did not run, or did not report what it did
     /// (spec 05 §4).
     #[error("the work-report backfill: {0}")]

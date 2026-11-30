@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import plugin, { readOptions } from "../src/index.ts";
 
@@ -37,8 +38,16 @@ describe("readOptions", () => {
     expect(options.detector.featureSkills).toEqual(["model-w-feature", "acme-feature"]);
   });
 
-  test("derives the directory from the configured machine name", () => {
-    const options = readOptions({ machine: "other-box" });
+  test("expands a home-relative dir and credentials path", () => {
+    const options = readOptions({
+      dir: "~/work-reports/zbook",
+      credentials: "~/.config/autosched/work-report-upload.json",
+    });
+    expect(options.dir).toBe(join(homedir(), "work-reports/zbook"));
+    expect(options.credentials).toBe(join(homedir(), ".config/autosched/work-report-upload.json"));
+  });
+
+  test("derives the directory from the configured machine name", () => {    const options = readOptions({ machine: "other-box" });
     expect(options.dir).toContain(join("work-reports", "other-box"));
     expect(options.outboxDir).toContain(join("work-report-outbox", "other-box"));
   });

@@ -4,10 +4,8 @@
   "workspaces": {
     "": {
       "name": "autosched-work-report",
-      "dependencies": {
-        "@opencode/plugin": "^2.2.0",
-      },
       "devDependencies": {
+        "@opencode/plugin": "^2.2.0",
         "@types/bun": "latest",
         "ajv": "^8.20.0",
         "ajv-formats": "^3.0.1",

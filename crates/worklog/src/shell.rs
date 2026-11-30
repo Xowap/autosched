@@ -11,8 +11,8 @@
 //! A command that ran but failed is *not* an error of the port: it is a
 //! [`CommandOutput`] with a non-zero status, because the caller usually needs
 //! what the command printed to explain the failure (a backfill that says
-//! "database not found" on stdout, `bun install` that names a missing package
-//! on stderr). [`RemoteFailure`] is the failure shape the summaries carry;
+//! "database not found" on stdout, a probe that names a missing program on
+//! stderr). [`RemoteFailure`] is the failure shape the summaries carry;
 //! [`CommandOutput::ok`] turns a failed command into one.
 //!
 //! Only an error that says nothing about the command's output — the binary

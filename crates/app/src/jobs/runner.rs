@@ -179,8 +179,8 @@ impl JobRunner {
         self.send(Command::Export { plan });
     }
 
-    /// **Install plugin** (spec 05 §3, spec 12 §2): copy the plugin this build
-    /// carries onto `machine` and run `bun install` there.
+    /// **Install plugin** (spec 05 §3, spec 12 §2): enable the public plugin
+    /// package in `machine`'s OpenCode config.
     pub fn install_plugin(&self, machine: Machine) {
         self.send(Command::InstallPlugin { machine });
     }
@@ -623,12 +623,13 @@ impl JobDeps {
         })
     }
 
-    /// Install the OpenCode plugin this build carries on one machine
-    /// (spec 05 §3).
+    /// Enable the OpenCode plugin on one machine (spec 05 §3).
     ///
-    /// The plugin's files are embedded in the binary (`PluginSource::bundled`),
-    /// so this works from any working directory; the machine's own shell puts
-    /// them in place, so this machine and a remote one take the same path.
+    /// The plugin is a public package: OpenCode installs and updates it from
+    /// the entry this writes into the machine's config, so the application
+    /// runs no package manager and waits for no network. What this build
+    /// carries is the machine name, its report directory, its upload
+    /// credentials (spec 05 §3a) and the backfill sources (spec 05 §4).
     async fn install_plugin(&self, machine: &Machine) -> Result<Report> {
         // The upload credentials are resolved *before* anything is written: an
         // install that cannot be followed by the credentials of §3a is refused
@@ -636,13 +637,21 @@ impl JobDeps {
         // upload nothing (spec 05 §3a).
         let credentials = self.upload_credentials().await?;
 
+        let settings = self.settings.current();
+        let machine_name = machine
+            .machine_name(&settings.work_reports.machine_name)
+            .to_owned();
         let source = autosched_worklog::PluginSource::bundled();
+        let version = source.version()?;
         let shell = self.clients.machine(machine);
         let report = autosched_worklog::install_plugin(
             shell.as_ref(),
-            &machine.plugin_dir(&self.config_dir),
+            &machine.config_dir(&self.config_dir),
+            &machine.backfill_dir(&self.data_dir, &version),
             &source,
+            &machine.plugin_options(&self.config_dir, &self.data_dir, &machine_name),
             &machine.plugin_backup_root(&self.data_dir),
+            &machine.plugin_dir(&self.config_dir),
         )
         .await
         .with_context(|| format!("installing the work-report plugin on {}", machine.label()))?;
@@ -658,11 +667,14 @@ impl JobDeps {
         .with_context(|| format!("writing the upload credentials on {}", machine.label()))?;
 
         let mut text = format!(
-            "installed work-report plugin {} on {}",
-            report.version,
+            "configured the work-report plugin on {} (OpenCode fetches and updates it from \
+             GitHub on start)",
             machine.label()
         );
-        if let Some(backup) = &report.backup {
+        if let Some(backup) = &report.config_backup {
+            text.push_str(&format!("; kept the OpenCode config at {backup}"));
+        }
+        if let Some(backup) = &report.legacy_backup {
             text.push_str(&format!("; kept the previous install at {backup}"));
         }
         // An OpenCode process discovers plugins when it *starts*: whatever runs
@@ -677,7 +689,9 @@ impl JobDeps {
             .fact("version", serde_json::json!(report.version))
             .fact("machine", serde_json::json!(machine.label()))
             .fact("files", serde_json::json!(report.files))
-            .fact("backup", serde_json::json!(report.backup)))
+            .fact("config", serde_json::json!(report.config))
+            .fact("config_backup", serde_json::json!(report.config_backup))
+            .fact("legacy_backup", serde_json::json!(report.legacy_backup)))
     }
 
     /// **Import history** (spec 05 §4): rebuild the work reports from
@@ -709,9 +723,10 @@ impl JobDeps {
         let mut tops: Vec<(String, usize)> = Vec::new();
         let mut unreachable: Vec<String> = Vec::new();
         let mut backfilled: Vec<Machine> = Vec::new();
+        let version = autosched_worklog::PluginSource::bundled().version()?;
         for machine in &machines {
             let shell = self.clients.machine(machine);
-            let command = machine.backfill(&self.config_dir, &self.data_dir, &machine_name);
+            let command = machine.backfill(&self.data_dir, &version, &machine_name);
             match autosched_worklog::run_backfill(shell.as_ref(), &command).await {
                 Ok(run) => {
                     messages += run.messages;

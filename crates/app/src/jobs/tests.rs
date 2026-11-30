@@ -1513,7 +1513,7 @@ async fn the_plugin_install_reaches_the_machine_it_was_asked_for() {
     let version = autosched_worklog::PluginSource::bundled()
         .version()
         .expect("the bundled plugin has a version");
-    assert!(summary.contains(&version), "{summary}");
+    assert!(summary.contains("configured"), "{summary}");
     assert!(summary.contains("laptop"), "{summary}");
     // The user has to restart OpenCode there for the new files to be loaded
     // (spec 05 §3, the real case of 2026-10-28).
@@ -1522,28 +1522,36 @@ async fn the_plugin_install_reaches_the_machine_it_was_asked_for() {
         "the install says what the machine needs: {summary}"
     );
 
-    // The plugin really landed on that machine — its files are there and its
-    // dependencies were installed (spec 05 §3) — and this machine was never
+    // The plugin really landed on that machine: its OpenCode config enables the
+    // package and the backfill sources are there — and this machine was never
     // touched.
-    let dir = format!(
-        "{}/.config/opencode/plugins/autosched-work-report",
+    let config = format!(
+        "{}/.config/opencode/opencode.json",
         crate::machines::FAKE_HOME
     );
     let shell = machines.shell(&laptop);
-    assert!(shell.read(&format!("{dir}/package.json")).is_some());
-    assert!(shell.read(&format!("{dir}/src/backfill.ts")).is_some());
+    let written = shell.read(&config).expect("the config is on the machine");
+    let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    assert_eq!(
+        written["plugins"][0]["package"],
+        autosched_worklog::PLUGIN_PACKAGE
+    );
+    assert_eq!(written["plugins"][0]["options"]["machine"], "laptop");
+    assert!(
+        shell
+            .read(&format!(
+                "{}/.local/share/autosched/backfill/{version}/src/backfill.ts",
+                crate::machines::FAKE_HOME
+            ))
+            .is_some(),
+        "the backfill sources are on the machine"
+    );
     let commands = shell.commands();
     assert!(
         commands
             .iter()
-            .any(|command| command.ends_with("&& bun install")),
-        "{commands:?}"
-    );
-    assert!(
-        commands
-            .iter()
-            .any(|command| command.starts_with("printf %s ")),
-        "{commands:?}"
+            .all(|command| !command.contains("bun install")),
+        "the application runs no package manager: {commands:?}"
     );
     // The credentials file of spec 05 §3a went with it, carrying the Backup
     // settings and the backup key — and only through the shell's stdin.
@@ -1607,13 +1615,13 @@ async fn installing_without_the_backup_key_is_refused() {
 
     // The plugin did not land: an install that cannot be followed by the
     // credentials of §3a is refused whole.
-    let package = format!(
-        "{}/.config/opencode/plugins/autosched-work-report/package.json",
+    let config = format!(
+        "{}/.config/opencode/opencode.json",
         crate::machines::FAKE_HOME
     );
     assert!(
-        machines.shell(&laptop).read(&package).is_none(),
-        "the plugin landed without its upload credentials"
+        machines.shell(&laptop).read(&config).is_none(),
+        "the plugin was configured without its upload credentials"
     );
 }
 

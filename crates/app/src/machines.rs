@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use autosched_db::settings::RemoteMachine;
 use autosched_worklog::{
-    BackfillCommand, LocalShell, Shell, ShellFuture, SshShell, backfill_script, plugin_backup_root,
-    plugin_dir, work_reports_root,
+    BackfillCommand, LocalShell, PluginOptions, REMOTE_BACKFILL_ROOT, Shell, ShellFuture, SshShell,
+    backfill_root, backfill_script, plugin_backup_root, plugin_dir, work_reports_root,
 };
 
 /// One machine a work-report action runs on.
@@ -39,14 +39,44 @@ impl Machine {
         }
     }
 
+    /// The directory the plugin is configured in on this machine
+    /// (spec 05 §3): the OpenCode config directory.
+    pub fn config_dir(&self, config_dir: &Path) -> String {
+        match self {
+            Machine::Local => config_dir.join("opencode").display().to_string(),
+            // A remote machine keeps its own home, so its path goes through
+            // that machine's shell unexpanded.
+            Machine::Remote(_) => "~/.config/opencode".to_owned(),
+        }
+    }
+
+    /// The name the plugin writes into every event (spec 05 §3 option
+    /// `machine`): the name of this machine in Settings, or the remote entry's.
+    pub fn machine_name<'a>(&'a self, local: &'a str) -> &'a str {
+        match self {
+            Machine::Local => local,
+            Machine::Remote(remote) => &remote.name,
+        }
+    }
+
     /// The directory the plugin is installed into on this machine
     /// (spec 05 §3).
+    ///
+    /// Only the old installer wrote it; the current one backs it up and removes
+    /// it, and the status row reads it as the upgrade state.
     pub fn plugin_dir(&self, config_dir: &Path) -> String {
         match self {
             Machine::Local => plugin_dir(config_dir).display().to_string(),
-            // A remote machine keeps its own home, so its path goes through
-            // that machine's shell unexpanded.
             Machine::Remote(_) => autosched_worklog::REMOTE_PLUGIN_DIR.to_owned(),
+        }
+    }
+
+    /// Where the history backfill's sources are written on this machine
+    /// (spec 05 §4).
+    pub fn backfill_dir(&self, data_dir: &Path, version: &str) -> String {
+        match self {
+            Machine::Local => backfill_root(data_dir).join(version).display().to_string(),
+            Machine::Remote(_) => format!("{REMOTE_BACKFILL_ROOT}/{version}"),
         }
     }
 
@@ -64,13 +94,29 @@ impl Machine {
     /// puts it, on the machine it runs on (its documented default,
     /// `plugins/work-report/README.md`), so the command is the same on every
     /// machine.
-    pub fn backfill(&self, config_dir: &Path, data_dir: &Path, machine: &str) -> BackfillCommand {
+    pub fn backfill(&self, data_dir: &Path, version: &str, machine: &str) -> BackfillCommand {
         BackfillCommand {
-            script: backfill_script(Path::new(&self.plugin_dir(config_dir))),
+            script: backfill_script(Path::new(&self.backfill_dir(data_dir, version))),
             db_path: None,
             out_dir: Some(PathBuf::from(self.reports_root(data_dir, machine))),
             since: None,
             machine: Some(machine.to_owned()),
+        }
+    }
+
+    /// The options the OpenCode config hands the plugin on this machine
+    /// (spec 05 §3): the machine name, its report directory, and its upload
+    /// credentials of §3a.
+    pub fn plugin_options(
+        &self,
+        config_dir: &Path,
+        data_dir: &Path,
+        machine: &str,
+    ) -> PluginOptions {
+        PluginOptions {
+            machine: machine.to_owned(),
+            dir: self.reports_root(data_dir, machine),
+            credentials: self.upload_credentials_path(config_dir),
         }
     }
 
@@ -231,6 +277,34 @@ mod fake {
                 .cloned()
         }
 
+        /// Copy the file or directory at `from` to `to` (the installer's
+        /// `cp`/`cp -r`).
+        fn copy_prefix(&self, from: &str, to: &str) {
+            let prefix = format!("{from}/");
+            let copies: Vec<(String, Vec<u8>)> = {
+                let files = self.files.lock().expect("fake machine files");
+                files
+                    .iter()
+                    .filter(|(path, _)| *path == from || path.starts_with(&prefix))
+                    .map(|(path, bytes)| (format!("{to}{}", &path[from.len()..]), bytes.clone()))
+                    .collect()
+            };
+            let mut files = self.files.lock().expect("fake machine files");
+            for (path, bytes) in copies {
+                files.insert(path, bytes);
+            }
+        }
+
+        /// Remove the file or directory at `path` (the installer's
+        /// `rm -rf`).
+        fn remove_prefix(&self, path: &str) {
+            let prefix = format!("{path}/");
+            self.files
+                .lock()
+                .expect("fake machine files")
+                .retain(|candidate, _| candidate != path && !candidate.starts_with(&prefix));
+        }
+
         /// Every command the machine was asked to run, in order.
         pub fn commands(&self) -> Vec<String> {
             self.commands.lock().expect("fake machine commands").clone()
@@ -267,6 +341,40 @@ mod fake {
         /// command: a machine that answered something unexpected silently would
         /// let a test pass on a command nobody runs any more.
         fn interpret(&self, command: &str) -> Result<CommandOutput, String> {
+            // The atomic write of the OpenCode config: the text goes to a
+            // temporary file, then the move replaces the config. Both halves
+            // are paths the machine models like any other file.
+            if let Some(rest) = command.strip_prefix("mv ") {
+                let (from, rest) = word(rest).ok_or("the mv has no source")?;
+                let (to, _) = word(&rest).ok_or("the mv has no destination")?;
+                let contents = self
+                    .read(&from)
+                    .ok_or_else(|| format!("the mv source {from} does not exist"))?;
+                self.remove_prefix(&from);
+                self.write(&to, &contents);
+                return Ok(CommandOutput::ok_text(Vec::new()));
+            }
+            // `[ -e <backup> ] || cp [-r] <source> <destination>`: the guard
+            // the installer puts around what it keeps (spec 05 §3).
+            if let Some(rest) = command.strip_prefix("[ -e ") {
+                let (guarded, rest) = word(rest).ok_or("the guard has no path")?;
+                let rest = rest
+                    .trim_start()
+                    .strip_prefix("] || cp ")
+                    .ok_or("the guard is not followed by a cp")?;
+                let rest = rest.strip_prefix("-r ").unwrap_or(rest);
+                let (from, rest) = word(rest).ok_or("the cp has no source")?;
+                let (to, _) = word(&rest).ok_or("the cp has no destination")?;
+                if self.read(&guarded).is_none() {
+                    self.copy_prefix(&from, &to);
+                }
+                return Ok(CommandOutput::ok_text(Vec::new()));
+            }
+            if let Some(rest) = command.strip_prefix("rm -rf ") {
+                let (path, _) = word(rest).ok_or("the rm has no path")?;
+                self.remove_prefix(&path);
+                return Ok(CommandOutput::ok_text(Vec::new()));
+            }
             if let Some(rest) = command.strip_prefix("cat ") {
                 let (path, _) = word(rest).ok_or("the cat argument is empty")?;
                 return Ok(match self.read(&path) {
@@ -336,9 +444,6 @@ mod fake {
             }
             if command.starts_with("bun run ") {
                 return Ok(CommandOutput::ok_text(SUMMARY));
-            }
-            if command.starts_with("cd ") && command.ends_with(" && bun install") {
-                return Ok(CommandOutput::ok_text(Vec::new()));
             }
             Err(format!("unexpected command: {command}"))
         }
@@ -418,16 +523,23 @@ mod fake {
         }
 
         /// The machines of the demo dataset
-        /// (`docs/spec/09-testing.md`): this machine already holds the plugin
-        /// this build installs, so the Settings window shows a real installed
-        /// state — the *same* files the installer would write.
+        /// (`docs/spec/09-testing.md`): this machine already has the plugin
+        /// enabled, so the Settings window shows a real configured state — the
+        /// same entry the installer would write.
         pub fn demo(config_dir: &Path) -> Self {
             let machines = Self::new();
             let shell = machines.shell(&Machine::Local);
-            let dir = Machine::Local.plugin_dir(config_dir);
-            for (path, bytes) in autosched_worklog::PluginSource::bundled().files() {
-                shell.write(&format!("{dir}/{path}"), bytes);
-            }
+            let dir = Machine::Local.config_dir(config_dir);
+            let config = serde_json::json!({
+                "plugins": [{
+                    "package": autosched_worklog::PLUGIN_PACKAGE,
+                    "options": {},
+                }],
+            });
+            shell.write(
+                &format!("{dir}/{}", autosched_worklog::CONFIG_FILE),
+                &serde_json::to_vec_pretty(&config).expect("the demo config serialises"),
+            );
             machines
         }
 
@@ -457,13 +569,14 @@ mod tests {
     use super::*;
 
     /// The commands a demo's work-report actions would run: the installer's
-    /// file writes and its `bun install`, and the history backfill.
+    /// config and source writes, and the history backfill.
     #[tokio::test]
     async fn a_demo_runs_no_command_on_a_machine() {
         let shell = DemoShell;
-        let plugin_dir = "/home/someone/.config/opencode/plugins/autosched-work-report";
         let backfill = BackfillCommand {
-            script: backfill_script(Path::new(plugin_dir)),
+            script: backfill_script(Path::new(
+                "/home/someone/.local/share/autosched/backfill/1.2.3",
+            )),
             db_path: None,
             out_dir: Some(PathBuf::from(
                 "/home/someone/.local/share/autosched/work-reports",
@@ -472,15 +585,15 @@ mod tests {
             machine: Some("zbook".to_owned()),
         };
         for command in [
-            // The two that would run a program on the machine: `bun` reads the
+            // The one that would run a program on the machine: `bun` reads the
             // user's own OpenCode database.
-            "cd '/home/someone/.config/opencode/plugins/autosched-work-report' && bun install",
             autosched_worklog::backfill_command_line(&backfill).as_str(),
             // And the file operations: a demo writes nothing anywhere, not even
             // in the directories its settings name.
-            "mkdir -p /home/someone/.config/opencode/plugins/autosched-work-report",
-            "printf %s '{\"version\":\"1.0.0\"}' > /home/someone/package.json",
-            "cat /home/someone/package.json 2>/dev/null || printf %s autosched-no-plugin",
+            "mkdir -p /home/someone/.config/opencode",
+            "printf %s '{\"plugins\":[]}' > /home/someone/.config/opencode/opencode.json",
+            "cat /home/someone/.config/opencode/opencode.json 2>/dev/null \
+             || printf %s autosched-no-opencode-config",
         ] {
             let failure = shell
                 .run(command)
@@ -493,7 +606,7 @@ mod tests {
                 "{failure}"
             );
             assert!(
-                !failure.command.contains("package.json") && !command.contains("secret"),
+                !failure.command.contains("opencode.json") && !command.contains("secret"),
                 "the failure names the program, never the command's arguments: {failure}"
             );
         }

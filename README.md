@@ -85,13 +85,15 @@ itself on **Linear**.
 6. **Backup** (optional) — S3 endpoint, region, bucket, prefix and the two
    keys; *Test connection*, then enable it. The database is then replicated
    continuously to the bucket, and *Restore…* can bring it back.
-7. **Work reports** — *Install plugin* puts the OpenCode work-report plugin on
-   this machine (each configured remote machine has its own *Install plugin*)
-   and *Import history* rebuilds the work reports from OpenCode's own database
-   and re-reads them, so the Work log is filled with the work you already did.
+7. **Work reports** — *Install plugin* enables the public OpenCode work-report
+   plugin in this machine's OpenCode config (each configured remote machine has
+   its own *Install plugin*), and *Import history* rebuilds the work reports
+   from OpenCode's own database and re-reads them, so the Work log is filled
+   with the work you already did. OpenCode fetches and updates the plugin from
+   GitHub itself.
    **OpenCode has to be restarted on that machine**: a running `opencode serve`
    only discovers plugins when it starts, and the plugin row says
-   *installed, not loaded by OpenCode yet* until it has been restarted (then
+   *configured, not loaded by OpenCode yet* until it has been restarted (then
    *loaded 2 min ago · v0.1.0*, or *OpenCode is not running — loaded 3 d ago ·
    v0.1.0* once that OpenCode has stopped).
    With an OpenRouter key configured, **Estimation › Train on history** then
